@@ -22,12 +22,14 @@ export function parseHeadersSafely(text) {
 
 export function ApiEditorForm({
   apiItem,
+  caseOptions,
   cases,
   onSave,
   onRun,
 }) {
   const stored = apiItem || {};
   const id = stored.id || '';
+  const sqlCaseOptions = caseOptions || cases || [];
   const [method, setMethod] = useState(stored.method || 'GET');
   const [path, setPath] = useState(stored.path || '');
   const [caseId, setCaseId] = useState(stored.caseId || '');
@@ -121,7 +123,7 @@ export function ApiEditorForm({
         onChange={(e) => setCaseId(e.target.value)}
       >
         <option value="">请选择</option>
-        {(cases || []).map((c) => (
+        {sqlCaseOptions.map((c) => (
           <option key={c.id} value={c.id}>
             {c.name}
           </option>
@@ -234,6 +236,7 @@ export function ApiEditorForm({
 
 export default function ApisPage({
   apis,
+  caseOptions,
   cases,
   busyKey,
   runAction,
@@ -261,8 +264,15 @@ export default function ApisPage({
     });
   }, [apis]);
 
-  const caseNameById = (id) =>
-    (cases || []).find((c) => c.id === id)?.name || '';
+  const caseNameMap = useMemo(() => {
+    const map = new Map();
+    for (const c of caseOptions || cases || []) {
+      if (c && c.id) map.set(c.id, c.name || '');
+    }
+    return map;
+  }, [caseOptions, cases]);
+
+  const caseNameById = (id) => caseNameMap.get(id) || '';
 
   const allApiIds = useMemo(() => (apis || []).map((a) => a.id), [apis]);
   const selectedCount = useMemo(

@@ -203,7 +203,17 @@ class PlatformIntegrationTest {
         assertNotNull(indexResp.getBody());
 
         JsonObject initialState = postApi("state", new JsonObject());
-        assertEquals("0.4.0", s(initialState, "version"));
+        assertEquals("0.5.0", s(initialState, "version"));
+        JsonObject initialMeta = postApi("meta", new JsonObject());
+        assertEquals("0.5.0", s(initialMeta, "version"));
+        assertTrue(initialMeta.has("drivers") && initialMeta.get("drivers").isJsonArray());
+        assertTrue(initialMeta.has("sources") && initialMeta.get("sources").isJsonArray());
+        assertTrue(initialMeta.has("stats") && initialMeta.get("stats").isJsonObject());
+        assertTrue(initialMeta.has("recentRuns") && initialMeta.get("recentRuns").isJsonArray());
+        assertTrue(initialMeta.has("services") && initialMeta.get("services").isJsonArray());
+        assertTrue(initialMeta.has("caseOptions") && initialMeta.get("caseOptions").isJsonArray());
+        assertFalse(initialMeta.has("runs"), "/api/meta must not return full runs array");
+        assertFalse(initialMeta.has("cases"), "/api/meta must not return full cases array");
         JsonArray initialDrivers = arr(initialState, "drivers");
         boolean hasOracle = false;
         boolean hasOpenGauss = false;
@@ -248,6 +258,7 @@ class PlatformIntegrationTest {
                         "save",
                         jo(
                                 "type", "sources",
+                                "compact", true,
                                 "item",
                                         jo(
                                                 "name", "OracleSim",
@@ -256,6 +267,11 @@ class PlatformIntegrationTest {
                                                 "url", oraUrl,
                                                 "user", "sa",
                                                 "password", "")));
+        assertEquals("0.5.0", s(savedState1, "version"));
+        assertTrue(savedState1.has("stats") && savedState1.has("recentRuns"));
+        assertTrue(savedState1.has("services") && savedState1.has("caseOptions"));
+        assertFalse(savedState1.has("runs"), "compact save must return lightweight meta without full runs array");
+        assertFalse(savedState1.has("cases"), "compact save must return lightweight meta without full cases array");
         assertTrue(arr(savedState1, "sources").size() >= 1);
         JsonObject s1 = arr(savedState1, "sources").get(arr(savedState1, "sources").size() - 1).getAsJsonObject();
         assertFalse(s1.has("password"));
@@ -303,10 +319,43 @@ class PlatformIntegrationTest {
         JsonObject diffRun = postApi("run", diffCase);
         assertEquals("数据差异", s(diffRun, "status"), "Row-count mismatch must be marked 数据差异, not 执行通过");
 
-        // 5b. Open POST to /api/cases/query and /api/runs/query
+        // 5b. Open POST to /api/meta, /api/cases/query (with attached lastRun) and /api/runs/query
+        JsonObject populatedMeta = postApi("meta", new JsonObject());
+        assertEquals("0.5.0", s(populatedMeta, "version"));
+        assertTrue(arr(populatedMeta, "drivers").size() >= 2);
+        assertTrue(arr(populatedMeta, "sources").size() >= 2);
+        assertTrue(n(obj(populatedMeta, "stats"), "caseCount", 0) >= 2);
+        assertTrue(n(obj(populatedMeta, "stats"), "runCount", 0) >= 2);
+        assertTrue(arr(populatedMeta, "recentRuns").size() >= 2);
+        assertTrue(arr(populatedMeta, "services").size() >= 1);
+        assertTrue(arr(populatedMeta, "caseOptions").size() >= 2);
+        assertFalse(populatedMeta.has("runs"));
+
         JsonObject casesPage = postApi("cases/query", jo("service", "core-svc", "offset", 0, "limit", 10));
         assertTrue(n(casesPage, "total", 0) >= 2);
-        assertTrue(arr(casesPage, "items").size() >= 2);
+        JsonArray queriedCases = arr(casesPage, "items");
+        assertTrue(queriedCases.size() >= 2);
+        boolean verifiedPassLastRun = false;
+        boolean verifiedDiffLastRun = false;
+        for (int i = 0; i < queriedCases.size(); i++) {
+            JsonObject cItem = queriedCases.get(i).getAsJsonObject();
+            String cid = s(cItem, "id");
+            if (cid.equals(s(passCase, "id"))) {
+                assertTrue(cItem.has("lastRun") && cItem.get("lastRun").isJsonObject(), "passCase must include lastRun");
+                JsonObject lr = obj(cItem, "lastRun");
+                assertEquals(s(passRun, "id"), s(lr, "id"));
+                assertEquals("执行通过", s(lr, "status"));
+                verifiedPassLastRun = true;
+            } else if (cid.equals(s(diffCase, "id"))) {
+                assertTrue(cItem.has("lastRun") && cItem.get("lastRun").isJsonObject(), "diffCase must include lastRun");
+                JsonObject lr = obj(cItem, "lastRun");
+                assertEquals(s(diffRun, "id"), s(lr, "id"));
+                assertEquals("数据差异", s(lr, "status"));
+                verifiedDiffLastRun = true;
+            }
+        }
+        assertTrue(verifiedPassLastRun, "Expected passCase with attached lastRun in /api/cases/query");
+        assertTrue(verifiedDiffLastRun, "Expected diffCase with attached lastRun in /api/cases/query");
 
         JsonObject runsPage = postApi("runs/query", jo("caseId", s(passCase, "id"), "offset", 0, "limit", 10));
         assertTrue(n(runsPage, "total", 0) >= 1);
@@ -404,7 +453,7 @@ class PlatformIntegrationTest {
         assertEquals("2025-11-25", mcpResp.getHeaders().getFirst("MCP-Protocol-Version"));
         assertFalse(mcpResp.getBody().contains("\n  "), "MCP response must be compact JSON without pretty-print");
         JsonObject mcpResult = obj(parse(mcpResp.getBody()), "result");
-        assertEquals("0.4.0", s(obj(mcpResult, "serverInfo"), "version"));
+        assertEquals("0.5.0", s(obj(mcpResult, "serverInfo"), "version"));
 
         // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 200
         ResponseEntity<String> parseErrResp =

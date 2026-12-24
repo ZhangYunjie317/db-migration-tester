@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { isActiveTask } from '../utils/sqlHelpers';
 import Badge from '../components/Badge';
 import JobList from '../components/JobList';
@@ -26,13 +26,34 @@ export default function HomePage({
   onJobResults,
   onShowBatch,
 }) {
-  const recentRuns = (state.runs || []).slice().reverse().slice(0, 8);
-  const caseIds = new Set((state.cases || []).map((c) => c.id));
+  const recentRuns = useMemo(() => {
+    if (Array.isArray(state.recentRuns)) {
+      return state.recentRuns.slice(0, 8);
+    }
+    return (state.runs || []).slice().reverse().slice(0, 8);
+  }, [state.recentRuns, state.runs]);
+
+  const caseIds = useMemo(() => {
+    const list = Array.isArray(state.caseOptions)
+      ? state.caseOptions
+      : state.cases || [];
+    return new Set(list.map((c) => c.id));
+  }, [state.caseOptions, state.cases]);
+
+  const caseCount =
+    state.stats?.caseCount ??
+    (Array.isArray(state.caseOptions)
+      ? state.caseOptions.length
+      : (state.cases || []).length);
+
+  const pendingCaseCount =
+    state.stats?.pendingCaseCount ??
+    (state.cases || []).filter((x) => x.pending).length;
 
   const metrics = [
     ['已接入微服务', (state.repos || []).length, 'repos'],
-    ['SQL 用例', (state.cases || []).length, 'cases'],
-    ['待补充参数', (state.cases || []).filter((x) => x.pending).length, 'cases'],
+    ['SQL 用例', caseCount, 'cases'],
+    ['待补充参数', pendingCaseCount, 'cases'],
     ['运行中的任务', (tasks || []).filter(isActiveTask).length, 'jobs'],
   ];
 

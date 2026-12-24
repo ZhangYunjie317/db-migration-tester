@@ -55,6 +55,37 @@
         <include refid="caseFilterWhere"/>
     </select>
 
+    <select id="queryCasesAll" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        <include refid="caseFilterWhere"/>
+        ORDER BY seq ASC
+    </select>
+
+    <select id="countAll" resultType="int">
+        SELECT COUNT(*)
+        FROM test_cases
+    </select>
+
+    <select id="countPending" resultType="int">
+        SELECT COUNT(*)
+        FROM test_cases
+        WHERE pending = TRUE
+    </select>
+
+    <select id="findDistinctServices" resultType="java.lang.String">
+        SELECT DISTINCT service
+        FROM test_cases
+        WHERE service IS NOT NULL AND service &lt;&gt; ''
+        ORDER BY service ASC
+    </select>
+
+    <select id="findAllIdAndPayload" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, service, payload_json
+        FROM test_cases
+        ORDER BY seq ASC
+    </select>
+
     <select id="countBySourceId" resultType="int">
         SELECT COUNT(*)
         FROM test_cases

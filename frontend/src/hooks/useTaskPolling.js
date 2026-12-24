@@ -31,9 +31,13 @@ export default function useTaskPolling({
             !prevTasks.some((x) => x.id === t.id && !isActiveTask(x)),
         );
         if (finishedNow) {
-          const nextState = await api('state');
+          const nextMeta = await api('meta');
           if (pageRef.current === 'home') {
-            setState({ ...emptyState, ...nextState });
+            setState({
+              ...emptyState,
+              ...nextMeta,
+              stats: { ...(emptyState.stats || {}), ...(nextMeta?.stats || {}) },
+            });
           }
         }
       }

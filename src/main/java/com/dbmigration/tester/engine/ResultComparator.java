@@ -1,6 +1,5 @@
 package com.dbmigration.tester.engine;
 
-import static com.dbmigration.tester.util.JsonUtil.G;
 import static com.dbmigration.tester.util.JsonUtil.arr;
 import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.jo;
@@ -16,13 +15,13 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
@@ -32,8 +31,11 @@ import org.springframework.stereotype.Component;
 @Component
 public class ResultComparator {
 
-  private static final Pattern MIDNIGHT_PATTERN =
-      Pattern.compile("^(\\d{4}-\\d{2}-\\d{2})[ T]00:00:00(?:\\.0+)?$");
+  private static final Pattern AUTO_KEY_SUFFIX_PATTERN =
+      Pattern.compile("(?i).+(_id|_no|_code|_key)$");
+  private static final CompareOptions DEFAULT_OPTS = new CompareOptions();
+  private static final CompareOptions EMPTY_AS_NULL_OPTS =
+      new CompareOptions().emptyStringAsNull(true);
 
   public static class CompareOptions {
     private boolean emptyStringAsNull;
@@ -195,82 +197,317 @@ public class ResultComparator {
     }
   }
 
-  private static String normalizeMidnight(String raw) {
-    if (raw == null || raw.length() < 19) {
-      return raw;
-    }
-    Matcher m = MIDNIGHT_PATTERN.matcher(raw);
-    return m.matches() ? m.group(1) : raw;
+  private static boolean isAsciiDigit(char c) {
+    return c >= '0' && c <= '9';
   }
 
-  private static BigDecimal tryNumber(JsonElement e) {
-    if (e == null || e.isJsonNull() || !e.isJsonPrimitive()) {
+  private static String normalizeMidnight(String raw) {
+    if (raw == null) {
       return null;
     }
-    JsonPrimitive p = e.getAsJsonPrimitive();
-    if (!p.isNumber()) {
+    int len = raw.length();
+    if (len < 19) {
+      return raw;
+    }
+    char sep = raw.charAt(10);
+    if (sep != ' ' && sep != 'T') {
+      return raw;
+    }
+    if (raw.charAt(4) != '-'
+        || raw.charAt(7) != '-'
+        || !raw.startsWith("00:00:00", 11)) {
+      return raw;
+    }
+    if (!isAsciiDigit(raw.charAt(0))
+        || !isAsciiDigit(raw.charAt(1))
+        || !isAsciiDigit(raw.charAt(2))
+        || !isAsciiDigit(raw.charAt(3))
+        || !isAsciiDigit(raw.charAt(5))
+        || !isAsciiDigit(raw.charAt(6))
+        || !isAsciiDigit(raw.charAt(8))
+        || !isAsciiDigit(raw.charAt(9))) {
+      return raw;
+    }
+    if (len == 19) {
+      return raw.substring(0, 10);
+    }
+    if (len == 20 || raw.charAt(19) != '.') {
+      return raw;
+    }
+    for (int i = 20; i < len; i++) {
+      if (raw.charAt(i) != '0') {
+        return raw;
+      }
+    }
+    return raw.substring(0, 10);
+  }
+
+  private static boolean isCanonicalNumber(String raw) {
+    int len = raw.length();
+    if (len == 0) {
+      return false;
+    }
+    int i = 0;
+    boolean neg = false;
+    if (raw.charAt(0) == '-') {
+      neg = true;
+      i = 1;
+      if (i >= len) {
+        return false;
+      }
+    }
+    char first = raw.charAt(i);
+    if (first == '0') {
+      i++;
+      if (i == len) {
+        return !neg;
+      }
+      if (raw.charAt(i) != '.') {
+        return false;
+      }
+    } else if (first >= '1' && first <= '9') {
+      i++;
+      while (i < len) {
+        char c = raw.charAt(i);
+        if (c >= '0' && c <= '9') {
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (i == len) {
+        return true;
+      }
+      if (raw.charAt(i) != '.') {
+        return false;
+      }
+    } else {
+      return false;
+    }
+    i++;
+    if (i == len) {
+      return false;
+    }
+    char last = 0;
+    while (i < len) {
+      char c = raw.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+      last = c;
+      i++;
+    }
+    return last != '0';
+  }
+
+  private static BigDecimal parseBigDecimal(String raw) {
+    if (raw == null || raw.isEmpty()) {
+      return null;
+    }
+    char c0 = raw.charAt(0);
+    if ((c0 < '0' || c0 > '9') && c0 != '-' && c0 != '+' && c0 != '.') {
       return null;
     }
     try {
-      return new BigDecimal(p.getAsString());
+      return new BigDecimal(raw);
     } catch (NumberFormatException ex) {
       return null;
     }
   }
 
+  private static String normalizeNumber(String raw) {
+    if (isCanonicalNumber(raw)) {
+      return raw;
+    }
+    BigDecimal bd = parseBigDecimal(raw);
+    if (bd == null) {
+      return null;
+    }
+    if (bd.compareTo(BigDecimal.ZERO) == 0) {
+      return "0";
+    }
+    return bd.stripTrailingZeros().toPlainString();
+  }
+
+  private static boolean isValidNumber(JsonElement e) {
+    if (e == null || e.isJsonNull() || !e.isJsonPrimitive()) {
+      return false;
+    }
+    JsonPrimitive p = e.getAsJsonPrimitive();
+    if (!p.isNumber()) {
+      return false;
+    }
+    String raw = p.getAsString();
+    return isCanonicalNumber(raw) || parseBigDecimal(raw) != null;
+  }
+
+  private static void appendLengthPrefixedCell(
+      StringBuilder sb, JsonElement e, CompareOptions opts) {
+    if (e == null || e.isJsonNull()) {
+      sb.append("1:N|");
+      return;
+    }
+    if (e.isJsonPrimitive()) {
+      JsonPrimitive p = e.getAsJsonPrimitive();
+      if (p.isString()) {
+        String raw = p.getAsString();
+        if (opts.isEmptyStringAsNull() && raw.isEmpty()) {
+          sb.append("1:N|");
+          return;
+        }
+        if (opts.isIgnoreMidnightTime()) {
+          raw = normalizeMidnight(raw);
+        }
+        sb.append(raw.length() + 1).append(":T").append(raw).append('|');
+        return;
+      }
+      if (p.isNumber()) {
+        String raw = p.getAsString();
+        String normalized = normalizeNumber(raw);
+        if (normalized != null) {
+          sb.append(normalized.length() + 1).append(":D").append(normalized).append('|');
+        } else {
+          sb.append(raw.length() + 1).append(":X").append(raw).append('|');
+        }
+        return;
+      }
+      if (p.isBoolean()) {
+        sb.append(p.getAsBoolean() ? "5:Btrue|" : "6:Bfalse|");
+        return;
+      }
+    }
+    String nested = norm(e, opts);
+    sb.append(nested.length()).append(':').append(nested).append('|');
+  }
+
+  private static void appendNormArray(
+      StringBuilder sb, JsonArray arr, int[] keepCols, CompareOptions opts) {
+    if (keepCols == null) {
+      int size = arr.size();
+      sb.append('A').append(size).append('[');
+      for (int i = 0; i < size; i++) {
+        appendLengthPrefixedCell(sb, arr.get(i), opts);
+      }
+    } else {
+      int count = projectedSize(arr, keepCols);
+      sb.append('A').append(count).append('[');
+      for (int i = 0; i < count; i++) {
+        appendLengthPrefixedCell(sb, arr.get(keepCols[i]), opts);
+      }
+    }
+  }
+
+  private static String normRow(
+      JsonArray row, int[] keepCols, CompareOptions opts, StringBuilder reusableSb) {
+    reusableSb.setLength(0);
+    appendNormArray(reusableSb, row, keepCols, opts);
+    return reusableSb.toString();
+  }
+
   public static String norm(JsonElement e, CompareOptions opts) {
-    CompareOptions effective = opts == null ? CompareOptions.defaults() : opts;
+    CompareOptions effective = opts == null ? DEFAULT_OPTS : opts;
     if (e == null || e.isJsonNull()) {
       return "N";
     }
     if (e.isJsonPrimitive()) {
       JsonPrimitive p = e.getAsJsonPrimitive();
-      if (effective.isEmptyStringAsNull() && p.isString() && p.getAsString().isEmpty()) {
-        return "N";
+      if (p.isString()) {
+        String raw = p.getAsString();
+        if (effective.isEmptyStringAsNull() && raw.isEmpty()) {
+          return "N";
+        }
+        if (effective.isIgnoreMidnightTime()) {
+          raw = normalizeMidnight(raw);
+        }
+        return "T" + raw;
       }
       if (p.isNumber()) {
         String raw = p.getAsString();
-        try {
-          return "D" + new BigDecimal(raw).stripTrailingZeros().toPlainString();
-        } catch (NumberFormatException ex) {
-          return "S" + raw;
-        }
+        String normalized = normalizeNumber(raw);
+        return normalized != null ? "D" + normalized : "X" + raw;
       }
-      if (p.isString() && effective.isIgnoreMidnightTime()) {
-        String raw = p.getAsString();
-        String stripped = normalizeMidnight(raw);
-        if (!raw.equals(stripped)) {
-          return "S" + new JsonPrimitive(stripped).toString();
-        }
+      if (p.isBoolean()) {
+        return p.getAsBoolean() ? "Btrue" : "Bfalse";
       }
-      return "S" + e.toString();
+      return "O" + e.toString();
     }
     if (e.isJsonArray()) {
-      List<String> x = new ArrayList<String>();
-      for (JsonElement v : e.getAsJsonArray()) {
-        x.add(norm(v, effective));
-      }
-      return G.toJson(x);
+      JsonArray arr = e.getAsJsonArray();
+      StringBuilder sb = new StringBuilder(Math.max(32, arr.size() * 16));
+      appendNormArray(sb, arr, null, effective);
+      return sb.toString();
     }
-    return "S" + e.toString();
+    return "O" + e.toString();
   }
 
   public static String norm(JsonElement e, boolean emptyStringAsNull) {
-    return norm(e, CompareOptions.defaults().emptyStringAsNull(emptyStringAsNull));
+    return norm(e, emptyStringAsNull ? EMPTY_AS_NULL_OPTS : DEFAULT_OPTS);
   }
 
   public static String norm(JsonElement e) {
-    return norm(e, CompareOptions.defaults());
+    return norm(e, DEFAULT_OPTS);
   }
 
   public static boolean valuesEqual(JsonElement a, JsonElement b, CompareOptions opts) {
-    CompareOptions effective = opts == null ? CompareOptions.defaults() : opts;
-    if (effective.getNumericTolerance() != null) {
-      BigDecimal ba = tryNumber(a);
-      BigDecimal bb = tryNumber(b);
-      if (ba != null && bb != null) {
-        return ba.subtract(bb).abs().compareTo(effective.getNumericTolerance()) <= 0;
+    if (a == b) {
+      return true;
+    }
+    CompareOptions effective = opts == null ? DEFAULT_OPTS : opts;
+    boolean aNull = a == null || a.isJsonNull();
+    boolean bNull = b == null || b.isJsonNull();
+    if (aNull || bNull) {
+      if (aNull && bNull) {
+        return true;
       }
+      if (!effective.isEmptyStringAsNull()) {
+        return false;
+      }
+      JsonElement other = aNull ? b : a;
+      return other.isJsonPrimitive()
+          && other.getAsJsonPrimitive().isString()
+          && other.getAsString().isEmpty();
+    }
+    if (a.isJsonPrimitive() && b.isJsonPrimitive()) {
+      JsonPrimitive pa = a.getAsJsonPrimitive();
+      JsonPrimitive pb = b.getAsJsonPrimitive();
+      if (pa.isString() && pb.isString()) {
+        String sa = pa.getAsString();
+        String sb = pb.getAsString();
+        if (sa.equals(sb)) {
+          return true;
+        }
+        return effective.isIgnoreMidnightTime()
+            && normalizeMidnight(sa).equals(normalizeMidnight(sb));
+      }
+      if (pa.isNumber() && pb.isNumber()) {
+        String ra = pa.getAsString();
+        String rb = pb.getAsString();
+        if (ra.equals(rb)) {
+          return true;
+        }
+        BigDecimal tol = effective.getNumericTolerance();
+        if (tol != null) {
+          BigDecimal ba = parseBigDecimal(ra);
+          BigDecimal bb = parseBigDecimal(rb);
+          if (ba != null && bb != null) {
+            return ba.subtract(bb).abs().compareTo(tol) <= 0;
+          }
+          return false;
+        }
+        if (isCanonicalNumber(ra) && isCanonicalNumber(rb)) {
+          return false;
+        }
+        BigDecimal ba = parseBigDecimal(ra);
+        BigDecimal bb = parseBigDecimal(rb);
+        if (ba != null && bb != null) {
+          return ba.compareTo(bb) == 0;
+        }
+        return false;
+      }
+      if (pa.isBoolean() && pb.isBoolean()) {
+        return pa.getAsBoolean() == pb.getAsBoolean();
+      }
+      return false;
     }
     return norm(a, effective).equals(norm(b, effective));
   }
@@ -315,54 +552,89 @@ public class ResultComparator {
     }
   }
 
-  private static List<Integer> activeColumnIndices(JsonArray cols, CompareOptions opts) {
-    List<Integer> indices = new ArrayList<Integer>();
-    for (int i = 0; i < cols.size(); i++) {
+  private static int[] activeColumnIndices(JsonArray cols, CompareOptions opts) {
+    int total = cols.size();
+    if (opts.getIgnoreColumns().isEmpty()) {
+      int[] all = new int[total];
+      for (int i = 0; i < total; i++) {
+        all[i] = i;
+      }
+      return all;
+    }
+    int[] tmp = new int[total];
+    int count = 0;
+    for (int i = 0; i < total; i++) {
       String name = s(cols.get(i).getAsJsonObject(), "name");
       if (!opts.isIgnored(name)) {
-        indices.add(i);
+        tmp[count++] = i;
       }
     }
-    return indices;
+    return count == total ? tmp : Arrays.copyOf(tmp, count);
   }
 
-  private static JsonArray projectRow(JsonElement rowEl, List<Integer> indices, boolean filterCols) {
-    JsonArray row = rowEl.getAsJsonArray();
-    if (!filterCols) {
+  private static int projectedSize(JsonArray row, int[] keepCols) {
+    if (keepCols == null) {
+      return row.size();
+    }
+    int rSize = row.size();
+    int kLen = keepCols.length;
+    if (kLen == 0 || keepCols[kLen - 1] < rSize) {
+      return kLen;
+    }
+    int count = 0;
+    while (count < kLen && keepCols[count] < rSize) {
+      count++;
+    }
+    return count;
+  }
+
+  private static JsonArray projectRow(JsonArray row, int[] keepCols) {
+    if (keepCols == null) {
       return row;
     }
+    int count = projectedSize(row, keepCols);
     JsonArray projected = new JsonArray();
-    for (int idx : indices) {
-      if (idx < row.size()) {
-        projected.add(row.get(idx));
-      }
+    for (int i = 0; i < count; i++) {
+      projected.add(row.get(keepCols[i]));
     }
     return projected;
   }
 
-  private static List<String> rows(
-      JsonObject q,
-      boolean ordered,
-      boolean normalized,
-      CompareOptions opts,
-      List<Integer> indices,
-      boolean filterCols) {
-    List<String> x = new ArrayList<String>();
-    for (JsonElement e : arr(q, "rows")) {
-      JsonArray projected = projectRow(e, indices, filterCols);
-      x.add(normalized ? norm(projected, opts) : projected.toString());
+  private static boolean rowEqual(
+      JsonArray a, JsonArray b, int[] aKeep, int[] zKeep, CompareOptions opts) {
+    if (aKeep == null && zKeep == null) {
+      int len = a.size();
+      if (len != b.size()) {
+        return false;
+      }
+      for (int i = 0; i < len; i++) {
+        if (!valuesEqual(a.get(i), b.get(i), opts)) {
+          return false;
+        }
+      }
+      return true;
     }
-    if (!ordered) {
-      Collections.sort(x);
+    int aLen = projectedSize(a, aKeep);
+    int zLen = projectedSize(b, zKeep);
+    if (aLen != zLen) {
+      return false;
     }
-    return x;
+    for (int i = 0; i < aLen; i++) {
+      JsonElement ea = aKeep == null ? a.get(i) : a.get(aKeep[i]);
+      JsonElement ez = zKeep == null ? b.get(i) : b.get(zKeep[i]);
+      if (!valuesEqual(ea, ez, opts)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean rowEqualWithTolerance(JsonArray a, JsonArray b, CompareOptions opts) {
-    if (a.size() != b.size()) {
+    int len = a.size();
+    if (len != b.size()) {
       return false;
     }
-    for (int i = 0; i < a.size(); i++) {
+    for (int i = 0; i < len; i++) {
       if (!valuesEqual(a.get(i), b.get(i), opts)) {
         return false;
       }
@@ -370,79 +642,109 @@ public class ResultComparator {
     return true;
   }
 
-  private static String nonNumericBucketKey(JsonArray row, CompareOptions opts) {
-    StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < row.size(); i++) {
-      if (i > 0) {
-        sb.append('\u001f');
-      }
-      JsonElement cell = row.get(i);
-      if (tryNumber(cell) != null) {
-        sb.append("#N");
-      } else {
-        sb.append(norm(cell, opts));
+  private static boolean rowsRawEqual(JsonArray oracleRows, JsonArray gaussRows) {
+    int size = oracleRows.size();
+    if (size != gaussRows.size()) {
+      return false;
+    }
+    for (int i = 0; i < size; i++) {
+      if (!oracleRows.get(i).equals(gaussRows.get(i))) {
+        return false;
       }
     }
-    return sb.toString();
+    return true;
+  }
+
+  private static String nonNumericBucketKey(
+      JsonArray row, CompareOptions opts, StringBuilder reusableSb) {
+    reusableSb.setLength(0);
+    int size = row.size();
+    reusableSb.append('B').append(size).append('[');
+    for (int i = 0; i < size; i++) {
+      JsonElement cell = row.get(i);
+      if (isValidNumber(cell)) {
+        reusableSb.append("#N|");
+      } else {
+        appendLengthPrefixedCell(reusableSb, cell, opts);
+      }
+    }
+    return reusableSb.toString();
   }
 
   private static boolean compareRows(
-      JsonObject oracleRes,
-      JsonObject gaussRes,
+      JsonArray oracleRows,
+      JsonArray gaussRows,
       boolean ordered,
       CompareOptions opts,
-      List<Integer> aIndices,
-      List<Integer> zIndices,
-      boolean filterCols) {
-    if (!opts.hasPositiveTolerance()) {
-      return rows(oracleRes, ordered, true, opts, aIndices, filterCols)
-          .equals(rows(gaussRes, ordered, true, opts, zIndices, filterCols));
-    }
-
-    JsonArray aRaw = arr(oracleRes, "rows");
-    JsonArray zRaw = arr(gaussRes, "rows");
-    if (aRaw.size() != zRaw.size()) {
+      int[] aKeep,
+      int[] zKeep) {
+    int count = oracleRows.size();
+    if (count != gaussRows.size()) {
       return false;
     }
-    int count = aRaw.size();
     if (count == 0) {
       return true;
     }
 
-    List<JsonArray> aRows = new ArrayList<JsonArray>(count);
-    List<JsonArray> zRows = new ArrayList<JsonArray>(count);
-    for (int i = 0; i < count; i++) {
-      aRows.add(projectRow(aRaw.get(i), aIndices, filterCols));
-      zRows.add(projectRow(zRaw.get(i), zIndices, filterCols));
-    }
-
     if (ordered) {
       for (int i = 0; i < count; i++) {
-        if (!rowEqualWithTolerance(aRows.get(i), zRows.get(i), opts)) {
+        JsonArray aRow = oracleRows.get(i).getAsJsonArray();
+        JsonArray zRow = gaussRows.get(i).getAsJsonArray();
+        if (!rowEqual(aRow, zRow, aKeep, zKeep, opts)) {
           return false;
         }
       }
       return true;
     }
 
-    Map<String, List<JsonArray>> bucketsA = new LinkedHashMap<String, List<JsonArray>>();
-    Map<String, List<JsonArray>> bucketsZ = new LinkedHashMap<String, List<JsonArray>>();
+    int estColCount = Math.max(8, oracleRows.get(0).getAsJsonArray().size());
+    StringBuilder sb = new StringBuilder(estColCount * 16);
+
+    if (!opts.hasPositiveTolerance()) {
+      Map<String, Integer> counts = new HashMap<String, Integer>((int) (count / 0.75f) + 1);
+      for (int i = 0; i < count; i++) {
+        String key = normRow(oracleRows.get(i).getAsJsonArray(), aKeep, opts, sb);
+        Integer prev = counts.get(key);
+        counts.put(key, prev == null ? Integer.valueOf(1) : Integer.valueOf(prev.intValue() + 1));
+      }
+      for (int i = 0; i < count; i++) {
+        String key = normRow(gaussRows.get(i).getAsJsonArray(), zKeep, opts, sb);
+        Integer prev = counts.get(key);
+        if (prev == null) {
+          return false;
+        }
+        int next = prev.intValue() - 1;
+        if (next == 0) {
+          counts.remove(key);
+        } else {
+          counts.put(key, Integer.valueOf(next));
+        }
+      }
+      return counts.isEmpty();
+    }
+
+    Map<String, List<JsonArray>> bucketsA =
+        new HashMap<String, List<JsonArray>>((int) (count / 0.75f) + 1);
+    Map<String, List<JsonArray>> bucketsZ =
+        new HashMap<String, List<JsonArray>>((int) (count / 0.75f) + 1);
     for (int i = 0; i < count; i++) {
-      String ka = nonNumericBucketKey(aRows.get(i), opts);
+      JsonArray aRow = projectRow(oracleRows.get(i).getAsJsonArray(), aKeep);
+      String ka = nonNumericBucketKey(aRow, opts, sb);
       List<JsonArray> la = bucketsA.get(ka);
       if (la == null) {
-        la = new ArrayList<JsonArray>();
+        la = new ArrayList<JsonArray>(2);
         bucketsA.put(ka, la);
       }
-      la.add(aRows.get(i));
+      la.add(aRow);
 
-      String kz = nonNumericBucketKey(zRows.get(i), opts);
+      JsonArray zRow = projectRow(gaussRows.get(i).getAsJsonArray(), zKeep);
+      String kz = nonNumericBucketKey(zRow, opts, sb);
       List<JsonArray> lz = bucketsZ.get(kz);
       if (lz == null) {
-        lz = new ArrayList<JsonArray>();
+        lz = new ArrayList<JsonArray>(2);
         bucketsZ.put(kz, lz);
       }
-      lz.add(zRows.get(i));
+      lz.add(zRow);
     }
 
     if (bucketsA.size() != bucketsZ.size()) {
@@ -454,7 +756,7 @@ public class ResultComparator {
       if (right == null || left.size() != right.size()) {
         return false;
       }
-      if (!matchBucketWithTolerance(left, right, opts)) {
+      if (!matchBucketWithTolerance(left, right, opts, sb)) {
         return false;
       }
     }
@@ -462,15 +764,20 @@ public class ResultComparator {
   }
 
   private static boolean matchBucketWithTolerance(
-      List<JsonArray> left, List<JsonArray> right, CompareOptions opts) {
+      List<JsonArray> left, List<JsonArray> right, CompareOptions opts, StringBuilder reusableSb) {
+    if (left.size() == 1) {
+      return rowEqualWithTolerance(left.get(0), right.get(0), opts);
+    }
+
     // Fast path: eliminate exact normalized matches first.
-    Map<String, List<Integer>> rightByNorm = new LinkedHashMap<String, List<Integer>>();
+    Map<String, List<Integer>> rightByNorm =
+        new HashMap<String, List<Integer>>((int) (right.size() / 0.75f) + 1);
     boolean[] rightUsed = new boolean[right.size()];
     for (int j = 0; j < right.size(); j++) {
-      String key = norm(right.get(j), opts);
+      String key = normRow(right.get(j), null, opts, reusableSb);
       List<Integer> list = rightByNorm.get(key);
       if (list == null) {
-        list = new ArrayList<Integer>();
+        list = new ArrayList<Integer>(2);
         rightByNorm.put(key, list);
       }
       list.add(j);
@@ -478,7 +785,7 @@ public class ResultComparator {
 
     List<JsonArray> remLeft = new ArrayList<JsonArray>();
     for (JsonArray lRow : left) {
-      String key = norm(lRow, opts);
+      String key = normRow(lRow, null, opts, reusableSb);
       List<Integer> list = rightByNorm.get(key);
       if (list != null && !list.isEmpty()) {
         int matchedIdx = list.remove(list.size() - 1);
@@ -491,7 +798,7 @@ public class ResultComparator {
       return true;
     }
 
-    List<JsonArray> remRight = new ArrayList<JsonArray>();
+    List<JsonArray> remRight = new ArrayList<JsonArray>(remLeft.size());
     for (int j = 0; j < right.size(); j++) {
       if (!rightUsed[j]) {
         remRight.add(right.get(j));
@@ -539,7 +846,7 @@ public class ResultComparator {
   }
 
   public JsonObject compare(JsonObject oracleRes, JsonObject gaussRes, boolean ordered) {
-    return compare(oracleRes, gaussRes, ordered, CompareOptions.defaults());
+    return compare(oracleRes, gaussRes, ordered, DEFAULT_OPTS);
   }
 
   public JsonObject compare(
@@ -548,25 +855,27 @@ public class ResultComparator {
         oracleRes,
         gaussRes,
         ordered,
-        CompareOptions.defaults().emptyStringAsNull(emptyStringAsNull));
+        emptyStringAsNull ? EMPTY_AS_NULL_OPTS : DEFAULT_OPTS);
   }
 
   public JsonObject compare(
       JsonObject oracleRes, JsonObject gaussRes, boolean ordered, CompareOptions options) {
-    CompareOptions opts = options == null ? CompareOptions.defaults() : options;
+    CompareOptions opts = options == null ? DEFAULT_OPTS : options;
     JsonArray ac = arr(oracleRes, "columns");
     JsonArray zc = arr(gaussRes, "columns");
     boolean filterCols = !opts.getIgnoreColumns().isEmpty();
-    List<Integer> aIndices = activeColumnIndices(ac, opts);
-    List<Integer> zIndices = activeColumnIndices(zc, opts);
+    int[] aIndices = activeColumnIndices(ac, opts);
+    int[] zIndices = activeColumnIndices(zc, opts);
+    int[] aKeep = filterCols ? aIndices : null;
+    int[] zKeep = filterCols ? zIndices : null;
 
-    boolean structure = aIndices.size() == zIndices.size();
+    boolean structure = aIndices.length == zIndices.length;
     boolean rawStructure = ac.equals(zc);
     JsonArray columnMetaDiffs = new JsonArray();
     if (structure) {
-      for (int i = 0; i < aIndices.size(); i++) {
-        JsonObject x = ac.get(aIndices.get(i)).getAsJsonObject();
-        JsonObject y = zc.get(zIndices.get(i)).getAsJsonObject();
+      for (int i = 0; i < aIndices.length; i++) {
+        JsonObject x = ac.get(aIndices[i]).getAsJsonObject();
+        JsonObject y = zc.get(zIndices[i]).getAsJsonObject();
         int xJdbc = n(x, "jdbcType", 0);
         int yJdbc = n(y, "jdbcType", 0);
         if (!s(x, "name").equalsIgnoreCase(s(y, "name"))
@@ -581,18 +890,12 @@ public class ResultComparator {
           boolean scaleDiff =
               (x.has("scale") || y.has("scale")) && n(x, "scale", 0) != n(y, "scale", 0);
           if (typeDiff || jdbcDiff || precDiff || scaleDiff) {
-            JsonObject diff =
-                jo(
-                    "column",
-                    s(x, "name"),
-                    "oracleType",
-                    s(x, "type"),
-                    "gaussType",
-                    s(y, "type"),
-                    "oracleJdbcType",
-                    xJdbc,
-                    "gaussJdbcType",
-                    yJdbc);
+            JsonObject diff = new JsonObject();
+            diff.addProperty("column", s(x, "name"));
+            diff.addProperty("oracleType", s(x, "type"));
+            diff.addProperty("gaussType", s(y, "type"));
+            diff.addProperty("oracleJdbcType", xJdbc);
+            diff.addProperty("gaussJdbcType", yJdbc);
             if (precDiff) {
               diff.addProperty("oraclePrecision", n(x, "precision", 0));
               diff.addProperty("gaussPrecision", n(y, "precision", 0));
@@ -607,17 +910,17 @@ public class ResultComparator {
       }
     }
 
-    boolean same = compareRows(oracleRes, gaussRes, ordered, opts, aIndices, zIndices, filterCols);
-    boolean raw =
-        rows(oracleRes, true, false, CompareOptions.defaults(), aIndices, false)
-            .equals(rows(gaussRes, true, false, CompareOptions.defaults(), zIndices, false));
+    JsonArray oracleRows = arr(oracleRes, "rows");
+    JsonArray gaussRows = arr(gaussRes, "rows");
+    boolean same = compareRows(oracleRows, gaussRows, ordered, opts, aKeep, zKeep);
+    boolean raw = rowsRawEqual(oracleRows, gaussRows);
     boolean trunc = b(oracleRes, "truncated") || b(gaussRes, "truncated");
     boolean unorderedTruncated = trunc && !ordered;
 
     boolean emptyNullOnly = false;
-    if (!same && !opts.isEmptyStringAsNull()) {
+    if (!same && !opts.isEmptyStringAsNull() && oracleRows.size() == gaussRows.size()) {
       CompareOptions withEmptyNull = opts.copy().emptyStringAsNull(true);
-      if (compareRows(oracleRes, gaussRes, ordered, withEmptyNull, aIndices, zIndices, filterCols)) {
+      if (compareRows(oracleRows, gaussRows, ordered, withEmptyNull, aKeep, zKeep)) {
         emptyNullOnly = true;
       }
     }
@@ -629,24 +932,15 @@ public class ResultComparator {
                 ? "数据差异"
                 : trunc ? "部分验证" : n(oracleRes, "count", 0) == 0 ? "空结果待确认" : "测试通过";
 
-    JsonObject res =
-        jo(
-            "structureEqual",
-            structure,
-            "rawStructureEqual",
-            rawStructure,
-            "rowsEqual",
-            same,
-            "rawRowsEqual",
-            raw,
-            "countEqual",
-            n(oracleRes, "count", 0) == n(gaussRes, "count", 0),
-            "truncated",
-            trunc,
-            "status",
-            status,
-            "columnMetaDiffs",
-            columnMetaDiffs);
+    JsonObject res = new JsonObject();
+    res.addProperty("structureEqual", structure);
+    res.addProperty("rawStructureEqual", rawStructure);
+    res.addProperty("rowsEqual", same);
+    res.addProperty("rawRowsEqual", raw);
+    res.addProperty("countEqual", n(oracleRes, "count", 0) == n(gaussRes, "count", 0));
+    res.addProperty("truncated", trunc);
+    res.addProperty("status", status);
+    res.add("columnMetaDiffs", columnMetaDiffs);
     if (emptyNullOnly) {
       res.addProperty("emptyNullOnly", true);
     }
@@ -659,11 +953,11 @@ public class ResultComparator {
     return res;
   }
 
-  private static int col(JsonObject q, String name) {
+  private static int col(JsonArray columns, String name) {
     int index = -1;
-    JsonArray a = arr(q, "columns");
-    for (int i = 0; i < a.size(); i++) {
-      if (s(a.get(i).getAsJsonObject(), "name").equalsIgnoreCase(name)) {
+    int size = columns.size();
+    for (int i = 0; i < size; i++) {
+      if (s(columns.get(i).getAsJsonObject(), "name").equalsIgnoreCase(name)) {
         if (index >= 0) {
           return -1;
         }
@@ -674,29 +968,51 @@ public class ResultComparator {
   }
 
   static Map<String, Integer> keyed(JsonObject q, String names) {
-    return keyed(q, names, CompareOptions.defaults());
+    return keyed(q, names, DEFAULT_OPTS);
   }
 
   static Map<String, Integer> keyed(JsonObject q, String names, CompareOptions opts) {
-    CompareOptions effective = opts == null ? CompareOptions.defaults() : opts;
-    Map<String, Integer> out = new LinkedHashMap<String, Integer>();
-    int i = 0;
-    for (JsonElement el : arr(q, "rows")) {
-      JsonArray value = new JsonArray();
-      JsonArray row = el.getAsJsonArray();
-      for (String key : names.split(",", -1)) {
-        int ix = col(q, key.trim());
-        if (ix < 0
-            || ix >= row.size()
-            || row.get(ix).isJsonNull()
-            || (row.get(ix).isJsonPrimitive()
-                && row.get(ix).getAsJsonPrimitive().isString()
-                && row.get(ix).getAsString().trim().isEmpty())) {
+    CompareOptions effective = opts == null ? DEFAULT_OPTS : opts;
+    JsonArray rows = arr(q, "rows");
+    int rowCount = rows.size();
+    if (rowCount == 0) {
+      return new LinkedHashMap<String, Integer>();
+    }
+
+    String[] keyNames = names.split(",", -1);
+    int keyLen = keyNames.length;
+    int[] keyIndices = new int[keyLen];
+    JsonArray cols = arr(q, "columns");
+    for (int k = 0; k < keyLen; k++) {
+      int ix = col(cols, keyNames[k].trim());
+      if (ix < 0) {
+        return null;
+      }
+      keyIndices[k] = ix;
+    }
+
+    Map<String, Integer> out = new LinkedHashMap<String, Integer>((int) (rowCount / 0.75f) + 1);
+    StringBuilder sb = new StringBuilder(Math.max(32, keyLen * 16));
+    for (int i = 0; i < rowCount; i++) {
+      JsonArray row = rows.get(i).getAsJsonArray();
+      int rowSize = row.size();
+      sb.setLength(0);
+      sb.append('A').append(keyLen).append('[');
+      for (int k = 0; k < keyLen; k++) {
+        int ix = keyIndices[k];
+        if (ix >= rowSize) {
           return null;
         }
-        value.add(row.get(ix));
+        JsonElement cell = row.get(ix);
+        if (cell.isJsonNull()
+            || (cell.isJsonPrimitive()
+                && cell.getAsJsonPrimitive().isString()
+                && cell.getAsString().trim().isEmpty())) {
+          return null;
+        }
+        appendLengthPrefixedCell(sb, cell, effective);
       }
-      if (out.put(norm(value, effective), i++) != null) {
+      if (out.put(sb.toString(), Integer.valueOf(i)) != null) {
         return null;
       }
     }
@@ -704,40 +1020,50 @@ public class ResultComparator {
   }
 
   public JsonObject align(JsonObject a, JsonObject z, String manualKeys) {
-    return align(a, z, manualKeys, CompareOptions.defaults());
+    return align(a, z, manualKeys, DEFAULT_OPTS);
   }
 
   public JsonObject align(
       JsonObject a, JsonObject z, String manualKeys, CompareOptions options) {
-    CompareOptions opts = options == null ? CompareOptions.defaults() : options;
+    CompareOptions opts = options == null ? DEFAULT_OPTS : options;
     String manual = manualKeys == null ? "" : manualKeys;
     JsonArray ac = arr(a, "columns");
     JsonArray zc = arr(z, "columns");
-    if (ac.size() != zc.size()) {
+    int colCount = ac.size();
+    if (colCount != zc.size()) {
       return jo("message", "列数不同，分开展示两侧结果");
     }
-    for (int i = 0; i < ac.size(); i++) {
-      if (!s(ac.get(i).getAsJsonObject(), "name")
-          .equalsIgnoreCase(s(zc.get(i).getAsJsonObject(), "name"))) {
+    boolean hasIgnoredCols = !opts.getIgnoreColumns().isEmpty();
+    boolean[] ignoredCol = new boolean[colCount];
+    String[] colNames = new String[colCount];
+    for (int i = 0; i < colCount; i++) {
+      String name = s(ac.get(i).getAsJsonObject(), "name");
+      if (!name.equalsIgnoreCase(s(zc.get(i).getAsJsonObject(), "name"))) {
         return jo("message", "列名或顺序不同，分开展示两侧结果");
+      }
+      colNames[i] = name;
+      if (hasIgnoredCols && !name.isEmpty() && opts.isIgnored(name)) {
+        ignoredCol[i] = true;
       }
     }
     List<String> choices = new ArrayList<String>();
     if (!manual.trim().isEmpty()) {
       choices.add(manual.trim());
     } else {
-      for (JsonElement e : ac) {
-        String k = s(e.getAsJsonObject(), "name");
-        if (opts.isIgnored(k)) {
+      for (int i = 0; i < colCount; i++) {
+        if (ignoredCol[i]) {
           continue;
         }
+        String k = colNames[i];
         if (k.equalsIgnoreCase("id")) {
           choices.add(0, k);
-        } else if (k.matches("(?i).+(_id|_no|_code|_key)$") || k.equalsIgnoreCase("code")) {
+        } else if (AUTO_KEY_SUFFIX_PATTERN.matcher(k).matches() || k.equalsIgnoreCase("code")) {
           choices.add(k);
         }
       }
     }
+    JsonArray aRows = arr(a, "rows");
+    JsonArray zRows = arr(z, "rows");
     for (String k : choices) {
       Map<String, Integer> left = keyed(a, k, opts);
       Map<String, Integer> right = keyed(z, k, opts);
@@ -749,19 +1075,22 @@ public class ResultComparator {
       all.addAll(right.keySet());
       int diffs = 0;
       for (String value : all) {
-        int i = left.containsKey(value) ? left.get(value) : -1;
-        int j = right.containsKey(value) ? right.get(value) : -1;
+        Integer li = left.get(value);
+        Integer ri = right.get(value);
+        int i = li != null ? li.intValue() : -1;
+        int j = ri != null ? ri.intValue() : -1;
         JsonArray fields = new JsonArray();
         if (i >= 0 && j >= 0) {
-          JsonArray x = arr(a, "rows").get(i).getAsJsonArray();
-          JsonArray y = arr(z, "rows").get(j).getAsJsonArray();
-          int maxCols = Math.max(x.size(), y.size());
+          JsonArray x = aRows.get(i).getAsJsonArray();
+          JsonArray y = zRows.get(j).getAsJsonArray();
+          int xSize = x.size();
+          int ySize = y.size();
+          int maxCols = Math.max(xSize, ySize);
           for (int f = 0; f < maxCols; f++) {
-            String colName = f < ac.size() ? s(ac.get(f).getAsJsonObject(), "name") : "";
-            if (!colName.isEmpty() && opts.isIgnored(colName)) {
+            if (f < colCount && ignoredCol[f]) {
               continue;
             }
-            if (f >= x.size() || f >= y.size() || !valuesEqual(x.get(f), y.get(f), opts)) {
+            if (f >= xSize || f >= ySize || !valuesEqual(x.get(f), y.get(f), opts)) {
               fields.add(f);
             }
           }
@@ -769,9 +1098,18 @@ public class ResultComparator {
         if (i < 0 || j < 0 || fields.size() > 0) {
           diffs++;
         }
-        pairs.add(jo("a", i, "b", j, "fields", fields));
+        JsonObject pair = new JsonObject();
+        pair.addProperty("a", i);
+        pair.addProperty("b", j);
+        pair.add("fields", fields);
+        pairs.add(pair);
       }
-      return jo("keys", k, "pairs", pairs, "diffs", diffs, "manual", !manual.isEmpty());
+      JsonObject res = new JsonObject();
+      res.addProperty("keys", k);
+      res.add("pairs", pairs);
+      res.addProperty("diffs", diffs);
+      res.addProperty("manual", !manual.isEmpty());
+      return res;
     }
     return jo(
         "message",

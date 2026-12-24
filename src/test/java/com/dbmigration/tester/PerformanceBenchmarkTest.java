@@ -1,33 +1,39 @@
 package com.dbmigration.tester;
 
 import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
 import static com.dbmigration.tester.util.JsonUtil.arr;
 import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
 import static com.dbmigration.tester.util.JsonUtil.now;
+import static com.dbmigration.tester.util.JsonUtil.obj;
 import static com.dbmigration.tester.util.JsonUtil.s;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.dbmigration.tester.config.DataDirInitializer;
 import com.dbmigration.tester.engine.CallIndex;
 import com.dbmigration.tester.engine.GitScanEngine;
+import com.dbmigration.tester.engine.ResultComparator;
 import com.dbmigration.tester.engine.SqlExecutionEngine;
 import com.dbmigration.tester.engine.SqlParameterSampler;
 import com.dbmigration.tester.mapper.DriverMapper;
 import com.dbmigration.tester.mapper.TestCaseMapper;
 import com.dbmigration.tester.mapper.TestRunMapper;
 import com.dbmigration.tester.model.DriverEntity;
-import com.dbmigration.tester.model.TestCaseEntity;
 import com.dbmigration.tester.model.TestRunEntity;
 import com.dbmigration.tester.report.ReportService;
 import com.dbmigration.tester.service.HttpTestService;
 import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
+import com.dbmigration.tester.service.TaskService;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -39,7 +45,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.sql.Types;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -50,6 +58,7 @@ import java.util.concurrent.Executors;
 import javax.sql.DataSource;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -63,13 +72,17 @@ import org.springframework.transaction.support.TransactionCallbackWithoutResult;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * 综合性能与并发基准测试套件（JDK 8 兼容，全自包含）：
+ * 综合性能与并发基准测试套件（v0.5.0 重载压测升级，JDK 8 兼容，全自包含）：
  * 1. 双端 SELECT 并行执行加速
  * 2. 双端参数预查验证并行加速
- * 3. H2 大规模数据下推分页、最新记录查询与批量清理性能
+ * 3. H2 重载规模（5,000 用例 / 10,000 记录）轻量 Meta vs 全量 State、下推分页含 lastRun、最新记录查询与批量清理
  * 4. Git 深度扫描 AST 缓存冷/热加速比
  * 5. 250 条富记录多格式报告导出（XLSX / O(L) PDF / HTML 精简模式）
  * 6. HTTP 批量并发 + 双端并发回归加速
+ * 7. JDBC 连接池 Schema 零 RTT 复用基准
+ * 8. 宽表 ResultComparator（500 行 x 60 列 = 30k 单元格）有序/无序比对与复合键对齐
+ * 9. Git 500-XML 单仓 Diff-First 极速扫描与 Blob SHA-1 XML 缓存加速
+ * 10. 批量并发 SELECT 执行（18 用例 x 双端 80ms，6 路批次并发 + 双端并发）
  */
 @SpringBootTest
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -77,6 +90,7 @@ public class PerformanceBenchmarkTest {
 
   private static final String ORA_PERF_URL = "jdbc:h2:mem:ora_perf;DB_CLOSE_DELAY=-1";
   private static final String GAU_PERF_URL = "jdbc:h2:mem:gau_perf;DB_CLOSE_DELAY=-1";
+  private static final String SCHEMA_PERF_URL = "jdbc:h2:mem:schema_perf;DB_CLOSE_DELAY=-1";
   private static final String H2_PERF_DRIVER_ID = "perf-builtin-h2";
   private static final DateTimeFormatter TIME_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -133,6 +147,12 @@ public class PerformanceBenchmarkTest {
 
   @Autowired
   private HttpTestService httpTestService;
+
+  @Autowired
+  private ResultComparator resultComparator;
+
+  @Autowired
+  private TaskService taskService;
 
   /** H2 自定义 ALIAS 延迟函数，用于模拟双端数据库真实查询延迟。 */
   public static int sleepMs(int ms) {
@@ -313,104 +333,179 @@ public class PerformanceBenchmarkTest {
   }
 
   @Test
-  void benchmarkH2PushdownPaginationAtScale() {
+  void benchmarkH2PushdownPaginationAtScale() throws Exception {
     activeDataSource = this.dataSource;
 
-    final int totalCases = 1000;
-    final int totalRuns = 3000;
+    final int totalCases = 5000;
+    final int totalRuns = 10000;
     final String hotCaseId = "perf-h2-case-0000";
     final String oldTime = LocalDateTime.now().minusDays(45).format(TIME_FMT);
     final String recentTime = LocalDateTime.now().minusDays(3).format(TIME_FMT);
 
     long insertStart = System.nanoTime();
-    transactionTemplate.execute(
-        new TransactionCallbackWithoutResult() {
-          @Override
-          protected void doInTransactionWithoutResult(TransactionStatus status) {
-            for (int i = 0; i < totalCases; i++) {
-              String cid = String.format(Locale.ROOT, "perf-h2-case-%04d", i);
-              String svc = "order-service-" + (i % 10);
-              String st = (i % 4 == 0) ? "待验证" : "参数已就绪";
-              boolean pending = (i % 4 == 0);
-              JsonObject payload =
-                  jo(
-                      "id", cid,
-                      "name", "OrderMapper.findOrder_" + i,
-                      "service", svc,
-                      "status", st,
-                      "pending", pending,
-                      "oldScript", "SELECT id, amount FROM t_orders WHERE order_id = #{id}",
-                      "newScript", "SELECT id, amount FROM t_orders WHERE order_id = #{id}");
-              testCaseMapper.insert(
-                  new TestCaseEntity(
-                      cid,
-                      null,
-                      G.toJson(payload),
-                      svc,
-                      st,
-                      pending,
-                      "grp-" + (i % 50),
-                      "scan-perf",
-                      recentTime));
-            }
-
-            for (int i = 0; i < totalRuns; i++) {
-              String rid = String.format(Locale.ROOT, "perf-h2-run-%04d", i);
-              // Give hotCaseId 60 runs spread across old and recent so pagination & latest lookup are rich
-              String cid =
-                  (i % 50 == 0)
-                      ? hotCaseId
-                      : String.format(Locale.ROOT, "perf-h2-case-%04d", i % totalCases);
-              String batchId = "perf-batch-" + (i % 20);
-              String createdAt = (i < 2000) ? oldTime : recentTime;
-              String runStatus = (i % 7 == 0) ? "数据差异" : "执行通过";
-              JsonObject summary =
-                  jo(
-                      "id", rid,
-                      "caseId", cid,
-                      "batch", batchId,
-                      "name", "OrderMapper.findOrder_" + (i % totalCases),
-                      "time", createdAt,
-                      "status", runStatus,
-                      "type", "SELECT",
-                      "difference", "一致");
-              String summaryStr = G.toJson(summary);
-              testRunMapper.insert(
-                  new TestRunEntity(rid, null, cid, batchId, summaryStr, summaryStr, createdAt));
+    try (Connection conn = dataSource.getConnection()) {
+      boolean origAutoCommit = conn.getAutoCommit();
+      conn.setAutoCommit(false);
+      try {
+        try (PreparedStatement psCase =
+            conn.prepareStatement(
+                "INSERT INTO test_cases (id, payload_json, service, status, pending, group_key, scan_id, updated_at) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+          for (int i = 0; i < totalCases; i++) {
+            String cid = String.format(Locale.ROOT, "perf-h2-case-%04d", i);
+            String svc = "order-service-" + (i % 10);
+            String st = (i % 4 == 0) ? "待验证" : "参数已就绪";
+            boolean pending = (i % 4 == 0);
+            String payload =
+                "{\"id\":\""
+                    + cid
+                    + "\",\"name\":\"OrderMapper.findOrder_"
+                    + i
+                    + "\",\"service\":\""
+                    + svc
+                    + "\",\"status\":\""
+                    + st
+                    + "\",\"pending\":"
+                    + pending
+                    + ",\"oldScript\":\"SELECT id, amount, customer_name, status, remark FROM t_orders WHERE order_id = #{id} AND tenant_id = #{tenantId}\""
+                    + ",\"newScript\":\"SELECT id, amount, customer_name, status, remark FROM t_orders WHERE order_id = #{id} AND tenant_id = #{tenantId}\"}";
+            psCase.setString(1, cid);
+            psCase.setString(2, payload);
+            psCase.setString(3, svc);
+            psCase.setString(4, st);
+            psCase.setBoolean(5, pending);
+            psCase.setString(6, "grp-" + (i % 100));
+            psCase.setString(7, "scan-perf");
+            psCase.setString(8, recentTime);
+            psCase.addBatch();
+            if ((i + 1) % 1000 == 0) {
+              psCase.executeBatch();
             }
           }
-        });
+          psCase.executeBatch();
+        }
+
+        try (PreparedStatement psRun =
+            conn.prepareStatement(
+                "INSERT INTO test_runs (id, case_id, batch_id, summary_json, detail_json, created_at) "
+                    + "VALUES (?, ?, ?, ?, ?, ?)")) {
+          for (int i = 0; i < totalRuns; i++) {
+            String rid = String.format(Locale.ROOT, "perf-h2-run-%05d", i);
+            String cid =
+                (i % 100 == 0)
+                    ? hotCaseId
+                    : String.format(Locale.ROOT, "perf-h2-case-%04d", i % totalCases);
+            String batchId = "perf-batch-" + (i % 20);
+            String createdAt = (i < 7000) ? oldTime : recentTime;
+            String runStatus = (i % 7 == 0) ? "数据差异" : "执行通过";
+            String summaryStr =
+                "{\"id\":\""
+                    + rid
+                    + "\",\"caseId\":\""
+                    + cid
+                    + "\",\"batch\":\""
+                    + batchId
+                    + "\",\"name\":\"OrderMapper.findOrder_"
+                    + (i % totalCases)
+                    + "\",\"time\":\""
+                    + createdAt
+                    + "\",\"status\":\""
+                    + runStatus
+                    + "\",\"type\":\"SELECT\",\"difference\":\"一致\"}";
+            psRun.setString(1, rid);
+            psRun.setString(2, cid);
+            psRun.setString(3, batchId);
+            psRun.setString(4, summaryStr);
+            psRun.setString(5, summaryStr);
+            psRun.setString(6, createdAt);
+            psRun.addBatch();
+            if ((i + 1) % 1000 == 0) {
+              psRun.executeBatch();
+            }
+          }
+          psRun.executeBatch();
+        }
+        conn.commit();
+      } catch (Exception e) {
+        conn.rollback();
+        throw e;
+      } finally {
+        conn.setAutoCommit(origAutoCommit);
+      }
+    }
     double insertMs = (System.nanoTime() - insertStart) / 1_000_000.0;
 
-    // Warm up queries once
-    stateService.queryCases("order-service-3", null, "findOrder", null, 0, 25);
+    // Warm up queries & meta once
+    stateService.publicMeta();
+    stateService.queryCases("order-service-3", null, "findOrder", null, "", 0, 50);
     stateService.queryRuns(hotCaseId, null, null, 0, 25);
     stateService.findLatestRunByCaseId(hotCaseId);
 
-    // 1. queryCases x 20
-    int caseIters = 20;
+    // 1. Compare publicMeta() vs publicState() latency & payload size
+    long tMeta = System.nanoTime();
+    JsonObject metaObj = stateService.publicMeta();
+    String metaJson = G_COMPACT.toJson(metaObj);
+    double metaMs = (System.nanoTime() - tMeta) / 1_000_000.0;
+    int metaBytes = metaJson.getBytes(StandardCharsets.UTF_8).length;
+
+    long tFull = System.nanoTime();
+    JsonObject fullObj = stateService.publicState();
+    String fullJson = G_COMPACT.toJson(fullObj);
+    double fullMs = (System.nanoTime() - tFull) / 1_000_000.0;
+    int fullBytes = fullJson.getBytes(StandardCharsets.UTF_8).length;
+
+    assertTrue(n(obj(metaObj, "stats"), "caseCount", 0) >= totalCases);
+    assertTrue(n(obj(metaObj, "stats"), "runCount", 0) >= totalRuns);
+    assertEquals(8, arr(metaObj, "recentRuns").size());
+    assertTrue(
+        metaBytes * 3 < fullBytes,
+        String.format(
+            Locale.ROOT,
+            "publicMeta (%d B) should be dramatically smaller than publicState (%d B)",
+            metaBytes,
+            fullBytes));
+    assertTrue(
+        metaMs < fullMs,
+        String.format(
+            Locale.ROOT,
+            "publicMeta (%.1f ms) should be faster than publicState (%.1f ms)",
+            metaMs,
+            fullMs));
+
+    // 2. queryCases(50 + attached lastRun) x 10
+    int caseIters = 10;
     long tCase = System.nanoTime();
     for (int i = 0; i < caseIters; i++) {
-      JsonObject page = stateService.queryCases("order-service-3", null, "findOrder", null, 0, 25);
-      assertEquals(100, n(page, "total", -1));
-      assertEquals(25, arr(page, "items").size());
+      JsonObject page =
+          stateService.queryCases("order-service-3", null, "findOrder", null, "", 0, 50);
+      assertEquals(500, n(page, "total", -1));
+      JsonArray items = arr(page, "items");
+      assertEquals(50, items.size());
       assertTrue(b(page, "hasMore"));
+      if (i == 0) {
+        for (int k = 0; k < items.size(); k++) {
+          JsonObject item = items.get(k).getAsJsonObject();
+          assertTrue(
+              item.has("lastRun") && item.get("lastRun").isJsonObject(),
+              "Expected attached lastRun on case " + s(item, "id"));
+        }
+      }
     }
     double queryCasesAvgMs = ((System.nanoTime() - tCase) / (double) caseIters) / 1_000_000.0;
 
-    // 2. queryRuns x 20
-    int runIters = 20;
+    // 3. queryRuns(25) x 10
+    int runIters = 10;
     long tRun = System.nanoTime();
     for (int i = 0; i < runIters; i++) {
       JsonObject page = stateService.queryRuns(hotCaseId, null, null, 0, 25);
-      assertEquals(60, n(page, "total", -1));
+      assertEquals(100, n(page, "total", -1));
       assertEquals(25, arr(page, "items").size());
       assertTrue(b(page, "hasMore"));
     }
     double queryRunsAvgMs = ((System.nanoTime() - tRun) / (double) runIters) / 1_000_000.0;
 
-    // 3. findLatestRunByCaseId x 50
-    int latestIters = 50;
+    // 4. findLatestRunByCaseId x 20
+    int latestIters = 20;
     long tLatest = System.nanoTime();
     for (int i = 0; i < latestIters; i++) {
       JsonObject latest = stateService.findLatestRunByCaseId(hotCaseId);
@@ -419,22 +514,31 @@ public class PerformanceBenchmarkTest {
     }
     double latestAvgMs = ((System.nanoTime() - tLatest) / (double) latestIters) / 1_000_000.0;
 
-    // 4. cleanupOldRuns(500, 30)
+    // 5. cleanupOldRuns(2000, 30)
     long tClean = System.nanoTime();
-    int deleted = stateService.cleanupOldRuns(500, 30);
+    int deleted = stateService.cleanupOldRuns(2000, 30);
     double cleanupMs = (System.nanoTime() - tClean) / 1_000_000.0;
-    assertTrue(deleted >= 1500, "Expected >= 1500 old runs cleaned, actual=" + deleted);
+    assertTrue(deleted >= 6000, "Expected >= 6000 old runs cleaned, actual=" + deleted);
 
     System.out.println(
         String.format(
             Locale.ROOT,
-            "[PERF] H2 Pushdown Pagination (1000 cases / 3000 runs, bulkInsert=%.1f ms): "
-                + "queryCases avg=%.2f ms, queryRuns avg=%.2f ms, findLatest avg=%.2f ms, "
-                + "cleanupOldRuns(deleted=%d)=%.1f ms",
-            insertMs, queryCasesAvgMs, queryRunsAvgMs, latestAvgMs, deleted, cleanupMs));
+            "[PERF] Heavy Scale (5000 cases / 10000 runs): meta=%.1f ms (%.1f KB) vs fullState=%.1f KB (%.1f ms), "
+                + "queryCases(50+lastRun)=%.2f ms, queryRuns(25)=%.2f ms, findLatest=%.2f ms, cleanup=%.1f ms "
+                + "[bulkInsert=%.1f ms, deleted=%d]",
+            metaMs,
+            metaBytes / 1024.0,
+            fullBytes / 1024.0,
+            fullMs,
+            queryCasesAvgMs,
+            queryRunsAvgMs,
+            latestAvgMs,
+            cleanupMs,
+            insertMs,
+            deleted));
 
     assertTrue(
-        queryCasesAvgMs < 50.0, "queryCases avg should be < 50ms, actual=" + queryCasesAvgMs);
+        queryCasesAvgMs < 80.0, "queryCases avg should be < 80ms, actual=" + queryCasesAvgMs);
     assertTrue(queryRunsAvgMs < 50.0, "queryRuns avg should be < 50ms, actual=" + queryRunsAvgMs);
     assertTrue(
         latestAvgMs < 20.0,
@@ -695,6 +799,283 @@ public class PerformanceBenchmarkTest {
     }
   }
 
+  @Test
+  void benchmarkJdbcPoolZeroRttReuse() throws Exception {
+    ensureDualPerfDatabases();
+
+    try (Connection conn = DriverManager.getConnection(SCHEMA_PERF_URL, "sa", "");
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE SCHEMA IF NOT EXISTS DEMO");
+    }
+
+    JsonObject schemaSrc =
+        stateService.saveItem(
+            "sources",
+            jo(
+                "name", "SchemaPerfSim",
+                "driver", H2_PERF_DRIVER_ID,
+                "role", "source",
+                "url", SCHEMA_PERF_URL,
+                "user", "sa",
+                "password", "",
+                "schema", "DEMO"));
+    String schemaSourceId = s(schemaSrc, "id");
+
+    final int borrows = 200;
+    long before = connectionManager.getZeroRttReuseCount();
+    long start = System.nanoTime();
+    for (int i = 0; i < borrows; i++) {
+      try (Connection c = connectionManager.connect(schemaSourceId)) {
+        assertFalse(c.isClosed());
+      }
+    }
+    double totalMs = (System.nanoTime() - start) / 1_000_000.0;
+    double avgMs = totalMs / borrows;
+    long hits = connectionManager.getZeroRttReuseCount() - before;
+
+    System.out.println(
+        String.format(
+            Locale.ROOT,
+            "[PERF] JDBC Pool Zero-RTT Reuse (200 borrows w/ schema): total=%.2f ms, avg=%.3f ms, zeroRttHits=%d",
+            totalMs,
+            avgMs,
+            hits));
+
+    assertTrue(
+        hits >= 199,
+        "Expected >= 199 zero-RTT pool reuse hits across 200 borrows, actual=" + hits);
+    assertTrue(
+        avgMs < 1.0,
+        "Expected average zero-RTT borrow latency < 1.0 ms, actual=" + avgMs + " ms");
+  }
+
+  @Test
+  void benchmarkWideTableResultComparator() {
+    activeDataSource = this.dataSource;
+
+    final int rowCount = 500;
+    final int colCount = 60;
+    JsonObject ora = buildWideResultSet(rowCount, colCount, false);
+    JsonObject gau = buildWideResultSet(rowCount, colCount, true);
+    ResultComparator.CompareOptions opts =
+        ResultComparator.CompareOptions.defaults()
+            .emptyStringAsNull(true)
+            .ignoreMidnightTime(true);
+
+    // Warm up JIT
+    for (int i = 0; i < 2; i++) {
+      assertTrue(b(resultComparator.compare(ora, gau, true, opts), "rowsEqual"));
+      assertTrue(b(resultComparator.compare(ora, gau, false, opts), "rowsEqual"));
+      assertEquals(0, n(resultComparator.align(ora, gau, "c0,c1", opts), "diffs", -1));
+    }
+
+    final int iters = 5;
+
+    long tOrdered = System.nanoTime();
+    for (int i = 0; i < iters; i++) {
+      JsonObject cmp = resultComparator.compare(ora, gau, true, opts);
+      assertTrue(b(cmp, "rowsEqual"), cmp.toString());
+    }
+    double orderedAvgMs = ((System.nanoTime() - tOrdered) / (double) iters) / 1_000_000.0;
+
+    long tUnordered = System.nanoTime();
+    for (int i = 0; i < iters; i++) {
+      JsonObject cmp = resultComparator.compare(ora, gau, false, opts);
+      assertTrue(b(cmp, "rowsEqual"), cmp.toString());
+    }
+    double unorderedAvgMs = ((System.nanoTime() - tUnordered) / (double) iters) / 1_000_000.0;
+
+    long tAlign = System.nanoTime();
+    for (int i = 0; i < iters; i++) {
+      JsonObject aligned = resultComparator.align(ora, gau, "c0,c1", opts);
+      assertEquals(rowCount, arr(aligned, "pairs").size(), aligned.toString());
+      assertEquals(0, n(aligned, "diffs", -1), aligned.toString());
+    }
+    double alignAvgMs = ((System.nanoTime() - tAlign) / (double) iters) / 1_000_000.0;
+
+    System.out.println(
+        String.format(
+            Locale.ROOT,
+            "[PERF] Wide Table ResultComparator (500 rows x 60 cols = 30k cells): ordered=%.2f ms, unordered=%.2f ms, align=%.2f ms",
+            orderedAvgMs,
+            unorderedAvgMs,
+            alignAvgMs));
+
+    assertTrue(
+        orderedAvgMs < 50.0,
+        "Wide table ordered compare avg should be < 50ms, actual=" + orderedAvgMs);
+    assertTrue(
+        unorderedAvgMs < 50.0,
+        "Wide table unordered compare avg should be < 50ms, actual=" + unorderedAvgMs);
+    assertTrue(
+        alignAvgMs < 50.0,
+        "Wide table align avg should be < 50ms, actual=" + alignAvgMs);
+  }
+
+  @Test
+  void benchmarkGitMonorepoDiffFirstFastScan() throws Exception {
+    activeDataSource = this.dataSource;
+
+    Path repoDir = tempDir.resolve("git-monorepo-500xml");
+    Files.createDirectories(repoDir);
+
+    final int xmlCount = 500;
+    try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+      for (int i = 1; i <= xmlCount; i++) {
+        boolean withSqlFragment = (i > 2 && i % 10 == 0);
+        writeUtf8(
+            repoDir.resolve("src/main/resources/mapper/Monorepo" + i + "Mapper.xml"),
+            buildMonorepoMapperXml(i, 1, withSqlFragment));
+      }
+      git.add().addFilepattern(".").call();
+      RevCommit commit1 =
+          git.commit()
+              .setMessage("feat: initial 500 XML mappers")
+              .setAuthor("perf-bench", "perf@local")
+              .call();
+
+      // Modify only 2 plain XML mapper files in commit 2
+      writeUtf8(
+          repoDir.resolve("src/main/resources/mapper/Monorepo1Mapper.xml"),
+          buildMonorepoMapperXml(1, 2, false));
+      writeUtf8(
+          repoDir.resolve("src/main/resources/mapper/Monorepo2Mapper.xml"),
+          buildMonorepoMapperXml(2, 2, false));
+      git.add().addFilepattern("src/main/resources/mapper/Monorepo1Mapper.xml").call();
+      git.add().addFilepattern("src/main/resources/mapper/Monorepo2Mapper.xml").call();
+      RevCommit commit2 =
+          git.commit()
+              .setMessage("fix: migrate 2 mapper queries to GaussDB")
+              .setAuthor("perf-bench", "perf@local")
+              .call();
+
+      Repository repo = git.getRepository();
+      String c1 = commit1.getName();
+      String c2 = commit2.getName();
+
+      GitScanEngine.clearXmlCache();
+      assertEquals(0, GitScanEngine.xmlCacheSize());
+
+      long fastStart = System.nanoTime();
+      GitScanEngine.SnapshotPair pair =
+          gitScanEngine.openSnapshotPair(repo, c1, c2, false, null, null, null);
+      double fastPathMs = (System.nanoTime() - fastStart) / 1_000_000.0;
+      int fastXmlCache = GitScanEngine.xmlCacheSize();
+
+      assertTrue(pair.fastPath, "Expected Diff-First fastPath=true for 2 plain changed XML files");
+      assertEquals(2, pair.changedPaths.size());
+      assertTrue(
+          fastPathMs < 200.0,
+          "Expected Diff-First fast scan < 200ms on 500-XML repo, actual=" + fastPathMs + " ms");
+
+      // Cold vs warm full openSnapshot on commit 2 to verify Blob SHA-1 XML cache speedup
+      GitScanEngine.clearXmlCache();
+      long coldStart = System.nanoTime();
+      GitScanEngine.Snapshot coldSnap =
+          gitScanEngine.openSnapshot(repo, c2, false, null, null, null);
+      double coldMs = (System.nanoTime() - coldStart) / 1_000_000.0;
+      assertEquals(xmlCount, coldSnap.paths.size());
+      assertTrue(GitScanEngine.xmlCacheSize() >= xmlCount);
+
+      long warmStart = System.nanoTime();
+      GitScanEngine.Snapshot warmSnap =
+          gitScanEngine.openSnapshot(repo, c2, false, null, null, null);
+      double warmMs = (System.nanoTime() - warmStart) / 1_000_000.0;
+      assertEquals(xmlCount, warmSnap.paths.size());
+
+      System.out.println(
+          String.format(
+              Locale.ROOT,
+              "[PERF] Git 500-XML Monorepo Diff-First Scan (2 changed): fastPath=%.1f ms (xmlCache=%d), "
+                  + "fullSnapshot cold=%.1f ms -> warm=%.1f ms",
+              fastPathMs,
+              fastXmlCache,
+              coldMs,
+              warmMs));
+
+      assertTrue(
+          warmMs < coldMs,
+          String.format(
+              Locale.ROOT,
+              "Expected warm fullSnapshot (%.1f ms) < cold fullSnapshot (%.1f ms)",
+              warmMs,
+              coldMs));
+    }
+  }
+
+  @Test
+  void benchmarkConcurrentBatchSelectExecution() throws Exception {
+    ensureDualPerfDatabases();
+
+    // Warm up connection pool & execution path
+    JsonObject warmCase =
+        stateService.saveItem(
+            "cases",
+            jo(
+                "name", "perf-batch-warmup",
+                "service", "perf-batch-svc",
+                "source", oraSourceId,
+                "target", gauSourceId,
+                "oldScript", "SELECT id, name FROM perf_items WHERE id = #{id}",
+                "newScript", "SELECT id, name FROM perf_items WHERE id = #{id}",
+                "params", jo("id", 1),
+                "status", "参数已就绪",
+                "pending", false));
+    assertEquals("执行通过", s(sqlExecutionEngine.execute(warmCase), "status"));
+
+    final int batchSize = 18;
+    String sql = "SELECT id, name, SLEEP_MS(80) AS delay_ms FROM perf_items WHERE id = #{id}";
+    JsonArray caseIds = new JsonArray();
+    for (int i = 1; i <= batchSize; i++) {
+      JsonObject saved =
+          stateService.saveItem(
+              "cases",
+              jo(
+                  "name", "perf-batch-select-" + i,
+                  "service", "perf-batch-svc",
+                  "source", oraSourceId,
+                  "target", gauSourceId,
+                  "oldScript", sql,
+                  "newScript", sql,
+                  "params", jo("id", (i % 2) + 1),
+                  "status", "参数已就绪",
+                  "pending", false));
+      caseIds.add(s(saved, "id"));
+    }
+
+    long start = System.nanoTime();
+    JsonObject job =
+        taskService.startTask(
+            "执行", jo("ids", caseIds, "confirmWrite", false, "commit", false));
+    String taskId = s(job, "id");
+    JsonObject snap = jo();
+    for (int i = 0; i < 500; i++) {
+      snap = obj(taskService.getLogs(taskId), "task");
+      String state = s(snap, "state");
+      if ("完成".equals(state) || "失败".equals(state) || "已中止".equals(state)) {
+        break;
+      }
+      Thread.sleep(20L);
+    }
+    double elapsedMs = (System.nanoTime() - start) / 1_000_000.0;
+
+    System.out.println(
+        String.format(
+            Locale.ROOT,
+            "[PERF] Concurrent Batch SELECT (18 cases x 2 DBs x 80ms): elapsed=%.1f ms (vs serial 1-by-1 ~1440ms / fully-serial ~2880ms)",
+            elapsedMs));
+
+    assertEquals("完成", s(snap, "state"), snap.toString());
+    assertEquals(batchSize, n(snap, "passed", 0), snap.toString());
+    assertEquals(0, n(snap, "failed", -1), snap.toString());
+    assertEquals(0, n(snap, "skipped", -1), snap.toString());
+    assertTrue(
+        elapsedMs < 1200.0,
+        "Expected 18-case concurrent batch SELECT < 1200ms (serial ~1440ms / ~2880ms), actual="
+            + elapsedMs
+            + " ms");
+  }
+
   private static void writeUtf8(Path path, String content) throws IOException {
     Files.createDirectories(path.getParent());
     Files.write(path, content.getBytes(StandardCharsets.UTF_8));
@@ -860,5 +1241,96 @@ public class PerformanceBenchmarkTest {
       full.addProperty("error", "PSQLException: ERROR: function nvl_custom does not exist");
     }
     return full;
+  }
+
+  private static JsonObject buildWideResultSet(int rowCount, int colCount, boolean gaussVariant) {
+    JsonArray cols = new JsonArray();
+    for (int c = 0; c < colCount; c++) {
+      int jdbcType;
+      String typeName;
+      if (c == 0) {
+        jdbcType = Types.BIGINT;
+        typeName = "BIGINT";
+      } else if (c == 1) {
+        jdbcType = Types.VARCHAR;
+        typeName = "VARCHAR";
+      } else {
+        int kind = c % 5;
+        if (kind == 0) {
+          jdbcType = Types.BIGINT;
+          typeName = "BIGINT";
+        } else if (kind == 1) {
+          jdbcType = Types.DECIMAL;
+          typeName = "DECIMAL";
+        } else if (kind == 2) {
+          jdbcType = Types.VARCHAR;
+          typeName = "VARCHAR";
+        } else if (kind == 3) {
+          jdbcType = Types.TIMESTAMP;
+          typeName = "TIMESTAMP";
+        } else {
+          jdbcType = Types.BOOLEAN;
+          typeName = "BOOLEAN";
+        }
+      }
+      cols.add(jo("name", "c" + c, "type", typeName, "jdbcType", jdbcType));
+    }
+
+    JsonArray rows = new JsonArray();
+    for (int r = 0; r < rowCount; r++) {
+      JsonArray row = new JsonArray();
+      row.add(new JsonPrimitive(100000L + r));
+      row.add(new JsonPrimitive("KEY-" + String.format(Locale.ROOT, "%04d", r)));
+      for (int c = 2; c < colCount; c++) {
+        int kind = c % 5;
+        if (kind == 0) {
+          row.add(new JsonPrimitive((long) (r * 31 + c)));
+        } else if (kind == 1) {
+          double val = ((r * 17 + c) % 1000) + 0.5;
+          row.add(new JsonPrimitive(val));
+        } else if (kind == 2) {
+          if (r % 17 == 0 && c == 7) {
+            row.add(gaussVariant ? new JsonPrimitive("") : JsonNull.INSTANCE);
+          } else {
+            row.add(new JsonPrimitive("VAL_" + r + "_" + c));
+          }
+        } else if (kind == 3) {
+          String day = String.format(Locale.ROOT, "2025-%02d-%02d", (r % 12) + 1, (r % 28) + 1);
+          row.add(new JsonPrimitive(gaussVariant ? day : (day + " 00:00:00")));
+        } else {
+          row.add(new JsonPrimitive(((r + c) & 1) == 0));
+        }
+      }
+      rows.add(row);
+    }
+
+    return jo(
+        "columns", cols,
+        "rows", rows,
+        "count", rowCount,
+        "truncated", false,
+        "ms", 15);
+  }
+
+  private static String buildMonorepoMapperXml(int idx, int version, boolean withSqlFragment) {
+    if (withSqlFragment) {
+      return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          + "<mapper namespace=\"com.monorepo.mapper.Monorepo" + idx + "Mapper\">\n"
+          + "    <sql id=\"baseCols\">id, tenant_id, status, amount, created_at</sql>\n"
+          + "    <select id=\"findById\" resultType=\"map\">\n"
+          + "        SELECT <include refid=\"baseCols\"/> FROM t_mono_" + idx + " WHERE id = #{id}\n"
+          + "    </select>\n"
+          + "</mapper>\n";
+    }
+    String expr = version == 1 ? "NVL(remark, 'N/A')" : "COALESCE(remark, 'N/A')";
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        + "<mapper namespace=\"com.monorepo.mapper.Monorepo" + idx + "Mapper\">\n"
+        + "    <select id=\"findById\" resultType=\"map\">\n"
+        + "        SELECT id, tenant_id, " + expr + " AS remark FROM t_mono_" + idx + " WHERE id = #{id}\n"
+        + "    </select>\n"
+        + "    <update id=\"touchStatus\">\n"
+        + "        UPDATE t_mono_" + idx + " SET status = #{status} WHERE id = #{id}\n"
+        + "    </update>\n"
+        + "</mapper>\n";
   }
 }

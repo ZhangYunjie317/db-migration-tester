@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.4.0）
+## 核心特性与功能模块（V0.5.0）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -15,14 +15,14 @@
 |---|---|
 | **工作台** | 汇总驱动、数据源、微服务、用例与测试批次状态，快捷查看运行中任务与近期测试结果 |
 | **驱动管理** | Fat JAR **内置 Oracle (`ojdbc8 19.24.0.0`) 与 openGauss/GaussDB (`opengauss-jdbc 5.1.0-og`) 驱动**，启动自动注册；同时支持上传其他自定义 JDBC 驱动 |
-| **数据源管理** | 管理源库（Oracle）与目标库（GaussDB/openGauss）连接与默认 Schema，密码采用 **AES-128-GCM** 本地加密存储；内置按数据源隔离的轻量 JDBC 连接池，自动兼容 `jdbc:postgresql:` 转发至 openGauss 驱动 |
+| **数据源管理** | 管理源库（Oracle）与目标库（GaussDB/openGauss）连接与默认 Schema，密码采用 **AES-128-GCM** 本地加密存储；内置按数据源隔离的轻量 JDBC 连接池（支持 30 秒宽限期零 RTT 复用、Schema 缓存与空闲回收），自动兼容 `jdbc:postgresql:` 转发至 openGauss 驱动 |
 | **项目与微服务** | 自动扫描发现本地 Git 仓库与微服务目录，支持为每个微服务绑定默认源库/目标库 |
-| **Git 变更分析** | 支持**分支 / Tag 选择器**定位 Commit 区间，基于 **JGit + JavaParser** 对比 MyBatis XML / Mapper SQL 变更；深度调用链扫描内置 **Blob SHA-1 AST 缓存**显著提速，支持公共 SQL 片段展开、可视化 Diff 与一键导入用例 |
-| **任务中心** | 异步执行代码扫描与批量回归任务，支持并发预验证、实时进度轮询（后台页签自动暂停）、查看日志、优雅取消、断点续跑与任务删除 |
-| **SQL 测试** | **双库并发执行 SELECT** 与并发参数预验证；基于 **JSqlParser** 扩展只读智能采样（支持 CTE、`ROWNUM <= ?`、引号标识符、`JOIN`、`OR` 等）；DML 默认**事务回滚优先**并经 `DmlVerifier` 校验（支持别名 `UPDATE`/`DELETE`）；增强比对支持忽略零点时分秒、忽略列、数值容差、空串按 NULL 对比、无序截断告警与列元数据差异提示 |
+| **Git 变更分析** | 支持**分支 / Tag 选择器**定位 Commit 区间，基于 **JGit `TreeFilter.ANY_DIFF` 差异优先扫描 + JavaParser** 对比 MyBatis XML / Mapper SQL 变更；内置 **Blob SHA-1 XML 与 AST 双缓存**显著提速，支持公共 SQL 片段展开、可视化 Diff 与一键导入用例 |
+| **任务中心** | 异步执行代码扫描与批量回归任务，支持并发预验证、节流任务落盘、实时进度轮询（后台页签自动暂停）、查看日志、优雅取消、断点续跑与任务删除 |
+| **SQL 测试** | 支持 **6 路并发批量 SELECT**、双库并发执行与 **4 路并发参数采样**（含索引去重）；基于 **JSqlParser** 扩展只读智能采样（支持 CTE、`ROWNUM <= ?`、引号标识符、`JOIN`、`OR` 等）；DML 默认**事务回滚优先**并经 `DmlVerifier` 校验（支持别名 `UPDATE`/`DELETE`）；增强比对支持零缩进热路径加速、忽略零点时分秒、忽略列、数值容差、空串按 NULL 对比、无序截断告警与列元数据差异提示 |
 | **参数配置** | 按作用域配置可复用的公共 SQL 测试参数预设，减少重复补参 |
 | **接口测试** | 基于 **Apache HttpClient**（原生支持 `PATCH`）执行单条与**批量并发 HTTP 接口回归**，支持嵌套 JSON 路径与数组通配忽略（如 `data.traceId`、`data.items[].time`）及结构化 `fieldDiffs` 差异展示，可与 SQL 用例关联联动 |
-| **结果与报告** | 基于 H2 SQL 下推分页（`/api/cases/query`、`/api/runs/query`）快速检索；提供 **DML 变更前/变更后/自定义校验可视化差异对比表**与 `align()` 行级主键对齐（同步支持 `emptyStringAsNull`）；一键导出 **HTML（支持 `includeRaw` 精简切换）/ Excel (`.xlsx`，支持超 26 列）/ PDF（O(L) 高速渲染 + 页码 + 内置中文字体）/ JSON**；支持按天数与保留条数组合清理历史记录 |
+| **结果与报告** | 通过轻量 `/api/meta` 启动与 H2 SQL 下推服务端分页（`/api/cases/query`、`/api/runs/query`）快速检索；结果详情弹窗支持**按需懒加载 JSON 与 100 行分页渲染**；提供 **DML 变更前/变更后/自定义校验可视化差异对比表**与 `align()` 行级主键对齐（同步支持 `emptyStringAsNull`）；一键导出 **HTML（支持 `includeRaw` 精简切换）/ Excel (`.xlsx`，支持超 26 列）/ PDF（O(L) 高速渲染 + 页码 + 内置中文字体）/ JSON**；支持按天数与保留条数组合清理历史记录 |
 | **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），内网免鉴权直连即可使用；提供 **17 项只读/草稿工具**（禁止改码与直接写入业务表），支持紧凑序列化、单次输出字符预算护栏、工具级规则定制与耗时/截断审计 |
 
 ---
@@ -32,7 +32,7 @@
 - **后端**：JDK 1.8 + Spring Boot `2.7.18` + MyBatis `3.5.19`（`mybatis-spring-boot-starter 2.3.2`）+ Maven + 嵌入式 H2 `2.2.224` + Gson `2.11.0` + JGit `5.13.3` + JavaParser `3.25.10` + JSqlParser `4.6` + Apache PDFBox `2.0.32` + Apache HttpClient `4.5.14` + JUnit 5
 - **内置驱动与字体**：`ojdbc8 19.24.0.0`、`opengauss-jdbc 5.1.0-og`、`NotoSansSC-Regular.ttf`（全离线 PDF 中文渲染）
 - **前端**：React `18.3.1` + Vite `5.4.11` + `diff` (`jsdiff 5.2.0`)，产物内嵌于 Fat JAR 的 `static/` 目录，零外网 CDN 依赖
-- **数据持久化**：嵌入式 H2（`${dataDir}/platform`）配合 SQL 下推分页查询，启动自动加文件锁（`.lock`）并自动备份迁移旧版 `state.json` / `records/` / `tasks/` / `mcp.json`
+- **数据持久化**：嵌入式 H2（`${dataDir}/platform`）采用紧凑 JSON 存储与 SQL 下推分页查询，启动自动加文件锁（`.lock`）并自动备份迁移旧版 `state.json` / `records/` / `tasks/` / `mcp.json`
 
 ---
 
@@ -137,15 +137,26 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ---
 
-## V0.4.0 核心能力详解
+## V0.5.0 核心能力详解
 
-### 1. 并发执行与批量提速
+### 1. 高规模深度性能架构（V0.5.0 重点升级）
 
-- **双库并发 SELECT**：源库（Oracle）与目标库（GaussDB/openGauss）并行拉取查询结果，显著缩短单条与批量回归耗时。
-- **并发参数预验证**：批量执行与参数校验阶段并发探活双端命中情况，快速标记就绪用例与跳过原因。
-- **批量并发 HTTP 回归**：新增 `/api/apiBatchRun` 接口与前端批量勾选执行，支持对多个微服务接口并行发起双端比对。
+针对大规模用例库、高频批量回归与大型 Git 仓库场景，V0.5.0 对前后端全链路实施了六项深度性能优化：
 
-### 2. 增强结果比对与行级对齐
+- **轻量 `/api/meta` 与服务端分页**：首屏加载改用轻量 `/api/meta` 元数据接口，用例列表与执行记录页全面切换为后端 SQL 下推分页（`/api/cases/query`、`/api/runs/query`），结果详情弹窗支持**按需懒加载 JSON 明细与 100 行分页渲染**，在海量用例与大结果集下保持流畅交互。
+- **高并发批量回归与采样流水线**：批量 SELECT 回归提升至 **6 路并发**、批量参数采样提升至 **4 路并发**，配合**索引去重**与**节流任务落盘**显著降低锁竞争与写放大。
+- **零 RTT JDBC 连接池复用**：连接池引入 **30 秒健康宽限期**内免探活零 RTT 复用、**默认 Schema 缓存**与**空闲连接自动回收**，大幅削减短查询与批量任务的建连与网络往返开销。
+- **H2 紧凑 JSON 存储**：H2 数据库持久化层切换为紧凑 JSON 序列化存储，减少磁盘占用与读写反序列化耗时。
+- **零缩进 `ResultComparator` 比对热路径**：移除 `ResultComparator` 热循环中的冗余格式化（pretty-print）开销，显著加速大结果集逐行比对并降低 GC 压力。
+- **Git 差异优先高速扫描与 XML 缓存**：基于 JGit `TreeFilter.ANY_DIFF` 仅追踪实际变更路径，并新增基于 **Blob SHA-1 的 MyBatis XML 解析缓存**（与 AST 缓存协同），大幅缩短大仓库重复扫描耗时。
+
+### 2. 并发执行与批量提速
+
+- **双库并发 SELECT**：源库（Oracle）与目标库（GaussDB/openGauss）并行拉取查询结果，结合 6 路批量并发显著缩短单条与批量回归耗时。
+- **并发参数预验证与采样**：批量执行与参数校验阶段并发探活双端命中情况，快速标记就绪用例与跳过原因。
+- **批量并发 HTTP 回归**：支持通过 `/api/apiBatchRun` 接口与前端批量勾选执行，对多个微服务接口并行发起双端比对。
+
+### 3. 增强结果比对与行级对齐
 
 在 SQL 测试执行与报告查看中，支持针对 Oracle → GaussDB 迁移常见差异按需配置比对选项：
 
@@ -155,7 +166,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 - **Oracle 空串按 NULL 对比（`emptyStringAsNull`）**：主比对与 `/api/align` 行级主键对齐视图采用完全一致的判定逻辑。
 - **无序截断告警与列元数据差异提示**：当查询缺少 `ORDER BY` 且命中 `max-rows` 截断上限时发出风险提示；同时提示双端列类型、精度、可空性等元数据差异。
 
-### 3. DML 写入校验、可视化对比表与采样增强
+### 4. DML 写入校验、可视化对比表与采样增强
 
 仅连接获授权的测试库，**默认回滚**。用例中的业务键填写两端对应的唯一非空列名（复合键使用英文逗号；留空时按 `id` 检查，仅在校验结果集内检查唯一性，不推断数据库主键）。
 
@@ -164,14 +175,14 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 - **真实提交双端保护**：即使校验通过仍需明确授权；两端按顺序提交，无法保证跨库原子性，若出现单边提交警告或待确认状态，请停止重试并按运行记录逐库人工核对。
 - **智能参数采样扩展**：引入 **JSqlParser 4.6**，扩展 `SqlParameterSampler` 对 `WITH` CTE、`ROWNUM <= ?`、引号标识符、`JOIN`、`OR` 条件以及无参子查询/简单关联 `EXISTS` 的解析与采样能力；编辑器与表单完整保留高精度小数与科学计数法数值文本（拒绝指数绝对值大于 `10000` 的数字）。
 
-### 4. 接口回归增强、Git 扫描提速与分页/导出优化
+### 5. 接口回归增强、Git 扫描提速与分页/导出优化
 
 - **HTTP 接口深度比对**：支持按嵌套 JSON 路径与数组通配忽略动态字段（如 `data.traceId`、`data.items[].time`），返回结构化 `fieldDiffs` 列表便于快速定位差异。
 - **Git 分支 / Tag 选择与 AST 缓存**：Commit 扫描页面支持通过 `/api/branches` 切换分支或 Tag 拉取提交列表；深度 JavaParser 调用链扫描按 Git Blob SHA-1 缓存解析结果，重复扫描同一代码库大幅提速。
 - **H2 SQL 下推分页与记录清理**：新增 `/api/cases/query` 与 `/api/runs/query` SQL 下推分页检索接口，大数据量下保持低内存与快速响应；修复按「保留天数 + 保留条数」组合清理历史执行记录时的联动逻辑。
 - **多格式报告导出优化**：修复 Excel (`.xlsx`) 超过 26 列（`AA`+ 列名）时的列坐标异常；PDF 导出优化为 O(L) 线性断行渲染并自动添加页码；HTML 报告新增 `includeRaw` 开关，可按需导出精简版以大幅减小文件体积。
 
-### 5. 默认 Schema 与批量执行
+### 6. 默认 Schema 与批量执行
 
 在「数据源」中分别编辑源库和目标库，填写默认 Schema，保存后点击「连接测试」（如源端 `DEMO`、目标端 `demo`，留空沿用数据库默认设置）。旧库启动时自动补列；选择 Schema 不会授予额外权限，也不会替换 SQL 中已显式指定的表前缀。
 
@@ -181,7 +192,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ## 内置 HTTP MCP Server（内网免鉴权直连 & 128k 上下文深度优化）
 
-在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，V0.4.0 **移除强制 Bearer Token 请求头**，客户端按地址直连即可使用；同时服务端继续严格禁止任何改码或直接写业务表操作。
+在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，V0.5.0 延续免鉴权设计（无强制 Bearer Token 请求头），客户端按地址直连即可使用；同时服务端继续严格禁止任何改码或直接写业务表操作。
 
 针对内网 AI 128k 上下文做了全链路优化：紧凑无空序列化（节省约 35%~45% Token）、可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）、列表分页、表元数据「差异优先（`mode=diff`）」压缩、幂等草稿防克隆、以及保留错误码且脱敏字面量/长数字/IP/URL 的诊断摘要。
 
@@ -238,8 +249,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.4.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.4.0 React 18 + Vite 5 前端源码（11 个业务模块）
+- `pom.xml`、`src/` — V0.5.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.5.0 React 18 + Vite 5 前端源码（11 个业务模块）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录

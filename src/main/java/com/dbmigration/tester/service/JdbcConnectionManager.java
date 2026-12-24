@@ -26,7 +26,11 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.PreDestroy;
@@ -39,8 +43,10 @@ public class JdbcConnectionManager {
 
   public static final String BUILTIN_CLASSPATH_FILE = "builtin:classpath";
   private static final Logger log = LoggerFactory.getLogger(JdbcConnectionManager.class);
-  private static final int MAX_IDLE_PER_SOURCE = 6;
+  private static final int MAX_IDLE_PER_SOURCE = 12;
   private static final long IDLE_TTL_MS = 5L * 60L * 1000L;
+  private static final long VERIFY_GRACE_MS = 30L * 1000L;
+  private static final long EVICT_INTERVAL_SEC = 60L;
   private static final int VALID_TIMEOUT_SEC = 3;
 
   private final DataSourceMapper dataSourceMapper;
@@ -56,6 +62,8 @@ public class JdbcConnectionManager {
       new ConcurrentHashMap<String, AtomicLong>();
   private final ConcurrentHashMap<String, String> sourceToDriver =
       new ConcurrentHashMap<String, String>();
+  private final AtomicLong zeroRttReuseCount = new AtomicLong(0L);
+  private final ScheduledExecutorService evictor;
   private final Object driverLoadLock = new Object();
   private volatile boolean shuttingDown = false;
 
@@ -68,6 +76,26 @@ public class JdbcConnectionManager {
     this.driverMapper = driverMapper;
     this.cryptoService = cryptoService;
     this.properties = properties;
+    this.evictor =
+        Executors.newSingleThreadScheduledExecutor(
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "dmt-pool-evictor");
+                t.setDaemon(true);
+                return t;
+              }
+            });
+    this.evictor.scheduleWithFixedDelay(
+        new Runnable() {
+          @Override
+          public void run() {
+            evictExpiredIdleConnections();
+          }
+        },
+        EVICT_INTERVAL_SEC,
+        EVICT_INTERVAL_SEC,
+        TimeUnit.SECONDS);
   }
 
   public Connection connect(String sourceId) throws Exception {
@@ -76,27 +104,60 @@ public class JdbcConnectionManager {
     JsonUtil.require(ds != null, "记录不存在: sources");
     sourceToDriver.put(sourceId, ds.getDriverId());
 
+    String normalizedSchema = ds.getSchemaName() == null ? "" : ds.getSchemaName().trim();
     AtomicLong epochCounter = getOrCreateEpoch(sourceId);
     long capturedEpoch = epochCounter.get();
     LinkedBlockingDeque<PooledConn> deque = getOrCreatePool(sourceId);
 
     PooledConn pooled;
     while ((pooled = deque.pollFirst()) != null) {
-      long age = System.currentTimeMillis() - pooled.returnedAt;
-      if (age <= IDLE_TTL_MS && isHealthy(pooled.physical)) {
-        try {
-          if (!pooled.physical.getAutoCommit()) {
-            pooled.physical.setAutoCommit(true);
+      long now = System.currentTimeMillis();
+      long age = now - pooled.returnedAt;
+      if (age > IDLE_TTL_MS) {
+        closeQuietly(pooled.physical);
+        continue;
+      }
+      try {
+        boolean withinGrace = (now - pooled.lastVerifiedAt) <= VERIFY_GRACE_MS;
+        long verifiedAt = pooled.lastVerifiedAt;
+        if (withinGrace) {
+          if (pooled.physical.isClosed()) {
+            closeQuietly(pooled.physical);
+            continue;
           }
-          if (pooled.physical.isReadOnly()) {
-            pooled.physical.setReadOnly(false);
+        } else {
+          if (!isHealthy(pooled.physical)) {
+            closeQuietly(pooled.physical);
+            continue;
           }
-          applySchema(pooled.physical, ds.getSchemaName());
-          return wrapConnection(sourceId, pooled.physical, deque, capturedEpoch);
-        } catch (Exception e) {
-          closeQuietly(pooled.physical);
+          verifiedAt = System.currentTimeMillis();
         }
-      } else {
+
+        if (!pooled.physical.getAutoCommit()) {
+          pooled.physical.setAutoCommit(true);
+        }
+        if (pooled.physical.isReadOnly()) {
+          pooled.physical.setReadOnly(false);
+        }
+
+        String appliedSchema = pooled.appliedSchema;
+        boolean schemaMatched = normalizedSchema.equals(appliedSchema);
+        if (!schemaMatched) {
+          if (normalizedSchema.isEmpty()) {
+            closeQuietly(pooled.physical);
+            continue;
+          }
+          applySchema(pooled.physical, normalizedSchema);
+          appliedSchema = normalizedSchema;
+          verifiedAt = System.currentTimeMillis();
+        }
+
+        if (withinGrace && schemaMatched) {
+          zeroRttReuseCount.incrementAndGet();
+        }
+        return wrapConnection(
+            sourceId, pooled.physical, deque, capturedEpoch, verifiedAt, appliedSchema);
+      } catch (Exception e) {
         closeQuietly(pooled.physical);
       }
     }
@@ -120,11 +181,46 @@ public class JdbcConnectionManager {
     }
     JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
     try {
-      applySchema(physical, ds.getSchemaName());
-      return wrapConnection(sourceId, physical, deque, capturedEpoch);
+      applySchema(physical, normalizedSchema);
+      long verifiedAt = System.currentTimeMillis();
+      return wrapConnection(
+          sourceId, physical, deque, capturedEpoch, verifiedAt, normalizedSchema);
     } catch (Exception e) {
       closeQuietly(physical);
       throw e;
+    }
+  }
+
+  public int getIdleCount(String sourceId) {
+    if (sourceId == null) {
+      return 0;
+    }
+    LinkedBlockingDeque<PooledConn> deque = pools.get(sourceId);
+    return deque == null ? 0 : deque.size();
+  }
+
+  public long getZeroRttReuseCount() {
+    return zeroRttReuseCount.get();
+  }
+
+  void evictExpiredIdleConnections() {
+    evictExpiredIdleConnections(IDLE_TTL_MS);
+  }
+
+  void evictExpiredIdleConnections(long ttlMs) {
+    try {
+      long now = System.currentTimeMillis();
+      for (LinkedBlockingDeque<PooledConn> deque : pools.values()) {
+        for (PooledConn pc : deque) {
+          if ((now - pc.returnedAt) > ttlMs) {
+            if (deque.remove(pc)) {
+              closeQuietly(pc.physical);
+            }
+          }
+        }
+      }
+    } catch (Throwable t) {
+      log.warn("Idle connection eviction failed: {}", t.getMessage());
     }
   }
 
@@ -210,6 +306,7 @@ public class JdbcConnectionManager {
   @PreDestroy
   public void shutdown() {
     shuttingDown = true;
+    evictor.shutdownNow();
     Set<String> sourceIds = new HashSet<String>(pools.keySet());
     for (String sourceId : sourceIds) {
       evictSource(sourceId);
@@ -279,7 +376,9 @@ public class JdbcConnectionManager {
       final String sourceId,
       final Connection physical,
       final LinkedBlockingDeque<PooledConn> deque,
-      final long capturedEpoch) {
+      final long capturedEpoch,
+      final long lastVerifiedAt,
+      final String appliedSchema) {
     final AtomicBoolean closed = new AtomicBoolean(false);
     InvocationHandler handler =
         new InvocationHandler() {
@@ -297,7 +396,8 @@ public class JdbcConnectionManager {
             }
             if ("close".equals(name) && method.getParameterTypes().length == 0) {
               if (closed.compareAndSet(false, true)) {
-                returnToPool(sourceId, physical, deque, capturedEpoch);
+                returnToPool(
+                    sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
               }
               return null;
             }
@@ -323,7 +423,9 @@ public class JdbcConnectionManager {
       String sourceId,
       Connection physical,
       LinkedBlockingDeque<PooledConn> deque,
-      long capturedEpoch) {
+      long capturedEpoch,
+      long lastVerifiedAt,
+      String appliedSchema) {
     if (shuttingDown || getOrCreateEpoch(sourceId).get() != capturedEpoch) {
       closeQuietly(physical);
       return;
@@ -339,7 +441,8 @@ public class JdbcConnectionManager {
       if (physical.isReadOnly()) {
         physical.setReadOnly(false);
       }
-      if (!deque.offerFirst(new PooledConn(physical, System.currentTimeMillis()))) {
+      if (!deque.offerFirst(
+          new PooledConn(physical, System.currentTimeMillis(), lastVerifiedAt, appliedSchema))) {
         closeQuietly(physical);
       }
     } catch (Exception e) {
@@ -417,10 +520,15 @@ public class JdbcConnectionManager {
   private static final class PooledConn {
     final Connection physical;
     final long returnedAt;
+    final long lastVerifiedAt;
+    final String appliedSchema;
 
-    PooledConn(Connection physical, long returnedAt) {
+    PooledConn(
+        Connection physical, long returnedAt, long lastVerifiedAt, String appliedSchema) {
       this.physical = physical;
       this.returnedAt = returnedAt;
+      this.lastVerifiedAt = lastVerifiedAt;
+      this.appliedSchema = appliedSchema == null ? "" : appliedSchema;
     }
   }
 }

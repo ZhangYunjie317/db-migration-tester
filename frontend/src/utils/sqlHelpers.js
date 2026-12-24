@@ -115,6 +115,34 @@ export function isActiveTask(task) {
   return Boolean(task && ['运行中', '排队中', '取消中'].includes(task.state));
 }
 
+const ISO_LIKE_TIME = /^\d{4}-\d{2}-\d{2}/;
+
+/**
+ * Build a Map<caseId, latestRun> in a single O(R) pass, skipping retry runs (r.retryOf).
+ * Handles both chronological (oldest-first) and reverse-chronological (newest-first) arrays.
+ */
+export function buildLatestRunMap(runs) {
+  const map = new Map();
+  if (!Array.isArray(runs)) return map;
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (!r || !r.caseId || r.retryOf) continue;
+    const prev = map.get(r.caseId);
+    if (
+      prev &&
+      typeof prev.time === 'string' &&
+      typeof r.time === 'string' &&
+      ISO_LIKE_TIME.test(prev.time) &&
+      ISO_LIKE_TIME.test(r.time) &&
+      r.time < prev.time
+    ) {
+      continue;
+    }
+    map.set(r.caseId, r);
+  }
+  return map;
+}
+
 export function getLatestRun(runs, caseId) {
   if (!Array.isArray(runs) || !caseId) return null;
   for (let i = runs.length - 1; i >= 0; i--) {

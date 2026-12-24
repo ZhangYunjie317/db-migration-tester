@@ -98,9 +98,14 @@ function CleanupForm({ onConfirm }) {
   );
 }
 
+const RUNS_PAGE_SIZE = 25;
+const MAX_SELECT_ALL_RUNS = 200;
+
 export default function RunsPage({
-  runs,
+  runsPageData,
+  runsLoading,
   batches,
+  caseOptions,
   cases,
   runFilter,
   setRunFilter,
@@ -115,7 +120,8 @@ export default function RunsPage({
   setNotice,
   onOpenRun,
   onOpenCase,
-  onUpdateState,
+  onUpdateMeta,
+  onLoadRunsPage,
   onRefresh,
   openModal,
   closeModal,
@@ -128,8 +134,8 @@ export default function RunsPage({
   }, [runSearch]);
 
   const caseIds = useMemo(
-    () => new Set((cases || []).map((c) => c.id)),
-    [cases],
+    () => new Set((caseOptions || cases || []).map((c) => c.id)),
+    [caseOptions, cases],
   );
 
   const reversedBatches = useMemo(
@@ -137,45 +143,46 @@ export default function RunsPage({
     [batches],
   );
 
-  const filteredRuns = useMemo(() => {
-    const q = (runSearch || '').toLowerCase();
-    return (runs || [])
-      .slice()
-      .reverse()
-      .filter(
-        (r) =>
-          (!runFilter || r.batch === runFilter) &&
-          (!q ||
-            [r.name, r.service, r.status, r.difference, r.time]
-              .join(' ')
-              .toLowerCase()
-              .includes(q)),
-      );
-  }, [runs, runFilter, runSearch]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredRuns.length / 25));
+  const pageRows = runsPageData?.items || [];
+  const total = runsPageData?.total ?? pageRows.length;
+  const totalPages = Math.max(1, Math.ceil(total / RUNS_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(runPage, totalPages - 1));
-  const pageRows = filteredRuns.slice(safePage * 25, safePage * 25 + 25);
 
-  useEffect(() => {
-    if (safePage !== runPage) {
-      setRunPage(safePage);
-    }
-  }, [safePage, runPage, setRunPage]);
-
-  const selectedCount = useMemo(
-    () => filteredRuns.filter((r) => runIds.has(r.id)).length,
-    [filteredRuns, runIds],
-  );
+  const selectedCount = runIds.size;
 
   const activeBatch = (batches || []).find((b) => b.id === runFilter);
 
   const applyFilter = (nextBatch, nextSearch) => {
+    const trimmed = (nextSearch || '').trim();
     setRunFilter(nextBatch);
-    setRunSearch(nextSearch);
+    setRunSearch(trimmed);
     setRunIds(new Set());
     setRunPage(0);
+    onLoadRunsPage({ batchId: nextBatch, keyword: trimmed, page: 0 });
   };
+
+  const handleSelectAllFiltered = () =>
+    runAction('selectAllRuns', async () => {
+      if (total <= pageRows.length) {
+        setRunIds(new Set(pageRows.map((r) => r.id)));
+        return;
+      }
+      const res = await api('runs/query', {
+        batchId: runFilter || '',
+        keyword: runSearch || '',
+        offset: 0,
+        limit: MAX_SELECT_ALL_RUNS,
+      });
+      const items = Array.isArray(res?.items) ? res.items : [];
+      setRunIds(new Set(items.map((r) => r.id)));
+      const matchedTotal = res?.total ?? items.length;
+      if (matchedTotal > items.length) {
+        setNotice(
+          `已勾选前 ${items.length} 条筛选结果（共 ${matchedTotal} 条）。`,
+          false,
+        );
+      }
+    });
 
   const handleRename = () =>
     runAction('rename', async () => {
@@ -188,8 +195,13 @@ export default function RunsPage({
           busyKey={busyKey}
           onSave={(id, name, note) =>
             runAction('editBatch', async () => {
-              const nextState = await api('batchName', { id, name, note });
-              onUpdateState(nextState);
+              const nextMeta = await api('batchName', {
+                id,
+                name,
+                note,
+                compact: true,
+              });
+              onUpdateMeta(nextMeta);
               closeModal();
             })
           }
@@ -203,12 +215,21 @@ export default function RunsPage({
         busyKey={busyKey}
         onConfirm={(payload) =>
           runAction('cleanup', async () => {
-            const res = await api('cleanup', payload);
+            const res = await api('cleanup', { ...payload, compact: true });
             closeModal();
             setRunIds(new Set());
-            await onRefresh();
-            const count =
-              res?.deleted ?? res?.removed ?? res?.count;
+            setRunPage(0);
+            if (res?.meta) {
+              onUpdateMeta(res.meta);
+              await onLoadRunsPage({
+                batchId: runFilter,
+                keyword: runSearch,
+                page: 0,
+              });
+            } else {
+              await onRefresh();
+            }
+            const count = res?.removed ?? res?.deleted ?? res?.count;
             setNotice(
               res?.message ||
                 (count !== undefined
@@ -223,9 +244,7 @@ export default function RunsPage({
 
   const handleExport = (fmt) =>
     runAction(`export:${fmt}`, async () => {
-      const ids = filteredRuns
-        .filter((x) => runIds.has(x.id))
-        .map((x) => x.id);
+      const ids = Array.from(runIds);
       if (!ids.length) {
         throw new Error('请先勾选要导出的记录');
       }
@@ -295,13 +314,15 @@ export default function RunsPage({
         <button
           type="button"
           className="quiet"
-          onClick={() => setRunIds(new Set(filteredRuns.map((r) => r.id)))}
+          disabled={busyKey === 'selectAllRuns' || total === 0}
+          onClick={handleSelectAllFiltered}
         >
           全选筛选结果
         </button>
         <button
           type="button"
           className="quiet"
+          disabled={!pageRows.length}
           onClick={() =>
             setRunIds((prev) => {
               const next = new Set(prev);
@@ -418,7 +439,7 @@ export default function RunsPage({
             ) : (
               <tr>
                 <td colSpan={7} className="muted">
-                  暂无记录
+                  {runsLoading ? '加载中…' : '暂无记录'}
                 </td>
               </tr>
             )}
@@ -430,21 +451,35 @@ export default function RunsPage({
         <button
           type="button"
           className="quiet"
+          disabled={safePage <= 0 || runsLoading}
           onClick={() => {
-            setRunPage(Math.max(0, safePage - 1));
+            const nextPage = Math.max(0, safePage - 1);
+            setRunPage(nextPage);
+            onLoadRunsPage({
+              batchId: runFilter,
+              keyword: runSearch,
+              page: nextPage,
+            });
             window.scrollTo(0, 0);
           }}
         >
           上一页
         </button>
         <span>
-          {safePage + 1} / {totalPages}
+          {safePage + 1} / {totalPages}（共 {total} 条）
         </span>
         <button
           type="button"
           className="quiet"
+          disabled={safePage >= totalPages - 1 || runsLoading}
           onClick={() => {
-            setRunPage(Math.min(totalPages - 1, safePage + 1));
+            const nextPage = Math.min(totalPages - 1, safePage + 1);
+            setRunPage(nextPage);
+            onLoadRunsPage({
+              batchId: runFilter,
+              keyword: runSearch,
+              page: nextPage,
+            });
             window.scrollTo(0, 0);
           }}
         >

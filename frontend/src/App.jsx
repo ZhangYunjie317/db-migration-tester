@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
 import { prettyJson } from './utils/jsonExact';
-import { sortJobsDesc } from './utils/sqlHelpers';
+import { buildLatestRunMap, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
 import DiffBox from './components/DiffBox';
 import ModalDialog from './components/ModalDialog';
@@ -32,30 +32,38 @@ const PAGES = [
   ['mcp', 'MCP 工具'],
 ];
 
-const EMPTY_STATE = {
+const CASES_PAGE_SIZE = 50;
+const RUNS_PAGE_SIZE = 25;
+
+const EMPTY_META = {
+  version: '0.5.0',
   drivers: [],
   sources: [],
   repos: [],
-  cases: [],
-  runs: [],
-  apis: [],
-  presets: [],
   batches: [],
+  presets: [],
+  apis: [],
+  services: [],
+  caseOptions: [],
+  recentRuns: [],
+  stats: { caseCount: 0, pendingCaseCount: 0, runCount: 0 },
 };
 
-function computeCaseGroups(cases) {
-  const g = new Map();
-  for (const c of cases || []) {
-    const k = `${c.group || c.id}|${c.after || ''}`;
-    if (!g.has(k)) g.set(k, []);
-    g.get(k).push(c);
-  }
-  return Array.from(g.values());
+function normalizeMeta(raw) {
+  if (!raw || typeof raw !== 'object') return EMPTY_META;
+  return {
+    ...EMPTY_META,
+    ...raw,
+    stats: {
+      ...EMPTY_META.stats,
+      ...(raw.stats || {}),
+    },
+  };
 }
 
 export default function App() {
   const [page, setPage] = useState('home');
-  const [state, setState] = useState(EMPTY_STATE);
+  const [state, setState] = useState(EMPTY_META);
   const [tasks, setTasks] = useState([]);
   const [mcp, setMcp] = useState(null);
 
@@ -73,7 +81,16 @@ export default function App() {
   const [scanResult, setScanResult] = useState([]);
   const [scanChanges, setScanChanges] = useState([]);
 
-  // Cases workbench state
+  // Cases workbench state (server-side paginated)
+  const [casesPageData, setCasesPageData] = useState({
+    total: 0,
+    offset: 0,
+    limit: CASES_PAGE_SIZE,
+    hasMore: false,
+    items: [],
+  });
+  const [casesLoading, setCasesLoading] = useState(false);
+  const [pinnedCase, setPinnedCase] = useState(null);
   const [selectedId, setSelectedId] = useState('');
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [caseSearch, setCaseSearch] = useState('');
@@ -83,7 +100,15 @@ export default function App() {
   const [cap, setCap] = useState(3);
   const [drafts, setDrafts] = useState(() => new Map());
 
-  // Runs & reports state
+  // Runs & reports state (server-side paginated)
+  const [runsPageData, setRunsPageData] = useState({
+    total: 0,
+    offset: 0,
+    limit: RUNS_PAGE_SIZE,
+    hasMore: false,
+    items: [],
+  });
+  const [runsLoading, setRunsLoading] = useState(false);
   const [runFilter, setRunFilter] = useState('');
   const [runSearch, setRunSearch] = useState('');
   const [runPage, setRunPage] = useState(0);
@@ -94,14 +119,34 @@ export default function App() {
   const pageRef = useRef(page);
   const modalOpenRef = useRef(false);
   const refreshNumRef = useRef(0);
+  const casesReqSeqRef = useRef(0);
+  const runsReqSeqRef = useRef(0);
   const draftsRef = useRef(drafts);
   const runningActionsRef = useRef(new Set());
   const scanResultsRef = useRef(null);
   const pendingScrollScanRef = useRef(false);
+  const caseQueryRef = useRef({ service: '', keyword: '', filter: '', page: 0 });
+  const runQueryRef = useRef({ batchId: '', keyword: '', page: 0 });
 
   pageRef.current = page;
   modalOpenRef.current = modal.open;
   draftsRef.current = drafts;
+  caseQueryRef.current = {
+    service: caseService,
+    keyword: caseSearch,
+    filter: caseFilter,
+    page: casePage,
+  };
+  runQueryRef.current = {
+    batchId: runFilter,
+    keyword: runSearch,
+    page: runPage,
+  };
+
+  const latestRunMap = useMemo(
+    () => buildLatestRunMap(state.recentRuns || []),
+    [state.recentRuns],
+  );
 
   const setNotice = useCallback((msg, bad = false) => {
     noticeTextRef.current = msg || '';
@@ -157,19 +202,114 @@ export default function App() {
     return data;
   }, []);
 
+  const loadCasesPage = useCallback(async (opts = {}) => {
+    const q = {
+      service:
+        opts.service !== undefined ? opts.service : caseQueryRef.current.service,
+      keyword:
+        opts.keyword !== undefined ? opts.keyword : caseQueryRef.current.keyword,
+      filter:
+        opts.filter !== undefined ? opts.filter : caseQueryRef.current.filter,
+      page: opts.page !== undefined ? opts.page : caseQueryRef.current.page,
+    };
+    const seq = ++casesReqSeqRef.current;
+    setCasesLoading(true);
+    try {
+      const res = await api('cases/query', {
+        service: q.service || '',
+        keyword: q.keyword || '',
+        filter: q.filter || '',
+        offset: Math.max(0, q.page) * CASES_PAGE_SIZE,
+        limit: CASES_PAGE_SIZE,
+      });
+      if (seq !== casesReqSeqRef.current) return null;
+      const items = Array.isArray(res?.items) ? res.items : [];
+      const total = res?.total ?? items.length;
+      const normalized = {
+        total,
+        offset: res?.offset ?? Math.max(0, q.page) * CASES_PAGE_SIZE,
+        limit: res?.limit ?? CASES_PAGE_SIZE,
+        hasMore: Boolean(res?.hasMore),
+        items,
+      };
+      const maxPage = Math.max(0, Math.ceil(total / CASES_PAGE_SIZE) - 1);
+      if (q.page > maxPage) {
+        setCasePage(maxPage);
+        caseQueryRef.current = { ...q, page: maxPage };
+        return loadCasesPage({ ...q, page: maxPage });
+      }
+      setCasesPageData(normalized);
+      return normalized;
+    } finally {
+      if (seq === casesReqSeqRef.current) {
+        setCasesLoading(false);
+      }
+    }
+  }, []);
+
+  const loadRunsPage = useCallback(async (opts = {}) => {
+    const q = {
+      batchId:
+        opts.batchId !== undefined ? opts.batchId : runQueryRef.current.batchId,
+      keyword:
+        opts.keyword !== undefined ? opts.keyword : runQueryRef.current.keyword,
+      page: opts.page !== undefined ? opts.page : runQueryRef.current.page,
+    };
+    const seq = ++runsReqSeqRef.current;
+    setRunsLoading(true);
+    try {
+      const res = await api('runs/query', {
+        batchId: q.batchId || '',
+        keyword: q.keyword || '',
+        offset: Math.max(0, q.page) * RUNS_PAGE_SIZE,
+        limit: RUNS_PAGE_SIZE,
+      });
+      if (seq !== runsReqSeqRef.current) return null;
+      const items = Array.isArray(res?.items) ? res.items : [];
+      const total = res?.total ?? items.length;
+      const normalized = {
+        total,
+        offset: res?.offset ?? Math.max(0, q.page) * RUNS_PAGE_SIZE,
+        limit: res?.limit ?? RUNS_PAGE_SIZE,
+        hasMore: Boolean(res?.hasMore),
+        items,
+      };
+      const maxPage = Math.max(0, Math.ceil(total / RUNS_PAGE_SIZE) - 1);
+      if (q.page > maxPage) {
+        setRunPage(maxPage);
+        runQueryRef.current = { ...q, page: maxPage };
+        return loadRunsPage({ ...q, page: maxPage });
+      }
+      setRunsPageData(normalized);
+      return normalized;
+    } finally {
+      if (seq === runsReqSeqRef.current) {
+        setRunsLoading(false);
+      }
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     const where = pageRef.current;
     const num = ++refreshNumRef.current;
-    const [nextState, nextJobs] = await Promise.all([
-      api('state'),
-      api('tasks'),
-    ]);
+    const tasksList = [api('meta'), api('tasks')];
+    if (where === 'mcp') {
+      tasksList.push(loadMcp());
+    } else if (where === 'cases') {
+      tasksList.push(loadCasesPage());
+    } else if (where === 'runs') {
+      tasksList.push(loadRunsPage());
+    }
+    const [nextMeta, nextJobs] = await Promise.all(tasksList);
     if (num !== refreshNumRef.current || where !== pageRef.current) return;
-    const normalized = { ...EMPTY_STATE, ...nextState };
+    const normalized = normalizeMeta(nextMeta);
     setState(normalized);
     setTasks(sortJobsDesc(nextJobs));
-    const existingCases = new Set((normalized.cases || []).map((c) => c.id));
+    const existingCases = new Set(
+      (normalized.caseOptions || []).map((c) => c.id),
+    );
     setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
       let changed = false;
       const next = new Set();
       for (const id of prev) {
@@ -178,10 +318,7 @@ export default function App() {
       }
       return changed ? next : prev;
     });
-    if (where === 'mcp') {
-      await loadMcp();
-    }
-  }, [loadMcp]);
+  }, [loadMcp, loadCasesPage, loadRunsPage]);
 
   const runAction = useCallback(
     async (key, fn) => {
@@ -224,9 +361,26 @@ export default function App() {
     tasks,
     setTasks,
     setState,
-    emptyState: EMPTY_STATE,
+    emptyState: EMPTY_META,
     setNotice,
   });
+
+  const handleLoadCasesPage = useCallback(
+    (opts) =>
+      runAction('', async () => {
+        setPinnedCase(null);
+        await loadCasesPage(opts);
+      }),
+    [runAction, loadCasesPage],
+  );
+
+  const handleLoadRunsPage = useCallback(
+    (opts) =>
+      runAction('', async () => {
+        await loadRunsPage(opts);
+      }),
+    [runAction, loadRunsPage],
+  );
 
   const navigate = useCallback(
     (nextPage) => {
@@ -249,8 +403,8 @@ export default function App() {
     async (type, item) => {
       const draftSnapshot = type === 'cases' ? draftsRef.current.get(item.id) : null;
       refreshNumRef.current++;
-      const nextState = await api('save', { type, item });
-      const normalized = { ...EMPTY_STATE, ...nextState };
+      const nextMeta = await api('save', { type, item, compact: true });
+      const normalized = normalizeMeta(nextMeta);
       setState(normalized);
       if (type === 'cases') {
         if (item.id && draftsRef.current.get(item.id) === draftSnapshot) {
@@ -261,30 +415,78 @@ export default function App() {
           });
         }
         if (!item.id && pageRef.current === 'cases') {
-          const newest = normalized.cases[normalized.cases.length - 1];
-          if (newest) {
-            setCaseSearch('');
-            setCaseFilter('');
-            setCaseService('');
-            setSelectedId(newest.id);
-            const grpIdx = computeCaseGroups(normalized.cases).findIndex((g) =>
-              g.some((x) => x.id === newest.id),
-            );
-            setCasePage(Math.max(0, Math.floor(grpIdx / 25)));
+          setCaseSearch('');
+          setCaseFilter('');
+          setCaseService('');
+          setPinnedCase(null);
+          caseQueryRef.current = { service: '', keyword: '', filter: '', page: 0 };
+          const newestOpt =
+            normalized.caseOptions?.[normalized.caseOptions.length - 1] || null;
+          const totalCases =
+            normalized.stats?.caseCount ?? normalized.caseOptions?.length ?? 0;
+          const lastPage = Math.max(
+            0,
+            Math.ceil(totalCases / CASES_PAGE_SIZE) - 1,
+          );
+          const page0 = await loadCasesPage({
+            service: '',
+            keyword: '',
+            filter: '',
+            page: 0,
+          });
+          if (
+            newestOpt &&
+            page0 &&
+            !page0.items.some((c) => c.id === newestOpt.id) &&
+            lastPage > 0
+          ) {
+            setCasePage(lastPage);
+            caseQueryRef.current = {
+              service: '',
+              keyword: '',
+              filter: '',
+              page: lastPage,
+            };
+            const tailPage = await loadCasesPage({
+              service: '',
+              keyword: '',
+              filter: '',
+              page: lastPage,
+            });
+            if (tailPage?.items?.some((c) => c.id === newestOpt.id)) {
+              setSelectedId(newestOpt.id);
+            } else if (tailPage?.items?.length) {
+              setSelectedId(tailPage.items[tailPage.items.length - 1].id);
+            }
+          } else {
+            setCasePage(0);
+            if (newestOpt && page0?.items?.some((c) => c.id === newestOpt.id)) {
+              setSelectedId(newestOpt.id);
+            } else if (page0?.items?.length) {
+              setSelectedId(page0.items[0].id);
+            }
+          }
+        } else if (pageRef.current === 'cases') {
+          const updatedPage = await loadCasesPage();
+          if (item.id && updatedPage?.items) {
+            const fresh = updatedPage.items.find((c) => c.id === item.id);
+            if (fresh) {
+              setPinnedCase((prev) => (prev?.id === item.id ? fresh : prev));
+            }
           }
         }
       }
       return normalized;
     },
-    [],
+    [loadCasesPage],
   );
 
   const handleDelete = useCallback(
     (type, id) =>
       runAction(`delete:${type}:${id}`, async () => {
         if (!window.confirm('确认删除记录？')) return;
-        const nextState = await api('delete', { type, id });
-        setState({ ...EMPTY_STATE, ...nextState });
+        const nextMeta = await api('delete', { type, id, compact: true });
+        setState(normalizeMeta(nextMeta));
         if (type === 'cases') {
           setSelectedIds((prev) => {
             const next = new Set(prev);
@@ -296,9 +498,13 @@ export default function App() {
             next.delete(id);
             return next;
           });
+          setPinnedCase((prev) => (prev?.id === id ? null : prev));
+          if (pageRef.current === 'cases') {
+            await loadCasesPage();
+          }
         }
       }),
-    [runAction],
+    [runAction, loadCasesPage],
   );
 
   const openRunDetail = useCallback(
@@ -352,18 +558,100 @@ export default function App() {
     (id) => {
       closeModal();
       if (!id) return;
+      pageRef.current = 'cases';
       setPage('cases');
-      setCaseFilter('');
-      setCaseSearch('');
-      setCaseService('');
       setSelectedId(id);
-      const grpIdx = computeCaseGroups(state.cases).findIndex((g) =>
-        g.some((c) => c.id === id),
-      );
-      setCasePage(Math.max(0, Math.floor(grpIdx / 25)));
+      setNotice('', false);
       window.scrollTo(0, 0);
+
+      runAction(`openCase:${id}`, async () => {
+        const opt = (state.caseOptions || []).find((c) => c.id === id);
+        const totalEstimate =
+          state.stats?.caseCount ?? (state.caseOptions || []).length;
+
+        if (totalEstimate <= CASES_PAGE_SIZE) {
+          setCaseFilter('');
+          setCaseSearch('');
+          setCaseService('');
+          setCasePage(0);
+          setPinnedCase(null);
+          caseQueryRef.current = {
+            service: '',
+            keyword: '',
+            filter: '',
+            page: 0,
+          };
+          const res = await loadCasesPage({
+            service: '',
+            keyword: '',
+            filter: '',
+            page: 0,
+          });
+          if (res?.items?.some((c) => c.id === id)) {
+            setSelectedId(id);
+            return;
+          }
+        }
+
+        const kw = opt?.name || id;
+        const svc = opt?.service || '';
+        setCaseFilter('');
+        setCaseSearch(kw);
+        setCaseService(svc);
+        setCasePage(0);
+        setPinnedCase(null);
+        caseQueryRef.current = {
+          service: svc,
+          keyword: kw,
+          filter: '',
+          page: 0,
+        };
+        const targeted = await loadCasesPage({
+          service: svc,
+          keyword: kw,
+          filter: '',
+          page: 0,
+        });
+        if (targeted?.items?.some((c) => c.id === id)) {
+          setSelectedId(id);
+          return;
+        }
+
+        setCaseSearch('');
+        setCaseService('');
+        caseQueryRef.current = {
+          service: '',
+          keyword: '',
+          filter: '',
+          page: 0,
+        };
+        const fallbackPage = await loadCasesPage({
+          service: '',
+          keyword: '',
+          filter: '',
+          page: 0,
+        });
+        if (fallbackPage?.items?.some((c) => c.id === id)) {
+          setSelectedId(id);
+          return;
+        }
+
+        const full = await api('state');
+        const found = (full?.cases || []).find((c) => c.id === id);
+        if (found) {
+          setPinnedCase(found);
+          setSelectedId(found.id);
+        }
+      });
     },
-    [closeModal, state.cases],
+    [
+      closeModal,
+      setNotice,
+      runAction,
+      state.caseOptions,
+      state.stats?.caseCount,
+      loadCasesPage,
+    ],
   );
 
   const openApiEditorModal = useCallback(
@@ -374,7 +662,7 @@ export default function App() {
         <ApiEditorForm
           key={id || `new-api-${Date.now()}`}
           apiItem={initialItem}
-          cases={state.cases}
+          caseOptions={state.caseOptions}
           busyKey={busyKey}
           onSave={(buildItemFn) =>
             runAction('apiSave', async () => {
@@ -394,7 +682,17 @@ export default function App() {
         />,
       );
     },
-    [state.apis, state.cases, busyKey, openModal, runAction, saveItem, closeModal, refresh, openRunDetail],
+    [
+      state.apis,
+      state.caseOptions,
+      busyKey,
+      openModal,
+      runAction,
+      saveItem,
+      closeModal,
+      refresh,
+      openRunDetail,
+    ],
   );
 
   const handleLinkApi = useCallback(
@@ -492,6 +790,7 @@ export default function App() {
       setRunSearch('');
       setRunPage(0);
       setRunIds(new Set());
+      runQueryRef.current = { batchId: id, keyword: '', page: 0 };
       navigate('runs');
     },
     [navigate],
@@ -509,6 +808,8 @@ export default function App() {
       setCaseFilter('');
       setCaseService('');
       setCasePage(0);
+      setPinnedCase(null);
+      caseQueryRef.current = { service: '', keyword: '', filter: '', page: 0 };
       navigate('cases');
     },
     [navigate],
@@ -556,6 +857,7 @@ export default function App() {
       setRunSearch('');
       setRunPage(0);
       setRunIds(new Set());
+      runQueryRef.current = { batchId: '', keyword: '', page: 0 };
       if (pageRef.current !== 'cases' || modalOpenRef.current) {
         setNotice('执行已结束，请到结果与报告查看。', false);
         return;
@@ -575,7 +877,7 @@ export default function App() {
         caseItem={null}
         sources={state.sources}
         apis={state.apis}
-        runs={state.runs}
+        lastRun={null}
         cap={cap}
         draft={null}
         busyKey={busyKey}
@@ -597,7 +899,6 @@ export default function App() {
     openModal,
     state.sources,
     state.apis,
-    state.runs,
     cap,
     busyKey,
     runAction,
@@ -627,7 +928,7 @@ export default function App() {
           <span className="logo">↔</span>
           <div>
             迁移测试平台
-            <small>DB Migration Tester · 0.4.0</small>
+            <small>DB Migration Tester · 0.5.0</small>
           </div>
         </div>
         <nav id="nav">
@@ -784,10 +1085,13 @@ export default function App() {
 
           {page === 'cases' ? (
             <CasesPage
-              cases={state.cases}
+              casesPageData={casesPageData}
+              casesLoading={casesLoading}
+              pinnedCase={pinnedCase}
+              services={state.services}
               sources={state.sources}
               apis={state.apis}
-              runs={state.runs}
+              latestRunMap={latestRunMap}
               selectedId={selectedId}
               setSelectedId={setSelectedId}
               selectedIds={selectedIds}
@@ -806,6 +1110,7 @@ export default function App() {
               busyKey={busyKey}
               runAction={runAction}
               setNotice={setNotice}
+              onLoadCasesPage={handleLoadCasesPage}
               onDraftChange={handleDraftChange}
               onDiscardDraft={handleDiscardDraft}
               onSaveCase={handleSaveCase}
@@ -835,7 +1140,7 @@ export default function App() {
           {page === 'apis' ? (
             <ApisPage
               apis={state.apis}
-              cases={state.cases}
+              caseOptions={state.caseOptions}
               busyKey={busyKey}
               runAction={runAction}
               setNotice={setNotice}
@@ -848,9 +1153,10 @@ export default function App() {
 
           {page === 'runs' ? (
             <RunsPage
-              runs={state.runs}
+              runsPageData={runsPageData}
+              runsLoading={runsLoading}
               batches={state.batches}
-              cases={state.cases}
+              caseOptions={state.caseOptions}
               runFilter={runFilter}
               setRunFilter={setRunFilter}
               runSearch={runSearch}
@@ -864,9 +1170,8 @@ export default function App() {
               setNotice={setNotice}
               onOpenRun={openRunDetail}
               onOpenCase={handleOpenCase}
-              onUpdateState={(nextState) =>
-                setState({ ...EMPTY_STATE, ...nextState })
-              }
+              onUpdateMeta={(nextMeta) => setState(normalizeMeta(nextMeta))}
+              onLoadRunsPage={handleLoadRunsPage}
               onRefresh={refresh}
               openModal={openModal}
               closeModal={closeModal}

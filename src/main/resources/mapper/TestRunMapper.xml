@@ -51,6 +51,32 @@
         LIMIT 1
     </select>
 
+    <select id="findRecentSummaries" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, created_at
+        FROM test_runs
+        ORDER BY seq DESC
+        LIMIT #{limit}
+    </select>
+
+    <select id="findLatestSummariesByCaseIds" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT r.id, r.seq, r.case_id, r.batch_id, r.summary_json, r.created_at
+        FROM test_runs r
+        INNER JOIN (
+            SELECT case_id, MAX(seq) AS max_seq
+            FROM test_runs
+            WHERE case_id IN
+            <foreach collection="caseIds" item="item" open="(" separator="," close=")">
+                #{item}
+            </foreach>
+              AND (summary_json NOT LIKE '%"retryOf"%'
+                   OR summary_json LIKE '%"retryOf":null%'
+                   OR summary_json LIKE '%"retryOf": null%'
+                   OR summary_json LIKE '%"retryOf":""%'
+                   OR summary_json LIKE '%"retryOf": ""%')
+            GROUP BY case_id
+        ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
+    </select>
+
     <sql id="runFilterWhere">
         <where>
             <if test="caseId != null and caseId != ''">

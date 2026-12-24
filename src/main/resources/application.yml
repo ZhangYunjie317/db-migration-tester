@@ -31,7 +31,7 @@ mybatis:
     map-underscore-to-camel-case: true
 
 migration:
-  version: "0.4.0"
+  version: "0.5.0"
   data-dir: ${migration.data:migration-data}
   max-rows: 500
   max-cell-chars: 4096

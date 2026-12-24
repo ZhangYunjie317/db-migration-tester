@@ -1,11 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
-import {
-  getLatestRun,
-  isFailOrPendingRun,
-  isSelectSql,
-} from '../utils/sqlHelpers';
+import { isSelectSql } from '../utils/sqlHelpers';
 import Badge from '../components/Badge';
 import DiffBox from '../components/DiffBox';
 
@@ -36,7 +32,7 @@ export function CaseEditor({
   caseItem,
   sources,
   apis,
-  runs,
+  lastRun = null,
   cap,
   draft,
   busyKey,
@@ -227,7 +223,6 @@ export function CaseEditor({
       await onAfterRun({ id, payload, hadDraft, result });
     });
 
-  const lastRun = id ? getLatestRun(runs, id) : null;
   const linkedApis = id ? (apis || []).filter((a) => a.caseId === id) : [];
 
   return (
@@ -658,11 +653,17 @@ function BatchExecuteModal({ ids, writeCount, onConfirm }) {
   );
 }
 
+const CASES_PAGE_SIZE = 50;
+const MAX_SELECT_ALL_CASES = 500;
+
 export default function CasesPage({
-  cases,
+  casesPageData,
+  casesLoading,
+  pinnedCase,
+  services,
   sources,
   apis,
-  runs,
+  latestRunMap,
   selectedId,
   setSelectedId,
   selectedIds,
@@ -681,6 +682,7 @@ export default function CasesPage({
   busyKey,
   runAction,
   setNotice,
+  onLoadCasesPage,
   onDraftChange,
   onDiscardDraft,
   onSaveCase,
@@ -695,94 +697,124 @@ export default function CasesPage({
   openModal,
 }) {
   const [searchInput, setSearchInput] = useState(caseSearch);
+  const caseMetaCacheRef = useRef(new Map());
 
   useEffect(() => {
     setSearchInput(caseSearch);
   }, [caseSearch]);
 
-  const services = useMemo(
-    () => [...new Set((cases || []).map((x) => x.service).filter(Boolean))],
-    [cases],
-  );
+  const pageCases = casesPageData?.items || [];
+  const total = casesPageData?.total ?? pageCases.length;
+  const totalPages = Math.max(1, Math.ceil(total / CASES_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(casePage, totalPages - 1));
 
-  const filteredCases = useMemo(() => {
-    const q = (caseSearch || '').toLowerCase();
-    return (cases || []).filter((x) => {
-      if (q && !`${x.name || ''} ${x.path || ''}`.toLowerCase().includes(q)) {
-        return false;
+  // Populate lightweight metadata cache for cross-page batch operations
+  useEffect(() => {
+    const cache = caseMetaCacheRef.current;
+    for (const c of pageCases) {
+      if (c && c.id) {
+        cache.set(c.id, {
+          name: c.name || '',
+          isSelect: isSelectSql(c.oldScript),
+        });
       }
-      if (caseService && x.service !== caseService) {
-        return false;
-      }
-      if (!caseFilter) return true;
-      const lastRun = getLatestRun(runs, x.id);
-      if (caseFilter === 'ready') return x.status === '参数已就绪';
-      if (caseFilter === 'fail') return isFailOrPendingRun(lastRun);
-      if (caseFilter === 'pending') return Boolean(x.pending);
-      if (caseFilter === 'delta') return /差异/.test(lastRun?.difference || '');
-      if (caseFilter === 'read') return isSelectSql(x.oldScript);
-      return true;
-    });
-  }, [cases, runs, caseSearch, caseService, caseFilter]);
+    }
+    if (pinnedCase && pinnedCase.id) {
+      cache.set(pinnedCase.id, {
+        name: pinnedCase.name || '',
+        isSelect: isSelectSql(pinnedCase.oldScript),
+      });
+    }
+  }, [pageCases, pinnedCase]);
 
-  const groups = useMemo(() => {
+  const serviceList = useMemo(() => {
+    if (Array.isArray(services) && services.length > 0) {
+      return services;
+    }
+    return [...new Set(pageCases.map((x) => x.service).filter(Boolean))];
+  }, [services, pageCases]);
+
+  const pageGroups = useMemo(() => {
     const map = new Map();
-    for (const c of filteredCases) {
+    for (const c of pageCases) {
       const k = `${c.group || c.id}|${c.after || ''}`;
       if (!map.has(k)) map.set(k, []);
       map.get(k).push(c);
     }
     return Array.from(map.values());
-  }, [filteredCases]);
-
-  const totalPages = Math.max(1, Math.ceil(groups.length / 25));
-  const safePage = Math.min(casePage, totalPages - 1);
-  const pageGroups = groups.slice(safePage * 25, safePage * 25 + 25);
-  const visibleCases = useMemo(() => pageGroups.flat(), [pageGroups]);
+  }, [pageCases]);
 
   useEffect(() => {
-    if (safePage !== casePage) {
-      setCasePage(safePage);
-    }
-  }, [safePage, casePage, setCasePage]);
-
-  useEffect(() => {
-    if (!visibleCases.some((c) => c.id === selectedId)) {
-      const fallback = visibleCases[0]?.id || '';
-      if (fallback !== selectedId) {
-        setSelectedId(fallback);
+    if (casesLoading) return;
+    if (pageCases.length > 0 && !pageCases.some((c) => c.id === selectedId)) {
+      if (!pinnedCase || pinnedCase.id !== selectedId) {
+        setSelectedId(pageCases[0].id);
       }
+    } else if (pageCases.length === 0 && !pinnedCase && selectedId) {
+      setSelectedId('');
     }
-  }, [visibleCases, selectedId, setSelectedId]);
+  }, [pageCases, selectedId, setSelectedId, casesLoading, pinnedCase]);
 
-  const validFilteredIds = useMemo(
-    () => new Set(filteredCases.map((c) => c.id)),
-    [filteredCases],
-  );
-
-  const selectedCount = useMemo(
-    () => filteredCases.filter((c) => selectedIds.has(c.id)).length,
-    [filteredCases, selectedIds],
-  );
+  const selectedCount = selectedIds.size;
 
   const applyFilter = (nextSearch, nextService, nextFilter) => {
-    setCaseSearch(nextSearch.trim());
+    const trimmed = (nextSearch || '').trim();
+    setCaseSearch(trimmed);
     setCaseService(nextService);
     setCaseFilter(nextFilter);
     setCasePage(0);
     setSelectedIds(new Set());
+    onLoadCasesPage({
+      service: nextService,
+      keyword: trimmed,
+      filter: nextFilter,
+      page: 0,
+    });
   };
 
+  const handleSelectAllFiltered = () =>
+    runAction('selectAllCases', async () => {
+      if (total <= pageCases.length) {
+        setSelectedIds(new Set(pageCases.map((c) => c.id)));
+        return;
+      }
+      const res = await api('cases/query', {
+        service: caseService || '',
+        keyword: caseSearch || '',
+        filter: caseFilter || '',
+        offset: 0,
+        limit: MAX_SELECT_ALL_CASES,
+      });
+      const items = Array.isArray(res?.items) ? res.items : [];
+      const cache = caseMetaCacheRef.current;
+      for (const c of items) {
+        if (c && c.id) {
+          cache.set(c.id, {
+            name: c.name || '',
+            isSelect: isSelectSql(c.oldScript),
+          });
+        }
+      }
+      setSelectedIds(new Set(items.map((c) => c.id)));
+      const matchedTotal = res?.total ?? items.length;
+      if (matchedTotal > items.length) {
+        setNotice(
+          `已勾选前 ${items.length} 条筛选结果（共 ${matchedTotal} 条）。`,
+          false,
+        );
+      }
+    });
+
   const getValidatedSelectedIds = () => {
-    const ids = filteredCases
-      .filter((c) => selectedIds.has(c.id))
-      .map((c) => c.id);
+    const ids = Array.from(selectedIds);
     if (!ids.length) {
       throw new Error('请勾选用例');
     }
     const unsaved = ids.find((cid) => drafts.has(cid));
     if (unsaved) {
-      const found = (cases || []).find((c) => c.id === unsaved);
+      const found =
+        caseMetaCacheRef.current.get(unsaved) ||
+        pageCases.find((c) => c.id === unsaved);
       throw new Error(
         `${found?.name || unsaved} 有未保存修改，请先保存或放弃修改后再批量操作`,
       );
@@ -799,10 +831,10 @@ export default function CasesPage({
   const handleOpenBatchModal = () =>
     runAction('batch', async () => {
       const ids = getValidatedSelectedIds();
-      const caseById = new Map((cases || []).map((c) => [c.id, c]));
-      const writeCount = ids.filter(
-        (cid) => !isSelectSql(caseById.get(cid)?.oldScript),
-      ).length;
+      const writeCount = ids.filter((cid) => {
+        const cached = caseMetaCacheRef.current.get(cid);
+        return cached ? !cached.isSelect : true;
+      }).length;
       openModal(
         <BatchExecuteModal
           ids={ids}
@@ -823,7 +855,12 @@ export default function CasesPage({
       );
     });
 
-  const activeCase = (cases || []).find((c) => c.id === selectedId) || null;
+  const activeCase =
+    pageCases.find((c) => c.id === selectedId) ||
+    (pinnedCase && pinnedCase.id === selectedId ? pinnedCase : null);
+  const activeLastRun = activeCase
+    ? activeCase.lastRun || latestRunMap?.get(activeCase.id) || null
+    : null;
 
   return (
     <>
@@ -846,7 +883,7 @@ export default function CasesPage({
             onChange={(e) => applyFilter(searchInput, e.target.value, caseFilter)}
           >
             <option value="">全部微服务</option>
-            {services.map((svc) => (
+            {serviceList.map((svc) => (
               <option key={svc} value={svc}>
                 {svc}
               </option>
@@ -886,21 +923,19 @@ export default function CasesPage({
           <button
             type="button"
             className="quiet"
-            onClick={() =>
-              setSelectedIds(new Set(filteredCases.map((c) => c.id)))
-            }
+            disabled={busyKey === 'selectAllCases' || total === 0}
+            onClick={handleSelectAllFiltered}
           >
             全选筛选结果
           </button>
           <button
             type="button"
             className="quiet"
+            disabled={!pageCases.length}
             onClick={() =>
               setSelectedIds((prev) => {
-                const next = new Set(
-                  [...prev].filter((id) => validFilteredIds.has(id)),
-                );
-                for (const c of visibleCases) next.add(c.id);
+                const next = new Set(prev);
+                for (const c of pageCases) next.add(c.id);
                 return next;
               })
             }
@@ -910,14 +945,16 @@ export default function CasesPage({
           <button
             type="button"
             className="quiet"
+            disabled={!pageCases.length}
             onClick={() =>
-              setSelectedIds(
-                new Set(
-                  filteredCases
-                    .filter((c) => !selectedIds.has(c.id))
-                    .map((c) => c.id),
-                ),
-              )
+              setSelectedIds((prev) => {
+                const next = new Set(prev);
+                for (const c of pageCases) {
+                  if (next.has(c.id)) next.delete(c.id);
+                  else next.add(c.id);
+                }
+                return next;
+              })
             }
           >
             反选
@@ -978,7 +1015,7 @@ export default function CasesPage({
                   </small>
                 </summary>
                 {g.map((x, idx) => {
-                  const lr = getLatestRun(runs, x.id);
+                  const lr = x.lastRun || latestRunMap?.get(x.id) || null;
                   return (
                     <div
                       key={x.id}
@@ -1014,28 +1051,44 @@ export default function CasesPage({
               </details>
             ))
           ) : (
-            <div>暂无匹配的用例</div>
+            <div>{casesLoading ? '加载中…' : '暂无匹配的用例'}</div>
           )}
 
           <div className="row pager">
             <button
               type="button"
               className="quiet"
+              disabled={safePage <= 0 || casesLoading}
               onClick={() => {
-                setCasePage(Math.max(0, safePage - 1));
+                const nextPage = Math.max(0, safePage - 1);
+                setCasePage(nextPage);
+                onLoadCasesPage({
+                  service: caseService,
+                  keyword: caseSearch,
+                  filter: caseFilter,
+                  page: nextPage,
+                });
                 window.scrollTo(0, 0);
               }}
             >
               上一页
             </button>
             <span>
-              {safePage + 1} / {totalPages}
+              {safePage + 1} / {totalPages}（共 {total} 条）
             </span>
             <button
               type="button"
               className="quiet"
+              disabled={safePage >= totalPages - 1 || casesLoading}
               onClick={() => {
-                setCasePage(Math.min(totalPages - 1, safePage + 1));
+                const nextPage = Math.min(totalPages - 1, safePage + 1);
+                setCasePage(nextPage);
+                onLoadCasesPage({
+                  service: caseService,
+                  keyword: caseSearch,
+                  filter: caseFilter,
+                  page: nextPage,
+                });
                 window.scrollTo(0, 0);
               }}
             >
@@ -1050,7 +1103,7 @@ export default function CasesPage({
               caseItem={activeCase}
               sources={sources}
               apis={apis}
-              runs={runs}
+              lastRun={activeLastRun}
               cap={cap}
               draft={drafts.get(activeCase.id) || null}
               busyKey={busyKey}

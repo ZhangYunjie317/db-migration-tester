@@ -23,6 +23,10 @@ public interface TestRunMapper {
 
   TestRunEntity findLatestSummaryByCaseId(@Param("caseId") String caseId);
 
+  List<TestRunEntity> findRecentSummaries(@Param("limit") int limit);
+
+  List<TestRunEntity> findLatestSummariesByCaseIds(@Param("caseIds") Collection<String> caseIds);
+
   List<TestRunEntity> findSummariesFiltered(
       @Param("caseId") String caseId,
       @Param("batchId") String batchId,

@@ -1,6 +1,6 @@
 package com.dbmigration.tester.service;
 
-import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
 import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.id;
 import static com.dbmigration.tester.util.JsonUtil.jo;
@@ -12,6 +12,7 @@ import static com.dbmigration.tester.util.JsonUtil.require;
 import static com.dbmigration.tester.util.JsonUtil.s;
 
 import com.dbmigration.tester.config.MigrationProperties;
+import com.dbmigration.tester.engine.SqlClassifier;
 import com.dbmigration.tester.mapper.ApiCaseMapper;
 import com.dbmigration.tester.mapper.BatchMapper;
 import com.dbmigration.tester.mapper.DataSourceMapper;
@@ -45,10 +46,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -68,6 +73,18 @@ public class StateService {
       Arrays.asList("repos", "cases", "apis", "sources", "presets");
   private static final List<String> DELETABLE_TYPES =
       Arrays.asList("drivers", "sources", "repos", "cases", "runs", "apis", "presets");
+  private static final Pattern LEADING_SCRIPT_TAG = Pattern.compile("(?i)^<script\\b[^>]*>");
+  private static final Pattern LEADING_BLOCK_COMMENT = Pattern.compile("^/\\*[\\s\\S]*?\\*/");
+  private static final Pattern LEADING_LINE_COMMENT = Pattern.compile("^--[^\\r\\n]*");
+  private static final Pattern LEADING_XML_COMMENT = Pattern.compile("^<!--[\\s\\S]*?-->");
+  private static final Pattern XML_COMMENT_ANY = Pattern.compile("<!--[\\s\\S]*?-->");
+  private static final Pattern SELECT_START = Pattern.compile("(?i)^select\\b");
+  private static final Pattern WITH_START = Pattern.compile("(?i)^with\\b");
+  private static final Pattern SELECT_WORD = Pattern.compile("(?i)\\bselect\\b");
+  private static final Pattern WRITE_WORD =
+      Pattern.compile("(?i)\\b(insert|update|delete|merge)\\b");
+  private static final Pattern FAIL_OR_PENDING_STATUS =
+      Pattern.compile("失败|待确认|差异|跳过|需确认|部分验证|单边");
 
   private final DriverMapper driverMapper;
   private final DataSourceMapper dataSourceMapper;
@@ -157,6 +174,60 @@ public class StateService {
     out.add("apis", toArray(listItems("apis")));
     out.add("batches", toArray(listItems("batches")));
     out.add("presets", toArray(listItems("presets")));
+    return out;
+  }
+
+  public JsonObject publicMeta() {
+    JsonObject out = new JsonObject();
+    out.addProperty("version", properties.getVersion());
+    out.add("drivers", toArray(listItems("drivers")));
+
+    JsonArray sourcesArr = new JsonArray();
+    for (DataSourceEntity entity : dataSourceMapper.findAll()) {
+      sourcesArr.add(toSourceJson(entity, false));
+    }
+    out.add("sources", sourcesArr);
+
+    out.add("repos", toArray(listItems("repos")));
+    out.add("batches", toArray(listItems("batches")));
+    out.add("presets", toArray(listItems("presets")));
+    out.add("apis", toArray(listItems("apis")));
+
+    JsonArray servicesArr = new JsonArray();
+    for (String svc : testCaseMapper.findDistinctServices()) {
+      if (svc != null && !svc.isEmpty()) {
+        servicesArr.add(svc);
+      }
+    }
+    out.add("services", servicesArr);
+
+    JsonArray recentRuns = new JsonArray();
+    for (TestRunEntity run : testRunMapper.findRecentSummaries(8)) {
+      recentRuns.add(parse(run.getSummaryJson()));
+    }
+    out.add("recentRuns", recentRuns);
+
+    out.add(
+        "stats",
+        jo(
+            "caseCount",
+            testCaseMapper.countAll(),
+            "pendingCaseCount",
+            testCaseMapper.countPending(),
+            "runCount",
+            testRunMapper.countAll()));
+
+    JsonArray caseOptions = new JsonArray();
+    for (TestCaseEntity row : testCaseMapper.findAllIdAndPayload()) {
+      JsonObject parsed = parse(row.getPayloadJson());
+      String serviceName =
+          row.getService() != null && !row.getService().isEmpty()
+              ? row.getService()
+              : s(parsed, "service");
+      caseOptions.add(
+          jo("id", row.getId(), "name", s(parsed, "name"), "service", serviceName));
+    }
+    out.add("caseOptions", caseOptions);
     return out;
   }
 
@@ -357,7 +428,8 @@ public class StateService {
       require(!o.has("params") || o.get("params").isJsonObject(), "参数必须是 JSON 对象");
       String itemId = s(o, "id").isEmpty() ? id() : s(o, "id");
       o.addProperty("id", itemId);
-      PresetEntity entity = new PresetEntity(itemId, s(o, "scope"), G.toJson(obj(o, "params")));
+      PresetEntity entity =
+          new PresetEntity(itemId, s(o, "scope"), G_COMPACT.toJson(obj(o, "params")));
       if (presetMapper.update(entity) == 0) {
         presetMapper.insert(entity);
       }
@@ -503,7 +575,13 @@ public class StateService {
 
     TestRunEntity entity =
         new TestRunEntity(
-            runId, null, caseId, batchId, G.toJson(summaryRun), G.toJson(fullRun), createdAt);
+            runId,
+            null,
+            caseId,
+            batchId,
+            G_COMPACT.toJson(summaryRun),
+            G_COMPACT.toJson(fullRun),
+            createdAt);
     if (testRunMapper.update(entity) == 0) {
       testRunMapper.insert(entity);
     }
@@ -646,7 +724,7 @@ public class StateService {
         return false;
       }
     }
-    if (!G.toJson(obj(live, "params")).equals(G.toJson(obj(tested, "params")))) {
+    if (!G_COMPACT.toJson(obj(live, "params")).equals(G_COMPACT.toJson(obj(tested, "params")))) {
       return false;
     }
     if (!b(live, "pending") && !s(live, "status").startsWith("历史参数")) {
@@ -654,7 +732,9 @@ public class StateService {
     }
     live.addProperty("pending", false);
     live.addProperty("status", "参数已就绪");
-    return testCaseMapper.markReady(cid, entity.getPayloadJson(), G.toJson(live), now()) == 1;
+    return testCaseMapper.markReady(
+            cid, entity.getPayloadJson(), G_COMPACT.toJson(live), now())
+        == 1;
   }
 
   @Transactional
@@ -669,7 +749,7 @@ public class StateService {
         new TestCaseEntity(
             cid,
             null,
-            G.toJson(testCase),
+            G_COMPACT.toJson(testCase),
             s(testCase, "service"),
             s(testCase, "status"),
             b(testCase, "pending"),
@@ -689,7 +769,7 @@ public class StateService {
       aid = id();
       apiCase.addProperty("id", aid);
     }
-    ApiCaseEntity entity = new ApiCaseEntity(aid, null, G.toJson(apiCase));
+    ApiCaseEntity entity = new ApiCaseEntity(aid, null, G_COMPACT.toJson(apiCase));
     if (apiCaseMapper.update(entity) == 0) {
       apiCaseMapper.insert(entity);
     }
@@ -697,29 +777,206 @@ public class StateService {
 
   public JsonObject queryCases(
       String service, String status, String keyword, Boolean pending, int offset, int limit) {
+    return queryCases(service, status, keyword, pending, null, offset, limit);
+  }
+
+  public JsonObject queryCases(
+      String service,
+      String status,
+      String keyword,
+      Boolean pending,
+      String filter,
+      int offset,
+      int limit) {
     String cleanService = trimToNull(service);
     String cleanStatus = trimToNull(status);
     String cleanKeyword = trimToNull(keyword);
+    String cleanFilter = trimToNull(filter);
+    if (cleanFilter != null) {
+      cleanFilter = cleanFilter.toLowerCase(Locale.ROOT);
+    }
     int safeOffset = Math.max(0, offset);
     int safeLimit = limit <= 0 ? 50 : Math.min(limit, 1000);
 
-    int total = testCaseMapper.countCases(cleanService, cleanStatus, cleanKeyword, pending);
+    if ("read".equals(cleanFilter)) {
+      List<TestCaseEntity> candidates =
+          testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, pending);
+      List<String> matchedIds = new ArrayList<String>();
+      List<JsonObject> matchedPayloads = new ArrayList<JsonObject>();
+      for (TestCaseEntity row : candidates) {
+        JsonObject parsed = parse(row.getPayloadJson());
+        if (isSelectSql(s(parsed, "oldScript"))) {
+          matchedIds.add(row.getId());
+          matchedPayloads.add(parsed);
+        }
+      }
+      int total = matchedPayloads.size();
+      JsonArray items = new JsonArray();
+      if (total > 0 && safeOffset < total) {
+        int end = Math.min(total, safeOffset + safeLimit);
+        List<String> pageCaseIds = matchedIds.subList(safeOffset, end);
+        Map<String, JsonObject> latestRuns = findLatestRunsByCaseIds(pageCaseIds);
+        for (int i = safeOffset; i < end; i++) {
+          JsonObject item = matchedPayloads.get(i);
+          JsonObject lastRun = latestRuns.get(matchedIds.get(i));
+          if (lastRun != null) {
+            item.add("lastRun", lastRun);
+          }
+          items.add(item);
+        }
+      }
+      return buildPage(total, safeOffset, safeLimit, items);
+    }
+
+    if ("fail".equals(cleanFilter) || "delta".equals(cleanFilter)) {
+      List<TestCaseEntity> candidates =
+          testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, pending);
+      if (candidates.isEmpty()) {
+        return buildPage(0, safeOffset, safeLimit, new JsonArray());
+      }
+      List<String> candidateIds = new ArrayList<String>(candidates.size());
+      for (TestCaseEntity row : candidates) {
+        candidateIds.add(row.getId());
+      }
+      Map<String, JsonObject> latestRuns = findLatestRunsByCaseIds(candidateIds);
+      List<TestCaseEntity> matched = new ArrayList<TestCaseEntity>();
+      boolean onlyDelta = "delta".equals(cleanFilter);
+      for (TestCaseEntity row : candidates) {
+        JsonObject lastRun = latestRuns.get(row.getId());
+        boolean hit =
+            onlyDelta
+                ? (lastRun != null && s(lastRun, "difference").contains("差异"))
+                : isFailOrPendingRun(lastRun);
+        if (hit) {
+          matched.add(row);
+        }
+      }
+      int total = matched.size();
+      JsonArray items = new JsonArray();
+      if (total > 0 && safeOffset < total) {
+        int end = Math.min(total, safeOffset + safeLimit);
+        for (int i = safeOffset; i < end; i++) {
+          TestCaseEntity row = matched.get(i);
+          JsonObject item = parse(row.getPayloadJson());
+          JsonObject lastRun = latestRuns.get(row.getId());
+          if (lastRun != null) {
+            item.add("lastRun", lastRun);
+          }
+          items.add(item);
+        }
+      }
+      return buildPage(total, safeOffset, safeLimit, items);
+    }
+
+    String effectiveStatus = cleanStatus;
+    Boolean effectivePending = pending;
+    if ("ready".equals(cleanFilter)) {
+      if (effectiveStatus == null) {
+        effectiveStatus = "参数已就绪";
+      } else if (!"参数已就绪".toLowerCase(Locale.ROOT).contains(effectiveStatus.toLowerCase(Locale.ROOT))) {
+        return buildPage(0, safeOffset, safeLimit, new JsonArray());
+      }
+    } else if ("pending".equals(cleanFilter)) {
+      if (Boolean.FALSE.equals(effectivePending)) {
+        return buildPage(0, safeOffset, safeLimit, new JsonArray());
+      }
+      effectivePending = Boolean.TRUE;
+    }
+
+    int total =
+        testCaseMapper.countCases(cleanService, effectiveStatus, cleanKeyword, effectivePending);
     JsonArray items = new JsonArray();
     if (total > 0 && safeOffset < total) {
       List<TestCaseEntity> rows =
           testCaseMapper.queryCases(
-              cleanService, cleanStatus, cleanKeyword, pending, safeOffset, safeLimit);
+              cleanService,
+              effectiveStatus,
+              cleanKeyword,
+              effectivePending,
+              safeOffset,
+              safeLimit);
+      List<String> pageCaseIds = new ArrayList<String>(rows.size());
+      List<JsonObject> parsedRows = new ArrayList<JsonObject>(rows.size());
       for (TestCaseEntity row : rows) {
-        items.add(parse(row.getPayloadJson()));
+        pageCaseIds.add(row.getId());
+        parsedRows.add(parse(row.getPayloadJson()));
+      }
+      Map<String, JsonObject> latestRuns = findLatestRunsByCaseIds(pageCaseIds);
+      for (int i = 0; i < rows.size(); i++) {
+        JsonObject item = parsedRows.get(i);
+        JsonObject lastRun = latestRuns.get(rows.get(i).getId());
+        if (lastRun != null) {
+          item.add("lastRun", lastRun);
+        }
+        items.add(item);
       }
     }
+    return buildPage(total, safeOffset, safeLimit, items);
+  }
+
+  private static JsonObject buildPage(int total, int offset, int limit, JsonArray items) {
     JsonObject out = new JsonObject();
     out.addProperty("total", total);
-    out.addProperty("offset", safeOffset);
-    out.addProperty("limit", safeLimit);
-    out.addProperty("hasMore", safeOffset + items.size() < total);
+    out.addProperty("offset", offset);
+    out.addProperty("limit", limit);
+    out.addProperty("hasMore", offset + items.size() < total);
     out.add("items", items);
     return out;
+  }
+
+  private Map<String, JsonObject> findLatestRunsByCaseIds(Collection<String> caseIds) {
+    if (caseIds == null || caseIds.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    List<String> uniqueIds = new ArrayList<String>(new LinkedHashSet<String>(caseIds));
+    Map<String, JsonObject> result = new HashMap<String, JsonObject>(uniqueIds.size() * 2);
+    int chunkSize = 500;
+    for (int i = 0; i < uniqueIds.size(); i += chunkSize) {
+      List<String> chunk = uniqueIds.subList(i, Math.min(i + chunkSize, uniqueIds.size()));
+      List<TestRunEntity> rows = testRunMapper.findLatestSummariesByCaseIds(chunk);
+      if (rows != null) {
+        for (TestRunEntity row : rows) {
+          if (row != null && row.getCaseId() != null && row.getSummaryJson() != null) {
+            result.put(row.getCaseId(), parse(row.getSummaryJson()));
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  private static boolean isSelectSql(String sql) {
+    if (sql == null || sql.isEmpty()) {
+      return false;
+    }
+    String current = sql;
+    String prev;
+    do {
+      prev = current;
+      current = current.trim();
+      current = LEADING_SCRIPT_TAG.matcher(current).replaceFirst("");
+      current = LEADING_BLOCK_COMMENT.matcher(current).replaceFirst("");
+      current = LEADING_LINE_COMMENT.matcher(current).replaceFirst("");
+      current = LEADING_XML_COMMENT.matcher(current).replaceFirst("");
+    } while (!current.equals(prev));
+
+    if (SELECT_START.matcher(current).find()) {
+      return true;
+    }
+    if (WITH_START.matcher(current).find()) {
+      String withoutXmlComments = XML_COMMENT_ANY.matcher(current).replaceAll(" ");
+      String cleaned = SqlClassifier.stripCommentsAndLiterals(withoutXmlComments);
+      return SELECT_WORD.matcher(cleaned).find() && !WRITE_WORD.matcher(cleaned).find();
+    }
+    return false;
+  }
+
+  private static boolean isFailOrPendingRun(JsonObject run) {
+    if (run == null) {
+      return false;
+    }
+    return FAIL_OR_PENDING_STATUS.matcher(s(run, "status")).find()
+        || s(run, "difference").contains("差异");
   }
 
   public JsonObject queryRuns(

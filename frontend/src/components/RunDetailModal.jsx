@@ -112,42 +112,132 @@ function buildClientAlignment(oracle, gauss, keysStr) {
   };
 }
 
+const PAGE_SIZE = 100;
+
+function TablePager({ total, start, end, page, totalPages, showAll, onPageChange, onToggleAll }) {
+  if (total <= PAGE_SIZE) return null;
+  return (
+    <div className="row pager" style={{ marginTop: 8, marginBottom: 4 }}>
+      <span className="muted">
+        {showAll
+          ? `已展开全部 ${total} 行`
+          : `显示 ${start + 1}–${end} / 共 ${total} 行`}
+      </span>
+      <div className="row" style={{ gap: 6 }}>
+        {!showAll ? (
+          <>
+            <button
+              type="button"
+              className="quiet"
+              disabled={page <= 0}
+              onClick={() => onPageChange(Math.max(0, page - 1))}
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              disabled={page >= totalPages - 1}
+              onClick={() => onPageChange(Math.min(totalPages - 1, page + 1))}
+            >
+              下一页
+            </button>
+          </>
+        ) : null}
+        <button
+          type="button"
+          className="quiet"
+          onClick={onToggleAll}
+        >
+          {showAll ? '分页显示' : '展开全部'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function RawSideTable({ data }) {
   const columns = data?.columns || [];
   const rows = data?.rows || [];
+  const [page, setPage] = useState(0);
+  const [showAll, setShowAll] = useState(false);
+
+  useEffect(() => {
+    setPage(0);
+    setShowAll(false);
+  }, [data]);
+
+  const total = rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const start = showAll ? 0 : safePage * PAGE_SIZE;
+  const end = showAll ? total : Math.min(total, start + PAGE_SIZE);
+  const visibleRows =
+    showAll || total <= PAGE_SIZE ? rows : rows.slice(start, end);
+
   return (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            {columns.map((c, idx) => (
-              <th key={idx}>{c.name}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.length ? (
-            rows.map((r, rIdx) => (
-              <tr key={rIdx}>
-                {r.map((val, cIdx) => (
-                  <td key={cIdx}>{formatCellOrNull(val)}</td>
-                ))}
-              </tr>
-            ))
-          ) : (
+    <div>
+      <div className="table-wrap">
+        <table>
+          <thead>
             <tr>
-              <td colSpan={Math.max(1, columns.length)} className="muted">
-                暂无记录
-              </td>
+              {columns.map((c, idx) => (
+                <th key={idx}>{c.name}</th>
+              ))}
             </tr>
-          )}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {visibleRows.length ? (
+              visibleRows.map((r, rIdx) => (
+                <tr key={start + rIdx}>
+                  {r.map((val, cIdx) => (
+                    <td key={cIdx}>{formatCellOrNull(val)}</td>
+                  ))}
+                </tr>
+              ))
+            ) : (
+              <tr>
+                <td colSpan={Math.max(1, columns.length)} className="muted">
+                  暂无记录
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <TablePager
+        total={total}
+        start={start}
+        end={end}
+        page={safePage}
+        totalPages={totalPages}
+        showAll={showAll}
+        onPageChange={setPage}
+        onToggleAll={() => {
+          setShowAll((prev) => !prev);
+          setPage(0);
+        }}
+      />
     </div>
   );
 }
 
 function CompareTable({ oracle, gauss, aligned, onlyRows }) {
+  const [page, setPage] = useState(0);
+  const [showAll, setShowAll] = useState(false);
+
+  useEffect(() => {
+    setPage(0);
+    setShowAll(false);
+  }, [oracle, gauss, aligned, onlyRows]);
+
+  const filteredPairs = useMemo(() => {
+    if (!aligned?.pairs) return [];
+    return aligned.pairs.filter(
+      (p) => !onlyRows || p.a < 0 || p.b < 0 || (p.fields && p.fields.length > 0),
+    );
+  }, [aligned, onlyRows]);
+
   if (!aligned?.pairs) {
     return (
       <>
@@ -167,9 +257,15 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
     );
   }
   const columns = oracle.columns || [];
-  const filteredPairs = aligned.pairs.filter(
-    (p) => !onlyRows || p.a < 0 || p.b < 0 || (p.fields && p.fields.length > 0),
-  );
+  const total = filteredPairs.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const start = showAll ? 0 : safePage * PAGE_SIZE;
+  const end = showAll ? total : Math.min(total, start + PAGE_SIZE);
+  const visiblePairs =
+    showAll || total <= PAGE_SIZE
+      ? filteredPairs
+      : filteredPairs.slice(start, end);
 
   return (
     <>
@@ -187,12 +283,12 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
             </tr>
           </thead>
           <tbody>
-            {filteredPairs.length ? (
-              filteredPairs.flatMap((p, pIdx) =>
+            {visiblePairs.length ? (
+              visiblePairs.flatMap((p, pIdx) =>
                 [oracle, gauss].map((sideData, n) => {
                   const rowIndex = n ? p.b : p.a;
                   return (
-                    <tr key={`${pIdx}-${n}`}>
+                    <tr key={`${start + pIdx}-${n}`}>
                       <td>{n ? 'GaussDB' : 'Oracle'}</td>
                       {columns.map((_, colIdx) => {
                         const val =
@@ -227,6 +323,19 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
           </tbody>
         </table>
       </div>
+      <TablePager
+        total={total}
+        start={start}
+        end={end}
+        page={safePage}
+        totalPages={totalPages}
+        showAll={showAll}
+        onPageChange={setPage}
+        onToggleAll={() => {
+          setShowAll((prev) => !prev);
+          setPage(0);
+        }}
+      />
     </>
   );
 }
@@ -431,6 +540,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
   const [keys, setKeys] = useState(run?.alignment?.keys || '');
   const [onlyRows, setOnlyRows] = useState(false);
   const [aligning, setAligning] = useState(false);
+  const [showRawJson, setShowRawJson] = useState(false);
   const activeRunIdRef = useRef(run?.id);
 
   useEffect(() => {
@@ -438,7 +548,13 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
     setAligned(run?.alignment || null);
     setKeys(run?.alignment?.keys || '');
     setOnlyRows(false);
+    setShowRawJson(false);
   }, [run]);
+
+  const rawJsonText = useMemo(
+    () => (showRawJson && run ? prettyJson(run) : ''),
+    [showRawJson, run],
+  );
 
   if (!run) return null;
 
@@ -626,9 +742,12 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
         </>
       ) : null}
 
-      <details>
+      <details
+        open={showRawJson}
+        onToggle={(e) => setShowRawJson(e.currentTarget.open)}
+      >
         <summary>完整技术记录</summary>
-        <pre>{prettyJson(run)}</pre>
+        <pre>{showRawJson ? rawJsonText : ''}</pre>
       </details>
     </div>
   );

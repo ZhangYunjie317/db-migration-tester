@@ -1,6 +1,7 @@
 package com.dbmigration.tester.controller;
 
 import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
+import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
 import static com.dbmigration.tester.util.JsonUtil.obj;
@@ -84,18 +85,23 @@ public class PlatformApiController {
         return json(stateService.publicState());
     }
 
+    @PostMapping("/api/meta")
+    public ResponseEntity<byte[]> meta() throws Exception {
+        return json(stateService.publicMeta());
+    }
+
     @PostMapping("/api/save")
     public ResponseEntity<byte[]> save(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
         stateService.saveItem(s(q, "type"), obj(q, "item"));
-        return json(stateService.publicState());
+        return json(b(q, "compact") ? stateService.publicMeta() : stateService.publicState());
     }
 
     @PostMapping("/api/delete")
     public ResponseEntity<byte[]> delete(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
         stateService.deleteItem(s(q, "type"), s(q, "id"));
-        return json(stateService.publicState());
+        return json(b(q, "compact") ? stateService.publicMeta() : stateService.publicState());
     }
 
     @PostMapping("/api/upload")
@@ -201,7 +207,7 @@ public class PlatformApiController {
     public ResponseEntity<byte[]> batchName(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
         stateService.updateBatch(s(q, "id"), s(q, "name"), s(q, "note"));
-        return json(stateService.publicState());
+        return json(b(q, "compact") ? stateService.publicMeta() : stateService.publicState());
     }
 
     @PostMapping("/api/apiRun")
@@ -224,10 +230,16 @@ public class PlatformApiController {
                         ? Boolean.valueOf(q.get("pending").getAsBoolean())
                         : null;
         int offset = Math.max(0, n(q, "offset", 0));
-        int limit = Math.max(1, Math.min(200, n(q, "limit", 25)));
+        int limit = Math.max(1, Math.min(500, n(q, "limit", 25)));
         return json(
                 stateService.queryCases(
-                        s(q, "service"), s(q, "status"), s(q, "keyword"), pending, offset, limit));
+                        s(q, "service"),
+                        s(q, "status"),
+                        s(q, "keyword"),
+                        pending,
+                        s(q, "filter"),
+                        offset,
+                        limit));
     }
 
     @PostMapping("/api/runs/query")
@@ -295,6 +307,9 @@ public class PlatformApiController {
         int keep = n(q, "keep", n(q, "keepCount", 200));
         int days = n(q, "days", n(q, "keepDays", 0));
         int removed = stateService.cleanupOldRuns(keep, days);
+        if (b(q, "compact")) {
+            return json(jo("removed", removed, "meta", stateService.publicMeta()));
+        }
         return json(jo("removed", removed, "state", stateService.publicState()));
     }
 

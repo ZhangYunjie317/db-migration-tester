@@ -1,6 +1,7 @@
 package com.dbmigration.tester.service;
 
 import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
 import static com.dbmigration.tester.util.JsonUtil.arr;
 import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.id;
@@ -22,7 +23,6 @@ import com.dbmigration.tester.model.TaskScanFileEntity;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,11 +35,18 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -60,6 +67,10 @@ public class TaskService {
   private static final List<String> ALLOWED_TYPES = Arrays.asList("扫描", "执行", "参数");
   private static final List<String> REPO_COPY_KEYS =
       Arrays.asList("path", "name", "source", "target", "project");
+  private static final int BATCH_EXEC_CONCURRENCY = 6;
+  private static final int BATCH_PARAM_CONCURRENCY = 4;
+  private static final long PERSIST_INTERVAL_MS = 500L;
+  private static final int PERSIST_BATCH_COUNT = 10;
 
   private final TaskMapper taskMapper;
   private final StateService stateService;
@@ -70,6 +81,7 @@ public class TaskService {
   private final Map<String, Job> jobs = new ConcurrentHashMap<String, Job>();
   private final Object caseUpdateLock = new Object();
   private final ExecutorService pool;
+  private final ExecutorService batchItemPool;
 
   public TaskService(
       TaskMapper taskMapper,
@@ -94,6 +106,25 @@ public class TaskService {
                 return t;
               }
             });
+    final AtomicInteger batchWorkerCounter = new AtomicInteger(1);
+    ThreadPoolExecutor itemPool =
+        new ThreadPoolExecutor(
+            BATCH_EXEC_CONCURRENCY,
+            BATCH_EXEC_CONCURRENCY,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t =
+                    new Thread(r, "dmt-batch-worker-" + batchWorkerCounter.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+              }
+            });
+    itemPool.allowCoreThreadTimeOut(true);
+    this.batchItemPool = itemPool;
   }
 
   @EventListener(ApplicationReadyEvent.class)
@@ -133,6 +164,7 @@ public class TaskService {
       j.stop = true;
     }
     pool.shutdownNow();
+    batchItemPool.shutdownNow();
   }
 
   public JsonArray listTasks() {
@@ -298,7 +330,7 @@ public class TaskService {
 
       if (initialRequest != null) {
         requestPayload = initialRequest.deepCopy();
-        persistedRequestJson = G.toJson(requestPayload);
+        persistedRequestJson = G_COMPACT.toJson(requestPayload);
       } else {
         AsyncTaskEntity stored = taskMapper.findTaskById(j.uid);
         require(
@@ -382,32 +414,18 @@ public class TaskService {
       JsonObject rp = el.getAsJsonObject();
       j.set("current", "比对版本和公共 SQL 依赖 · " + s(rp, "name"));
       try (Git g = gitScanEngine.openGit(s(rp, "path"))) {
-        GitScanEngine.Snapshot a =
-            gitScanEngine.openSnapshot(
-                g.getRepository(), s(rp, "before"), false, cancelled, progress, logger);
-        GitScanEngine.Snapshot z =
-            gitScanEngine.openSnapshot(
-                g.getRepository(), s(rp, "after"), b(q, "deep"), cancelled, progress, logger);
-
-        Set<String> paths = new TreeSet<String>(a.paths.keySet());
-        paths.addAll(z.paths.keySet());
-        Iterator<String> it = paths.iterator();
-        while (it.hasNext()) {
-          String p = it.next();
-          if (Objects.equals(a.paths.get(p), z.paths.get(p))) {
-            it.remove();
-          }
-        }
-        boolean shared = false;
-        for (String p : paths) {
-          if (a.hasSqlFragment(p) || z.hasSqlFragment(p)) {
-            shared = true;
-            break;
-          }
-        }
-        if (shared) {
-          paths.addAll(z.getIncludePaths());
-        }
+        GitScanEngine.SnapshotPair pair =
+            gitScanEngine.openSnapshotPair(
+                g.getRepository(),
+                s(rp, "before"),
+                s(rp, "after"),
+                b(q, "deep"),
+                cancelled,
+                progress,
+                logger);
+        GitScanEngine.Snapshot a = pair.before;
+        GitScanEngine.Snapshot z = pair.after;
+        Set<String> paths = pair.affectedPaths();
 
         total += paths.size();
         j.set("total", Math.max(total, n(j.info, "total", 0)));
@@ -445,156 +463,269 @@ public class TaskService {
             j.log(errMsg);
           }
           TaskScanFileEntity fileEntity =
-              new TaskScanFileEntity(j.uid, key, null, G.toJson(found));
+              new TaskScanFileEntity(j.uid, key, null, G_COMPACT.toJson(found));
           if (taskMapper.updateScanFile(fileEntity) == 0) {
             taskMapper.insertScanFile(fileEntity);
           }
-          j.finish(key, arr(found, "cases").size());
-          persistJob(j, persistedRequestJson);
+          j.finish(key, s(rp, "name") + " / " + path, arr(found, "cases").size());
+          persistJobThrottled(j, persistedRequestJson);
         }
       }
     }
   }
 
-  private void batchJob(Job j, JsonObject q, String persistedRequestJson) throws Exception {
+  private void batchJob(final Job j, final JsonObject q, final String persistedRequestJson)
+      throws Exception {
+    j.check();
+    final boolean isParamJob = "参数".equals(s(j.info, "type"));
+    final int concurrency = isParamJob ? BATCH_PARAM_CONCURRENCY : BATCH_EXEC_CONCURRENCY;
+    List<JsonObject> pendingItems = new ArrayList<JsonObject>();
     for (JsonElement el : arr(q, "items")) {
-      j.check();
-      JsonObject c = el.getAsJsonObject();
-      String key = s(c, "id");
-      if (j.done(key)) {
+      if (el == null || !el.isJsonObject()) {
         continue;
       }
-      j.set("current", s(c, "name"));
-      int added = 0;
-      try {
-        if ("参数".equals(s(j.info, "type"))) {
-          JsonObject gen =
-              sqlParameterSampler.generate(c, n(c, "variant", 1) > 1 ? 1 : n(q, "max", 3), null);
-          JsonArray candidates = arr(gen, "candidates");
-          synchronized (caseUpdateLock) {
-            JsonObject live = stateService.getItem("cases", key);
-            require(live.equals(c), "用例已被编辑，跳过覆盖");
-            List<JsonObject> existingCases = stateService.listItems("cases");
-            for (JsonElement item : candidates) {
-              JsonObject candidate = item.getAsJsonObject();
-              if (added > 0 && !b(candidate, "sampled")) {
-                continue;
-              }
-              JsonObject saved = c.deepCopy();
-              if (added > 0) {
-                saved.addProperty("id", id());
-              }
-              if (s(saved, "group").isEmpty()) {
-                saved.addProperty("group", key);
-              }
-              saved.add("params", obj(candidate, "params"));
-              if (added > 0) {
-                boolean dup = false;
-                for (JsonObject old : existingCases) {
-                  if (!s(old, "group").equals(s(saved, "group"))
-                      || !s(old, "scanId").equals(s(saved, "scanId"))) {
-                    continue;
-                  }
-                  if (s(old, "oldScript").equals(s(saved, "oldScript"))
-                      && s(old, "newScript").equals(s(saved, "newScript"))
-                      && s(old, "source").equals(s(saved, "source"))
-                      && s(old, "target").equals(s(saved, "target"))
-                      && obj(old, "params").equals(obj(saved, "params"))) {
-                    dup = true;
-                    break;
-                  }
-                }
-                if (dup) {
-                  continue;
-                }
-              }
-              if (!b(candidate, "sampled")) {
-                j.tally("pending");
-              }
-              saved.addProperty("origin", s(candidate, "note"));
-              saved.addProperty("status", b(candidate, "sampled") ? "参数已就绪" : "待 AI / 人工补充");
-              saved.addProperty("pending", !b(candidate, "sampled"));
-              saved.add("trials", arr(gen, "trials"));
-              saved.addProperty("variant", added == 0 ? n(c, "variant", 1) : added + 1);
-              saved.addProperty("paramJob", j.uid);
-              stateService.putCaseDirect(saved);
-              existingCases.add(saved);
-              added++;
-            }
-          }
-        } else {
-          JsonObject runCase = c.deepCopy();
-          runCase.addProperty("batch", j.uid);
-          runCase.addProperty("confirmWrite", b(q, "confirmWrite"));
-          runCase.addProperty("commit", b(q, "commit"));
-          runCase.addProperty("confirmRisk", false);
-          String why = sqlExecutionEngine.batchSkipReason(runCase);
-          if (!why.isEmpty()) {
-            j.tally("skipped");
-            j.log(s(c, "name") + " · 跳过：" + why);
-            sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", why));
-          } else {
-            JsonObject r = sqlExecutionEngine.execute(runCase);
-            String st = s(r, "status");
-            if ("执行通过".equals(st) || "测试通过".equals(st)) {
-              j.tally("passed");
-            } else if (st.contains("失败")) {
-              j.tally("failed");
-            } else {
-              j.tally("review");
-            }
-            added = 1;
-          }
+      JsonObject c = el.getAsJsonObject();
+      if (!j.done(s(c, "id"))) {
+        pendingItems.add(c);
+      }
+    }
+    if (pendingItems.isEmpty()) {
+      return;
+    }
+
+    final Semaphore sem = new Semaphore(concurrency);
+    List<Future<Void>> futures = new ArrayList<Future<Void>>(pendingItems.size());
+    CancellationException cancelled = null;
+    Throwable fatal = null;
+
+    try {
+      for (final JsonObject c : pendingItems) {
+        j.check();
+        while (!sem.tryAcquire(100L, TimeUnit.MILLISECONDS)) {
+          j.check();
         }
-      } catch (Exception e) {
-        String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
-        j.tally("执行".equals(s(j.info, "type")) ? "skipped" : "pending");
-        j.log(s(c, "name") + " · " + errMsg);
-        if ("执行".equals(s(j.info, "type"))) {
-          JsonObject runCase = c.deepCopy();
-          runCase.addProperty("batch", j.uid);
-          sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", errMsg));
-        } else {
-          synchronized (caseUpdateLock) {
-            JsonObject live;
-            try {
-              live = stateService.getItem("cases", key);
-            } catch (IllegalArgumentException ignored) {
-              live = null;
-            }
-            if (live != null && live.equals(c)) {
-              live.addProperty("pending", true);
-              live.addProperty("status", "待 AI / 人工补充");
-              live.addProperty("origin", errMsg);
-              stateService.putCaseDirect(live);
-            }
+        boolean submitted = false;
+        try {
+          j.check();
+          futures.add(
+              batchItemPool.submit(
+                  new Callable<Void>() {
+                    @Override
+                    public Void call() throws Exception {
+                      try {
+                        if (j.stop) {
+                          return null;
+                        }
+                        executeBatchItem(j, q, c, isParamJob, persistedRequestJson);
+                        return null;
+                      } finally {
+                        sem.release();
+                      }
+                    }
+                  }));
+          submitted = true;
+        } finally {
+          if (!submitted) {
+            sem.release();
           }
         }
       }
-      j.finish(key, added);
-      persistJob(j, persistedRequestJson);
+    } catch (CancellationException ce) {
+      cancelled = ce;
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      cancelled = new CancellationException();
+    } finally {
+      for (Future<Void> f : futures) {
+        try {
+          f.get();
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          if (cancelled == null) {
+            cancelled = new CancellationException();
+          }
+        } catch (ExecutionException ee) {
+          if (fatal == null) {
+            fatal = ee.getCause() != null ? ee.getCause() : ee;
+          }
+        } catch (CancellationException ce) {
+          if (cancelled == null) {
+            cancelled = ce;
+          }
+        }
+      }
+    }
+
+    if (cancelled != null) {
+      throw cancelled;
+    }
+    if (fatal != null) {
+      if (fatal instanceof Exception) {
+        throw (Exception) fatal;
+      }
+      if (fatal instanceof Error) {
+        throw (Error) fatal;
+      }
+      throw new RuntimeException(fatal);
+    }
+  }
+
+  private void executeBatchItem(
+      Job j, JsonObject q, JsonObject c, boolean isParamJob, String persistedRequestJson)
+      throws Exception {
+    String key = s(c, "id");
+    String caseName = s(c, "name");
+    j.set("current", caseName);
+    int added = 0;
+    try {
+      if (isParamJob) {
+        JsonObject gen =
+            sqlParameterSampler.generate(c, n(c, "variant", 1) > 1 ? 1 : n(q, "max", 3), null);
+        JsonArray candidates = arr(gen, "candidates");
+        synchronized (caseUpdateLock) {
+          JsonObject live = stateService.getItem("cases", key);
+          require(live.equals(c), "用例已被编辑，跳过覆盖");
+          String groupKey = s(c, "group").isEmpty() ? key : s(c, "group");
+          List<JsonObject> existingInGroup =
+              groupKey.isEmpty()
+                  ? new ArrayList<JsonObject>()
+                  : new ArrayList<JsonObject>(stateService.findCasesByGroupKey(groupKey));
+          for (JsonElement item : candidates) {
+            JsonObject candidate = item.getAsJsonObject();
+            if (added > 0 && !b(candidate, "sampled")) {
+              continue;
+            }
+            JsonObject saved = c.deepCopy();
+            if (added > 0) {
+              saved.addProperty("id", id());
+            }
+            if (s(saved, "group").isEmpty()) {
+              saved.addProperty("group", key);
+            }
+            saved.add("params", obj(candidate, "params"));
+            if (added > 0) {
+              boolean dup = false;
+              for (JsonObject old : existingInGroup) {
+                if (!s(old, "group").equals(s(saved, "group"))
+                    || !s(old, "scanId").equals(s(saved, "scanId"))) {
+                  continue;
+                }
+                if (s(old, "oldScript").equals(s(saved, "oldScript"))
+                    && s(old, "newScript").equals(s(saved, "newScript"))
+                    && s(old, "source").equals(s(saved, "source"))
+                    && s(old, "target").equals(s(saved, "target"))
+                    && obj(old, "params").equals(obj(saved, "params"))) {
+                  dup = true;
+                  break;
+                }
+              }
+              if (dup) {
+                continue;
+              }
+            }
+            if (!b(candidate, "sampled")) {
+              j.tally("pending");
+            }
+            saved.addProperty("origin", s(candidate, "note"));
+            saved.addProperty("status", b(candidate, "sampled") ? "参数已就绪" : "待 AI / 人工补充");
+            saved.addProperty("pending", !b(candidate, "sampled"));
+            saved.add("trials", arr(gen, "trials"));
+            saved.addProperty("variant", added == 0 ? n(c, "variant", 1) : added + 1);
+            saved.addProperty("paramJob", j.uid);
+            stateService.putCaseDirect(saved);
+            existingInGroup.add(saved);
+            added++;
+          }
+        }
+      } else {
+        JsonObject runCase = c.deepCopy();
+        runCase.addProperty("batch", j.uid);
+        runCase.addProperty("confirmWrite", b(q, "confirmWrite"));
+        runCase.addProperty("commit", b(q, "commit"));
+        runCase.addProperty("confirmRisk", false);
+        String why = sqlExecutionEngine.batchSkipReason(runCase);
+        if (!why.isEmpty()) {
+          j.tally("skipped");
+          j.log(caseName + " · 跳过：" + why);
+          sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", why));
+        } else {
+          JsonObject r = sqlExecutionEngine.execute(runCase);
+          String st = s(r, "status");
+          if ("执行通过".equals(st) || "测试通过".equals(st)) {
+            j.tally("passed");
+          } else if (st.contains("失败")) {
+            j.tally("failed");
+          } else {
+            j.tally("review");
+          }
+          added = 1;
+        }
+      }
+    } catch (Exception e) {
+      String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
+      j.tally(isParamJob ? "pending" : "skipped");
+      j.log(caseName + " · " + errMsg);
+      if (!isParamJob) {
+        JsonObject runCase = c.deepCopy();
+        runCase.addProperty("batch", j.uid);
+        sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", errMsg));
+      } else {
+        synchronized (caseUpdateLock) {
+          JsonObject live;
+          try {
+            live = stateService.getItem("cases", key);
+          } catch (IllegalArgumentException ignored) {
+            live = null;
+          }
+          if (live != null && live.equals(c)) {
+            live.addProperty("pending", true);
+            live.addProperty("status", "待 AI / 人工补充");
+            live.addProperty("origin", errMsg);
+            stateService.putCaseDirect(live);
+          }
+        }
+      }
+    }
+    j.finish(key, caseName, added);
+    persistJobThrottled(j, persistedRequestJson);
+  }
+
+  private void persistJobThrottled(Job j, String requestJson) {
+    synchronized (j) {
+      j.dirtyCount++;
+      long nowMs = System.currentTimeMillis();
+      if (j.dirtyCount < PERSIST_BATCH_COUNT && (nowMs - j.lastPersistMs) < PERSIST_INTERVAL_MS) {
+        return;
+      }
+      persistJobLocked(j, requestJson, nowMs);
     }
   }
 
   private void persistJob(Job j, String requestJson) {
     synchronized (j) {
-      String reqJson = requestJson;
-      if (reqJson == null) {
-        AsyncTaskEntity existing = taskMapper.findTaskById(j.uid);
-        reqJson = existing == null ? null : existing.getRequestJson();
-      }
-      AsyncTaskEntity entity =
-          new AsyncTaskEntity(
-              j.uid,
-              j.epoch(),
-              s(j.info, "type"),
-              s(j.info, "state"),
-              G.toJson(j.info),
-              reqJson);
-      if (taskMapper.updateTask(entity) == 0) {
-        taskMapper.insertTask(entity);
-      }
+      persistJobLocked(j, requestJson, System.currentTimeMillis());
     }
+  }
+
+  private void persistJobLocked(Job j, String requestJson, long nowMs) {
+    String reqJson = requestJson;
+    if (reqJson == null) {
+      AsyncTaskEntity existing = taskMapper.findTaskById(j.uid);
+      reqJson = existing == null ? null : existing.getRequestJson();
+    }
+    AsyncTaskEntity entity =
+        new AsyncTaskEntity(
+            j.uid,
+            j.epoch(),
+            s(j.info, "type"),
+            s(j.info, "state"),
+            G_COMPACT.toJson(j.info),
+            reqJson);
+    if (taskMapper.updateTask(entity) == 0) {
+      taskMapper.insertTask(entity);
+    }
+    j.lastPersistMs = nowMs;
+    j.dirtyCount = 0;
   }
 
   private Job find(String taskId) {
@@ -607,12 +738,20 @@ public class TaskService {
   private static final class Job {
     final JsonObject info;
     final String uid;
+    final Set<String> doneSet = new HashSet<String>();
     volatile boolean stop;
     volatile boolean active;
+    long lastPersistMs;
+    int dirtyCount;
 
     Job(JsonObject o) {
       this.info = o;
       this.uid = s(o, "id");
+      for (JsonElement el : arr(o, "done")) {
+        if (el != null && el.isJsonPrimitive()) {
+          this.doneSet.add(el.getAsString());
+        }
+      }
     }
 
     synchronized long epoch() {
@@ -664,18 +803,21 @@ public class TaskService {
       set(key, n(info, key, 0) + 1);
     }
 
-    synchronized void finish(String key, int added) {
+    synchronized void finish(String key, String label, int added) {
       JsonArray done = arr(info, "done");
       if (!info.has("done") || !info.get("done").isJsonArray()) {
         info.add("done", done);
       }
-      done.add(key);
+      if (doneSet.add(key)) {
+        done.add(key);
+      }
       set("count", done.size(), "found", n(info, "found", 0) + added);
-      log(s(info, "current") + " · " + added + " 项");
+      String display = (label == null || label.isEmpty()) ? s(info, "current") : label;
+      log(display + " · " + added + " 项");
     }
 
     synchronized boolean done(String key) {
-      return arr(info, "done").contains(new JsonPrimitive(key));
+      return doneSet.contains(key);
     }
 
     synchronized JsonObject logs() {

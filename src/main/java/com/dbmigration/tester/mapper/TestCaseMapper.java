@@ -28,6 +28,20 @@ public interface TestCaseMapper {
       @Param("keyword") String keyword,
       @Param("pending") Boolean pending);
 
+  List<TestCaseEntity> queryCasesAll(
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("keyword") String keyword,
+      @Param("pending") Boolean pending);
+
+  int countAll();
+
+  int countPending();
+
+  List<String> findDistinctServices();
+
+  List<TestCaseEntity> findAllIdAndPayload();
+
   int countBySourceId(@Param("sourceId") String sourceId);
 
   List<TestCaseEntity> findBySourceIdLike(@Param("sourceId") String sourceId);
