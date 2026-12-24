@@ -1,0 +1,452 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api } from '../api/client';
+
+function formatUptime(sec) {
+  const total = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function formatDurationMs(ms) {
+  if (!ms || ms <= 0) return '-';
+  if (ms >= 60000 && ms % 60000 === 0) return `${ms / 60000}m`;
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  return `${ms}ms`;
+}
+
+function roleMeta(role) {
+  if (role === 'CONTROL_PLANE') return { label: '管控库', cls: 'pill-violet' };
+  if (role === 'source') return { label: '源库', cls: 'pill-amber' };
+  if (role === 'target') return { label: '目标库', cls: 'pill-green' };
+  return { label: role || '通用库', cls: 'pill-blue' };
+}
+
+function PoolBar({ item }) {
+  const max = Math.max(1, item.maxPoolSize || 1);
+  const active = item.activeConnections || 0;
+  const idle = item.idleConnections || 0;
+  const awaiting = item.threadsAwaitingConnection || 0;
+  const rawActivePct = Math.round((active / max) * 100);
+  const activePct = active > 0 ? Math.min(100, Math.max(3, rawActivePct)) : 0;
+  const rawIdlePct = Math.round((idle / max) * 100);
+  const idlePct =
+    idle > 0 ? Math.min(100 - activePct, Math.max(3, rawIdlePct)) : 0;
+  const isHigh = awaiting === 0 && activePct >= 80;
+  const activeColor =
+    awaiting > 0 ? '#dc2626' : isHigh ? '#d97706' : '#006e68';
+
+  return (
+    <div
+      className="pool-stacked-bar"
+      aria-label={`活跃 ${active}，空闲 ${idle}，上限 ${item.maxPoolSize}`}
+    >
+      {activePct > 0 ? (
+        <div
+          className="pool-stacked-seg"
+          style={{ width: `${activePct}%`, background: activeColor }}
+        />
+      ) : null}
+      {idlePct > 0 ? (
+        <div
+          className="pool-stacked-seg"
+          style={{ width: `${idlePct}%`, background: '#7dd3fc' }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [evictingId, setEvictingId] = useState('');
+
+  const fetchPools = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const snap = await api('system/pools');
+      setData(snap);
+      setError('');
+    } catch (e) {
+      if (!silent) {
+        setError(e?.message || '加载资源与连接池状态失败');
+      }
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    fetchPools(false);
+  }, [open, fetchPools]);
+
+  useEffect(() => {
+    if (!open || !autoRefresh) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        fetchPools(true);
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [open, autoRefresh, fetchPools]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const handleEvict = async (item) => {
+    if (!item.datasourceId) return;
+    if (
+      !window.confirm(
+        `确认释放「${item.name}」的空闲连接池？不会影响数据源配置，下次查询时将自动重建。`,
+      )
+    ) {
+      return;
+    }
+    setEvictingId(item.datasourceId);
+    try {
+      const next = await api('system/pools/evict', { id: item.datasourceId });
+      setData(next);
+      setError('');
+      if (onPoolChanged) onPoolChanged();
+      window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
+    } catch (e) {
+      setError(e?.message || '释放连接池失败');
+    } finally {
+      setEvictingId('');
+    }
+  };
+
+  if (!open) return null;
+
+  const sys = data?.system;
+  const summary = data?.summary;
+  const ctrl = data?.controlPlane;
+  const dsList = data?.datasources || [];
+  const activeDsPools = dsList.filter((d) => d.initialized);
+  const idleDsPools = dsList.filter((d) => !d.initialized);
+
+  const renderPoolCard = (item, isControlPlane) => {
+    const rm = roleMeta(item.role);
+    const awaiting = item.threadsAwaitingConnection || 0;
+    const active = item.activeConnections || 0;
+    const max = item.maxPoolSize || 0;
+    const utilPct = max > 0 ? Math.round((active / max) * 100) : 0;
+    const isHot = item.initialized && (awaiting > 0 || utilPct >= 80);
+
+    return (
+      <div
+        key={isControlPlane ? 'control-plane' : item.datasourceId}
+        className={`pool-item-card${
+          awaiting > 0 ? ' is-alert' : !item.initialized ? ' is-standby' : ''
+        }`}
+      >
+        <div className="pool-item-head">
+          <div className="pool-item-title-group">
+            <span className={`mon-pill ${rm.cls}`}>{rm.label}</span>
+            <strong className="pool-item-name" title={item.name}>
+              {item.name}
+            </strong>
+            <span className="mon-pill pill-neutral mon-mono">{item.dbType}</span>
+            {item.schema ? (
+              <span className="mon-pill pill-neutral mon-mono">
+                Schema: {item.schema}
+              </span>
+            ) : null}
+          </div>
+          <div className="pool-item-actions">
+            {awaiting > 0 ? (
+              <span className="mon-pill pill-red mon-mono">排队 {awaiting}</span>
+            ) : null}
+            {!item.initialized ? (
+              <span className="mon-pill pill-neutral">未激活 · 懒加载</span>
+            ) : null}
+            {!isControlPlane && item.initialized && item.datasourceId ? (
+              <button
+                type="button"
+                className="quiet pool-evict-btn"
+                disabled={evictingId === item.datasourceId}
+                onClick={() => handleEvict(item)}
+              >
+                {evictingId === item.datasourceId ? '释放中…' : '释放'}
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {item.initialized ? (
+          <>
+            <PoolBar item={item} />
+            <div className="pool-item-metrics mon-mono">
+              <span>
+                活跃{' '}
+                <strong style={{ color: isHot ? '#b91c1c' : '#132a3e' }}>
+                  {active}
+                </strong>
+                {' · '}空闲 <strong>{item.idleConnections || 0}</strong>
+                {' · '}已建 <strong>{item.totalConnections || 0}</strong> / 上限{' '}
+                {max}
+                {max > 0 ? ` (${utilPct}%)` : ''}
+              </span>
+              <span className="muted">
+                {item.poolName || '-'}
+                {item.idleTimeoutMs
+                  ? ` · 空闲回收 ${formatDurationMs(item.idleTimeoutMs)}`
+                  : ''}
+              </span>
+            </div>
+          </>
+        ) : (
+          <div className="pool-item-metrics mon-mono muted">
+            <span>
+              当前未建立物理连接 · 空闲上限 {max}
+              {item.url ? ` · ${item.url}` : ''}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div
+      className="monitor-drawer-backdrop"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="monitor-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="系统资源与连接池实时监控"
+      >
+        <div className="monitor-drawer-header">
+          <div className="monitor-drawer-title">
+            <span className="monitor-dot is-pulse" />
+            <span>系统资源与连接池实时监控</span>
+            {summary ? (
+              <span
+                className={`mon-pill mon-mono ${
+                  summary.threadsAwaitingConnection > 0 ? 'pill-red' : 'pill-blue'
+                }`}
+              >
+                {summary.poolCount} 个活跃池
+              </span>
+            ) : null}
+          </div>
+          <div className="monitor-drawer-tools">
+            <label className="monitor-auto-toggle">
+              <input
+                type="checkbox"
+                checked={autoRefresh}
+                onChange={(e) => setAutoRefresh(e.target.checked)}
+              />
+              <span>3s 自动刷新</span>
+            </label>
+            <button
+              type="button"
+              className="quiet"
+              disabled={loading}
+              onClick={() => fetchPools(false)}
+            >
+              {loading ? '刷新中…' : '刷新'}
+            </button>
+            <button
+              type="button"
+              className="quiet monitor-close-btn"
+              aria-label="关闭监控抽屉"
+              onClick={onClose}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+
+        <div className="monitor-drawer-body">
+          {error ? <div className="issue">{error}</div> : null}
+
+          {!data && loading ? (
+            <p className="muted" style={{ textAlign: 'center', padding: 48 }}>
+              正在读取实时运行指标…
+            </p>
+          ) : !data ? (
+            <p className="muted" style={{ textAlign: 'center', padding: 48 }}>
+              暂无资源监控数据
+            </p>
+          ) : (
+            <>
+              {/* 顶部 4 格汇总 KPI */}
+              <div className="pool-kpi-grid">
+                <div
+                  className="pool-kpi-card"
+                  style={
+                    (sys?.heapPct ?? 0) > 85
+                      ? { background: '#fef2f2', borderColor: '#fecaca' }
+                      : undefined
+                  }
+                >
+                  <div className="pool-kpi-label">JVM 堆内存</div>
+                  <div
+                    className="pool-kpi-val mon-mono"
+                    style={{
+                      color:
+                        (sys?.heapPct ?? 0) > 85
+                          ? '#b91c1c'
+                          : (sys?.heapPct ?? 0) > 70
+                            ? '#b45309'
+                            : '#006e68',
+                    }}
+                  >
+                    {sys?.heapPct ?? 0}%
+                  </div>
+                  <div className="pool-kpi-sub mon-mono">
+                    {sys?.heapUsedMb ?? 0} / {sys?.heapMaxMb ?? 0} MB
+                  </div>
+                </div>
+
+                <div className="pool-kpi-card">
+                  <div className="pool-kpi-label">活跃连接</div>
+                  <div
+                    className="pool-kpi-val mon-mono"
+                    style={{ color: '#006e68' }}
+                  >
+                    {summary?.activeConnections ?? 0}
+                  </div>
+                  <div className="pool-kpi-sub mon-mono">
+                    上限总计 {summary?.maxPoolSize ?? 0}
+                  </div>
+                </div>
+
+                <div className="pool-kpi-card">
+                  <div className="pool-kpi-label">空闲连接</div>
+                  <div className="pool-kpi-val mon-mono">
+                    {summary?.idleConnections ?? 0}
+                  </div>
+                  <div className="pool-kpi-sub mon-mono">
+                    已建总计 {summary?.totalConnections ?? 0}
+                  </div>
+                </div>
+
+                <div
+                  className="pool-kpi-card"
+                  style={
+                    (summary?.threadsAwaitingConnection ?? 0) > 0
+                      ? { background: '#fef2f2', borderColor: '#fecaca' }
+                      : undefined
+                  }
+                >
+                  <div className="pool-kpi-label">已激活连接池</div>
+                  <div
+                    className="pool-kpi-val mon-mono"
+                    style={{
+                      color:
+                        (summary?.threadsAwaitingConnection ?? 0) > 0
+                          ? '#b91c1c'
+                          : '#15364e',
+                    }}
+                  >
+                    {summary?.poolCount ?? 0}
+                  </div>
+                  <div className="pool-kpi-sub mon-mono">
+                    管控 {ctrl?.initialized ? 1 : 0} + 业务{' '}
+                    {summary?.dynamicPoolCount ?? 0}/
+                    {summary?.configuredDatasourceCount ?? 0}
+                  </div>
+                </div>
+              </div>
+
+              {/* 运行时与性能缓存条 */}
+              {sys ? (
+                <div className="monitor-runtime-strip mon-mono">
+                  <span>Java {sys.javaVersion}</span>
+                  <span>核心 {sys.processors}C</span>
+                  <span>线程 {sys.threadCount}</span>
+                  <span>运行 {formatUptime(sys.uptimeSec)}</span>
+                  <span>零 RTT 复用 {sys.zeroRttReuseCount ?? 0}</span>
+                  <span>
+                    缓存 XML:{sys.xmlCacheSize ?? 0} / AST:{sys.astCacheSize ?? 0}
+                  </span>
+                </div>
+              ) : null}
+
+              {/* 图例说明 */}
+              <div className="pool-legend-row">
+                <div className="pool-legend-items">
+                  <span>
+                    <i className="pool-legend-dot" style={{ background: '#006e68' }} />
+                    活跃使用中
+                  </span>
+                  <span>
+                    <i className="pool-legend-dot" style={{ background: '#7dd3fc' }} />
+                    池内空闲
+                  </span>
+                  <span>
+                    <i className="pool-legend-dot" style={{ background: '#dbe5ea' }} />
+                    剩余可扩容量
+                  </span>
+                  <span>
+                    <i className="pool-legend-dot" style={{ background: '#dc2626' }} />
+                    排队预警
+                  </span>
+                </div>
+                <span className="mon-mono muted">HikariCP MXBean · 零查询开销</span>
+              </div>
+
+              {/* 平台内置库连接池 */}
+              {ctrl ? (
+                <div className="monitor-section">
+                  <div className="monitor-section-title">
+                    <span>平台内置库连接池</span>
+                    <span className="mon-mono muted">嵌入式 H2</span>
+                  </div>
+                  {renderPoolCard(ctrl, true)}
+                </div>
+              ) : null}
+
+              {/* 业务数据源连接池 */}
+              <div className="monitor-section">
+                <div className="monitor-section-title">
+                  <span>
+                    业务数据源连接池（已激活 {activeDsPools.length} / 总计{' '}
+                    {dsList.length}）
+                  </span>
+                </div>
+                {dsList.length === 0 ? (
+                  <p className="muted" style={{ margin: '8px 0' }}>
+                    尚未配置任何业务数据源
+                  </p>
+                ) : (
+                  <div className="pool-list">
+                    {activeDsPools.map((item) => renderPoolCard(item, false))}
+                    {idleDsPools.length > 0 ? (
+                      <>
+                        <div className="pool-standby-note">
+                          以下 {idleDsPools.length} 个数据源尚未建池（按需懒加载，不占用连接资源）
+                        </div>
+                        {idleDsPools.map((item) => renderPoolCard(item, false))}
+                      </>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

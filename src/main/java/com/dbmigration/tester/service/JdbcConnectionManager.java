@@ -32,6 +32,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -62,6 +63,8 @@ public class JdbcConnectionManager {
       new ConcurrentHashMap<String, AtomicLong>();
   private final ConcurrentHashMap<String, String> sourceToDriver =
       new ConcurrentHashMap<String, String>();
+  private final ConcurrentHashMap<String, AtomicInteger> activeCounts =
+      new ConcurrentHashMap<String, AtomicInteger>();
   private final AtomicLong zeroRttReuseCount = new AtomicLong(0L);
   private final ScheduledExecutorService evictor;
   private final Object driverLoadLock = new Object();
@@ -201,6 +204,54 @@ public class JdbcConnectionManager {
 
   public long getZeroRttReuseCount() {
     return zeroRttReuseCount.get();
+  }
+
+  public int getMaxIdlePerSource() {
+    return MAX_IDLE_PER_SOURCE;
+  }
+
+  public long getIdleTtlMs() {
+    return IDLE_TTL_MS;
+  }
+
+  public Map<String, PoolStats> snapshotPools() {
+    Map<String, PoolStats> out = new java.util.LinkedHashMap<String, PoolStats>();
+    Set<String> allIds = new HashSet<String>(pools.keySet());
+    allIds.addAll(activeCounts.keySet());
+    for (String sid : allIds) {
+      LinkedBlockingDeque<PooledConn> deque = pools.get(sid);
+      AtomicInteger activeCounter = activeCounts.get(sid);
+      int idle = deque == null ? 0 : deque.size();
+      int active = activeCounter == null ? 0 : Math.max(0, activeCounter.get());
+      if (deque != null || active > 0) {
+        out.put(sid, new PoolStats(true, active, idle, active + idle, MAX_IDLE_PER_SOURCE, IDLE_TTL_MS));
+      }
+    }
+    return out;
+  }
+
+  public static final class PoolStats {
+    public final boolean initialized;
+    public final int activeConnections;
+    public final int idleConnections;
+    public final int totalConnections;
+    public final int maxPoolSize;
+    public final long idleTtlMs;
+
+    public PoolStats(
+        boolean initialized,
+        int activeConnections,
+        int idleConnections,
+        int totalConnections,
+        int maxPoolSize,
+        long idleTtlMs) {
+      this.initialized = initialized;
+      this.activeConnections = activeConnections;
+      this.idleConnections = idleConnections;
+      this.totalConnections = totalConnections;
+      this.maxPoolSize = maxPoolSize;
+      this.idleTtlMs = idleTtlMs;
+    }
   }
 
   void evictExpiredIdleConnections() {
@@ -380,6 +431,8 @@ public class JdbcConnectionManager {
       final long lastVerifiedAt,
       final String appliedSchema) {
     final AtomicBoolean closed = new AtomicBoolean(false);
+    final AtomicInteger activeCounter = getOrCreateActiveCounter(sourceId);
+    activeCounter.incrementAndGet();
     InvocationHandler handler =
         new InvocationHandler() {
           @Override
@@ -396,6 +449,7 @@ public class JdbcConnectionManager {
             }
             if ("close".equals(name) && method.getParameterTypes().length == 0) {
               if (closed.compareAndSet(false, true)) {
+                activeCounter.decrementAndGet();
                 returnToPool(
                     sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
               }
@@ -465,6 +519,16 @@ public class JdbcConnectionManager {
     } catch (Throwable t) {
       return false;
     }
+  }
+
+  private AtomicInteger getOrCreateActiveCounter(String sourceId) {
+    AtomicInteger existing = activeCounts.get(sourceId);
+    if (existing != null) {
+      return existing;
+    }
+    AtomicInteger created = new AtomicInteger(0);
+    AtomicInteger prev = activeCounts.putIfAbsent(sourceId, created);
+    return prev != null ? prev : created;
   }
 
   private AtomicLong getOrCreateEpoch(String sourceId) {

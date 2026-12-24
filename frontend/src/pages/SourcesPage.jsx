@@ -201,6 +201,7 @@ export default function SourcesPage({
   const handleTest = (id) =>
     runAction(`test:${id}`, async () => {
       const res = await api('testConnection', { id });
+      window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
       setNotice(`${res.message} · ${res.product} ${res.version}`);
     });
 

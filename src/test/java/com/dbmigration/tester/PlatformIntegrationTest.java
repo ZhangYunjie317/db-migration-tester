@@ -636,6 +636,33 @@ class PlatformIntegrationTest {
         JsonObject cleanupResp = postApi("cleanup", jo("keep", 2, "days", 0));
         assertEquals(runsBeforeCleanup - 2, n(cleanupResp, "removed", -1));
         assertEquals(2, arr(obj(cleanupResp, "state"), "runs").size());
+
+        // 13. System resource & connection pool monitor endpoints
+        JsonObject sysInfo = postApi("system/info", new JsonObject());
+        assertEquals("0.5.0", s(sysInfo, "version"));
+        assertTrue(n(sysInfo, "heapMaxMb", 0) > 0);
+        assertTrue(n(sysInfo, "threadCount", 0) > 0);
+        assertTrue(n(obj(sysInfo, "poolSummary"), "poolCount", 0) >= 1);
+
+        JsonObject poolsSnap = postApi("system/pools", new JsonObject());
+        assertTrue(b(obj(poolsSnap, "controlPlane"), "initialized"));
+        assertTrue(arr(poolsSnap, "datasources").size() >= 2);
+        boolean foundInitializedDs = false;
+        for (int i = 0; i < arr(poolsSnap, "datasources").size(); i++) {
+            JsonObject dsPool = arr(poolsSnap, "datasources").get(i).getAsJsonObject();
+            if (s(s1, "id").equals(s(dsPool, "datasourceId"))) {
+                foundInitializedDs = b(dsPool, "initialized");
+            }
+        }
+        assertTrue(foundInitializedDs, "Datasource s1 pool should be active/initialized");
+
+        JsonObject afterEvict = postApi("system/pools/evict", jo("id", s(s1, "id")));
+        for (int i = 0; i < arr(afterEvict, "datasources").size(); i++) {
+            JsonObject dsPool = arr(afterEvict, "datasources").get(i).getAsJsonObject();
+            if (s(s1, "id").equals(s(dsPool, "datasourceId"))) {
+                assertFalse(b(dsPool, "initialized"), "Evicted pool should return to standby");
+            }
+        }
     }
 
     private void verifyBatchDmlReport(JsonObject template) throws Exception {

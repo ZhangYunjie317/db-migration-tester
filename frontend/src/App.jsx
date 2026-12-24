@@ -4,6 +4,7 @@ import { prettyJson } from './utils/jsonExact';
 import { buildLatestRunMap, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
 import DiffBox from './components/DiffBox';
+import EngineStatusCard from './components/EngineStatusCard';
 import ModalDialog from './components/ModalDialog';
 import RunDetailModal from './components/RunDetailModal';
 import HomePage from './pages/HomePage';
@@ -943,10 +944,13 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <div className="foot">
-          离线运行 · Java 8
-          <br />
-          数据保存在运行目录
+        <div className="sider-footer">
+          <EngineStatusCard />
+          <div className="foot">
+            离线运行 · Java 8
+            <br />
+            数据保存在运行目录
+          </div>
         </div>
       </aside>
 
