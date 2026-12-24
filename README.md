@@ -23,7 +23,7 @@
 | **参数配置** | 按作用域配置可复用的公共 SQL 测试参数预设，减少重复补参 |
 | **接口测试** | 基于 **Apache HttpClient**（原生支持 `PATCH`）执行微服务 HTTP 接口回归测试，可与 SQL 用例关联联动，内置云元数据与链路本地地址 SSRF 防护 |
 | **结果与报告** | 按批次/关键字检索执行记录，支持行级结果主键对齐查看；支持一键导出 **HTML / Excel (`.xlsx`) / PDF（内置中文字体）/ JSON** 报告；支持历史执行记录清理 |
-| **MCP 工具** | 内置本机 HTTP MCP Server（`/mcp`，JSON-RPC 2.0），提供 **13 项只读/草稿工具**，支持 Bearer Token 加密存储、工具级规则定制与调用审计 |
+| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），提供 **17 项只读/草稿工具**，支持紧凑序列化、单次输出字符预算护栏、Bearer Token 加密存储、工具级规则定制与耗时/截断审计 |
 
 ---
 
@@ -143,15 +143,17 @@ java -jar target/db-migration-tester.jar \
 
 ---
 
-## 内置 HTTP MCP Server（AI 协同测试）
+## 内置 HTTP MCP Server（面向 128k 上下文深度优化）
 
 在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`），强制校验 `Authorization: Bearer <token>` 并拒绝浏览器跨源 `Origin` 请求。
 
-内置 **13 项只读 / 草稿类工具**（严禁自动修改业务代码或直接向业务表真实写入）：
-- **变更扫描与任务**：`scan_sql_changes`、`manage_scan_task`
-- **用例与元数据洞察**：`get_pending_cases`、`get_table_metadata`、`sample_test_data`
-- **参数生成与校验**：`generate_test_parameters`、`validate_test_parameters`、`update_test_cases`
-- **安全执行与分析**：`run_select_tests`、`create_dml_task`、`get_test_results`、`analyze_failed_cases`、`export_test_report`
+针对内网 AI 128k 上下文做了全链路优化：紧凑无空序列化（节省约 35%~45% Token）、可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）、列表分页、表元数据「差异优先（`mode=diff`）」压缩、幂等草稿防克隆、以及保留错误码且脱敏字面量/长数字/IP/URL 的诊断摘要。
+
+内置 **17 项只读 / 草稿类工具**（严禁自动修改业务代码或直接向业务表真实写入）：
+- **服务发现与变更扫描**：`list_services`、`scan_sql_changes`、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
+- **用例与元数据洞察**：`get_pending_cases`、`get_case_detail`、`get_table_metadata`（支持 `diff`/`referenced`/`full` 与多表/跨 Schema）、`sample_test_data`
+- **参数生成、幂等草稿与验证**：`generate_test_parameters`（支持单条/小批量）、`validate_test_parameters`（默认自动保存就绪草稿并返回 `draftId`）、`update_test_cases`
+- **安全执行、诊断与报告**：`run_select_tests`（支持单条/小批量）、`create_dml_task`、`get_test_results`、`analyze_failed_cases`（按错误类别聚合 + 结构差异提示）、`export_test_report`
 
 ---
 

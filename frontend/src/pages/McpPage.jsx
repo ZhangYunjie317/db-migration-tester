@@ -11,18 +11,22 @@ export default function McpPage({
 }) {
   const [guide, setGuide] = useState('');
   const [rules, setRules] = useState({});
+  const [maxResponseChars, setMaxResponseChars] = useState(12000);
 
   useEffect(() => {
     if (mcp) {
       setGuide(mcp.guide || '');
       setRules(mcp.rules ? { ...mcp.rules } : {});
+      setMaxResponseChars(
+        typeof mcp.maxResponseChars === 'number' ? mcp.maxResponseChars : 12000,
+      );
     }
   }, [mcp]);
 
   if (!mcp) {
     return (
       <div id="mcp-body" className="card">
-        正在读取本机 MCP 配置…
+        正在读取 MCP 配置…
       </div>
     );
   }
@@ -44,7 +48,7 @@ export default function McpPage({
           },
         }),
       );
-      setNotice('已复制含访问令牌的本机配置，请勿外传。');
+      setNotice('已复制含访问令牌的 MCP 配置 JSON，请勿外传或提交到代码仓库。');
     });
 
   const handleToggle = () =>
@@ -60,20 +64,26 @@ export default function McpPage({
     runAction('resetRules', () => onEditMcp({ reset: true }));
 
   const handleSave = () =>
-    runAction('mcpSave', () =>
-      onEditMcp({
+    runAction('mcpSave', () => {
+      const parsed = Number(maxResponseChars);
+      const budget = Number.isFinite(parsed)
+        ? Math.max(2000, Math.min(60000, Math.round(parsed)))
+        : 12000;
+      return onEditMcp({
         guide,
         rules,
-      }),
-    );
+        maxResponseChars: budget,
+      });
+    });
 
   return (
     <div id="mcp-body" className="card">
-      <h2>本机 MCP 服务</h2>
+      <h2>MCP 服务（128k 上下文优化 · 支持内网 AI 接入）</h2>
       <Badge text={mcp.enabled ? '已开启' : '已关闭'} />
       <p>{url}</p>
       <p className="muted">
-        仅限本机 HTTP MCP 客户端。令牌与主机访问权限同样重要。修改描述后请重连客户端。增删改只能发起申请。
+        支持本机及内网 HTTP MCP 客户端（JSON-RPC 2.0，强制 Bearer Token 鉴权、禁止浏览器跨源访问）。
+        内置 {ruleKeys.length} 项只读/草稿工具，默认紧凑序列化并启用单次输出字符预算护栏，增删改仅支持登记申请，绝不自动写入业务库。
       </p>
 
       <div className="toolbar">
@@ -111,6 +121,19 @@ export default function McpPage({
         </button>
       </div>
 
+      <label htmlFor="mcp-budget">
+        单次响应最大字符预算（面向 128k 上下文防撑爆，范围 2000–60000，默认 12000）
+      </label>
+      <input
+        id="mcp-budget"
+        type="number"
+        min={2000}
+        max={60000}
+        step={1000}
+        value={maxResponseChars}
+        onChange={(e) => setMaxResponseChars(e.target.value)}
+      />
+
       <label htmlFor="guide">AI 分析指引</label>
       <textarea
         id="guide"
@@ -139,12 +162,12 @@ export default function McpPage({
           disabled={busyKey === 'mcpSave'}
           onClick={handleSave}
         >
-          保存工具规则
+          保存 MCP 配置与规则
         </button>
       </div>
 
       <details>
-        <summary>最近调用</summary>
+        <summary>最近调用审计（{auditRows.length} 条）</summary>
         <div className="table-wrap">
           <table>
             <thead>
@@ -152,6 +175,8 @@ export default function McpPage({
                 <th>时间</th>
                 <th>工具</th>
                 <th>状态</th>
+                <th>耗时</th>
+                <th>预算截断</th>
               </tr>
             </thead>
             <tbody>
@@ -161,11 +186,13 @@ export default function McpPage({
                     <td>{x.time}</td>
                     <td>{x.tool}</td>
                     <td>{x.ok ? '成功' : '失败'}</td>
+                    <td>{typeof x.ms === 'number' ? `${x.ms} ms` : '-'}</td>
+                    <td>{x.truncated ? '已裁剪' : '-'}</td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan={3} className="muted">
+                  <td colSpan={5} className="muted">
                     暂无记录
                   </td>
                 </tr>

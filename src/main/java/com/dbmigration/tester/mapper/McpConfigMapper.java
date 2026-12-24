@@ -14,4 +14,6 @@ public interface McpConfigMapper {
   int insert(McpConfigEntity entity);
 
   int update(McpConfigEntity entity);
+
+  int updateAudit(@Param("id") int id, @Param("auditJson") String auditJson);
 }

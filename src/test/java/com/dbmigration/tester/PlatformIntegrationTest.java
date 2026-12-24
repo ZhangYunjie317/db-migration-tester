@@ -277,11 +277,14 @@ class PlatformIntegrationTest {
             mockHttp.stop(0);
         }
 
-        // 9. MCP JSON-RPC initialize returns 0.3.0 & rejects unauthenticated calls
-        JsonObject mcpCfg = postApi("mcp/settings", jo("enabled", true));
+        // 9. MCP V2 (128k-optimized): protocol compliance, 17 tools, compact JSON, metadata diff,
+        //    idempotent draft validation -> select execution, batch run, failure analysis, budget guard
+        JsonObject mcpCfg = postApi("mcp/settings", jo("enabled", true, "maxResponseChars", 12000));
         HttpHeaders mcpHeaders = new HttpHeaders();
         mcpHeaders.set("Authorization", "Bearer " + s(mcpCfg, "token"));
         mcpHeaders.setContentType(MediaType.APPLICATION_JSON);
+
+        // 9a. initialize + MCP-Protocol-Version header
         ResponseEntity<String> mcpResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
@@ -291,8 +294,151 @@ class PlatformIntegrationTest {
                                 mcpHeaders),
                         String.class);
         assertEquals(HttpStatus.OK, mcpResp.getStatusCode());
+        assertEquals("2025-11-25", mcpResp.getHeaders().getFirst("MCP-Protocol-Version"));
+        assertFalse(mcpResp.getBody().contains("\n  "), "MCP response must be compact JSON without pretty-print");
         JsonObject mcpResult = obj(parse(mcpResp.getBody()), "result");
         assertEquals("0.3.0", s(obj(mcpResult, "serverInfo"), "version"));
+
+        // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 200
+        ResponseEntity<String> parseErrResp =
+                restTemplate.exchange(
+                        baseUrl() + "/mcp",
+                        HttpMethod.POST,
+                        new HttpEntity<String>("{bad-json", mcpHeaders),
+                        String.class);
+        assertEquals(HttpStatus.OK, parseErrResp.getStatusCode());
+        JsonObject parseErrBody = parse(parseErrResp.getBody());
+        assertTrue(parseErrBody.has("id") && parseErrBody.get("id").isJsonNull());
+        assertEquals(-32700, n(obj(parseErrBody, "error"), "code", 0));
+
+        ResponseEntity<String> getMcpResp =
+                restTemplate.exchange(baseUrl() + "/mcp", HttpMethod.GET, new HttpEntity<String>(mcpHeaders), String.class);
+        assertEquals(HttpStatus.METHOD_NOT_ALLOWED, getMcpResp.getStatusCode());
+        assertNotNull(getMcpResp.getHeaders().getFirst(HttpHeaders.ALLOW));
+
+        ResponseEntity<String> delMcpResp =
+                restTemplate.exchange(baseUrl() + "/mcp", HttpMethod.DELETE, new HttpEntity<String>(mcpHeaders), String.class);
+        assertEquals(HttpStatus.OK, delMcpResp.getStatusCode());
+
+        // 9c. tools/list returns 17 tools with annotations and enum schemas
+        ResponseEntity<String> listToolsResp =
+                restTemplate.exchange(
+                        baseUrl() + "/mcp",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 2, "method", "tools/list")), mcpHeaders),
+                        String.class);
+        JsonArray toolsArr = arr(obj(parse(listToolsResp.getBody()), "result"), "tools");
+        assertEquals(17, toolsArr.size());
+        assertTrue(toolsArr.get(0).getAsJsonObject().has("annotations"));
+
+        // 9d. get_pending_cases pagination + get_case_detail + get_table_metadata(mode=diff)
+        JsonObject pendingCase =
+                stateService.saveItem(
+                        "cases",
+                        jo(
+                                "name", "mcp-pending-select",
+                                "service", "demo-svc",
+                                "path", "mapper/UserMapper.xml",
+                                "source", s(s1, "id"),
+                                "target", s(s2, "id"),
+                                "oldScript", "SELECT id, name FROM users WHERE id=#{id}",
+                                "newScript", "SELECT id, name FROM users WHERE id=#{id}",
+                                "params", new JsonObject(),
+                                "status", "待 AI / 人工补充",
+                                "pending", true));
+
+        JsonObject pendingRes = callMcpTool(mcpHeaders, "get_pending_cases", jo("service", "demo-svc", "limit", 5, "offset", 0));
+        assertTrue(n(pendingRes, "total", 0) >= 1);
+        assertEquals(5, n(pendingRes, "limit", 0));
+
+        JsonObject detailRes = callMcpTool(mcpHeaders, "get_case_detail", jo("caseId", s(pendingCase, "id")));
+        assertEquals("mapper/UserMapper.xml", s(detailRes, "path"));
+        assertTrue(arr(detailRes, "tables").size() >= 1);
+        assertTrue(s(detailRes, "oldScript").contains("SELECT id, name FROM users"));
+
+        // Add an extra column in GaussSim to verify diff-first table metadata
+        try (Connection c2 = DriverManager.getConnection(gauUrl, "sa", "");
+                Statement st2 = c2.createStatement()) {
+            st2.execute("ALTER TABLE users ADD COLUMN extra_col VARCHAR(20)");
+        }
+        JsonObject metaDiff = callMcpTool(mcpHeaders, "get_table_metadata", jo("caseId", s(pendingCase, "id")));
+        assertEquals("diff", s(metaDiff, "mode"));
+        assertEquals(1, arr(metaDiff, "onlyInGauss").size());
+        assertTrue(arr(metaDiff, "commonColumns").size() >= 3);
+
+        // 9e. validate_test_parameters auto-saves ready idempotent draft -> directly runnable by run_select_tests
+        int caseCountBefore = stateService.listItems("cases").size();
+        JsonObject val1 =
+                callMcpTool(
+                        mcpHeaders,
+                        "validate_test_parameters",
+                        jo("caseId", s(pendingCase, "id"), "values", jo("id", 10)));
+        assertTrue(b(val1, "valid"));
+        assertTrue(b(val1, "readyToRun"));
+        String draftId1 = s(val1, "draftId");
+        assertFalse(draftId1.isEmpty());
+
+        // Second validation on same caseId reuses the exact same draftId (no draft spam!)
+        JsonObject val2 =
+                callMcpTool(
+                        mcpHeaders,
+                        "validate_test_parameters",
+                        jo("caseId", s(pendingCase, "id"), "values", jo("id", 20)));
+        assertEquals(draftId1, s(val2, "draftId"));
+        assertEquals(caseCountBefore + 1, stateService.listItems("cases").size());
+
+        // Execute batch run_select_tests with draftId1 and diffCase
+        JsonArray batchCaseIds = new JsonArray();
+        batchCaseIds.add(draftId1);
+        batchCaseIds.add(s(diffCase, "id"));
+        JsonObject batchRunRes = callMcpTool(mcpHeaders, "run_select_tests", jo("caseIds", batchCaseIds));
+        assertEquals(2, n(batchRunRes, "total", 0));
+        assertEquals(1, n(batchRunRes, "passed", 0));
+        assertEquals(1, n(batchRunRes, "review", 0));
+
+        // 9f. analyze_failed_cases returns summaryByCategory + diffHint without leaking row data
+        JsonObject failAnalysis = callMcpTool(mcpHeaders, "analyze_failed_cases", jo("limit", 10));
+        assertTrue(obj(failAnalysis, "summaryByCategory").size() >= 1);
+        assertTrue(arr(failAnalysis, "items").size() >= 1);
+        String failJson = G_COMPACT.toJson(failAnalysis);
+        assertFalse(failJson.contains("Alice"), "MCP failure analysis must never leak row values");
+
+        // 9g. Validation error message is clear (not swallowed) & budget guard enforces maxResponseChars
+        ResponseEntity<String> badArgResp =
+                restTemplate.exchange(
+                        baseUrl() + "/mcp",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(
+                                G.toJson(
+                                        jo(
+                                                "jsonrpc", "2.0",
+                                                "id", 99,
+                                                "method", "tools/call",
+                                                "params", jo("name", "get_case_detail", "arguments", new JsonObject()))),
+                                mcpHeaders),
+                        String.class);
+        JsonObject badArgResult = obj(parse(badArgResp.getBody()), "result");
+        assertTrue(b(badArgResult, "isError"));
+        String errText = s(arr(badArgResult, "content").get(0).getAsJsonObject(), "text");
+        assertTrue(errText.contains("缺少参数 caseId"), "Validation error must preserve clear reason: " + errText);
+
+        postApi("mcp/settings", jo("maxResponseChars", 2000));
+        JsonObject hugeCase =
+                stateService.saveItem(
+                        "cases",
+                        jo(
+                                "name", "huge-sql-case",
+                                "source", s(s1, "id"),
+                                "target", s(s2, "id"),
+                                "oldScript", "SELECT /* " + repeatStr("X", 2500) + " */ id FROM users",
+                                "newScript", "SELECT /* " + repeatStr("Y", 2500) + " */ id FROM users",
+                                "params", new JsonObject(),
+                                "status", "参数已就绪",
+                                "pending", false));
+        JsonObject budgeted = callMcpTool(mcpHeaders, "get_case_detail", jo("caseId", s(hugeCase, "id")));
+        assertTrue(b(budgeted, "truncated"));
+        assertTrue(G_COMPACT.toJson(budgeted).length() <= 2000);
+        postApi("mcp/settings", jo("maxResponseChars", 12000));
 
         // 10. All 4 report exports
         JsonArray expIds = new JsonArray();
@@ -316,5 +462,35 @@ class PlatformIntegrationTest {
         JsonArray commits = parseElement(commitsResp.getBody()).getAsJsonArray();
         assertTrue(commits.size() >= 1);
         assertTrue(commits.get(0).getAsJsonObject().has("parents"));
+    }
+
+    private JsonObject callMcpTool(HttpHeaders headers, String toolName, JsonObject arguments) {
+        ResponseEntity<String> resp =
+                restTemplate.exchange(
+                        baseUrl() + "/mcp",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(
+                                G.toJson(
+                                        jo(
+                                                "jsonrpc", "2.0",
+                                                "id", 10,
+                                                "method", "tools/call",
+                                                "params", jo("name", toolName, "arguments", arguments))),
+                                headers),
+                        String.class);
+        assertEquals(HttpStatus.OK, resp.getStatusCode(), "MCP HTTP failed for " + toolName);
+        assertFalse(resp.getBody().contains("\n  "), "MCP payload must stay compact for " + toolName);
+        JsonObject result = obj(parse(resp.getBody()), "result");
+        assertFalse(b(result, "isError"), "MCP tool error for " + toolName + ": " + resp.getBody());
+        String text = s(arr(result, "content").get(0).getAsJsonObject(), "text");
+        return parse(text);
+    }
+
+    private static String repeatStr(String s, int times) {
+        StringBuilder sb = new StringBuilder(s.length() * times);
+        for (int i = 0; i < times; i++) {
+            sb.append(s);
+        }
+        return sb.toString();
     }
 }

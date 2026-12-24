@@ -15,6 +15,10 @@
   - 修复数据/行数差异误标为「执行通过」与计入批量 `passed` 的问题，统一标记为「数据差异」并计入 `review` 与警告徽章。
   - 统一 `DATE`/`TIMESTAMP`、`CLOB`/`VARCHAR` 兼容类型类别，安全处理 `Blob`/`NClob`/`SQLXML` 与 `NaN`/`Infinity`，新增 `Oracle 空串按 NULL 对比` 开关与 `emptyNullOnly` 诊断提示。
   - 增强 `DmlVerifier`（支持含单引号与函数表达式的 `UPDATE`/`INSERT` 校验）、`MyBatisSqlRenderer`（支持 `<foreach collection>` 与 Yoda 条件参数提取）、`SqlParameterSampler` 与 `CallIndex` Mapper 类名亲和度过滤。
+- **MCP 服务 128k 上下文深度优化**：
+  - 切换紧凑无空序列化并新增全局单次响应字符预算护栏（`maxResponseChars`，默认 12000，支持网页配置与审计展示耗时/截断状态），显著降低 128k 内网 AI 上下文消耗。
+  - 修复 `validate_test_parameters` / `update_test_cases` 草稿 ID 断裂与无限克隆问题，支持幂等草稿复用与验证通过一步标记就绪；修复报错黑盒，提供脱敏 `errorCode` / `sanitizedError`（自动掩码字面量、长数字、IP 与 JDBC URL）。
+  - 扩展至 17 项只读/草稿工具：新增 `list_services`、`get_scan_results`、`import_scan_cases`、`get_case_detail` 打通端到端闭环；`get_table_metadata` 默认 `mode=diff` 差异优先压缩并支持多表与显式 `SCHEMA.TABLE`；列表工具全面支持分页/过滤，`generate_test_parameters` 与 `run_select_tests` 支持小批量（≤10）；补全 JSON-RPC `-32700`/`-32600`/`-32602`、`MCP-Protocol-Version` 与 MCP 2025 `annotations`。
 - **性能、持久化与前端体验**：
   - 使用 MyBatis + 嵌入式 H2 替代全量 `state.json` 重写（启动自动备份并迁移旧版 `state.json`/`records/`/`tasks/`/`mcp.json`）。
   - 新增按数据源隔离的轻量 JDBC 连接池（`JdbcConnectionManager`），删除驱动/记录时同步清理 JAR、类加载器、连接池与明细数据，并新增任务删除与历史执行记录清理接口。

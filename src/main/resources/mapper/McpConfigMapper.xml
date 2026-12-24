@@ -4,20 +4,20 @@
 <mapper namespace="com.dbmigration.tester.mapper.McpConfigMapper">
 
     <select id="findDefault" resultType="com.dbmigration.tester.model.McpConfigEntity">
-        SELECT id, enabled, encrypted_token, guide, rules_json, audit_json
+        SELECT id, enabled, encrypted_token, guide, rules_json, audit_json, max_response_chars
         FROM mcp_config
         WHERE id = 1
     </select>
 
     <select id="findById" resultType="com.dbmigration.tester.model.McpConfigEntity">
-        SELECT id, enabled, encrypted_token, guide, rules_json, audit_json
+        SELECT id, enabled, encrypted_token, guide, rules_json, audit_json, max_response_chars
         FROM mcp_config
         WHERE id = #{id}
     </select>
 
     <insert id="insert" parameterType="com.dbmigration.tester.model.McpConfigEntity">
-        INSERT INTO mcp_config (id, enabled, encrypted_token, guide, rules_json, audit_json)
-        VALUES (#{id}, #{enabled}, #{encryptedToken}, #{guide}, #{rulesJson}, #{auditJson})
+        INSERT INTO mcp_config (id, enabled, encrypted_token, guide, rules_json, audit_json, max_response_chars)
+        VALUES (#{id}, #{enabled}, #{encryptedToken}, #{guide}, #{rulesJson}, #{auditJson}, #{maxResponseChars})
     </insert>
 
     <update id="update" parameterType="com.dbmigration.tester.model.McpConfigEntity">
@@ -26,7 +26,14 @@
             encrypted_token = #{encryptedToken},
             guide = #{guide},
             rules_json = #{rulesJson},
-            audit_json = #{auditJson}
+            audit_json = #{auditJson},
+            max_response_chars = #{maxResponseChars}
+        WHERE id = #{id}
+    </update>
+
+    <update id="updateAudit">
+        UPDATE mcp_config
+        SET audit_json = #{auditJson}
         WHERE id = #{id}
     </update>
 

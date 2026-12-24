@@ -44,7 +44,7 @@ db-migration-tester/
 │   │   ├── security/                 # AppSecurityFilter（安全响应头、可选共享令牌鉴权）
 │   │   ├── service/                  # StateService、JdbcConnectionManager、TaskService、HttpTestService、LegacyStateMigrator
 │   │   ├── engine/                   # GitScanEngine、CallIndex、MyBatisSqlRenderer、SqlClassifier、SqlParameterSampler、SqlExecutionEngine、DmlVerifier、ResultComparator
-│   │   ├── mcp/                      # McpBridgeService（JSON-RPC 2.0，13 项只读/草稿工具）
+│   │   ├── mcp/                      # McpBridgeService（JSON-RPC 2.0，17 项 128k 优化只读/草稿工具与预算护栏）
 │   │   ├── report/                   # ReportService（HTML / XLSX / PDF / JSON 报告导出）
 │   │   ├── mapper/ & model/          # MyBatis Mapper 接口与实体类
 │   │   └── util/                     # CryptoService (AES-GCM)、FileSecurityUtil (ACL)、OgnlSafetyGuard、JsonUtil

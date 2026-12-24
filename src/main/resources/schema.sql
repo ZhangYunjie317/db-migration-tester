@@ -106,5 +106,8 @@ CREATE TABLE IF NOT EXISTS mcp_config (
     encrypted_token CLOB,
     guide CLOB,
     rules_json CLOB,
-    audit_json CLOB
+    audit_json CLOB,
+    max_response_chars INT DEFAULT 12000
 );
+
+ALTER TABLE mcp_config ADD COLUMN IF NOT EXISTS max_response_chars INT DEFAULT 12000;

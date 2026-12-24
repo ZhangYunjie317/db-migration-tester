@@ -8,6 +8,7 @@ public class McpConfigEntity {
   private String guide;
   private String rulesJson;
   private String auditJson;
+  private Integer maxResponseChars;
 
   public McpConfigEntity() {}
 
@@ -18,12 +19,24 @@ public class McpConfigEntity {
       String guide,
       String rulesJson,
       String auditJson) {
+    this(id, enabled, encryptedToken, guide, rulesJson, auditJson, 12000);
+  }
+
+  public McpConfigEntity(
+      Integer id,
+      Boolean enabled,
+      String encryptedToken,
+      String guide,
+      String rulesJson,
+      String auditJson,
+      Integer maxResponseChars) {
     this.id = id;
     this.enabled = enabled;
     this.encryptedToken = encryptedToken;
     this.guide = guide;
     this.rulesJson = rulesJson;
     this.auditJson = auditJson;
+    this.maxResponseChars = maxResponseChars;
   }
 
   public Integer getId() {
@@ -72,5 +85,13 @@ public class McpConfigEntity {
 
   public void setAuditJson(String auditJson) {
     this.auditJson = auditJson;
+  }
+
+  public Integer getMaxResponseChars() {
+    return maxResponseChars;
+  }
+
+  public void setMaxResponseChars(Integer maxResponseChars) {
+    this.maxResponseChars = maxResponseChars;
   }
 }
