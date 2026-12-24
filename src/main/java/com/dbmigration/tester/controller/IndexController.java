@@ -35,8 +35,9 @@ public class IndexController {
         try (InputStream in = resource.getInputStream()) {
             template = readUtf8(in);
         }
-        // Never embed token into HTML in shared mode; frontend will prompt user for shared token
-        String injectedToken = securityFilter.isSharedMode() ? "" : securityFilter.getEffectiveToken();
+        // Inject session token automatically unless explicit --shared-token protection is enabled
+        String injectedToken =
+                securityFilter.isTokenRequired() ? "" : securityFilter.getEffectiveToken();
         String rendered = template.replace("__APP_TOKEN__", injectedToken);
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_TYPE, "text/html;charset=utf-8")

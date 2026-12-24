@@ -108,11 +108,26 @@ class PlatformIntegrationTest {
 
     @Test
     void fullEndToEndWorkflowWithAllFixesVerified() throws Exception {
-        // 1. Index HTML injects session token in local mode
+        // 1. Index HTML injects session token in open mode & built-in Oracle/openGauss drivers exist
         ResponseEntity<String> indexResp = restTemplate.getForEntity(baseUrl() + "/", String.class);
         assertEquals(HttpStatus.OK, indexResp.getStatusCode());
         assertNotNull(indexResp.getBody());
         assertTrue(indexResp.getBody().contains(securityFilter.getEffectiveToken()));
+
+        JsonObject initialState = postApi("state", new JsonObject());
+        JsonArray initialDrivers = arr(initialState, "drivers");
+        boolean hasOracle = false;
+        boolean hasOpenGauss = false;
+        for (int i = 0; i < initialDrivers.size(); i++) {
+            String cls = s(initialDrivers.get(i).getAsJsonObject(), "class");
+            if ("oracle.jdbc.OracleDriver".equals(cls)) hasOracle = true;
+            if ("org.opengauss.Driver".equals(cls)) hasOpenGauss = true;
+        }
+        assertTrue(hasOracle, "Built-in Oracle JDBC driver (ojdbc8) should be auto-registered");
+        assertTrue(hasOpenGauss, "Built-in openGauss JDBC driver should be auto-registered");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> stateService.deleteItem("drivers", "builtin-oracle-ojdbc8"));
 
         // 2. Upload H2 driver with URI-encoded Chinese filename
         Path h2Jar = Paths.get("versions/v0.2.1-reconstructed/lib/h2-2.2.224.jar").toAbsolutePath();

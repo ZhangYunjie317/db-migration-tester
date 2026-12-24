@@ -1,5 +1,5 @@
 server:
-  address: 127.0.0.1
+  address: 0.0.0.0
   port: 8080
 
 spring:
@@ -29,7 +29,7 @@ mybatis:
 migration:
   version: "0.3.0"
   data-dir: ${migration.data:migration-data}
-  shared: false
+  shared: true
   shared-token: ""
   allowed-roots: ""
   allow-private-http: true

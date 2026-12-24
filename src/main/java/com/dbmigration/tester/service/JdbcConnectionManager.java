@@ -37,6 +37,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class JdbcConnectionManager {
 
+  public static final String BUILTIN_CLASSPATH_FILE = "builtin:classpath";
   private static final Logger log = LoggerFactory.getLogger(JdbcConnectionManager.class);
   private static final int MAX_IDLE_PER_SOURCE = 6;
   private static final long IDLE_TTL_MS = 5L * 60L * 1000L;
@@ -107,7 +108,15 @@ public class JdbcConnectionManager {
         (encrypted == null || encrypted.isEmpty()) ? "" : cryptoService.decrypt(encrypted);
     props.setProperty("password", password);
 
-    Connection physical = loaded.driver.connect(ds.getUrl(), props);
+    String jdbcUrl = ds.getUrl();
+    Connection physical = loaded.driver.connect(jdbcUrl, props);
+    if (physical == null
+        && jdbcUrl != null
+        && jdbcUrl.startsWith("jdbc:postgresql:")
+        && "org.opengauss.Driver".equals(loaded.driver.getClass().getName())) {
+      String ogUrl = "jdbc:opengauss:" + jdbcUrl.substring("jdbc:postgresql:".length());
+      physical = loaded.driver.connect(ogUrl, props);
+    }
     JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
     return wrapConnection(sourceId, physical, deque, capturedEpoch);
   }
@@ -196,6 +205,17 @@ public class JdbcConnectionManager {
       }
       DriverEntity driverEntity = driverMapper.findById(driverId);
       JsonUtil.require(driverEntity != null, "记录不存在: drivers");
+
+      if (BUILTIN_CLASSPATH_FILE.equals(driverEntity.getFileName())) {
+        Class<?> cls =
+            Class.forName(
+                driverEntity.getDriverClass(), true, JdbcConnectionManager.class.getClassLoader());
+        Object instance = cls.getDeclaredConstructor().newInstance();
+        JsonUtil.require(instance instanceof Driver, "指定类未实现 java.sql.Driver");
+        LoadedDriver loaded = new LoadedDriver((Driver) instance, null);
+        driverCache.put(driverId, loaded);
+        return loaded;
+      }
 
       Path driversDir = properties.getRootPath().resolve("drivers").normalize();
       Path jarPath = driversDir.resolve(driverEntity.getFileName()).normalize();

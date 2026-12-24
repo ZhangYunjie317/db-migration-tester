@@ -28,14 +28,18 @@ mvn clean package
 
 （Windows PowerShell 使用 `mvn.cmd clean package`），产物位于 `target/db-migration-tester.jar`。
 
-### 3. 启动平台
+### 3. 启动平台（内网开箱即用）
+
+Fat JAR 默认内置 **Oracle (`ojdbc8 19.24`, `oracle.jdbc.OracleDriver`)** 与 **openGauss / GaussDB (`opengauss-jdbc 5.1.0-og`, `org.opengauss.Driver`)** 驱动，启动后自动注册，无需手工上传即可直接配置数据源（仍支持上传其他自定义 JDBC 驱动）。
+
+默认监听 `0.0.0.0:8080`，内网所有用户可直接通过浏览器访问；如需开启令牌保护，显式传入 `--shared-token` 即可：
 
 ```bash
-# 本地单人模式（默认仅允许 localhost）
-java -jar target/db-migration-tester.jar --port=8080
+# 直接启动（默认 0.0.0.0:8080，内网免登录直接访问，含内置 Oracle & openGauss 驱动）
+java -jar target/db-migration-tester.jar --port=8080 --data=/data/migration-data
 
-# 受控局域网共享模式（强制访问令牌鉴权，可选目录白名单）
-java -jar target/db-migration-tester.jar --port=8080 --shared --shared-token=YOUR_TOKEN --allowed-roots=/path/to/repos
+# 如需开启访问令牌保护与仓库目录白名单（可选）
+java -jar target/db-migration-tester.jar --port=8080 --data=/data/migration-data --shared-token=YOUR_TOKEN --allowed-roots=/path/to/repos
 ```
 
 ## 下载与历史版本

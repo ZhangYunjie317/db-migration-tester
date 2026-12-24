@@ -3,6 +3,9 @@
 ## 0.3.0
 
 - **架构升级**：使用 **JDK 1.8 + Spring Boot 2.7.18 + MyBatis 3.5.19 + Maven + React 18 (Vite)** 全面重构平台，完整保留全部原有业务流程与 UI 样式，保留 `versions/v0.2.1-reconstructed` 历史快照。
+- **内网开箱即用**：
+  - Fat JAR 内置 JDK 8 兼容的 **Oracle (`ojdbc8 19.24.0.0`)** 与 **openGauss / GaussDB (`opengauss-jdbc 5.1.0-og`)** JDBC 驱动，启动后自动注册内置驱动（支持 `jdbc:oracle:thin:`、`jdbc:opengauss:` 及自动兼容 `jdbc:postgresql:`），同时保留手工上传自定义驱动能力。
+  - 默认绑定 `0.0.0.0:8080`，放开 Host 头、远程驱动上传与 MCP 管理的回环限制，内网直接访问开箱即用；传入 `--shared-token` 时仍支持开启访问令牌保护。
 - **安全加固**：
   - `--shared` 共享模式强制访问令牌鉴权（不向未鉴权首页泄漏 Token），支持 `--shared-token` 与 `--allowed-roots` 仓库根目录白名单，使用常量时间比较验证 Token/Bearer。
   - 增加 `OgnlSafetyGuard` 拦截 MyBatis 动态标签中的危险 OGNL 表达式；HTTP 接口测试接入 Apache HttpClient（原生支持 `PATCH`）并阻止云元数据/链路本地地址 SSRF。

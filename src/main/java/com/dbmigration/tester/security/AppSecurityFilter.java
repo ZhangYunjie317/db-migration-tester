@@ -35,18 +35,17 @@ public class AppSecurityFilter extends OncePerRequestFilter {
 
     private final MigrationProperties props;
     private final String effectiveToken;
+    private final boolean tokenRequired;
 
     public AppSecurityFilter(MigrationProperties props) {
         this.props = props;
-        if (props.isShared()) {
-            String configured = props.getSharedToken();
-            if (configured != null && !configured.trim().isEmpty()) {
-                this.effectiveToken = configured.trim();
-            } else {
-                this.effectiveToken = generateHexToken(16);
-            }
+        String configured = props.getSharedToken();
+        if (configured != null && !configured.trim().isEmpty()) {
+            this.effectiveToken = configured.trim();
+            this.tokenRequired = true;
         } else {
             this.effectiveToken = UUID.randomUUID().toString();
+            this.tokenRequired = false;
         }
     }
 
@@ -56,6 +55,10 @@ public class AppSecurityFilter extends OncePerRequestFilter {
 
     public boolean isSharedMode() {
         return props.isShared();
+    }
+
+    public boolean isTokenRequired() {
+        return tokenRequired;
     }
 
     @Override
@@ -68,29 +71,19 @@ public class AppSecurityFilter extends OncePerRequestFilter {
 
         String path = getRequestPath(request);
 
-        // /mcp passes directly to McpController (McpBridgeService enforces loopback, Origin, Bearer auth)
+        // /mcp passes directly to McpController (McpBridgeService enforces Origin & Bearer auth)
         if ("/mcp".equals(path)) {
             filterChain.doFilter(request, response);
             return;
         }
 
-        // Local mode enforces localhost / 127.0.0.1 Host header against DNS rebinding
-        if (!props.isShared()) {
-            String host = request.getHeader("Host");
-            if (host == null || !LOCAL_HOST_PATTERN.matcher(host).matches()) {
-                writeJson(response, HttpServletResponse.SC_FORBIDDEN,
-                        JsonUtil.jo("error", "本地模式仅允许 localhost"));
-                return;
-            }
-        }
-
-        // Session info / shared-mode auth probe endpoint
+        // Session info / optional token auth probe endpoint
         if ("/api/session".equals(path)) {
-            if (!props.isShared()) {
+            if (!tokenRequired) {
                 writeJson(
                         response,
                         HttpServletResponse.SC_OK,
-                        JsonUtil.jo("ok", true, "shared", false, "token", effectiveToken));
+                        JsonUtil.jo("ok", true, "shared", props.isShared(), "token", effectiveToken));
             } else {
                 String headerToken = request.getHeader("X-App-Token");
                 if (headerToken != null
@@ -105,7 +98,7 @@ public class AppSecurityFilter extends OncePerRequestFilter {
                             HttpServletResponse.SC_UNAUTHORIZED,
                             JsonUtil.jo(
                                     "error",
-                                    "当前为共享访问模式，请输入访问令牌。",
+                                    "当前已启用访问令牌保护，请输入访问令牌。",
                                     "authRequired",
                                     true));
                 }
@@ -113,13 +106,13 @@ public class AppSecurityFilter extends OncePerRequestFilter {
             return;
         }
 
-        // Shared token verification endpoint
+        // Optional token verification endpoint
         if ("/api/auth/verify".equals(path)) {
             handleAuthVerify(request, response);
             return;
         }
 
-        // All other /api/** endpoints require POST + valid X-App-Token
+        // All other /api/** endpoints require POST + valid X-App-Token (auto-injected in open mode)
         if (path.startsWith("/api/")) {
             String headerToken = request.getHeader("X-App-Token");
             boolean validMethod = "POST".equals(request.getMethod());
@@ -132,29 +125,10 @@ public class AppSecurityFilter extends OncePerRequestFilter {
                         HttpServletResponse.SC_UNAUTHORIZED,
                         JsonUtil.jo(
                                 "error",
-                                "无效会话，请刷新页面或输入访问令牌",
+                                tokenRequired ? "访问令牌无效，请重新输入" : "无效会话，请刷新页面重试",
                                 "authRequired",
-                                props.isShared()));
+                                tokenRequired));
                 return;
-            }
-
-            // Loopback-only guard for driver upload and MCP management
-            if ("/api/upload".equals(path)) {
-                if (!isLoopback(request.getRemoteAddr())) {
-                    writeJson(
-                            response,
-                            HttpServletResponse.SC_FORBIDDEN,
-                            JsonUtil.jo("error", "仅本机上传驱动"));
-                    return;
-                }
-            } else if (path.startsWith("/api/mcp/")) {
-                if (!isLoopback(request.getRemoteAddr())) {
-                    writeJson(
-                            response,
-                            HttpServletResponse.SC_FORBIDDEN,
-                            JsonUtil.jo("error", "MCP 仅本机管理"));
-                    return;
-                }
             }
         }
 

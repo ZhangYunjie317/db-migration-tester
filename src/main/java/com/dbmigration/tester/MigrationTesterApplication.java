@@ -31,7 +31,7 @@ public class MigrationTesterApplication {
         AppSecurityFilter securityFilter = ctx.getBean(AppSecurityFilter.class);
 
         String version = env.getProperty("migration.version", "0.3.0");
-        String host = env.getProperty("server.address", "127.0.0.1");
+        String host = env.getProperty("server.address", "0.0.0.0");
         String port = env.getProperty("local.server.port");
         if (port == null || port.trim().isEmpty()) {
             port = env.getProperty("server.port", "8080");
@@ -52,19 +52,15 @@ public class MigrationTesterApplication {
                         + " | data: "
                         + dataRoot);
 
-        if (props.isShared()) {
+        if (securityFilter.isTokenRequired()) {
             String token = securityFilter.getEffectiveToken();
-            System.err.println("警告：共享模式已启用，仅允许受控网络环境使用。");
-            System.out.println("共享访问令牌 (Shared Token): " + token);
-            System.err.println("共享访问令牌 (Shared Token): " + token);
+            System.out.println("访问令牌已启用 (Shared Token): " + token);
         }
     }
 
     static List<String> translateCliArgs(String[] args) {
         List<String> mapped = new ArrayList<String>();
-        String host = "127.0.0.1";
         boolean bindExplicit = false;
-        boolean shared = false;
 
         for (String arg : args) {
             if (arg == null) {
@@ -83,11 +79,9 @@ public class MigrationTesterApplication {
                 }
                 mapped.add("--server.port=" + portNum);
             } else if (arg.startsWith("--bind=")) {
-                host = arg.substring(7).trim();
                 bindExplicit = true;
-                mapped.add("--server.address=" + host);
+                mapped.add("--server.address=" + arg.substring(7).trim());
             } else if ("--shared".equals(arg)) {
-                shared = true;
                 mapped.add("--migration.shared=true");
             } else if (arg.startsWith("--shared-token=")) {
                 mapped.add("--migration.shared-token=" + arg.substring(15));
@@ -95,23 +89,13 @@ public class MigrationTesterApplication {
                 mapped.add("--migration.allowed-roots=" + arg.substring(16));
             } else {
                 if (arg.startsWith("--server.address=")) {
-                    host = arg.substring(17).trim();
                     bindExplicit = true;
-                } else if ("--migration.shared=true".equalsIgnoreCase(arg)) {
-                    shared = true;
                 }
                 mapped.add(arg);
             }
         }
 
-        boolean loopback =
-                "127.0.0.1".equals(host)
-                        || "localhost".equalsIgnoreCase(host)
-                        || "::1".equals(host);
-        if (!loopback && !shared) {
-            throw new IllegalArgumentException("共享绑定必须显式 --shared");
-        }
-        if (shared && !bindExplicit) {
+        if (!bindExplicit) {
             mapped.add("--server.address=0.0.0.0");
         }
         return mapped;

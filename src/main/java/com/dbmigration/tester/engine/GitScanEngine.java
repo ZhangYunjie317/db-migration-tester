@@ -80,10 +80,9 @@ public class GitScanEngine {
 
   public void validateAllowedPath(Path target) throws Exception {
     List<Path> allowedRoots = props.getAllowedRootPaths();
-    if (!props.isShared() && allowedRoots.isEmpty()) {
+    if (allowedRoots.isEmpty()) {
       return;
     }
-    require(!allowedRoots.isEmpty(), "共享模式下未配置允许扫描的根目录（migration.allowed-roots）");
     Path realTarget = Files.exists(target) ? target.toRealPath() : target.toAbsolutePath().normalize();
     for (Path root : allowedRoots) {
       Path realRoot = Files.exists(root) ? root.toRealPath() : root.toAbsolutePath().normalize();

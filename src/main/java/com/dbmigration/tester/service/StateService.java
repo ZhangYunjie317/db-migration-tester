@@ -51,6 +51,9 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -99,6 +102,40 @@ public class StateService {
     this.cryptoService = cryptoService;
     this.jdbcConnectionManager = jdbcConnectionManager;
     this.properties = properties;
+  }
+
+  @EventListener(ApplicationReadyEvent.class)
+  @Order(2)
+  @Transactional
+  public void ensureBuiltInDrivers() {
+    registerBuiltInDriver(
+        "builtin-oracle-ojdbc8",
+        "Oracle 内置驱动 (ojdbc8 19.24)",
+        "oracle.jdbc.OracleDriver");
+    registerBuiltInDriver(
+        "builtin-opengauss-jdbc",
+        "openGauss / GaussDB 内置驱动 (opengauss-jdbc 5.1.0)",
+        "org.opengauss.Driver");
+  }
+
+  private void registerBuiltInDriver(String driverId, String displayName, String driverClass) {
+    if (driverMapper.findById(driverId) != null) {
+      return;
+    }
+    try {
+      Class.forName(driverClass, false, StateService.class.getClassLoader());
+      DriverEntity entity =
+          new DriverEntity(
+              driverId,
+              displayName,
+              driverClass,
+              JdbcConnectionManager.BUILTIN_CLASSPATH_FILE,
+              now());
+      driverMapper.insert(entity);
+      log.info("Registered built-in JDBC driver: {} ({})", displayName, driverClass);
+    } catch (ClassNotFoundException e) {
+      log.warn("Built-in JDBC driver class not on classpath: {}", driverClass);
+    }
   }
 
   public JsonObject publicState() {
@@ -327,6 +364,10 @@ public class StateService {
     if ("drivers".equals(type)) {
       require(dataSourceMapper.countByDriverId(id) == 0, "驱动仍被数据源引用");
       DriverEntity existing = driverMapper.findById(id);
+      require(
+          existing == null
+              || !JdbcConnectionManager.BUILTIN_CLASSPATH_FILE.equals(existing.getFileName()),
+          "内置驱动不可删除");
       jdbcConnectionManager.evictDriver(id);
       driverMapper.deleteById(id);
       if (existing != null

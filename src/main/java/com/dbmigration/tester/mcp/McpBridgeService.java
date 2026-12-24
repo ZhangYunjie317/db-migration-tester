@@ -150,8 +150,8 @@ public class McpBridgeService {
   }
 
   public ResponseEntity<byte[]> handleMcp(HttpServletRequest req, String body) throws Exception {
-    if (!isLoopbackRequest(req) || req.getHeader("Origin") != null) {
-      return textResponse(HttpStatus.FORBIDDEN, "Local MCP only");
+    if (req.getHeader("Origin") != null) {
+      return textResponse(HttpStatus.FORBIDDEN, "Browser Origin not allowed on MCP");
     }
     JsonObject cfg = getOrUpdateSettings(new JsonObject());
     if (!b(cfg, "enabled")) {
