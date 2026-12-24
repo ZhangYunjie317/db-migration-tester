@@ -28,7 +28,11 @@ mvn clean package
 
 （Windows PowerShell 使用 `mvn.cmd clean package`），产物位于 `target/db-migration-tester.jar`。
 
-### 3. 启动平台（内网开箱即用）
+### 3. 启动与停止平台（支持双击脚本 / 内网开箱即用）
+
+打包完成后，`target/` 目录下会自动生成 `db-migration-tester.jar` 以及配套启停脚本：
+- **Windows 本地双击使用**：直接双击 `target/start.bat` 后台启动并自动打开浏览器，双击 `target/stop.bat` 优雅关闭服务（支持通过环境变量 `PORT`、`DATA_DIR` 覆盖默认端口 `8080` 和数据目录）。
+- **Linux 服务器使用**：在同目录执行 `./start.sh` 启动、`./stop.sh` 停止。
 
 Fat JAR 默认内置 **Oracle (`ojdbc8 19.24`, `oracle.jdbc.OracleDriver`)** 与 **openGauss / GaussDB (`opengauss-jdbc 5.1.0-og`, `org.opengauss.Driver`)** 驱动，启动后自动注册，无需手工上传即可直接配置数据源（仍支持上传其他自定义 JDBC 驱动）。
 
