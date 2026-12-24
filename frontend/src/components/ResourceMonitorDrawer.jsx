@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 
 function formatUptime(sec) {
@@ -220,7 +221,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     );
   };
 
-  return (
+  return createPortal(
     <div
       className="monitor-drawer-backdrop"
       role="presentation"
@@ -450,6 +451,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
