@@ -14,9 +14,9 @@
 ## 1. 项目概览与架构定位
 
 - **项目名称**：Database Migration Tester（`db-migration-tester`）
-- **当前版本**：`0.3.1`
+- **当前版本**：`0.5.0`
 - **远程仓库**：`https://github.com/ZhangYunjie317/db-migration-tester.git`（主分支 `main`）
-- **核心定位**：面向 **Oracle → GaussDB / openGauss** 数据库迁移场景的一站式 SQL 与 HTTP 接口回归测试辅助平台。
+- **核心定位**：面向 **Oracle → GaussDB / openGauss** 数据库迁移场景的一站式 SQL 与 HTTP 接口回归测试辅助平台（**纯内网离线自用，免登录直连**）。
 - **核心交付形态**：**单一可执行 Fat JAR**（`target/db-migration-tester.jar`）+ 跨平台一键启停脚本（`start.bat`/`stop.bat`/`start.sh`/`stop.sh`），支持**完全离线运行**与**内网开箱即用**：
   - React 前端编译产物内嵌在 JAR 内的 `static/` 目录中，无需额外部署 Nginx 或 Node.js；
   - 内嵌 H2 数据库零外部数据库依赖，启动自动建表并无缝迁移旧版 `state.json`；
@@ -38,16 +38,15 @@ db-migration-tester/
 │   └── start.sh  / stop.sh           # Linux / macOS 启停脚本
 ├── src/
 │   ├── main/java/com/dbmigration/tester/
-│   │   ├── MigrationTesterApplication.java  # 启动入口与 CLI 参数转换（--port/--bind/--data/--shared-token/--allowed-roots）
+│   │   ├── MigrationTesterApplication.java  # 启动入口与 CLI 参数转换（--port/--bind/--data）
 │   │   ├── config/                   # MigrationProperties 配置绑定、DataDirInitializer 数据目录文件锁初始化
-│   │   ├── controller/               # PlatformApiController (/api/**)、McpController (/mcp)、IndexController、GlobalExceptionHandler
-│   │   ├── security/                 # AppSecurityFilter（安全响应头、可选共享令牌鉴权）
+│   │   ├── controller/               # PlatformApiController (/api/**)、McpController (/mcp)、GlobalExceptionHandler
 │   │   ├── service/                  # StateService、JdbcConnectionManager、TaskService、HttpTestService、LegacyStateMigrator
 │   │   ├── engine/                   # GitScanEngine、CallIndex、MyBatisSqlRenderer、SqlClassifier、SqlParameterSampler、SqlExecutionEngine、DmlVerifier、ResultComparator
-│   │   ├── mcp/                      # McpBridgeService（JSON-RPC 2.0，17 项 128k 优化只读/草稿工具与预算护栏）
+│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector（17 项只读/草稿工具）
 │   │   ├── report/                   # ReportService（HTML / XLSX / PDF / JSON 报告导出）
 │   │   ├── mapper/ & model/          # MyBatis Mapper 接口与实体类
-│   │   └── util/                     # CryptoService (AES-GCM)、FileSecurityUtil (ACL)、OgnlSafetyGuard、JsonUtil
+│   │   └── util/                     # CryptoService (AES-GCM)、JsonUtil
 │   ├── main/resources/
 │   │   ├── application.yml           # 应用默认配置（默认 0.0.0.0:8080、开启 gzip 压缩、H2/MyBatis 配置）
 │   │   ├── schema.sql                # H2 数据库表结构与索引定义
@@ -55,16 +54,22 @@ db-migration-tester/
 │   │   ├── fonts/NotoSansSC-Regular.ttf  # 内置中文字体（PDF 报告使用）
 │   │   └── static/                   # 【构建产物，已 gitignore】前端 npm run build 自动输出到此目录
 │   └── test/java/com/dbmigration/tester/
-│       ├── PlatformIntegrationTest.java           # 平台集成、鉴权、压缩、任务与持久化测试
+│       ├── PlatformIntegrationTest.java           # 平台集成、API、MCP、任务与持久化测试
+│       ├── PerformanceBenchmarkTest.java          # 大规模并发、分页、连接池、比对、Git 缓存与报告导出性能压测
+│       ├── CleanupAndPaginationTest.java          # 天数+条数组合清理与 H2 分页查询测试
+│       ├── GitScanAndReportTest.java              # Git 多分支/AST 缓存与多格式报告测试
+│       ├── HttpAndAdvancedCompareTest.java        # HTTP 嵌套忽略/批量执行与高级比对/采样测试
+│       ├── DmlConsistencyTest.java                # DML 双库核验、差异阻断与回滚测试
 │       ├── OracleGaussComparisonAndDmlTest.java   # 双库比对、空串/NULL、DML 校验测试
-│       └── SqlClassifierAndOgnlTest.java          # SQL 分类、注释剥离、OGNL 防注入测试
+│       └── SqlClassifierAndOgnlTest.java          # SQL 分类、注释剥离与动态表达式测试
 ├── frontend/                         # React 18 + Vite 5 前端源码
 │   ├── package.json & vite.config.js # 构建输出到 ../src/main/resources/static，开发代理 /api 和 /mcp
 │   └── src/
-│       ├── App.jsx                   # 主框架、11 个模块路由、全局状态与轮询调度
-│       ├── api/client.js             # 统一请求封装（api / uploadDriver / ensureSession / X-App-Token）
+│       ├── App.jsx                   # 主框架、11 个模块路由、轻量 /api/meta 与分页状态调度
+│       ├── api/client.js             # 统一请求封装（api / uploadDriver）
+│       ├── hooks/                    # 自定义 Hooks（如 useTaskPolling.js）
 │       ├── pages/                    # 11 个业务页面（Home/Drivers/Sources/Repos/Scan/Jobs/Cases/Presets/Apis/Runs/Mcp）
-│       ├── components/               # 公共组件（Badge/DiffBox/JobList/ModalDialog/RunDetailModal/TokenModal）
+│       ├── components/               # 公共组件（Badge/DiffBox/JobList/ModalDialog/RunDetailModal）
 │       ├── utils/                    # jsonExact.js（防大整数精度丢失）、sqlHelpers.js
 │       └── styles/style.css          # 全局离线样式表
 ├── docs/                             # 补充文档（如 version-inventory.md）
@@ -88,7 +93,7 @@ db-migration-tester/
 | **MyBatis** | `3.5.19` (`mybatis-spring-boot-starter 2.3.2`) | SQL 映射放在 `src/main/resources/mapper/*.xml`，开启 `map-underscore-to-camel-case: true` |
 | **嵌入式数据库** | H2 `2.2.224` | 文件模式持久化于 `${dataDir}/platform`，表结构维护在 `schema.sql` |
 | **JSON 序列化** | Gson `2.11.0` | 统一通过 `JsonUtil` 工具类操作 `JsonObject` / `JsonArray` |
-| **Git & Java 分析** | JGit `5.13.3` + JavaParser `3.25.10` | 离线解析 Git 变更与 Java/MyBatis 调用链 |
+| **Git & SQL/Java 分析** | JGit `5.13.3` + JavaParser `3.25.10` + JSqlParser `4.6` | 离线解析 Git 变更、Java/MyBatis 调用链与复杂 SQL AST |
 | **HTTP 客户端** | Apache HttpClient `4.5.14` | 用于接口回归测试，原生支持 `PATCH` 与自定义请求方法 |
 | **报告生成** | Apache PDFBox `2.0.32` + 内置 XLSX/HTML/JSON | PDF 必须兼容离线中文字体 |
 | **内置 JDBC 驱动** | `ojdbc8 19.24.0.0` + `opengauss-jdbc 5.1.0-og` | 均为 JDK 8 兼容版；启动时由 `StateService` 自动注册内置驱动 |
@@ -130,14 +135,14 @@ db-migration-tester/
 ### 3.2 数据库持久化、连接池与资源清理
 
 1. **持久化模式**：所有配置与记录通过 MyBatis 写入嵌入式 H2 数据库；如需新增表或字段，同步更新 `src/main/resources/schema.sql`（使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` 保证老库平滑升级）。
-2. **敏感信息加密**：数据源密码、MCP Bearer Token 落库前**必须**使用 `CryptoService` 加密（AES-128-GCM），绝不向前端或日志明文泄漏密码；密钥文件 `local.key` 需经 `FileSecurityUtil.restrictToOwner` 限制权限（兼容 POSIX 与 Windows NTFS ACL）。
+2. **敏感信息加密**：数据源密码落库前**必须**使用 `CryptoService` 加密（AES-128-GCM），绝不向前端或日志明文泄漏密码。
 3. **内置驱动与连接池**：
    - `JdbcConnectionManager` 按数据源隔离轻量连接池，且自动兼容将 `jdbc:postgresql:` URL 回退适配给内置 `org.opengauss.Driver`；
    - 删除驱动、数据源、测试用例、执行记录或任务时，必须同步释放关联的磁盘 JAR、URLClassLoader、连接池与明细数据，避免文件句柄泄漏（尤其是 Windows 下 JAR 文件锁）。
 
-### 3.3 SQL 解析、安全防护与 Oracle → GaussDB 比对严谨性
+### 3.3 SQL 解析、防呆保护与 Oracle → GaussDB 比对严谨性
 
-1. **OGNL 安全防护**：所有 MyBatis 动态 SQL（`<if>`/`<when>`/`<bind>`/`<foreach>`）在渲染前**必须**经 `OgnlSafetyGuard.validateScript(...)` 校验；正则必须保持引号感知并解码 HTML 实体，严禁被属性内 `>` 或实体编码绕过。
+1. **动态 SQL 渲染**：MyBatis 动态 SQL 通过 `MyBatisSqlRenderer` 渲染，严禁 `${}` 原样拼接（需人工展开），但不再加设 OGNL 关键字黑名单拦截，避免误杀合法业务字段或表达式。
 2. **SQL 分类与语法识别**：`SqlClassifier` 判断只读/DML、多语句分号、`SELECT ... INTO`、`FOR UPDATE/SHARE`、`WHERE` 子句时，必须先剥离注释（`--`、`/* */`）与字符串字面量，并正确支持只读 `WITH` CTE。
 3. **DML 安全优先原则**：
    - 前端默认**不勾选「真实写入」**，DML 用例默认在事务内执行并自动回滚；
@@ -147,12 +152,11 @@ db-migration-tester/
    - 双库结果存在行数或字段值差异时，**必须**标记为「数据差异」并归入复核（`review` / 警告徽章），**绝不可**误标为「执行通过」或计入批量 `passed`；
    - 保持对 `DATE`/`TIMESTAMP`、`CLOB`/`VARCHAR` 兼容类型的归类，安全处理 `Blob`/`NClob`/`SQLXML` 及 `NaN`/`Infinity`，保留「Oracle 空串按 NULL 对比」开关与 `emptyNullOnly` 诊断提示。
 
-### 3.4 内网开箱即用与网络安全平衡
+### 3.4 纯内网直连定位与防呆边界
 
-1. **内网默认直连**：默认绑定 `0.0.0.0:8080`，允许内网同事通过浏览器直接使用（含远程驱动上传与 MCP 配置），**不要擅自恢复仅限 `127.0.0.1` 的回环拦截**。
-2. **可选共享令牌保护**：仅当启动时显式传入 `--shared-token=...` 时才强制访问令牌鉴权；鉴权必须使用 `CryptoService.constantTimeEquals`（常量时间比较），且绝不向未鉴权首页泄漏 Token。
-3. **安全响应头与压缩**：保持 `AppSecurityFilter` 中的 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Cache-Control: no-store`，以及 `application.yml` 中的 HTTP 响应压缩（`server.compression.enabled: true`）。
-4. **SSRF 防护**：`HttpTestService` 保持拦截云元数据地址（如 `169.254.169.254`）与链路本地地址，防止 SSRF。
+1. **纯内网免密自用**：本工具定位于团队内网自用，默认绑定 `0.0.0.0:8080`，网页、`/api/**` 与 `/mcp` 均免鉴权直连，**不要擅自重新引入登录令牌、目录白名单、OGNL 拦截、ACL 文件锁或 HTTP SSRF 封禁等外网防攻击代码**。
+2. **保留核心防呆与数据保护**：继续保留数据源密码 AES-128-GCM 加密存储、DML 默认事务回滚与双库一致性核验、SQL 禁分号多语句、以及 MCP 严禁改码与直接写业务表的护栏。
+3. **性能优化必更文档规范（强制）**：每次实施性能优化（`perf:` 或核心并发/存储/比对/扫描/前端渲染优化）后，**必须补充或运行对应性能基准测试，并将最新的实测性能表现数据同步更新到 `README.md` 的「性能表现」章节后再提交推送**。
 
 ---
 
@@ -220,7 +224,7 @@ db-migration-tester/
 - **严禁提交构建产物与运行期文件**（`.gitignore` 已忽略，切勿 `git add -f`）：
   - `target/`、`frontend/node_modules/`、`frontend/dist/`、`src/main/resources/static/`、`migration-data/`、`*.log`、`*.bak`；
 - 如本地存在个人私有规则文件（例如 `.git/info/exclude` 中忽略的本地配置），不要强制加入版本库；
-- 如本次改动涉及用户可见的新功能、配置项变化或架构调整，需同步更新 `README.md` 与 `CHANGELOG.md`。
+- 如本次改动涉及用户可见的新功能、配置项变化或架构调整，需同步更新 `README.md` 与 `CHANGELOG.md`；**若涉及性能优化，必须将最新的实测性能表现数据更新到 `README.md` 中一并推送**。
 
 ### 步骤 5：规范化中文 Commit 并推送到 GitHub
 
