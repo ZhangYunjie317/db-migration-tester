@@ -85,16 +85,29 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
     ps && poolMax > 0 ? Math.round((ps.activeConnections / poolMax) * 100) : 0;
   const poolActivePct =
     ps && poolMax > 0 && ps.activeConnections > 0
-      ? Math.min(100, Math.max(4, rawActivePct))
+      ? Math.min(100, Math.max(5, rawActivePct))
       : 0;
   const rawIdlePct =
     ps && poolMax > 0 ? Math.round((ps.idleConnections / poolMax) * 100) : 0;
   const poolIdlePct =
     ps && poolMax > 0 && ps.idleConnections > 0
-      ? Math.min(100 - poolActivePct, Math.max(4, rawIdlePct))
+      ? Math.min(100 - poolActivePct, Math.max(5, rawIdlePct))
       : 0;
   const poolWaiting = ps?.threadsAwaitingConnection ?? 0;
-  const poolHot = poolWaiting > 0 || poolActivePct >= 80;
+  const isAlert = !online || poolWaiting > 0 || heapPct > 85;
+  const isWarn = online && !isAlert && (heapPct > 70 || poolActivePct >= 80);
+
+  const statusText = !online ? '已断开' : isAlert ? '高负载' : '运行中';
+  const dotColor = isAlert ? '#f87171' : isWarn ? '#fbbf24' : '#4ade80';
+  const heapBarColor = !online || heapPct > 85
+    ? '#f87171'
+    : heapPct > 70
+      ? '#fbbf24'
+      : heapPct > 40
+        ? '#38bdf8'
+        : '#4cdfc2';
+  const poolBarColor =
+    poolWaiting > 0 ? '#f87171' : poolActivePct >= 80 ? '#fbbf24' : '#4cdfc2';
 
   const tooltipText = online
     ? info
@@ -107,22 +120,6 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
         } · 点击查看实时资源与连接池监控`
       : '服务运行中 · 点击查看实时资源监控'
     : '后端服务连接断开，每 10 秒自动重连检查';
-
-  const dotColor = !online
-    ? '#f87171'
-    : poolWaiting > 0
-      ? '#f87171'
-      : heapPct > 85 || poolActivePct >= 80
-        ? '#fbbf24'
-        : '#4ade80';
-
-  const heapBarColor = !online
-    ? '#f87171'
-    : heapPct > 85
-      ? '#f87171'
-      : heapPct > 70
-        ? '#fbbf24'
-        : '#4cdfc2';
 
   return (
     <>
@@ -146,44 +143,46 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
               className={`engine-dot${online ? ' is-pulse' : ''}`}
               style={{ color: dotColor }}
             />
-            {online ? '服务运行中' : '服务已断开'}
+            {statusText}
           </span>
-          {ps ? (
-            <span
-              className={`engine-pool-pill mon-mono${
-                poolWaiting > 0 ? ' is-alert' : poolHot ? ' is-warn' : ''
-              }`}
-            >
-              {poolWaiting > 0
-                ? `排队 ${poolWaiting}·${ps.poolCount}池`
-                : `${ps.poolCount} 个连接池`}
-            </span>
-          ) : null}
+          <span className="engine-meta-tag mon-mono">
+            {online
+              ? `${ps ? `${ps.poolCount} 池 · ` : ''}${info?.metaStoreDbType || 'H2'}`
+              : '重连中'}{' '}
+            <span className="engine-detail-link">↗</span>
+          </span>
         </div>
 
         {info ? (
-          <>
-            <div className="engine-metric-row mon-mono">
-              <span>
-                内存 {info.heapUsedMb}/{info.heapMaxMb}M
-              </span>
-              <span>存储 {info.metaStoreDbType || 'H2'}</span>
-            </div>
-            <div className="engine-bar">
-              <div
-                className="engine-bar-fill"
-                style={{ width: `${heapPct}%`, background: heapBarColor }}
-              />
+          <div className="engine-metrics">
+            <div className="engine-metric-block">
+              <div className="engine-metric-row mon-mono">
+                <span>内存</span>
+                <span>
+                  <strong>{info.heapUsedMb}</strong>/{info.heapMaxMb}M
+                </span>
+              </div>
+              <div className="engine-bar">
+                <div
+                  className="engine-bar-fill"
+                  style={{ width: `${heapPct}%`, background: heapBarColor }}
+                />
+              </div>
             </div>
 
             {ps ? (
-              <>
+              <div className="engine-metric-block">
                 <div className="engine-metric-row mon-mono">
+                  <span>连接</span>
                   <span>
-                    连接 <strong>{ps.activeConnections}</strong>活/
-                    {ps.idleConnections}闲/{ps.maxPoolSize}
+                    {poolWaiting > 0 ? (
+                      <strong className="engine-wait-alert">
+                        排队{poolWaiting} ·{' '}
+                      </strong>
+                    ) : null}
+                    <strong>{ps.activeConnections}</strong>活/
+                    {ps.idleConnections}闲
                   </span>
-                  <span className="engine-detail-link">详情 ↗</span>
                 </div>
                 <div className="engine-stacked-bar">
                   {poolActivePct > 0 ? (
@@ -191,12 +190,7 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
                       className="pool-stacked-seg"
                       style={{
                         width: `${poolActivePct}%`,
-                        background:
-                          poolWaiting > 0
-                            ? '#f87171'
-                            : poolHot
-                              ? '#fbbf24'
-                              : '#4cdfc2',
+                        background: poolBarColor,
                       }}
                     />
                   ) : null}
@@ -207,9 +201,9 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
                     />
                   ) : null}
                 </div>
-              </>
+              </div>
             ) : null}
-          </>
+          </div>
         ) : null}
       </div>
 

@@ -686,50 +686,53 @@ button:disabled {
 }
 .mon-mono {
   font-family: Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
+  font-variant-numeric: tabular-nums;
 }
 .engine-card {
   padding: 10px 11px;
-  border-radius: 9px;
-  background: #17344b;
-  border: 1px solid #264d6b;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
   color: #cbd8e6;
   font-size: 11px;
   cursor: pointer;
-  transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+  transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.18s ease;
 }
 .engine-card:hover,
 .engine-card:focus-visible {
   outline: none;
-  border-color: #4cdfc2;
-  background: #1c3d57;
-  box-shadow: 0 0 0 2px rgba(76, 223, 194, 0.18);
+  border-color: rgba(76, 223, 194, 0.48);
+  background: rgba(255, 255, 255, 0.085);
+  transform: translateY(-1px);
 }
 .engine-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 .engine-status-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  font-weight: 600;
-  color: #f3f9fc;
+  font-weight: 500;
+  color: #eef6fb;
   white-space: nowrap;
 }
 .engine-dot,
 .monitor-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
   display: inline-block;
   flex-shrink: 0;
 }
 .monitor-dot {
+  width: 7px;
+  height: 7px;
   color: #006e68;
 }
 .engine-dot.is-pulse,
@@ -748,22 +751,20 @@ button:disabled {
     box-shadow: 0 0 0 0 transparent;
   }
 }
-.engine-pool-pill {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(76, 223, 194, 0.16);
-  color: #8bf3dc;
+.engine-meta-tag {
+  font-size: 11px;
+  color: #7ea1bc;
   white-space: nowrap;
 }
-.engine-pool-pill.is-warn {
-  background: rgba(251, 191, 36, 0.2);
-  color: #fde68a;
+.engine-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-.engine-pool-pill.is-alert {
-  background: rgba(248, 113, 113, 0.22);
-  color: #fecaca;
+.engine-metric-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .engine-metric-row {
   display: flex;
@@ -771,11 +772,14 @@ button:disabled {
   justify-content: space-between;
   gap: 4px;
   font-size: 11px;
-  color: #b7cadb;
-  margin-top: 3px;
+  color: #9eb7cb;
 }
 .engine-metric-row strong {
-  color: #ffffff;
+  color: #eef6fb;
+  font-weight: 500;
+}
+.engine-wait-alert {
+  color: #fca5a5 !important;
 }
 .engine-detail-link {
   color: #5eead4;
@@ -783,16 +787,12 @@ button:disabled {
 }
 .engine-bar,
 .engine-stacked-bar {
-  height: 5px;
+  height: 3.5px;
   border-radius: 999px;
-  background: #0d2131;
+  background: rgba(255, 255, 255, 0.1);
   overflow: hidden;
-  margin: 4px 0 6px;
   display: flex;
   width: 100%;
-}
-.engine-stacked-bar {
-  margin-bottom: 1px;
 }
 .engine-bar-fill {
   height: 100%;
