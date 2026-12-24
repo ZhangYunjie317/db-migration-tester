@@ -1,0 +1,7 @@
+# Build outputs and runtime data
+versions/*/build/
+migration-data/
+*.bak
+*.log
+.DS_Store
+Thumbs.db

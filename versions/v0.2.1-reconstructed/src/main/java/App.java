@@ -150,7 +150,14 @@ public class App {
           state.add(a, new JsonArray());
         state.addProperty("backup", copy.getFileName().toString());
       }
-      state.addProperty("version", "0.2.0");
+      state.addProperty("version", "0.2.1");
+      save();
+    }
+    if ("0.2.0".equals(s(state, "version"))) {
+      Path copy = ROOT.resolve("state-v020-" + System.currentTimeMillis() + ".bak");
+      Files.copy(f, copy);
+      privateFile(copy);
+      state.addProperty("version", "0.2.1");
       save();
     }
     Tasks.restore();
@@ -229,6 +236,12 @@ public class App {
       for (JsonElement el : arr(state, "sources"))
         require(!s(el.getAsJsonObject(), "driver").equals(id), "驱动仍被数据源引用");
     if (t.equals("sources"))
+      for (JsonElement el : arr(state, "cases"))
+        require(
+            !s(el.getAsJsonObject(), "source").equals(id)
+                && !s(el.getAsJsonObject(), "target").equals(id),
+            "数据源仍被 SQL 用例引用，请先调整用例");
+    if (t.equals("sources"))
       for (JsonElement el : arr(state, "repos"))
         require(
             !s(el.getAsJsonObject(), "source").equals(id)
@@ -274,6 +287,8 @@ public class App {
   static JsonObject upload(HttpExchange ex) throws Exception {
     String name = ex.getRequestHeaders().getFirst("X-Driver-Name"),
         clazz = ex.getRequestHeaders().getFirst("X-Driver-Class");
+    if ("uri".equals(ex.getRequestHeaders().getFirst("X-Name-Encoding")) && name != null)
+      name = URLDecoder.decode(name, "UTF-8");
     require(name != null && name.toLowerCase().endsWith(".jar"), "请选择 JAR");
     require("true".equals(ex.getRequestHeaders().getFirst("X-Trusted")), "请确认可信驱动");
     String uid = id();
@@ -306,7 +321,9 @@ public class App {
   }
 
   static JsonArray discover(String path) throws Exception {
+    require(!path.trim().isEmpty(), "请填写项目根目录");
     Path base = Paths.get(path).toRealPath();
+    require(Files.isDirectory(base), "项目路径必须是目录");
     JsonArray a = new JsonArray();
     try (java.util.stream.Stream<Path> stream = Files.walk(base, 5)) {
       Iterator<Path> it = stream.iterator();
@@ -324,7 +341,9 @@ public class App {
   static JsonArray commits(String path) throws Exception {
     JsonArray a = new JsonArray();
     try (Git g = git(path)) {
-      for (RevCommit c : g.log().all().setMaxCount(250).call())
+      ObjectId head = g.getRepository().resolve("HEAD");
+      require(head != null, "仓库还没有提交");
+      for (RevCommit c : g.log().setMaxCount(250).call())
         a.add(
             jo(
                 "id",
@@ -334,7 +353,9 @@ public class App {
                 "time",
                 new java.util.Date(c.getCommitTime() * 1000L).toString(),
                 "parent",
-                c.getParentCount() == 1 ? c.getParent(0).getName() : ""));
+                c.getParentCount() >= 1 ? c.getParent(0).getName() : "",
+                "parents",
+                c.getParentCount()));
     }
     return a;
   }
@@ -697,6 +718,7 @@ public class App {
         if (t.equals("date")) return java.sql.Date.valueOf(v);
         if (t.equals("timestamp")) return java.sql.Timestamp.valueOf(v);
         if (t.equals("bytes")) return Base64.getDecoder().decode(v);
+        if (t.equals("decimal")) return new BigDecimal(v);
         if (t.equals("long")) return Long.valueOf(v);
       }
       Map<String, Object> m = new LinkedHashMap<>();
@@ -717,6 +739,7 @@ public class App {
     String sql;
     List<Object> values = new ArrayList<>();
     List<String> names = new ArrayList<>();
+    Set<String> missing = new LinkedHashSet<>();
     List<Integer> types = new ArrayList<>();
 
     JsonObject json() {
@@ -730,6 +753,9 @@ public class App {
     Bound b = new Bound();
     if (!script.contains("#{") && !script.trim().startsWith("<script>")) {
       b.sql = script.trim();
+      if (b.sql.contains("?")
+          && arr(params, "_args").size() == 0
+          && b.sql.replaceAll("'(?:''|[^'])*'", "").contains("?")) b.missing.add("_args");
       for (JsonElement e : arr(params, "_args")) b.values.add(value(e));
       return b;
     }
@@ -740,6 +766,7 @@ public class App {
     MetaObject m = c.newMetaObject(map);
     for (ParameterMapping p : bs.getParameterMappings()) {
       String name = p.getProperty();
+      if (!bs.hasAdditionalParameter(name) && !Engine.has(params, name)) b.missing.add(name);
       b.names.add(name);
       b.types.add(p.getJdbcType() == null ? Types.VARCHAR : p.getJdbcType().TYPE_CODE);
       b.values.add(
@@ -990,6 +1017,7 @@ public class App {
     Bound old = render(s(c, "oldScript"), params), ne = render(s(c, "newScript"), params);
     String k = kind(old.sql), kk = kind(ne.sql);
     require(k.equals(kk), "两端 SQL 操作类型不同");
+    Engine.required(old, ne);
     boolean write = !k.equals("SELECT");
     require(!write || b(req, "confirmWrite"), "写入必须确认");
     boolean commit = b(req, "commit");
@@ -1051,6 +1079,8 @@ public class App {
         Bound
             va = s(c, "oldVerify").isEmpty() ? verifyBound(old) : manual(s(c, "oldVerify"), params),
             vz = s(c, "newVerify").isEmpty() ? verifyBound(ne) : manual(s(c, "newVerify"), params);
+        if (va != null) Engine.required(va);
+        if (vz != null) Engine.required(vz);
         if (va != null) require(kind(va.sql).equals("SELECT"), "验证语句必须为 SELECT");
         if (vz != null) require(kind(vz.sql).equals("SELECT"), "验证语句必须为 SELECT");
         JsonObject preA = va == null ? null : query(a, va), preZ = vz == null ? null : query(z, vz);
@@ -1118,7 +1148,10 @@ public class App {
           status = "数据差异".equals(s(d, "status")) ? "数据差异" : "执行成功，需确认预期值";
         }
         result.addProperty("status", status);
-        if (commit) {
+        if (commit && (x != y || x == 0)) {
+          result.addProperty("mode", "影响行数不一致或为零，已请求回滚");
+          result.addProperty("status", status + " · 已回滚");
+        } else if (commit) {
           result.addProperty("commitStarted", true);
           a.commit();
           ca = true;
@@ -1152,6 +1185,10 @@ public class App {
           z.close();
         } catch (Exception ignored) {
         }
+      }
+      if (result.has("oracleRollbackError") || result.has("gaussRollbackError")) {
+        if (!ca && !cz) result.addProperty("status", "回滚状态待确认");
+        result.addProperty("error", s(result, "error") + " 回滚异常，请核查两库");
       }
       result.addProperty("oracleCommitted", ca);
       result.addProperty("gaussCommitted", cz);
@@ -1192,7 +1229,11 @@ public class App {
               .matcher(script);
       while (m.find()) tables.add(m.group(1));
       JsonArray matched = new JsonArray(), errors = new JsonArray();
-      for (JsonElement el : arr(state, "sources")) {
+      JsonArray sources;
+      synchronized (LOCK) {
+        sources = arr(state, "sources").deepCopy();
+      }
+      for (JsonElement el : sources) {
         JsonObject ds = el.getAsJsonObject();
         String role = s(ds, "role");
         if (!role.isEmpty() && !role.equals(side)) continue;
@@ -1214,9 +1255,13 @@ public class App {
                   conn.getMetaData()
                       .getTables(
                           null, schema, variant, new String[] {"TABLE", "VIEW", "SYNONYM"})) {
-                if (rs.next()) {
-                  found = true;
-                  break;
+                while (rs.next()) {
+                  if (name.equalsIgnoreCase(rs.getString("TABLE_NAME"))
+                      && (schema == null
+                          || schema.equalsIgnoreCase(rs.getString("TABLE_SCHEM")))) {
+                    found = true;
+                    break;
+                  }
                 }
               }
             }
@@ -1270,7 +1315,15 @@ public class App {
 
   static JsonObject apiRun(JsonObject req) throws Exception {
     require(b(req, "confirm"), "请确认 HTTP 请求可能产生业务写入");
-    JsonObject c = get("apis", s(req, "id"));
+    JsonObject c;
+    synchronized (LOCK) {
+      c = get("apis", s(req, "id")).deepCopy();
+    }
+    JsonObject before = c.deepCopy();
+    String only = s(req, "side");
+    for (String side : new String[] {"oracle", "gauss"})
+      if (only.isEmpty() || only.equals(side))
+        require(!s(c, side + "Base").trim().isEmpty(), "请先保存 " + side + " 服务地址");
     JsonObject run =
         jo(
             "id",
@@ -1317,7 +1370,11 @@ public class App {
         || (run.has("gauss") && obj(run, "gauss").has("error"))) status = "执行失败";
     run.addProperty("status", status);
     synchronized (LOCK) {
-      upsert("apis", c);
+      for (JsonElement el : arr(state, "apis"))
+        if (el.equals(before)) {
+          upsert("apis", c);
+          break;
+        }
       Engine.persistRun(run);
     }
     return run;
@@ -1404,8 +1461,7 @@ public class App {
 
   static byte[] pdf() throws Exception {
     try (org.apache.pdfbox.pdmodel.PDDocument d = new org.apache.pdfbox.pdmodel.PDDocument()) {
-      org.apache.pdfbox.pdmodel.font.PDFont font =
-          org.apache.pdfbox.pdmodel.font.PDType1Font.HELVETICA;
+      org.apache.pdfbox.pdmodel.font.PDFont font = null;
       String path = System.getProperty("migration.pdfFont", "");
       if (!path.isEmpty())
         font = org.apache.pdfbox.pdmodel.font.PDType0Font.load(d, new File(path));
@@ -1416,12 +1472,14 @@ public class App {
             path = "embedded";
           }
         }
+      if (font == null) font = org.apache.pdfbox.pdmodel.font.PDType1Font.HELVETICA;
       List<String> lines = new ArrayList<>();
       lines.add("数据库迁移测试报告 / " + now());
       lines.add(Reports.overview());
       for (JsonElement el : Reports.selected.get()) {
         JsonObject r = el.getAsJsonObject();
-        lines.add(s(r, "time") + " | " + s(r, "name") + " | " + s(r, "status"));
+        lines.add(
+            Reports.batch(r) + " | " + s(r, "time") + " | " + s(r, "name") + " | " + s(r, "status"));
         lines.add(s(r, "difference") + " " + Engine.brief(r));
         lines.add(Reports.delta(r));
       }
@@ -1503,12 +1561,30 @@ public class App {
           require(
               Arrays.asList("repos", "cases", "apis", "sources", "presets").contains(t), "类型不支持");
           JsonObject o = obj(q, "item");
+          if (t.equals("repos")) {
+            require(
+                !s(o, "name").trim().isEmpty() && !s(o, "path").trim().isEmpty(),
+                "微服务名称和仓库路径不能为空");
+            require(
+                s(o, "source").isEmpty() || !s(o, "source").equals(s(o, "target")),
+                "源库和目标库不能相同");
+          }
+          if (t.equals("apis")) {
+            o.remove("oracleResponse");
+            o.remove("gaussResponse");
+          }
           if (t.equals("cases")) {
+            require(!s(o, "name").trim().isEmpty(), "请填写测试项名称");
+            require(!o.has("params") || o.get("params").isJsonObject(), "参数必须是 JSON 对象");
             o.remove("confirmWrite");
             o.remove("confirmRisk");
             o.remove("commit");
           }
           if (t.equals("sources")) {
+            require(!s(o, "name").trim().isEmpty(), "请填写数据源名称");
+            require(s(o, "url").startsWith("jdbc:"), "请填写以 jdbc: 开头的连接串");
+            require(!s(o, "driver").isEmpty(), "请选择已上传的驱动");
+            get("drivers", s(o, "driver"));
             String pass = s(o, "password");
             if (!pass.isEmpty()) o.addProperty("encrypted", crypt(pass, true));
             else if (!s(o, "id").isEmpty())
@@ -1616,7 +1692,7 @@ public class App {
   }
 
   public static void main(String[] args) throws Exception {
-    System.out.println("DB Migration Tester 0.2.0 | loading " + ROOT);
+    System.out.println("DB Migration Tester 0.2.1 | loading " + ROOT);
     init();
     int port = 8080;
     String host = "127.0.0.1";

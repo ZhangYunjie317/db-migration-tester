@@ -62,7 +62,7 @@ class Engine extends App {
     if (b(r, "stored")) return r.deepCopy();
     JsonObject t = new JsonObject();
     for (String k :
-        "id caseId batch name time status type difference oracleAffected gaussAffected oracleCommitted gaussCommitted retryOf retryId service"
+        "id caseId batch name time status type difference oracleAffected gaussAffected oracleCommitted gaussCommitted retryOf retryId retryStatus service mode variant"
             .split(" ")) if (r.has(k)) t.add(k, r.get(k));
     t.addProperty("brief", brief(r));
     for (String side : new String[] {"oracle", "gauss"}) {
@@ -81,12 +81,22 @@ class Engine extends App {
     r.addProperty("time", now());
     for (String k :
         new String[] {
-          "batch", "service", "retryOf", "before", "after", "path", "params", "source", "target"
+          "batch",
+          "service",
+          "retryOf",
+          "before",
+          "after",
+          "path",
+          "params",
+          "source",
+          "target",
+          "variant"
         }) if (c.has(k)) r.add(k, c.get(k));
     persistRun(r);
   }
 
   static JsonObject execute(JsonObject c) throws Exception {
+    require(!s(c, "source").isEmpty() && !s(c, "target").isEmpty(), "请先选择两端数据源");
     Bound sql = render(s(c, "oldScript"), obj(c, "params"));
     String typ = kind(sql.sql);
     JsonObject r;
@@ -249,6 +259,14 @@ class Engine extends App {
     return o;
   }
 
+  static void required(Bound... bounds) {
+    Set<String> missing = new LinkedHashSet<>();
+    for (Bound b : bounds) missing.addAll(b.missing);
+    require(
+        missing.isEmpty(),
+        "缺少绑定参数 " + String.join(", ", missing) + "，如需传空值请在 JSON 中显式填写 null");
+  }
+
   static String skip(JsonObject c) {
     try {
       require(!b(c, "pending") && !s(c, "status").startsWith("历史参数"), "参数待验证");
@@ -256,9 +274,7 @@ class Engine extends App {
         Bound v = render(s(c, key), obj(c, "params"));
         String type = kind(v.sql);
         if (!type.equals("SELECT")) require(b(c, "confirmWrite"), "未授权写入");
-        for (String name : v.names)
-          if (!name.startsWith("__frch_")) require(has(obj(c, "params"), name), "缺少参数 " + name);
-        if (v.sql.contains("?") && v.values.isEmpty()) return "缺少参数";
+        required(v);
       }
       return "";
     } catch (Exception e) {
@@ -379,9 +395,7 @@ class Engine extends App {
     Bound x = render(s(c, "oldScript"), p), y = render(s(c, "newScript"), p);
     String kind = kind(x.sql);
     require(kind.equals(kind(y.sql)), "两端操作类型不同");
-    for (Bound bd : new Bound[] {x, y})
-      for (String name : bd.names)
-        if (!name.startsWith("__frch_")) require(has(p, name), "缺少 " + name);
+    required(x, y);
     if (!kind.equals("SELECT")) {
       require(!kind.equals("INSERT"), "INSERT 需人工审核新增值");
       x = verifyBound(x);
@@ -406,14 +420,22 @@ class Engine extends App {
   static JsonObject generate(JsonObject c, int max, JsonObject exclude) throws Exception {
     max = Math.min(10, Math.max(1, max));
     JsonObject fixed = defaults(c), base = fixed.deepCopy();
-    if (exclude == null && !s(c, "status").startsWith("历史") && s(c, "origin").isEmpty())
+    if (exclude == null
+        && !s(c, "status").startsWith("历史")
+        && (s(c, "origin").isEmpty() || s(c, "origin").equals("人工填写")))
       merge(fixed, obj(c, "params"));
     merge(base, obj(c, "params"));
     if (exclude != null) merge(base, fixed);
     Set<String> names = params(s(c, "oldScript") + " " + s(c, "newScript"));
     JsonArray choices = new JsonArray(), trials = new JsonArray();
     LinkedHashMap<JsonObject, String> pool = new LinkedHashMap<>();
-    if (names.isEmpty() || base.size() > 0) pool.put(base.deepCopy(), "当前参数 / 预设");
+    boolean complete = true;
+    for (String name : names)
+      if (!has(base, name)) {
+        complete = false;
+        break;
+      }
+    if (complete) pool.put(base.deepCopy(), "当前参数 / 预设");
     for (JsonElement h : arr(c, "history")) {
       JsonObject copy = h.getAsJsonObject().deepCopy();
       merge(copy, fixed);
@@ -452,7 +474,8 @@ class Engine extends App {
           else if (name.matches("(?i).*(pageNum|pageNo)$")) put(rule, name, new JsonPrimitive(1));
           else if (name.matches("(?i).*offset$")) put(rule, name, new JsonPrimitive(0));
         }
-      if (names.isEmpty() || rule.size() > 0) pool.putIfAbsent(rule, "分页规则");
+      if (names.isEmpty() || (rule.size() > 0 && names.stream().anyMatch(x -> has(rule, x))))
+        pool.putIfAbsent(rule, "分页规则");
       int attempts = 0;
       for (Map.Entry<JsonObject, String> entry : pool.entrySet()) {
         JsonObject p = entry.getKey();

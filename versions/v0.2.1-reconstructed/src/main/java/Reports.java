@@ -75,7 +75,12 @@ class Reports extends App {
           "SQL 差异",
           "原 SQL",
           "新 SQL",
-          "复测关联"
+          "复测关联",
+          "记录 ID",
+          "用例分支",
+          "执行方式",
+          "Oracle 已提交",
+          "GaussDB 已提交"
         });
     for (JsonElement e : selected.get()) {
       JsonObject r = e.getAsJsonObject(), t = Engine.summary(r);
@@ -93,7 +98,12 @@ class Reports extends App {
             delta(r),
             sql(r, "old"),
             sql(r, "new"),
-            s(r, "retryId") + s(r, "retryOf")
+            s(r, "retryId") + s(r, "retryOf"),
+            s(r, "id"),
+            s(r, "variant"),
+            s(r, "mode"),
+            s(r, "oracleCommitted"),
+            s(r, "gaussCommitted")
           });
     }
     l.add(new String[] {overview()});

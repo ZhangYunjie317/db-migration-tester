@@ -43,10 +43,12 @@ class Tasks extends App {
     }
 
     synchronized JsonObject snapshot() {
-      JsonObject q = info.deepCopy();
-      q.remove("request");
-      q.remove("done");
-      q.remove("log");
+      JsonObject q = new JsonObject();
+      for (Map.Entry<String, JsonElement> e : info.entrySet()) {
+        String k = e.getKey();
+        if (!k.equals("request") && !k.equals("done") && !k.equals("log"))
+          q.add(k, e.getValue().deepCopy());
+      }
       return q;
     }
 
@@ -69,9 +71,14 @@ class Tasks extends App {
       require(!active && !s(info, "state").equals("完成"), "任务正在执行或已完成");
       require(!s(info, "type").equals("执行") || n(info, "started", 0) == 0, "执行批次禁止自动重放，请重新选择");
       stop = false;
-      active = true;
       set("state", "排队中", "started", 1, "error", "");
-      persist();
+      try {
+        persist();
+      } catch (IOException e) {
+        set("state", "保存失败", "error", e.toString());
+        throw e;
+      }
+      active = true;
       pool.submit(
           () -> {
             try {
@@ -102,6 +109,10 @@ class Tasks extends App {
       if (stop) throw new CancellationException();
     }
 
+    synchronized void tally(String key) {
+      set(key, n(info, key, 0) + 1);
+    }
+
     synchronized void finish(String key, int added) throws IOException {
       arr(info, "done").add(key);
       set("count", arr(info, "done").size(), "found", n(info, "found", 0) + added);
@@ -118,7 +129,7 @@ class Tasks extends App {
     }
 
     synchronized JsonObject logs() {
-      return jo("log", arr(info, "log"), "task", snapshot());
+      return jo("log", arr(info, "log").deepCopy(), "task", snapshot());
     }
   }
 
@@ -200,6 +211,7 @@ class Tasks extends App {
                 new JsonArray(),
                 "found",
                 0));
+    if (type.equals("执行")) j.set("passed", 0, "failed", 0, "review", 0, "skipped", 0);
     jobs.put(uid, j);
     j.launch();
     return j.snapshot();
@@ -390,7 +402,8 @@ class Tasks extends App {
       int added = 0;
       try {
         if (s(j.info, "type").equals("参数")) {
-          JsonObject gen = Engine.generate(c, n(q, "max", 3), null);
+          JsonObject gen =
+              Engine.generate(c, n(c, "variant", 1) > 1 ? 1 : n(q, "max", 3), null);
           JsonArray candidates = arr(gen, "candidates");
           synchronized (LOCK) {
             JsonObject live = get("cases", key);
@@ -400,14 +413,32 @@ class Tasks extends App {
               if (added > 0 && !b(candidate, "sampled")) continue;
               JsonObject saved = c.deepCopy();
               if (added > 0) saved.addProperty("id", id());
+              if (s(saved, "group").isEmpty()) saved.addProperty("group", key);
               saved.add("params", obj(candidate, "params"));
+              if (added > 0) {
+                boolean dup = false;
+                for (JsonElement ex : arr(state, "cases")) {
+                  JsonObject old = ex.getAsJsonObject();
+                  if (!s(old, "group").equals(s(saved, "group"))
+                      || !s(old, "scanId").equals(s(saved, "scanId"))) continue;
+                  if (s(old, "oldScript").equals(s(saved, "oldScript"))
+                      && s(old, "newScript").equals(s(saved, "newScript"))
+                      && s(old, "source").equals(s(saved, "source"))
+                      && s(old, "target").equals(s(saved, "target"))
+                      && obj(old, "params").equals(obj(saved, "params"))) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (dup) continue;
+              }
+              if (!b(candidate, "sampled")) j.tally("pending");
               saved.addProperty("origin", s(candidate, "note"));
               saved.addProperty("status", b(candidate, "sampled") ? "参数已就绪" : "待 AI / 人工补充");
               saved.addProperty("pending", !b(candidate, "sampled"));
               saved.add("trials", arr(gen, "trials"));
-              saved.addProperty("variant", added + 1);
+              saved.addProperty("variant", added == 0 ? n(c, "variant", 1) : added + 1);
               saved.addProperty("paramJob", j.uid);
-              if (s(saved, "group").isEmpty()) saved.addProperty("group", key);
               putCase(saved);
               added++;
             }
@@ -420,20 +451,32 @@ class Tasks extends App {
           c.addProperty("confirmRisk", false);
           String why = Engine.skip(c);
           if (!why.isEmpty()) {
+            j.tally("skipped");
             Engine.record(c, jo("status", "跳过", "error", why));
           } else {
-            Engine.execute(c);
+            JsonObject r = Engine.execute(c);
+            String st = s(r, "status");
+            j.tally(
+                st.equals("执行通过") || st.equals("测试通过")
+                    ? "passed"
+                    : st.contains("失败") ? "failed" : "review");
             added = 1;
           }
         }
       } catch (Exception e) {
+        j.tally(s(j.info, "type").equals("执行") ? "skipped" : "pending");
         j.log(s(c, "name") + " · " + e.getMessage());
         if (s(j.info, "type").equals("执行"))
           Engine.record(c, jo("status", "跳过", "error", e.getMessage()));
         else
           synchronized (LOCK) {
-            JsonObject live = get("cases", key);
-            if (live.equals(c)) {
+            JsonObject live;
+            try {
+              live = get("cases", key);
+            } catch (IllegalArgumentException ignored) {
+              live = null;
+            }
+            if (live != null && live.equals(c)) {
               live.addProperty("pending", true);
               live.addProperty("status", "待 AI / 人工补充");
               live.addProperty("origin", e.getMessage());
@@ -515,6 +558,7 @@ class Tasks extends App {
         }
       case "/api/mcp/settings":
         return Bridge.settings(q);
+      case "/api/apiRun":
       case "/api/commits":
       case "/api/discover":
       case "/api/testConnection":
