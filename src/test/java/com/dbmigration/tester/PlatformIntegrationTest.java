@@ -640,6 +640,7 @@ class PlatformIntegrationTest {
         // 13. System resource & connection pool monitor endpoints
         JsonObject sysInfo = postApi("system/info", new JsonObject());
         assertEquals("0.5.0", s(sysInfo, "version"));
+        assertFalse(s(sysInfo, "dataDir").isEmpty());
         assertTrue(n(sysInfo, "heapMaxMb", 0) > 0);
         assertTrue(n(sysInfo, "threadCount", 0) > 0);
         assertTrue(n(obj(sysInfo, "poolSummary"), "poolCount", 0) >= 1);

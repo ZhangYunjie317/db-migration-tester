@@ -376,6 +376,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   <span>核心 {sys.processors}C</span>
                   <span>线程 {sys.threadCount}</span>
                   <span>运行 {formatUptime(sys.uptimeSec)}</span>
+                  <span title={sys.dataDirFull || ''}>
+                    目录 {sys.dataDir || './migration-data'}
+                  </span>
                   <span>零 RTT 复用 {sys.zeroRttReuseCount ?? 0}</span>
                   <span>
                     缓存 XML:{sys.xmlCacheSize ?? 0} / AST:{sys.astCacheSize ?? 0}

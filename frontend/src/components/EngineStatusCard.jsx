@@ -212,6 +212,20 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
         onClose={() => setDrawerOpen(false)}
         onPoolChanged={() => triggerRefreshSystemInfo(true)}
       />
+
+      <div className="foot">
+        <div>离线运行 · Java 8</div>
+        <div
+          className="foot-dir mon-mono"
+          title={
+            info?.dataDirFull
+              ? `数据保存路径：${info.dataDirFull}`
+              : '数据保存路径'
+          }
+        >
+          数据目录 {info?.dataDir || './migration-data'}
+        </div>
+      </div>
     </>
   );
 });

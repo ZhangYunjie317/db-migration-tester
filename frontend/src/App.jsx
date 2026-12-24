@@ -946,11 +946,6 @@ export default function App() {
         </nav>
         <div className="sider-footer">
           <EngineStatusCard />
-          <div className="foot">
-            离线运行 · Java 8
-            <br />
-            数据保存在运行目录
-          </div>
         </div>
       </aside>
 

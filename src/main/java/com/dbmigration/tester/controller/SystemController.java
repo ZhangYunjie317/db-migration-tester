@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -110,6 +112,9 @@ public class SystemController {
     out.addProperty("heapMaxMb", maxMb);
     out.addProperty("heapPct", heapPct);
     out.addProperty("metaStoreDbType", "H2");
+    Path rootPath = properties.getRootPath();
+    out.addProperty("dataDir", formatRelativePath(rootPath, "./migration-data"));
+    out.addProperty("dataDirFull", rootPath.toAbsolutePath().normalize().toString().replace('\\', '/'));
     out.addProperty("zeroRttReuseCount", jdbcConnectionManager.getZeroRttReuseCount());
     out.addProperty("xmlCacheSize", GitScanEngine.xmlCacheSize());
     out.addProperty("astCacheSize", CallIndex.astCacheSize());
@@ -319,6 +324,27 @@ public class SystemController {
       return "MySQL";
     }
     return "JDBC";
+  }
+
+  private static String formatRelativePath(Path path, String fallback) {
+    if (path == null) {
+      return fallback;
+    }
+    try {
+      Path cwd = Paths.get("").toAbsolutePath().normalize();
+      Path abs = path.toAbsolutePath().normalize();
+      String rel = cwd.relativize(abs).toString().replace('\\', '/');
+      if (rel.isEmpty()) {
+        return ".";
+      }
+      if (rel.startsWith("./") || rel.startsWith("../")) {
+        return rel;
+      }
+      return "./" + rel;
+    } catch (Exception ignored) {
+      // Different drive root on Windows: fall back to clean normalized path
+      return path.toAbsolutePath().normalize().toString().replace('\\', '/');
+    }
   }
 
   private static String maskJdbcUrl(String url) {

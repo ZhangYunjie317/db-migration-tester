@@ -683,6 +683,16 @@ button:disabled {
 }
 .sider-footer .foot {
   margin-top: 0;
+  line-height: 1.65;
+  font-size: 11px;
+  color: #88a4bc;
+  padding: 0 2px;
+}
+.foot-dir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #9db7cc;
 }
 .mon-mono {
   font-family: Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
