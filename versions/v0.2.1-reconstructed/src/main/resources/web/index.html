@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="app-token" content="__APP_TOKEN__" />
+    <title>数据库迁移回归测试平台</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <span class="logo">↔</span>
+        <div>迁移测试平台<small>DB Migration Tester · 0.2.1</small></div>
+      </div>
+      <nav id="nav"></nav>
+      <div class="foot">离线运行 · Java 8<br />数据保存在运行目录</div>
+    </aside>
+    <main>
+      <header>
+        <div>
+          <div class="eyebrow">Oracle　→　GaussDB</div>
+          <h1 id="title">工作台</h1>
+        </div>
+        <button id="refresh" class="quiet">刷新数据</button>
+      </header>
+      <div id="notice" role="status"></div>
+      <section id="content"></section>
+    </main>
+    <dialog id="dialog">
+      <div id="modal-notice"></div>
+      <div id="dialog-body"></div>
+      <button id="close-dialog" class="quiet">关闭</button>
+    </dialog>
+    <script src="/diff.min.js"></script>
+    <script src="/app.js"></script>
+    <script src="/v2.js"></script>
+  </body>
+</html>

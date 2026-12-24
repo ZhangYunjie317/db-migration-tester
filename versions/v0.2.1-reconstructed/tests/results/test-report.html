@@ -1,0 +1,1955 @@
+<!doctype html><meta charset=utf-8><title>回归测试报告</title><style>body{font:14px system-ui;margin:5%;color:#163450}article{padding:14px;border-bottom:1px solid #c8d6e2}pre{white-space:pre-wrap;overflow-wrap:anywhere}b{color:#126655}</style><h1>回归测试报告</h1><p>共 17 条记录 · {执行通过=6, 待确认=3, 测试通过=4, 测试失败=2, 等待另一环境=1, 响应一致=1}</p><article><h3>demo.UserMapper.find · 执行通过</h3><p>单次 · 2026-12-23 17:27:55 一致</p><b></b><pre>− u.  →  + COALESCE(u.name,&#39;&#39;) AS </pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;c50d5cc3-1cb4-4b2a-ad8f-752c1a155067&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:55&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT u.id,u.name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?&quot;,
+    &quot;values&quot;: [
+      &quot;D001&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;code&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT u.id,COALESCE(u.name,\u0027\u0027) AS name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?&quot;,
+    &quot;values&quot;: [
+      &quot;D001&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;code&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;执行通过&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 4
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 4
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: true,
+    &quot;rawRowsEqual&quot;: true,
+    &quot;countEqual&quot;: true,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;测试通过&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;一致&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 0,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;code&quot;: &quot;D001&quot;,
+    &quot;status&quot;: 0
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 待确认</h3><p>单次 · 2026-12-23 17:27:56 行数差异 1 / 0</p><b></b><pre>−   →  +  AND id &lt;&gt; 10</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;29b8c656-c309-4690-95e5-c86abfa17733&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10&quot;,
+    &quot;values&quot;: [
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;待确认&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: false,
+    &quot;rawRowsEqual&quot;: false,
+    &quot;countEqual&quot;: false,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;数据差异&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;行数差异 1 / 0&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: -1,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 1,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 10
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;,
+  &quot;retryTrials&quot;: [
+    {
+      &quot;oracle&quot;: true,
+      &quot;gauss&quot;: true,
+      &quot;valid&quot;: true,
+      &quot;params&quot;: {
+        &quot;id&quot;: 20
+      }
+    }
+  ],
+  &quot;retryId&quot;: &quot;4626a5bc-293b-4d0e-b960-7f0f1643398f&quot;,
+  &quot;retryStatus&quot;: &quot;执行通过&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 替代参数复测 · 执行通过</h3><p>单次 · 2026-12-23 17:27:56 一致</p><b></b><pre>−   →  +  AND id &lt;&gt; 10</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;4626a5bc-293b-4d0e-b960-7f0f1643398f&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find · 替代参数复测&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      20
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10&quot;,
+    &quot;values&quot;: [
+      20
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;执行通过&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        20,
+        &quot;Bob&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        20,
+        &quot;Bob&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: true,
+    &quot;rawRowsEqual&quot;: true,
+    &quot;countEqual&quot;: true,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;测试通过&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;一致&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 0,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;retryOf&quot;: &quot;29b8c656-c309-4690-95e5-c86abfa17733&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 20
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 待确认</h3><p>单次 · 2026-12-23 17:27:56 行数差异 0 / 1</p><b></b><pre>−  AND id &lt;&gt; 10  →  + </pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;e20e7b5a-91db-4d8e-9574-4753141958dd&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10&quot;,
+    &quot;values&quot;: [
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;待确认&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 2
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 1
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: false,
+    &quot;rawRowsEqual&quot;: false,
+    &quot;countEqual&quot;: false,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;数据差异&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;行数差异 0 / 1&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: -1,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 1,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 10
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;,
+  &quot;retryTrials&quot;: [
+    {
+      &quot;oracle&quot;: true,
+      &quot;gauss&quot;: true,
+      &quot;valid&quot;: true,
+      &quot;params&quot;: {
+        &quot;id&quot;: 20
+      }
+    }
+  ],
+  &quot;retryId&quot;: &quot;a07a548e-7e04-4de1-8c2b-0b75be3aca01&quot;,
+  &quot;retryStatus&quot;: &quot;执行通过&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 替代参数复测 · 执行通过</h3><p>单次 · 2026-12-23 17:27:56 一致</p><b></b><pre>−  AND id &lt;&gt; 10  →  + </pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;a07a548e-7e04-4de1-8c2b-0b75be3aca01&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find · 替代参数复测&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10&quot;,
+    &quot;values&quot;: [
+      20
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      20
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;执行通过&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        20,
+        &quot;Bob&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        20,
+        &quot;Bob&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: true,
+    &quot;rawRowsEqual&quot;: true,
+    &quot;countEqual&quot;: true,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;测试通过&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;一致&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 0,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;retryOf&quot;: &quot;e20e7b5a-91db-4d8e-9574-4753141958dd&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 20
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 待确认</h3><p>单次 · 2026-12-23 17:27:56 一致</p><b></b><pre>−   →  +  AND id &lt;&gt; 10</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;078827cf-2dcc-4969-89c1-6b7bec862855&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      900
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10&quot;,
+    &quot;values&quot;: [
+      900
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;待确认&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: true,
+    &quot;rawRowsEqual&quot;: true,
+    &quot;countEqual&quot;: true,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;空结果待确认&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;一致&quot;,
+  &quot;alignment&quot;: {
+    &quot;message&quot;: &quot;无可靠唯一键，原样展示两侧结果&quot;
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 900
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 执行通过</h3><p>单次 · 2026-12-23 17:27:56 行数差异 2 / 1</p><b></b><pre>−   →  + WHERE id&lt;&gt;10 </pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;ff21c873-1c11-4128-89b7-b6be8699968e&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users ORDER BY id&quot;,
+    &quot;values&quot;: [],
+    &quot;names&quot;: [],
+    &quot;jdbcTypes&quot;: []
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT id,name FROM users WHERE id\u003c\u003e10 ORDER BY id&quot;,
+    &quot;values&quot;: [],
+    &quot;names&quot;: [],
+    &quot;jdbcTypes&quot;: []
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;执行通过&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ],
+      [
+        20,
+        &quot;Bob&quot;
+      ]
+    ],
+    &quot;count&quot;: 2,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        20,
+        &quot;Bob&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 1
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: false,
+    &quot;rawRowsEqual&quot;: false,
+    &quot;countEqual&quot;: false,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;数据差异&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;行数差异 2 / 1&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: -1,
+        &quot;fields&quot;: []
+      },
+      {
+        &quot;a&quot;: 1,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 1,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {},
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 执行通过</h3><p>执行 · 2026-12-23 17:27:56 · 5403a  · 2026-12-23 17:27:56 一致</p><b></b><pre>− u.  →  + COALESCE(u.name,&#39;&#39;) AS </pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;eb80093b-3755-4ecf-97d3-251ee8f390f7&quot;,
+  &quot;caseId&quot;: &quot;v2&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:56&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT u.id,u.name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?&quot;,
+    &quot;values&quot;: [
+      &quot;D001&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;code&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT u.id,COALESCE(u.name,\u0027\u0027) AS name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?&quot;,
+    &quot;values&quot;: [
+      &quot;D001&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;code&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;执行通过&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: true,
+    &quot;rawRowsEqual&quot;: true,
+    &quot;countEqual&quot;: true,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;测试通过&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;一致&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 0,
+    &quot;manual&quot;: false
+  },
+  &quot;batch&quot;: &quot;5403a579-3575-4792-9547-90ed1d2dfaac&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;code&quot;: &quot;D001&quot;,
+    &quot;status&quot;: 0
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 执行通过</h3><p>单次 · 2026-12-23 17:27:57 一致</p><b></b><pre>− u.  →  + COALESCE(u.name,&#39;&#39;) AS </pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;5b666137-016e-4df7-90c4-a59db40e544f&quot;,
+  &quot;caseId&quot;: &quot;v2&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;SELECT u.id,u.name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?&quot;,
+    &quot;values&quot;: [
+      &quot;D001&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;code&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;SELECT u.id,COALESCE(u.name,\u0027\u0027) AS name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?&quot;,
+    &quot;values&quot;: [
+      &quot;D001&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;code&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;查询&quot;,
+  &quot;status&quot;: &quot;执行通过&quot;,
+  &quot;oracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 1
+  },
+  &quot;gauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        &quot;Alice&quot;
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;comparison&quot;: {
+    &quot;structureEqual&quot;: true,
+    &quot;rawStructureEqual&quot;: true,
+    &quot;rowsEqual&quot;: true,
+    &quot;rawRowsEqual&quot;: true,
+    &quot;countEqual&quot;: true,
+    &quot;truncated&quot;: false,
+    &quot;status&quot;: &quot;测试通过&quot;
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;SELECT&quot;,
+  &quot;difference&quot;: &quot;一致&quot;,
+  &quot;alignment&quot;: {
+    &quot;keys&quot;: &quot;ID&quot;,
+    &quot;pairs&quot;: [
+      {
+        &quot;a&quot;: 0,
+        &quot;b&quot;: 0,
+        &quot;fields&quot;: []
+      }
+    ],
+    &quot;diffs&quot;: 0,
+    &quot;manual&quot;: false
+  },
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;code&quot;: &quot;D001&quot;,
+    &quot;status&quot;: 0
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 测试通过</h3><p>单次 · 2026-12-23 17:27:57 影响行数相同</p><b></b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;8f4a261f-db54-4738-a28b-8699985ee4e8&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d? WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      1,
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;status&quot;,
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d? WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      1,
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;status&quot;,
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;回滚&quot;,
+  &quot;status&quot;: &quot;测试通过&quot;,
+  &quot;beforeOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 1
+  },
+  &quot;beforeGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 5
+  },
+  &quot;oracleAffected&quot;: 1,
+  &quot;gaussAffected&quot;: 1,
+  &quot;afterOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        1
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;afterGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        1
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 3
+  },
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;UPDATE&quot;,
+  &quot;difference&quot;: &quot;影响行数相同&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;status&quot;: 1,
+    &quot;id&quot;: 10
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 测试通过</h3><p>单次 · 2026-12-23 17:27:57 影响行数相同</p><b></b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;39c0c798-f211-4c73-9675-d5951934ef2f&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d? WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      1,
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;status&quot;,
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d? WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      1,
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;status&quot;,
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;真实写入&quot;,
+  &quot;status&quot;: &quot;测试通过&quot;,
+  &quot;beforeOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;beforeGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;oracleAffected&quot;: 1,
+  &quot;gaussAffected&quot;: 1,
+  &quot;afterOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        1
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;afterGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        1
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;commitStarted&quot;: true,
+  &quot;oracleCommitted&quot;: true,
+  &quot;gaussCommitted&quot;: true,
+  &quot;type&quot;: &quot;UPDATE&quot;,
+  &quot;difference&quot;: &quot;影响行数相同&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;status&quot;: 1,
+    &quot;id&quot;: 10
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 测试通过</h3><p>单次 · 2026-12-23 17:27:57 影响行数相同</p><b></b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;989efa55-3c86-452a-96f6-8dc81165ba0c&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;INSERT INTO users (id,dept_id,name,status) VALUES (?,?,?,?)&quot;,
+    &quot;values&quot;: [
+      99,
+      1,
+      &quot;试验&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;,
+      &quot;dept&quot;,
+      &quot;name&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12,
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;INSERT INTO users (id,dept_id,name,status) VALUES (?,?,?,?)&quot;,
+    &quot;values&quot;: [
+      99,
+      1,
+      &quot;试验&quot;,
+      0
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;,
+      &quot;dept&quot;,
+      &quot;name&quot;,
+      &quot;status&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12,
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;真实写入&quot;,
+  &quot;status&quot;: &quot;测试通过&quot;,
+  &quot;beforeOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;beforeGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;oracleAffected&quot;: 1,
+  &quot;gaussAffected&quot;: 1,
+  &quot;afterOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        99,
+        1,
+        &quot;试验&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;afterGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        99,
+        1,
+        &quot;试验&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 2
+  },
+  &quot;commitStarted&quot;: true,
+  &quot;oracleCommitted&quot;: true,
+  &quot;gaussCommitted&quot;: true,
+  &quot;type&quot;: &quot;INSERT&quot;,
+  &quot;difference&quot;: &quot;影响行数相同&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 99,
+    &quot;dept&quot;: 1,
+    &quot;name&quot;: &quot;试验&quot;,
+    &quot;status&quot;: 0
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 测试通过</h3><p>单次 · 2026-12-23 17:27:57 影响行数相同</p><b></b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;932cf428-b357-40e5-9146-c7fcdce7d69b&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;DELETE FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      99
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;DELETE FROM users WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      99
+    ],
+    &quot;names&quot;: [
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;真实写入&quot;,
+  &quot;status&quot;: &quot;测试通过&quot;,
+  &quot;beforeOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        99,
+        1,
+        &quot;试验&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 1
+  },
+  &quot;beforeGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        99,
+        1,
+        &quot;试验&quot;,
+        0
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;oracleAffected&quot;: 1,
+  &quot;gaussAffected&quot;: 1,
+  &quot;afterOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;afterGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [],
+    &quot;count&quot;: 0,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;commitStarted&quot;: true,
+  &quot;oracleCommitted&quot;: true,
+  &quot;gaussCommitted&quot;: true,
+  &quot;type&quot;: &quot;DELETE&quot;,
+  &quot;difference&quot;: &quot;影响行数相同&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 99
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 测试失败</h3><p>单次 · 2026-12-23 17:27:57 </p><b>高风险或无法估算影响范围：需二次确认</b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;e31dc399-d746-44ea-a71f-42be1ae96ad7&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d0&quot;,
+    &quot;values&quot;: [],
+    &quot;names&quot;: [],
+    &quot;jdbcTypes&quot;: []
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d0&quot;,
+    &quot;values&quot;: [],
+    &quot;names&quot;: [],
+    &quot;jdbcTypes&quot;: []
+  },
+  &quot;mode&quot;: &quot;真实写入&quot;,
+  &quot;status&quot;: &quot;测试失败&quot;,
+  &quot;beforeOracle&quot;: null,
+  &quot;beforeGauss&quot;: null,
+  &quot;error&quot;: &quot;IllegalArgumentException: 高风险或无法估算影响范围：需二次确认&quot;,
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;UPDATE&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 99
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>demo.UserMapper.find · 测试失败</h3><p>单次 · 2026-12-23 17:27:57 影响行数差异</p><b>Column &quot;NONEXISTENT&quot; not found</b><pre>− status  →  + nonexistent</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;c2987574-f380-46a8-8027-54df3d57fba9&quot;,
+  &quot;caseId&quot;: &quot;7803cec7-fa31-40b1-aa2e-5129e0d6a9d5&quot;,
+  &quot;name&quot;: &quot;demo.UserMapper.find&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;old&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET status\u003d? WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      0,
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;status&quot;,
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;new&quot;: {
+    &quot;sql&quot;: &quot;UPDATE users SET nonexistent\u003d? WHERE id\u003d?&quot;,
+    &quot;values&quot;: [
+      0,
+      10
+    ],
+    &quot;names&quot;: [
+      &quot;status&quot;,
+      &quot;id&quot;
+    ],
+    &quot;jdbcTypes&quot;: [
+      12,
+      12
+    ]
+  },
+  &quot;mode&quot;: &quot;真实写入&quot;,
+  &quot;status&quot;: &quot;测试失败&quot;,
+  &quot;beforeOracle&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        1
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;beforeGauss&quot;: {
+    &quot;columns&quot;: [
+      {
+        &quot;name&quot;: &quot;ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;DEPT_ID&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      },
+      {
+        &quot;name&quot;: &quot;NAME&quot;,
+        &quot;type&quot;: &quot;CHARACTER VARYING&quot;,
+        &quot;jdbcType&quot;: 12
+      },
+      {
+        &quot;name&quot;: &quot;STATUS&quot;,
+        &quot;type&quot;: &quot;INTEGER&quot;,
+        &quot;jdbcType&quot;: 4
+      }
+    ],
+    &quot;rows&quot;: [
+      [
+        10,
+        1,
+        &quot;Alice&quot;,
+        1
+      ]
+    ],
+    &quot;count&quot;: 1,
+    &quot;truncated&quot;: false,
+    &quot;ms&quot;: 0
+  },
+  &quot;oracleAffected&quot;: 1,
+  &quot;error&quot;: &quot;JdbcSQLSyntaxErrorException: Column \&quot;NONEXISTENT\&quot; not found; SQL statement:\nUPDATE users SET nonexistent\u003d? WHERE id\u003d? [42122-224]&quot;,
+  &quot;oracleCommitted&quot;: false,
+  &quot;gaussCommitted&quot;: false,
+  &quot;type&quot;: &quot;UPDATE&quot;,
+  &quot;difference&quot;: &quot;影响行数差异&quot;,
+  &quot;service&quot;: &quot;demo&quot;,
+  &quot;before&quot;: &quot;f3584991d39acfae1d061b2390354520b2b85783&quot;,
+  &quot;after&quot;: &quot;3c869326bf177991e6dca6e4aa83203d875b96c1&quot;,
+  &quot;path&quot;: &quot;Mapper.xml&quot;,
+  &quot;params&quot;: {
+    &quot;id&quot;: 10,
+    &quot;status&quot;: 0
+  },
+  &quot;source&quot;: &quot;da7e978f-bfea-4367-a03d-3d12ff8251d2&quot;,
+  &quot;target&quot;: &quot;088c9ba2-5c8f-440d-94e8-27e4aed7a142&quot;
+}</pre></details></article><article><h3>GET /test · 等待另一环境</h3><p>单次 · 2026-12-23 17:27:57 </p><b></b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;7128bd11-becc-414a-ad8a-f58dfbbf9c52&quot;,
+  &quot;caseId&quot;: &quot;46ab50dd-fa15-452d-86dd-45e2a0d0140c&quot;,
+  &quot;name&quot;: &quot;GET /test&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;type&quot;: &quot;HTTP&quot;,
+  &quot;oracle&quot;: {
+    &quot;code&quot;: 200,
+    &quot;body&quot;: &quot;{\&quot;data\&quot;:123}&quot;,
+    &quot;ms&quot;: 9,
+    &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;
+  },
+  &quot;status&quot;: &quot;等待另一环境&quot;
+}</pre></details></article><article><h3>GET /test · 响应一致</h3><p>单次 · 2026-12-23 17:27:57 </p><b></b><pre>SQL 无变化</pre><details><summary>完整记录</summary><pre>{
+  &quot;id&quot;: &quot;dedd36c2-a291-4795-b270-bc796db2548c&quot;,
+  &quot;caseId&quot;: &quot;46ab50dd-fa15-452d-86dd-45e2a0d0140c&quot;,
+  &quot;name&quot;: &quot;GET /test&quot;,
+  &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;,
+  &quot;type&quot;: &quot;HTTP&quot;,
+  &quot;gauss&quot;: {
+    &quot;code&quot;: 200,
+    &quot;body&quot;: &quot;{\&quot;data\&quot;:123}&quot;,
+    &quot;ms&quot;: 0,
+    &quot;time&quot;: &quot;2026-12-23 17:27:57&quot;
+  },
+  &quot;comparison&quot;: {
+    &quot;oracleTime&quot;: &quot;2026-12-23 17:27:57&quot;,
+    &quot;gaussTime&quot;: &quot;2026-12-23 17:27:57&quot;
+  },
+  &quot;status&quot;: &quot;响应一致&quot;
+}</pre></details></article>

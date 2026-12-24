@@ -1,0 +1,9 @@
+PASS: v0.1 backup, /state 0.003s during scan, cancelled at 2/16
+PASS: restart + resume 1.002s, 16 files x 40 statements, 640 results, previous checkpoints unchanged
+PASS: date range, dynamic branches, LIKE, JOIN, GROUP BY, ORDER BY
+PASS: Oracle-only result retained, retried with shared ID 20
+PASS: candidate sampling, alignment, selective export and batch
+PASS: bearer token required, DML blocked, write request only
+PASS: local MCP initialize, listing, read-only execution
+PASS: Java runtime, UI static page, driver upload, JDBC connections, Git discovery/log/scan, include, interface candidate, dynamic render, candidate generation, SELECT compare, INSERT/UPDATE/DELETE rollback/commit, risky DML block, target failure rollback, HTTP independent calls, report exports, password storage
+PASS: browser navigation, upload, source creation, testcase SQL preview, save, select all, MCP panel, second case, diff highlighting, JDBC URL

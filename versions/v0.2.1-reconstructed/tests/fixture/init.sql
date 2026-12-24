@@ -1,0 +1,6 @@
+CREATE TABLE dept(id INT PRIMARY KEY, code VARCHAR(20));
+CREATE TABLE users(id INT PRIMARY KEY, dept_id INT, name VARCHAR(40), status INT);
+INSERT INTO dept VALUES(1,'D001'),(2,'D002');
+INSERT INTO users VALUES(10,1,'Alice',0),(20,2,'Bob',1);
+CREATE TABLE events(id INT PRIMARY KEY, event_date DATE);
+INSERT INTO events VALUES(1,DATE '2025-02-01');

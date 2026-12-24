@@ -1,0 +1,2024 @@
+[
+  {
+    "id": "c50d5cc3-1cb4-4b2a-ad8f-752c1a155067",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:55",
+    "old": {
+      "sql": "SELECT u.id,u.name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?",
+      "values": [
+        "D001",
+        0
+      ],
+      "names": [
+        "code",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT u.id,COALESCE(u.name,\u0027\u0027) AS name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?",
+      "values": [
+        "D001",
+        0
+      ],
+      "names": [
+        "code",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "执行通过",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 4
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 4
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": true,
+      "rawRowsEqual": true,
+      "countEqual": true,
+      "truncated": false,
+      "status": "测试通过"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "一致",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 0,
+      "manual": false
+    },
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "code": "D001",
+      "status": 0
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "− u.  →  + COALESCE(u.name,\u0027\u0027) AS ",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "29b8c656-c309-4690-95e5-c86abfa17733",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d?",
+      "values": [
+        10
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10",
+      "values": [
+        10
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "待确认",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": false,
+      "rawRowsEqual": false,
+      "countEqual": false,
+      "truncated": false,
+      "status": "数据差异"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "行数差异 1 / 0",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": -1,
+          "fields": []
+        }
+      ],
+      "diffs": 1,
+      "manual": false
+    },
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 10
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "retryTrials": [
+      {
+        "oracle": true,
+        "gauss": true,
+        "valid": true,
+        "params": {
+          "id": 20
+        }
+      }
+    ],
+    "retryId": "4626a5bc-293b-4d0e-b960-7f0f1643398f",
+    "retryStatus": "执行通过",
+    "sqlDiff": "−   →  +  AND id \u003c\u003e 10",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "4626a5bc-293b-4d0e-b960-7f0f1643398f",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find · 替代参数复测",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d?",
+      "values": [
+        20
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10",
+      "values": [
+        20
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "执行通过",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          20,
+          "Bob"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          20,
+          "Bob"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": true,
+      "rawRowsEqual": true,
+      "countEqual": true,
+      "truncated": false,
+      "status": "测试通过"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "一致",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 0,
+      "manual": false
+    },
+    "service": "demo",
+    "retryOf": "29b8c656-c309-4690-95e5-c86abfa17733",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 20
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "−   →  +  AND id \u003c\u003e 10",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "e20e7b5a-91db-4d8e-9574-4753141958dd",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10",
+      "values": [
+        10
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d?",
+      "values": [
+        10
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "待确认",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 2
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 1
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": false,
+      "rawRowsEqual": false,
+      "countEqual": false,
+      "truncated": false,
+      "status": "数据差异"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "行数差异 0 / 1",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": -1,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 1,
+      "manual": false
+    },
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 10
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "retryTrials": [
+      {
+        "oracle": true,
+        "gauss": true,
+        "valid": true,
+        "params": {
+          "id": 20
+        }
+      }
+    ],
+    "retryId": "a07a548e-7e04-4de1-8c2b-0b75be3aca01",
+    "retryStatus": "执行通过",
+    "sqlDiff": "−  AND id \u003c\u003e 10  →  + ",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "a07a548e-7e04-4de1-8c2b-0b75be3aca01",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find · 替代参数复测",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10",
+      "values": [
+        20
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d?",
+      "values": [
+        20
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "执行通过",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          20,
+          "Bob"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          20,
+          "Bob"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": true,
+      "rawRowsEqual": true,
+      "countEqual": true,
+      "truncated": false,
+      "status": "测试通过"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "一致",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 0,
+      "manual": false
+    },
+    "service": "demo",
+    "retryOf": "e20e7b5a-91db-4d8e-9574-4753141958dd",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 20
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "−  AND id \u003c\u003e 10  →  + ",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "078827cf-2dcc-4969-89c1-6b7bec862855",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d?",
+      "values": [
+        900
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT id,name FROM users WHERE id\u003d? AND id \u003c\u003e 10",
+      "values": [
+        900
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "待确认",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": true,
+      "rawRowsEqual": true,
+      "countEqual": true,
+      "truncated": false,
+      "status": "空结果待确认"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "一致",
+    "alignment": {
+      "message": "无可靠唯一键，原样展示两侧结果"
+    },
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 900
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "−   →  +  AND id \u003c\u003e 10",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "ff21c873-1c11-4128-89b7-b6be8699968e",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT id,name FROM users ORDER BY id",
+      "values": [],
+      "names": [],
+      "jdbcTypes": []
+    },
+    "new": {
+      "sql": "SELECT id,name FROM users WHERE id\u003c\u003e10 ORDER BY id",
+      "values": [],
+      "names": [],
+      "jdbcTypes": []
+    },
+    "mode": "查询",
+    "status": "执行通过",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ],
+        [
+          20,
+          "Bob"
+        ]
+      ],
+      "count": 2,
+      "truncated": false,
+      "ms": 0
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          20,
+          "Bob"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 1
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": false,
+      "rawRowsEqual": false,
+      "countEqual": false,
+      "truncated": false,
+      "status": "数据差异"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "行数差异 2 / 1",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": -1,
+          "fields": []
+        },
+        {
+          "a": 1,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 1,
+      "manual": false
+    },
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {},
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "−   →  + WHERE id\u003c\u003e10 ",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "eb80093b-3755-4ecf-97d3-251ee8f390f7",
+    "caseId": "v2",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:56",
+    "old": {
+      "sql": "SELECT u.id,u.name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?",
+      "values": [
+        "D001",
+        0
+      ],
+      "names": [
+        "code",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT u.id,COALESCE(u.name,\u0027\u0027) AS name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?",
+      "values": [
+        "D001",
+        0
+      ],
+      "names": [
+        "code",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "执行通过",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": true,
+      "rawRowsEqual": true,
+      "countEqual": true,
+      "truncated": false,
+      "status": "测试通过"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "一致",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 0,
+      "manual": false
+    },
+    "batch": "5403a579-3575-4792-9547-90ed1d2dfaac",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "code": "D001",
+      "status": 0
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "− u.  →  + COALESCE(u.name,\u0027\u0027) AS ",
+    "batchName": "执行 · 2026-12-23 17:27:56 · 5403a ",
+    "brief": ""
+  },
+  {
+    "id": "5b666137-016e-4df7-90c4-a59db40e544f",
+    "caseId": "v2",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "SELECT u.id,u.name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?",
+      "values": [
+        "D001",
+        0
+      ],
+      "names": [
+        "code",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "SELECT u.id,COALESCE(u.name,\u0027\u0027) AS name FROM users u JOIN dept d ON u.dept_id\u003dd.id WHERE d.code\u003d?  AND u.status\u003d?",
+      "values": [
+        "D001",
+        0
+      ],
+      "names": [
+        "code",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "mode": "查询",
+    "status": "执行通过",
+    "oracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 1
+    },
+    "gauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        }
+      ],
+      "rows": [
+        [
+          10,
+          "Alice"
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "comparison": {
+      "structureEqual": true,
+      "rawStructureEqual": true,
+      "rowsEqual": true,
+      "rawRowsEqual": true,
+      "countEqual": true,
+      "truncated": false,
+      "status": "测试通过"
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "SELECT",
+    "difference": "一致",
+    "alignment": {
+      "keys": "ID",
+      "pairs": [
+        {
+          "a": 0,
+          "b": 0,
+          "fields": []
+        }
+      ],
+      "diffs": 0,
+      "manual": false
+    },
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "code": "D001",
+      "status": 0
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "− u.  →  + COALESCE(u.name,\u0027\u0027) AS ",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "8f4a261f-db54-4738-a28b-8699985ee4e8",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "UPDATE users SET status\u003d? WHERE id\u003d?",
+      "values": [
+        1,
+        10
+      ],
+      "names": [
+        "status",
+        "id"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "UPDATE users SET status\u003d? WHERE id\u003d?",
+      "values": [
+        1,
+        10
+      ],
+      "names": [
+        "status",
+        "id"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "mode": "回滚",
+    "status": "测试通过",
+    "beforeOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 1
+    },
+    "beforeGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 5
+    },
+    "oracleAffected": 1,
+    "gaussAffected": 1,
+    "afterOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          1
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "afterGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          1
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 3
+    },
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "UPDATE",
+    "difference": "影响行数相同",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "status": 1,
+      "id": 10
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "39c0c798-f211-4c73-9675-d5951934ef2f",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "UPDATE users SET status\u003d? WHERE id\u003d?",
+      "values": [
+        1,
+        10
+      ],
+      "names": [
+        "status",
+        "id"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "UPDATE users SET status\u003d? WHERE id\u003d?",
+      "values": [
+        1,
+        10
+      ],
+      "names": [
+        "status",
+        "id"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "mode": "真实写入",
+    "status": "测试通过",
+    "beforeOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "beforeGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "oracleAffected": 1,
+    "gaussAffected": 1,
+    "afterOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          1
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "afterGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          1
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "commitStarted": true,
+    "oracleCommitted": true,
+    "gaussCommitted": true,
+    "type": "UPDATE",
+    "difference": "影响行数相同",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "status": 1,
+      "id": 10
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "989efa55-3c86-452a-96f6-8dc81165ba0c",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "INSERT INTO users (id,dept_id,name,status) VALUES (?,?,?,?)",
+      "values": [
+        99,
+        1,
+        "试验",
+        0
+      ],
+      "names": [
+        "id",
+        "dept",
+        "name",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12,
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "INSERT INTO users (id,dept_id,name,status) VALUES (?,?,?,?)",
+      "values": [
+        99,
+        1,
+        "试验",
+        0
+      ],
+      "names": [
+        "id",
+        "dept",
+        "name",
+        "status"
+      ],
+      "jdbcTypes": [
+        12,
+        12,
+        12,
+        12
+      ]
+    },
+    "mode": "真实写入",
+    "status": "测试通过",
+    "beforeOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "beforeGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "oracleAffected": 1,
+    "gaussAffected": 1,
+    "afterOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          99,
+          1,
+          "试验",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "afterGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          99,
+          1,
+          "试验",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 2
+    },
+    "commitStarted": true,
+    "oracleCommitted": true,
+    "gaussCommitted": true,
+    "type": "INSERT",
+    "difference": "影响行数相同",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 99,
+      "dept": 1,
+      "name": "试验",
+      "status": 0
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "932cf428-b357-40e5-9146-c7fcdce7d69b",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "DELETE FROM users WHERE id\u003d?",
+      "values": [
+        99
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "new": {
+      "sql": "DELETE FROM users WHERE id\u003d?",
+      "values": [
+        99
+      ],
+      "names": [
+        "id"
+      ],
+      "jdbcTypes": [
+        12
+      ]
+    },
+    "mode": "真实写入",
+    "status": "测试通过",
+    "beforeOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          99,
+          1,
+          "试验",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 1
+    },
+    "beforeGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          99,
+          1,
+          "试验",
+          0
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "oracleAffected": 1,
+    "gaussAffected": 1,
+    "afterOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "afterGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [],
+      "count": 0,
+      "truncated": false,
+      "ms": 0
+    },
+    "commitStarted": true,
+    "oracleCommitted": true,
+    "gaussCommitted": true,
+    "type": "DELETE",
+    "difference": "影响行数相同",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 99
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "e31dc399-d746-44ea-a71f-42be1ae96ad7",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "UPDATE users SET status\u003d0",
+      "values": [],
+      "names": [],
+      "jdbcTypes": []
+    },
+    "new": {
+      "sql": "UPDATE users SET status\u003d0",
+      "values": [],
+      "names": [],
+      "jdbcTypes": []
+    },
+    "mode": "真实写入",
+    "status": "测试失败",
+    "beforeOracle": null,
+    "beforeGauss": null,
+    "error": "IllegalArgumentException: 高风险或无法估算影响范围：需二次确认",
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "UPDATE",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 99
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": "高风险或无法估算影响范围：需二次确认"
+  },
+  {
+    "id": "c2987574-f380-46a8-8027-54df3d57fba9",
+    "caseId": "7803cec7-fa31-40b1-aa2e-5129e0d6a9d5",
+    "name": "demo.UserMapper.find",
+    "time": "2026-12-23 17:27:57",
+    "old": {
+      "sql": "UPDATE users SET status\u003d? WHERE id\u003d?",
+      "values": [
+        0,
+        10
+      ],
+      "names": [
+        "status",
+        "id"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "new": {
+      "sql": "UPDATE users SET nonexistent\u003d? WHERE id\u003d?",
+      "values": [
+        0,
+        10
+      ],
+      "names": [
+        "status",
+        "id"
+      ],
+      "jdbcTypes": [
+        12,
+        12
+      ]
+    },
+    "mode": "真实写入",
+    "status": "测试失败",
+    "beforeOracle": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          1
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "beforeGauss": {
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "DEPT_ID",
+          "type": "INTEGER",
+          "jdbcType": 4
+        },
+        {
+          "name": "NAME",
+          "type": "CHARACTER VARYING",
+          "jdbcType": 12
+        },
+        {
+          "name": "STATUS",
+          "type": "INTEGER",
+          "jdbcType": 4
+        }
+      ],
+      "rows": [
+        [
+          10,
+          1,
+          "Alice",
+          1
+        ]
+      ],
+      "count": 1,
+      "truncated": false,
+      "ms": 0
+    },
+    "oracleAffected": 1,
+    "error": "JdbcSQLSyntaxErrorException: Column \"NONEXISTENT\" not found; SQL statement:\nUPDATE users SET nonexistent\u003d? WHERE id\u003d? [42122-224]",
+    "oracleCommitted": false,
+    "gaussCommitted": false,
+    "type": "UPDATE",
+    "difference": "影响行数差异",
+    "service": "demo",
+    "before": "f3584991d39acfae1d061b2390354520b2b85783",
+    "after": "3c869326bf177991e6dca6e4aa83203d875b96c1",
+    "path": "Mapper.xml",
+    "params": {
+      "id": 10,
+      "status": 0
+    },
+    "source": "da7e978f-bfea-4367-a03d-3d12ff8251d2",
+    "target": "088c9ba2-5c8f-440d-94e8-27e4aed7a142",
+    "sqlDiff": "− status  →  + nonexistent",
+    "batchName": "单次",
+    "brief": "Column \"NONEXISTENT\" not found"
+  },
+  {
+    "id": "7128bd11-becc-414a-ad8a-f58dfbbf9c52",
+    "caseId": "46ab50dd-fa15-452d-86dd-45e2a0d0140c",
+    "name": "GET /test",
+    "time": "2026-12-23 17:27:57",
+    "type": "HTTP",
+    "oracle": {
+      "code": 200,
+      "body": "{\"data\":123}",
+      "ms": 9,
+      "time": "2026-12-23 17:27:57"
+    },
+    "status": "等待另一环境",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": ""
+  },
+  {
+    "id": "dedd36c2-a291-4795-b270-bc796db2548c",
+    "caseId": "46ab50dd-fa15-452d-86dd-45e2a0d0140c",
+    "name": "GET /test",
+    "time": "2026-12-23 17:27:57",
+    "type": "HTTP",
+    "gauss": {
+      "code": 200,
+      "body": "{\"data\":123}",
+      "ms": 0,
+      "time": "2026-12-23 17:27:57"
+    },
+    "comparison": {
+      "oracleTime": "2026-12-23 17:27:57",
+      "gaussTime": "2026-12-23 17:27:57"
+    },
+    "status": "响应一致",
+    "sqlDiff": "SQL 无变化",
+    "batchName": "单次",
+    "brief": ""
+  }
+]
