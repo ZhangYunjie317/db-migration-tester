@@ -20,15 +20,18 @@ import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 基于 JavaParser 的静态反向调用索引与 Spring MVC 端点提取器。
@@ -37,25 +40,60 @@ import java.util.TreeSet;
 public final class CallIndex {
 
   private static final int MAX_CANDIDATES = 20;
+  public static final int MAX_AST_CACHE_ENTRIES = 5000;
+  private static final ConcurrentHashMap<String, FileSummary> AST_CACHE =
+      new ConcurrentHashMap<String, FileSummary>();
 
-  // simple callee method name -> set of simple caller method names (V0.2.1 fallback)
-  private final Map<String, Set<String>> simpleCallers = new HashMap<String, Set<String>>();
-  // simple callee method name -> set of qualified caller keys ("ClassName.methodName")
-  private final Map<String, Set<String>> methodToQualifiedCallers =
-      new HashMap<String, Set<String>>();
-  // qualified callee ("TypeName.methodName") -> set of qualified caller keys ("ClassName.methodName")
-  private final Map<String, Set<String>> qualifiedCallers = new HashMap<String, Set<String>>();
-  // class simple name -> set of referenced type simple names (fields, params, imports)
-  private final Map<String, Set<String>> classReferencedTypes = new HashMap<String, Set<String>>();
-  // simple method name -> endpoints
-  private final Map<String, JsonArray> simpleEndpoints = new HashMap<String, JsonArray>();
-  // qualified method ("ClassName.methodName") -> endpoints
-  private final Map<String, JsonArray> qualifiedEndpoints = new HashMap<String, JsonArray>();
+  /** 单个 Java 源文件解析后的调用关系与端点摘要（不可变缓存载体，按 Git Blob SHA-1 复用）。 */
+  public static final class FileSummary {
+    public static final FileSummary EMPTY = new FileSummary();
 
-  public void index(String source) {
-    if (source == null || source.trim().isEmpty()) {
+    final Map<String, Set<String>> simpleCallers = new HashMap<String, Set<String>>();
+    final Map<String, Set<String>> methodToQualifiedCallers = new HashMap<String, Set<String>>();
+    final Map<String, Set<String>> qualifiedCallers = new HashMap<String, Set<String>>();
+    final Map<String, Set<String>> classReferencedTypes = new HashMap<String, Set<String>>();
+    final Map<String, List<JsonObject>> simpleEndpoints = new HashMap<String, List<JsonObject>>();
+    final Map<String, List<JsonObject>> qualifiedEndpoints =
+        new HashMap<String, List<JsonObject>>();
+  }
+
+  public static FileSummary getCached(String blobHash) {
+    if (blobHash == null || blobHash.isEmpty()) {
+      return null;
+    }
+    return AST_CACHE.get(blobHash);
+  }
+
+  public static void putCached(String blobHash, FileSummary summary) {
+    if (blobHash == null || blobHash.isEmpty() || summary == null) {
       return;
     }
+    if (AST_CACHE.size() >= MAX_AST_CACHE_ENTRIES && !AST_CACHE.containsKey(blobHash)) {
+      int evictTarget = Math.max(1, MAX_AST_CACHE_ENTRIES / 5);
+      Iterator<String> it = AST_CACHE.keySet().iterator();
+      int removed = 0;
+      while (it.hasNext() && removed < evictTarget) {
+        it.next();
+        it.remove();
+        removed++;
+      }
+    }
+    AST_CACHE.put(blobHash, summary);
+  }
+
+  public static int astCacheSize() {
+    return AST_CACHE.size();
+  }
+
+  public static void clearAstCache() {
+    AST_CACHE.clear();
+  }
+
+  public static FileSummary parseFile(String source) {
+    if (source == null || source.trim().isEmpty()) {
+      return FileSummary.EMPTY;
+    }
+    FileSummary summary = new FileSummary();
     CompilationUnit cu = StaticJavaParser.parse(source);
     Set<String> fileImports = new HashSet<String>();
     for (ImportDeclaration imp : cu.getImports()) {
@@ -67,7 +105,7 @@ public final class CallIndex {
     for (ClassOrInterfaceDeclaration cl : cu.findAll(ClassOrInterfaceDeclaration.class)) {
       String className = cl.getNameAsString();
       Set<String> refTypes =
-          classReferencedTypes.computeIfAbsent(className, k -> new HashSet<String>());
+          summary.classReferencedTypes.computeIfAbsent(className, k -> new HashSet<String>());
       refTypes.addAll(fileImports);
 
       Map<String, String> fieldTypes = new HashMap<String, String>();
@@ -106,16 +144,16 @@ public final class CallIndex {
 
         for (MethodCallExpr call : m.findAll(MethodCallExpr.class)) {
           String calleeName = call.getNameAsString();
-          simpleCallers
+          summary.simpleCallers
               .computeIfAbsent(calleeName, k -> new LinkedHashSet<String>())
               .add(methodName);
-          methodToQualifiedCallers
+          summary.methodToQualifiedCallers
               .computeIfAbsent(calleeName, k -> new LinkedHashSet<String>())
               .add(callerKey);
 
           String receiverType = resolveReceiverType(call, className, localTypes);
           if (!receiverType.isEmpty()) {
-            qualifiedCallers
+            summary.qualifiedCallers
                 .computeIfAbsent(receiverType + "." + calleeName, k -> new LinkedHashSet<String>())
                 .add(callerKey);
           }
@@ -158,14 +196,78 @@ public final class CallIndex {
                     params,
                     "confidence",
                     "候选：静态方法名追踪，需人工确认");
-            simpleEndpoints
-                .computeIfAbsent(m.getNameAsString(), k -> new JsonArray())
+            summary.simpleEndpoints
+                .computeIfAbsent(m.getNameAsString(), k -> new ArrayList<JsonObject>())
                 .add(ep);
-            qualifiedEndpoints
-                .computeIfAbsent(className + "." + m.getNameAsString(), k -> new JsonArray())
+            summary.qualifiedEndpoints
+                .computeIfAbsent(
+                    className + "." + m.getNameAsString(), k -> new ArrayList<JsonObject>())
                 .add(ep.deepCopy());
           }
         }
+      }
+    }
+    return summary;
+  }
+
+  // simple callee method name -> set of simple caller method names (V0.2.1 fallback)
+  private final Map<String, Set<String>> simpleCallers = new HashMap<String, Set<String>>();
+  // simple callee method name -> set of qualified caller keys ("ClassName.methodName")
+  private final Map<String, Set<String>> methodToQualifiedCallers =
+      new HashMap<String, Set<String>>();
+  // qualified callee ("TypeName.methodName") -> set of qualified caller keys ("ClassName.methodName")
+  private final Map<String, Set<String>> qualifiedCallers = new HashMap<String, Set<String>>();
+  // class simple name -> set of referenced type simple names (fields, params, imports)
+  private final Map<String, Set<String>> classReferencedTypes = new HashMap<String, Set<String>>();
+  // simple method name -> endpoints
+  private final Map<String, JsonArray> simpleEndpoints = new HashMap<String, JsonArray>();
+  // qualified method ("ClassName.methodName") -> endpoints
+  private final Map<String, JsonArray> qualifiedEndpoints = new HashMap<String, JsonArray>();
+
+  public void index(String source) {
+    merge(parseFile(source));
+  }
+
+  public void indexCached(String blobHash, String source) {
+    FileSummary cached = getCached(blobHash);
+    if (cached != null) {
+      merge(cached);
+      return;
+    }
+    FileSummary parsed = parseFile(source);
+    putCached(blobHash, parsed);
+    merge(parsed);
+  }
+
+  public void merge(FileSummary summary) {
+    if (summary == null || summary == FileSummary.EMPTY) {
+      return;
+    }
+    mergeSetMap(this.simpleCallers, summary.simpleCallers, true);
+    mergeSetMap(this.methodToQualifiedCallers, summary.methodToQualifiedCallers, true);
+    mergeSetMap(this.qualifiedCallers, summary.qualifiedCallers, true);
+    mergeSetMap(this.classReferencedTypes, summary.classReferencedTypes, false);
+    mergeEndpointMap(this.simpleEndpoints, summary.simpleEndpoints);
+    mergeEndpointMap(this.qualifiedEndpoints, summary.qualifiedEndpoints);
+  }
+
+  private static void mergeSetMap(
+      Map<String, Set<String>> dst, Map<String, Set<String>> src, boolean ordered) {
+    for (Map.Entry<String, Set<String>> entry : src.entrySet()) {
+      Set<String> target =
+          dst.computeIfAbsent(
+              entry.getKey(),
+              k -> ordered ? new LinkedHashSet<String>() : new HashSet<String>());
+      target.addAll(entry.getValue());
+    }
+  }
+
+  private static void mergeEndpointMap(
+      Map<String, JsonArray> dst, Map<String, List<JsonObject>> src) {
+    for (Map.Entry<String, List<JsonObject>> entry : src.entrySet()) {
+      JsonArray arr = dst.computeIfAbsent(entry.getKey(), k -> new JsonArray());
+      for (JsonObject ep : entry.getValue()) {
+        arr.add(ep.deepCopy());
       }
     }
   }

@@ -6,7 +6,6 @@ import static com.dbmigration.tester.util.JsonUtil.require;
 import static com.dbmigration.tester.util.JsonUtil.value;
 
 import com.dbmigration.tester.model.BoundSqlResult;
-import com.dbmigration.tester.util.OgnlSafetyGuard;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.sql.Types;
@@ -67,7 +66,6 @@ public class MyBatisSqlRenderer {
   public BoundSqlResult render(String script, JsonObject params) {
     require(script != null && !script.trim().isEmpty(), "缺少 SQL");
     require(!script.contains("${"), "原样替换 ${} 需要先人工展开为可信 SQL");
-    OgnlSafetyGuard.validateScript(script);
 
     JsonObject safeParams = params == null ? new JsonObject() : params;
     BoundSqlResult b = new BoundSqlResult();

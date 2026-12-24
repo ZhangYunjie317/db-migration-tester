@@ -37,8 +37,18 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.annotation.PreDestroy;
 import org.springframework.stereotype.Service;
 
 /**
@@ -69,6 +79,7 @@ public class SqlExecutionEngine {
       };
 
   private final Object writeLock = new Object();
+  private final ExecutorService queryExecutor = createQueryExecutor();
 
   private final MigrationProperties props;
   private final MyBatisSqlRenderer renderer;
@@ -93,6 +104,32 @@ public class SqlExecutionEngine {
     this.connectionManager = connectionManager;
     this.stateService = stateService;
     this.sampler = sampler;
+  }
+
+  private static ExecutorService createQueryExecutor() {
+    final AtomicInteger seq = new AtomicInteger(1);
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            8,
+            8,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "dmt-sql-exec-" + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+              }
+            });
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  @PreDestroy
+  public void shutdown() {
+    queryExecutor.shutdownNow();
   }
 
   public static PreparedStatement prepare(
@@ -279,9 +316,19 @@ public class SqlExecutionEngine {
     return bound;
   }
 
-  private String verifyChanges(JsonObject result, String kind, String keys,
-      BoundSqlResult left, BoundSqlResult right, JsonObject preA, JsonObject preZ,
-      JsonObject postA, JsonObject postZ, int x, int y, boolean emptyNull) {
+  private String verifyChanges(
+      JsonObject result,
+      String kind,
+      String keys,
+      BoundSqlResult left,
+      BoundSqlResult right,
+      JsonObject preA,
+      JsonObject preZ,
+      JsonObject postA,
+      JsonObject postZ,
+      int x,
+      int y,
+      ResultComparator.CompareOptions opts) {
     if (x != y) {
       return "影响行数差异";
     }
@@ -291,8 +338,8 @@ public class SqlExecutionEngine {
     if (preA == null || preZ == null || postA == null || postZ == null) {
       return "无法定位受影响记录，待确认";
     }
-    JsonObject before = resultComparator.compare(preA, preZ, false, emptyNull);
-    JsonObject after = resultComparator.compare(postA, postZ, false, emptyNull);
+    JsonObject before = resultComparator.compare(preA, preZ, false, opts);
+    JsonObject after = resultComparator.compare(postA, postZ, false, opts);
     result.add("beforeComparison", before);
     result.add("comparison", "DELETE".equals(kind) ? before : after);
     if (b(before, "truncated") || b(after, "truncated")) {
@@ -385,6 +432,20 @@ public class SqlExecutionEngine {
           "禁止对同一 JDBC URL 和用户执行双端写入");
     }
 
+    ResultComparator.CompareOptions opts = ResultComparator.CompareOptions.fromJson(req);
+    result.addProperty("emptyStringAsNull", opts.isEmptyStringAsNull());
+    result.addProperty("ignoreMidnightTime", opts.isIgnoreMidnightTime());
+    if (opts.getNumericTolerance() != null) {
+      result.addProperty("numericTolerance", opts.getNumericTolerance().toPlainString());
+    }
+    if (!opts.getIgnoreColumns().isEmpty()) {
+      JsonArray ign = new JsonArray();
+      for (String col : opts.getIgnoreColumns()) {
+        ign.add(col);
+      }
+      result.add("ignoreColumns", ign);
+    }
+
     Connection a = null;
     Connection z = null;
     boolean ca = false;
@@ -398,17 +459,98 @@ public class SqlExecutionEngine {
       if (!write) {
         a.setReadOnly(true);
         z.setReadOnly(true);
-        result.addProperty("side", "Oracle");
-        JsonObject x = query(a, old);
-        result.add("oracle", x);
-        result.addProperty("side", "GaussDB");
-        JsonObject y = query(z, ne);
-        result.add("gauss", y);
+        final Connection connA = a;
+        final Connection connZ = z;
+        final BoundSqlResult boundOld = old;
+        final BoundSqlResult boundNew = ne;
+        final Integer inheritedLimit = QUERY_LIMIT.get();
+
+        Future<JsonObject> oracleFuture =
+            queryExecutor.submit(
+                new Callable<JsonObject>() {
+                  @Override
+                  public JsonObject call() throws Exception {
+                    if (inheritedLimit != null) {
+                      QUERY_LIMIT.set(inheritedLimit);
+                    } else {
+                      QUERY_LIMIT.remove();
+                    }
+                    try {
+                      return query(connA, boundOld);
+                    } finally {
+                      QUERY_LIMIT.remove();
+                    }
+                  }
+                });
+        Future<JsonObject> gaussFuture =
+            queryExecutor.submit(
+                new Callable<JsonObject>() {
+                  @Override
+                  public JsonObject call() throws Exception {
+                    if (inheritedLimit != null) {
+                      QUERY_LIMIT.set(inheritedLimit);
+                    } else {
+                      QUERY_LIMIT.remove();
+                    }
+                    try {
+                      return query(connZ, boundNew);
+                    } finally {
+                      QUERY_LIMIT.remove();
+                    }
+                  }
+                });
+
+        JsonObject x = null;
+        JsonObject y = null;
+        Exception oracleErr = null;
+        Exception gaussErr = null;
+        try {
+          x = oracleFuture.get();
+        } catch (ExecutionException ee) {
+          oracleErr =
+              ee.getCause() instanceof Exception
+                  ? (Exception) ee.getCause()
+                  : new RuntimeException(ee.getCause());
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          oracleErr = ie;
+        }
+        try {
+          y = gaussFuture.get();
+        } catch (ExecutionException ee) {
+          gaussErr =
+              ee.getCause() instanceof Exception
+                  ? (Exception) ee.getCause()
+                  : new RuntimeException(ee.getCause());
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          gaussErr = ie;
+        }
+
+        if (x != null) {
+          result.add("oracle", x);
+        }
+        if (y != null) {
+          result.add("gauss", y);
+        }
+        if (oracleErr != null && gaussErr != null) {
+          result.addProperty("side", "Oracle / GaussDB");
+          throw new RuntimeException(
+              "Oracle: " + oracleErr.getMessage() + " | GaussDB: " + gaussErr.getMessage(),
+              oracleErr);
+        }
+        if (oracleErr != null) {
+          result.addProperty("side", "Oracle");
+          throw oracleErr;
+        }
+        if (gaussErr != null) {
+          result.addProperty("side", "GaussDB");
+          throw gaussErr;
+        }
         result.remove("side");
 
         boolean ordered = SqlClassifier.hasOrderBy(old.sql) && SqlClassifier.hasOrderBy(ne.sql);
-        boolean emptyStringAsNull = b(req, "emptyStringAsNull");
-        JsonObject d = resultComparator.compare(x, y, ordered, emptyStringAsNull);
+        JsonObject d = resultComparator.compare(x, y, ordered, opts);
         result.add("comparison", d);
         result.addProperty("status", s(d, "status"));
       } else {
@@ -470,15 +612,14 @@ public class SqlExecutionEngine {
         if (keys.isEmpty()) {
           keys = "id";
         }
-        boolean emptyNull = b(c, "emptyStringAsNull");
-        String status = verifyChanges(result, k, keys, old, ne, preA, preZ, postA, postZ,
-            x, y, emptyNull);
+        String status =
+            verifyChanges(result, k, keys, old, ne, preA, preZ, postA, postZ, x, y, opts);
         if (custom) {
           JsonObject extraLeft = query(a, extraA);
           JsonObject extraRight = query(z, extraZ);
           result.add("customAfterOracle", extraLeft);
           result.add("customAfterGauss", extraRight);
-          JsonObject check = resultComparator.compare(extraLeft, extraRight, false, emptyNull);
+          JsonObject check = resultComparator.compare(extraLeft, extraRight, false, opts);
           result.add("customComparison", check);
           if ("测试通过".equals(status) && !"测试通过".equals(s(check, "status"))) {
             status = s(check, "status");
@@ -591,12 +732,17 @@ public class SqlExecutionEngine {
               : !b(d, "structureEqual")
                   ? "结构差异"
                   : !b(d, "rowsEqual")
-                      ? (b(d, "emptyNullOnly") ? "仅空字符串与 NULL 差异" : "字段值或顺序差异")
+                      ? (b(d, "unorderedTruncated")
+                          ? "无序截断（结果超过行数上限且无 ORDER BY，建议加排序或缩小条件）"
+                          : b(d, "emptyNullOnly") ? "仅空字符串与 NULL 差异" : "字段值或顺序差异")
                       : !b(d, "rawRowsEqual") || !b(d, "rawStructureEqual")
                           ? "归一化一致，原始有差异"
                           : "一致";
-      r.addProperty("difference", b(d, "truncated") ? "截断 · " + diff : diff);
-      r.add("alignment", resultComparator.align(a, z, s(c, "keys")));
+      r.addProperty(
+          "difference",
+          b(d, "truncated") && !diff.startsWith("无序截断") ? "截断 · " + diff : diff);
+      ResultComparator.CompareOptions opts = ResultComparator.CompareOptions.fromJson(c);
+      r.add("alignment", resultComparator.align(a, z, s(c, "keys"), opts));
     } else if (r.has("oracleAffected") && !r.has("difference")) {
       r.addProperty(
           "difference",

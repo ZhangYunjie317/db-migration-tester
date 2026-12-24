@@ -29,21 +29,36 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.annotation.PreDestroy;
 import org.springframework.stereotype.Component;
 
 /**
- * 基于真实库表数据的联合参数采样、双端预查验证与动态分支生成引擎。
+ * 基于真实库表数据的联合参数采样、双端并发预查验证与动态分支生成引擎。
  */
 @Component
 public class SqlParameterSampler {
 
-  private static final String FIELD_REGEX = "[a-zA-Z_][\\w$]*(?:\\.[a-zA-Z_][\\w$]*)?";
+  private static final String IDENT = "(?:[a-zA-Z_][\\w$]*|\"[a-zA-Z_][\\w$]*\")";
+  private static final String FIELD_REGEX = IDENT + "(?:\\." + IDENT + ")?";
   private static final Pattern UNSUPPORTED_PLAN_PATTERN =
       Pattern.compile("(?i)\\b(UNION|INTERSECT|MINUS|EXCEPT|CONNECT\\s+BY)\\b");
   private static final Pattern UPDATE_SET_PATTERN =
-      Pattern.compile("(?is)^UPDATE\\s+([\\w.$@]+)\\s+SET\\s+");
+      Pattern.compile(
+          "(?is)^UPDATE\\s+([\\w.$@\"]+)(?:\\s+(?:AS\\s+)?(?!SET\\b)([a-zA-Z_][\\w$]*))?\\s+SET\\s+");
+  private static final Pattern DELETE_PREFIX_PATTERN =
+      Pattern.compile(
+          "(?is)^DELETE\\s+(?:FROM\\s+)?([\\w.$@\"]+)(?:\\s+(?:AS\\s+)?(?!WHERE\\b)([a-zA-Z_][\\w$]*))?\\s+(?=WHERE\\b)");
   private static final Pattern FUNC_COL_WRAPPER =
       Pattern.compile(
           "(?i)^(?:TRUNC|UPPER|LOWER|TRIM|LTRIM|RTRIM|NVL|COALESCE|TO_CHAR|TO_DATE)"
@@ -51,10 +66,11 @@ public class SqlParameterSampler {
               + FIELD_REGEX
               + ")(?:\\s*,[^()]*)?\\s*\\)$");
   private static final Pattern COND_PATTERN =
-      Pattern.compile(
-          "(?i)^(.+?)\\s*(=|>=|<=|>|<|LIKE|BETWEEN|IN)\\s*(.*)$");
+      Pattern.compile("(?i)^(.+?)\\s*(=|>=|<=|>|<|LIKE|BETWEEN|IN)\\s*(.*)$");
   private static final Pattern IN_PLACEHOLDERS_PATTERN =
       Pattern.compile("^\\(\\s*\\?(?:\\s*,\\s*\\?)*\\s*\\)$");
+
+  private final ExecutorService validateExecutor = createValidateExecutor();
 
   private final MigrationProperties props;
   private final MyBatisSqlRenderer renderer;
@@ -75,17 +91,51 @@ public class SqlParameterSampler {
     this.stateService = stateService;
   }
 
+  private static ExecutorService createValidateExecutor() {
+    final AtomicInteger seq = new AtomicInteger(1);
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            4,
+            4,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "dmt-param-val-" + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+              }
+            });
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  @PreDestroy
+  public void shutdown() {
+    validateExecutor.shutdownNow();
+  }
+
   public static class Plan {
     public BoundSqlResult sample = new BoundSqlResult();
     public List<String> names = new ArrayList<String>();
     public List<String> ops = new ArrayList<String>();
     public List<String> cols = new ArrayList<String>();
+    public Map<String, JsonElement> defaults = new LinkedHashMap<String, JsonElement>();
+
+    private int offset = 0;
 
     private void add(String col, String op, BoundSqlResult src, int ix) {
       require(ix < src.names.size(), "需具名参数");
       cols.add(col);
       ops.add(op);
       names.add(src.names.get(ix));
+    }
+
+    private void addDefault(BoundSqlResult src, int ix, JsonElement value) {
+      require(ix < src.names.size(), "需具名参数");
+      defaults.put(src.names.get(ix), value);
     }
 
     // Only split outer predicates. Keep literals and nested business filters intact.
@@ -108,12 +158,71 @@ public class SqlParameterSampler {
       return result;
     }
 
-    private static final String IDENT = "[a-zA-Z_][\\w$]*";
+    private static List<String> splitTopLevelOr(String expr) {
+      List<String> result = new ArrayList<String>();
+      int start = 0;
+      while (start < expr.length()) {
+        int end = DmlVerifier.findTopLevelKeyword(expr, start, "OR");
+        if (end < 0) {
+          result.add(expr.substring(start));
+          break;
+        }
+        result.add(expr.substring(start, end));
+        start = end + 2;
+      }
+      return result;
+    }
+
+    private static boolean hasSafeQuotedIdentifiersOnly(String stripped) {
+      int idx = 0;
+      int len = stripped.length();
+      while (idx < len) {
+        int open = stripped.indexOf('"', idx);
+        if (open < 0) {
+          return true;
+        }
+        int close = stripped.indexOf('"', open + 1);
+        if (close < 0) {
+          return false;
+        }
+        String ident = stripped.substring(open + 1, close);
+        if (!ident.matches("[a-zA-Z_][\\w$]*")) {
+          return false;
+        }
+        idx = close + 1;
+      }
+      return true;
+    }
+
+    private static String unwrapParens(String expr) {
+      String cur = expr.trim();
+      while (cur.startsWith("(")
+          && DmlVerifier.findMatchingParen(cur, 0) == cur.length() - 1) {
+        cur = cur.substring(1, cur.length() - 1).trim();
+      }
+      return cur;
+    }
+
+    private static boolean isRownumCol(String col) {
+      if (col == null) {
+        return false;
+      }
+      String clean = col.replace("\"", "").trim();
+      int dot = clean.lastIndexOf('.');
+      if (dot >= 0) {
+        clean = clean.substring(dot + 1);
+      }
+      return "ROWNUM".equalsIgnoreCase(clean);
+    }
+
+    private static final String SIMPLE_IDENT = "[a-zA-Z_][\\w$]*";
     private static final String ALIASED_TABLE =
-        "(" + FIELD_REGEX + ")\\s+(?:AS\\s+)?(" + IDENT + ")";
-    private static final Pattern SIMPLE_EXISTS = Pattern.compile(
-        "(?is)^EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+" + ALIASED_TABLE
-            + "\\s+WHERE\\s+(.+)\\)$");
+        "(" + FIELD_REGEX + ")\\s+(?:AS\\s+)?(" + SIMPLE_IDENT + ")";
+    private static final Pattern SIMPLE_EXISTS =
+        Pattern.compile(
+            "(?is)^EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+"
+                + ALIASED_TABLE
+                + "\\s+WHERE\\s+(.+)\\)$");
 
     // A positive, correlated EXISTS can supply inner values by joining its single
     // table in the probe only. The two original statements always verify the row.
@@ -125,7 +234,8 @@ public class SqlParameterSampler {
       for (int i = 0; i < predicates.size(); i++) {
         String cond = predicates.get(i).trim();
         Matcher inner = SIMPLE_EXISTS.matcher(cond);
-        if (!inner.matches() || DmlVerifier.countPlaceholders(cond) == 0
+        if (!inner.matches()
+            || DmlVerifier.countPlaceholders(cond) == 0
             || DmlVerifier.findMatchingParen(cond, cond.indexOf('(')) != cond.length() - 1
             || outer.group(2).equalsIgnoreCase(inner.group(2))) {
           continue;
@@ -133,13 +243,14 @@ public class SqlParameterSampler {
         String body = inner.group(3).trim();
         String clean = SqlClassifier.stripCommentsAndLiterals(body);
         if (Pattern.compile("(?i)\\b(OR|SELECT|ORDER|GROUP|HAVING|LIMIT|OFFSET|FETCH|ROWNUM)\\b")
-            .matcher(clean).find()) {
+            .matcher(clean)
+            .find()) {
           continue;
         }
         String a = Pattern.quote(outer.group(2)) + "\\." + IDENT;
         String b = Pattern.quote(inner.group(2)) + "\\." + IDENT;
-        Pattern link = Pattern.compile("(?i)^(?:" + a + "\\s*=\\s*" + b
-            + "|" + b + "\\s*=\\s*" + a + ")$");
+        Pattern link =
+            Pattern.compile("(?i)^(?:" + a + "\\s*=\\s*" + b + "|" + b + "\\s*=\\s*" + a + ")$");
         List<String> parts = conditions(body);
         for (String part : parts) {
           if (link.matcher(part.trim()).matches()) {
@@ -152,59 +263,7 @@ public class SqlParameterSampler {
       return from;
     }
 
-    public Plan(BoundSqlResult v) {
-      String sql = SqlClassifier.stripComments(v.sql).trim();
-      String type = SqlClassifier.kind(sql);
-      require(!"INSERT".equals(type), "新增值须按业务规则提供");
-      String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
-      require(!UNSUPPORTED_PLAN_PATTERN.matcher(stripped).find()
-          && !sql.contains("\""),
-          "集合、注释或带引号标识符需辅助分析");
-      require(!Pattern.compile("(?i)\\(\\s*SELECT\\b").matcher(stripped).find()
-          || "SELECT".equals(type), "写操作子查询需人工确认");
-
-      int offset = 0;
-      String from;
-      if ("SELECT".equals(type)) {
-        int fromIndex = DmlVerifier.findTopLevelKeyword(sql, 0, "FROM");
-        require(sql.regionMatches(true, 0, "SELECT", 0, 6) && fromIndex > 0
-            && DmlVerifier.countPlaceholders(sql.substring(0, fromIndex)) == 0,
-            "不支持的投影参数");
-        from = sql.substring(fromIndex + 4).trim();
-      } else if ("UPDATE".equals(type)) {
-        Matcher m = UPDATE_SET_PATTERN.matcher(sql);
-        require(m.find(), "更新条件不明确");
-        int setStart = m.end();
-        int whereIdx = DmlVerifier.findTopLevelKeyword(sql, setStart, "WHERE");
-        require(whereIdx > setStart, "更新条件不明确");
-        String setPart = sql.substring(setStart, whereIdx).trim();
-        String wherePart = sql.substring(whereIdx + 5).trim();
-        offset = DmlVerifier.countPlaceholders(setPart);
-        from = m.group(1) + " WHERE " + wherePart;
-      } else {
-        from = sql.replaceFirst("(?i)^DELETE\\s+FROM\\s+", "");
-      }
-
-      int wherePos = DmlVerifier.findTopLevelKeyword(from, 0, "WHERE");
-      require(wherePos > 0, "缺少可采样的 WHERE 或关联条件带参");
-      String fromPart = from.substring(0, wherePos).trim();
-      String whereAll = from.substring(wherePos + 5).trim();
-      require(DmlVerifier.countPlaceholders(fromPart) == 0, "缺少可采样的 WHERE 或关联条件带参");
-
-      int end = whereAll.length();
-      for (String word : new String[] {"ORDER", "GROUP", "HAVING", "FETCH", "LIMIT", "OFFSET"}) {
-        int pos = DmlVerifier.findTopLevelKeyword(whereAll, 0, word);
-        if (pos >= 0) {
-          end = Math.min(end, pos);
-        }
-      }
-      String where = whereAll.substring(0, end).trim();
-      require(DmlVerifier.findTopLevelKeyword(where, 0, "OR") < 0, "外层 OR 需人工确认");
-      List<String> keep = new ArrayList<String>();
-      List<String> predicates = conditions(where);
-      if ("SELECT".equals(type)) {
-        fromPart = expandExists(fromPart, predicates);
-      }
+    private void processPredicateList(List<String> predicates, BoundSqlResult v, List<String> keep) {
       for (String rawCond : predicates) {
         String cond = rawCond.trim();
         if (cond.isEmpty()) {
@@ -214,8 +273,24 @@ public class SqlParameterSampler {
           keep.add(cond);
           continue;
         }
-        require(!Pattern.compile("(?i)\\(\\s*SELECT\\b")
-            .matcher(SqlClassifier.stripCommentsAndLiterals(cond)).find(),
+        // Handle parenthesized compound predicates: e.g. (a = ? OR b = ?) or (a = ? AND b = ?)
+        String unwrapped = unwrapParens(cond);
+        if (!unwrapped.equals(cond)) {
+          if (DmlVerifier.findTopLevelKeyword(unwrapped, 0, "OR") >= 0) {
+            processOrGroup(unwrapped, v, keep, false);
+            continue;
+          }
+          if (DmlVerifier.findTopLevelKeyword(unwrapped, 0, "AND") >= 0) {
+            processPredicateList(conditions(unwrapped), v, keep);
+            continue;
+          }
+          cond = unwrapped;
+        }
+
+        require(
+            !Pattern.compile("(?i)\\(\\s*SELECT\\b")
+                .matcher(SqlClassifier.stripCommentsAndLiterals(cond))
+                .find(),
             "子查询含绑定参数，需提供参数");
         Matcher m = COND_PATTERN.matcher(cond.replaceAll("\\s+", " "));
         require(m.matches(), "需辅助分析的表达式");
@@ -223,6 +298,17 @@ public class SqlParameterSampler {
         require(col != null, "需辅助分析的表达式");
         String op = m.group(2).toUpperCase(Locale.ROOT);
         String rhs = m.group(3).trim();
+
+        if (isRownumCol(col)) {
+          if ("BETWEEN".equals(op) && rhs.matches("(?i)\\?\\s+AND\\s+\\?")) {
+            addDefault(v, offset++, new JsonPrimitive(1));
+            addDefault(v, offset++, new JsonPrimitive(20));
+          } else {
+            require("?".equals(rhs), "函数表达式需要人工确认");
+            addDefault(v, offset++, new JsonPrimitive(20));
+          }
+          continue;
+        }
 
         if ("BETWEEN".equals(op) && rhs.matches("(?i)\\?\\s+AND\\s+\\?")) {
           add(col, ">=", v, offset++);
@@ -246,15 +332,136 @@ public class SqlParameterSampler {
         }
         keep.add(col + " IS NOT NULL");
       }
+    }
 
-      require(!cols.isEmpty(), "无可推导参数");
+    private void processOrGroup(
+        String expr, BoundSqlResult v, List<String> keep, boolean topLevel) {
+      List<String> branches = splitTopLevelOr(expr);
+      if (topLevel) {
+        // Reject ambiguous unparenthesized outer OR when any branch has no placeholder
+        // (e.g. "WHERE a=? OR b=1").
+        for (String br : branches) {
+          require(DmlVerifier.countPlaceholders(br) > 0, "外层 OR 需人工确认");
+        }
+      }
+      List<String> paramBranchFilters = new ArrayList<String>();
+      for (String rawBranch : branches) {
+        String br = rawBranch.trim();
+        if (br.isEmpty()) {
+          continue;
+        }
+        if (DmlVerifier.countPlaceholders(br) == 0) {
+          // Non-parameterized branch inside a parenthesized OR: skip adding to sampling filter
+          // so the probe selects rows that actually populate the parameterized columns.
+          continue;
+        }
+        List<String> subKeep = new ArrayList<String>();
+        processPredicateList(conditions(unwrapParens(br)), v, subKeep);
+        if (!subKeep.isEmpty()) {
+          paramBranchFilters.add(
+              subKeep.size() == 1 ? subKeep.get(0) : "(" + String.join(" AND ", subKeep) + ")");
+        }
+      }
+      if (!paramBranchFilters.isEmpty()) {
+        // Combine parameterized branches with OR so mutually exclusive branch filters
+        // (e.g. (type=1 AND a=?) OR (type=2 AND b=?)) do not contradict each other.
+        keep.add(
+            paramBranchFilters.size() == 1
+                ? paramBranchFilters.get(0)
+                : "(" + String.join(" OR ", paramBranchFilters) + ")");
+      }
+    }
+
+    public Plan(BoundSqlResult v) {
+      String sql = SqlClassifier.stripComments(v.sql).trim();
+      String type = SqlClassifier.kind(sql);
+      require(!"INSERT".equals(type), "新增值须按业务规则提供");
+      String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
+      require(
+          !UNSUPPORTED_PLAN_PATTERN.matcher(stripped).find()
+              && hasSafeQuotedIdentifiersOnly(stripped),
+          "集合、注释或带引号标识符需辅助分析");
+      require(
+          !Pattern.compile("(?i)\\(\\s*SELECT\\b").matcher(stripped).find()
+              || "SELECT".equals(type),
+          "写操作子查询需人工确认");
+
+      String ctePrefix = "";
+      String from;
+      if ("SELECT".equals(type)) {
+        String mainSelect = sql;
+        if (sql.regionMatches(true, 0, "WITH", 0, 4)
+            && sql.length() > 4
+            && Character.isWhitespace(sql.charAt(4))) {
+          int mainSelectIdx = DmlVerifier.findTopLevelKeyword(sql, 4, "SELECT");
+          require(mainSelectIdx > 4, "无法识别 CTE 主查询");
+          ctePrefix = sql.substring(0, mainSelectIdx).trim();
+          require(DmlVerifier.countPlaceholders(ctePrefix) == 0, "CTE 内部含绑定参数，需人工确认");
+          mainSelect = sql.substring(mainSelectIdx).trim();
+        }
+        int fromIndex = DmlVerifier.findTopLevelKeyword(mainSelect, 0, "FROM");
+        require(
+            mainSelect.regionMatches(true, 0, "SELECT", 0, 6)
+                && fromIndex > 0
+                && DmlVerifier.countPlaceholders(mainSelect.substring(0, fromIndex)) == 0,
+            "不支持的投影参数");
+        from = mainSelect.substring(fromIndex + 4).trim();
+      } else if ("UPDATE".equals(type)) {
+        Matcher m = UPDATE_SET_PATTERN.matcher(sql);
+        require(m.find(), "更新条件不明确");
+        int setStart = m.end();
+        int whereIdx = DmlVerifier.findTopLevelKeyword(sql, setStart, "WHERE");
+        require(whereIdx > setStart, "更新条件不明确");
+        String setPart = sql.substring(setStart, whereIdx).trim();
+        String wherePart = sql.substring(whereIdx + 5).trim();
+        offset = DmlVerifier.countPlaceholders(setPart);
+        String tableTarget = m.group(1) + (m.group(2) != null ? " " + m.group(2) : "");
+        from = tableTarget + " WHERE " + wherePart;
+      } else {
+        Matcher dm = DELETE_PREFIX_PATTERN.matcher(sql);
+        if (dm.find()) {
+          String tableTarget = dm.group(1) + (dm.group(2) != null ? " " + dm.group(2) : "");
+          from = tableTarget + " " + sql.substring(dm.end()).trim();
+        } else {
+          from = sql.replaceFirst("(?i)^DELETE\\s+(?:FROM\\s+)?", "");
+        }
+      }
+
+      int wherePos = DmlVerifier.findTopLevelKeyword(from, 0, "WHERE");
+      require(wherePos > 0, "缺少可采样的 WHERE 或关联条件带参");
+      String fromPart = from.substring(0, wherePos).trim();
+      String whereAll = from.substring(wherePos + 5).trim();
+      require(DmlVerifier.countPlaceholders(fromPart) == 0, "缺少可采样的 WHERE 或关联条件带参");
+
+      int end = whereAll.length();
+      for (String word : new String[] {"ORDER", "GROUP", "HAVING", "FETCH", "LIMIT", "OFFSET"}) {
+        int pos = DmlVerifier.findTopLevelKeyword(whereAll, 0, word);
+        if (pos >= 0) {
+          end = Math.min(end, pos);
+        }
+      }
+      String where = whereAll.substring(0, end).trim();
+      List<String> keep = new ArrayList<String>();
+      if (DmlVerifier.findTopLevelKeyword(where, 0, "OR") >= 0) {
+        processOrGroup(where, v, keep, true);
+      } else {
+        List<String> predicates = conditions(where);
+        if ("SELECT".equals(type)) {
+          fromPart = expandExists(fromPart, predicates);
+        }
+        processPredicateList(predicates, v, keep);
+      }
+
+      require(!cols.isEmpty() || !defaults.isEmpty(), "无可推导参数");
+      String selectCols = cols.isEmpty() ? "1" : String.join(",", cols);
+      String whereClause = keep.isEmpty() ? "" : " WHERE " + String.join(" AND ", keep);
       sample.sql =
-          "SELECT "
-              + String.join(",", cols)
+          (ctePrefix.isEmpty() ? "" : ctePrefix + " ")
+              + "SELECT "
+              + selectCols
               + " FROM "
               + fromPart
-              + " WHERE "
-              + String.join(" AND ", keep);
+              + whereClause;
       require("SELECT".equals(SqlClassifier.kind(sample.sql)), "采样仅限查询");
     }
 
@@ -275,6 +482,11 @@ public class SqlParameterSampler {
 
     JsonObject fill(JsonArray row, JsonArray columns, JsonObject base, JsonObject fixed) {
       JsonObject p = base.deepCopy();
+      for (Map.Entry<String, JsonElement> def : defaults.entrySet()) {
+        if (!has(fixed, def.getKey())) {
+          put(p, def.getKey(), def.getValue().deepCopy());
+        }
+      }
       for (int i = 0; i < names.size(); i++) {
         String name = names.get(i);
         if (has(fixed, name)) {
@@ -291,8 +503,9 @@ public class SqlParameterSampler {
           // TO_DATE takes character input. Keep the original candidate for validation.
         } else if ("=".equals(op) && jdbcType == java.sql.Types.DATE && str.length() == 10) {
           v = jo("$type", "date", "value", str);
-        } else if ("=".equals(op) && (jdbcType == java.sql.Types.TIMESTAMP
-            || jdbcType == java.sql.Types.DATE) && str.length() >= 19) {
+        } else if ("=".equals(op)
+            && (jdbcType == java.sql.Types.TIMESTAMP || jdbcType == java.sql.Types.DATE)
+            && str.length() >= 19) {
           v = jo("$type", "timestamp", "value", str.replace('T', ' '));
         } else if ("LIKE".equals(op) || "substring".equals(op)) {
           String part = str.substring(0, Math.min(4, str.length()));
@@ -314,8 +527,8 @@ public class SqlParameterSampler {
     }
   }
 
-  public JsonObject validate(Connection a, Connection z, JsonObject c, JsonObject p)
-      throws Exception {
+  public JsonObject validate(
+      final Connection a, final Connection z, JsonObject c, JsonObject p) throws Exception {
     BoundSqlResult x = renderer.render(s(c, "oldScript"), p);
     BoundSqlResult y = renderer.render(s(c, "newScript"), p);
     String kind = SqlClassifier.kind(x.sql);
@@ -330,13 +543,73 @@ public class SqlParameterSampler {
     require(
         "SELECT".equals(SqlClassifier.kind(x.sql)) && "SELECT".equals(SqlClassifier.kind(y.sql)),
         "仅预查");
-    SqlExecutionEngine.QUERY_LIMIT.set(1);
+
+    final BoundSqlResult fx = x;
+    final BoundSqlResult fy = y;
     try {
-      int nx = n(SqlExecutionEngine.executeQuery(a, x, props), "count", 0);
-      int ny = n(SqlExecutionEngine.executeQuery(z, y, props), "count", 0);
-      return jo("oracle", nx > 0, "gauss", ny > 0, "valid", nx > 0 && ny > 0);
+      Future<Integer> oracleFuture =
+          validateExecutor.submit(
+              new Callable<Integer>() {
+                @Override
+                public Integer call() throws Exception {
+                  SqlExecutionEngine.QUERY_LIMIT.set(1);
+                  try {
+                    return n(SqlExecutionEngine.executeQuery(a, fx, props), "count", 0);
+                  } finally {
+                    SqlExecutionEngine.QUERY_LIMIT.remove();
+                  }
+                }
+              });
+      Future<Integer> gaussFuture =
+          validateExecutor.submit(
+              new Callable<Integer>() {
+                @Override
+                public Integer call() throws Exception {
+                  SqlExecutionEngine.QUERY_LIMIT.set(1);
+                  try {
+                    return n(SqlExecutionEngine.executeQuery(z, fy, props), "count", 0);
+                  } finally {
+                    SqlExecutionEngine.QUERY_LIMIT.remove();
+                  }
+                }
+              });
+
+      Integer nx = null;
+      Integer ny = null;
+      Exception firstErr = null;
+      try {
+        nx = oracleFuture.get();
+      } catch (ExecutionException ee) {
+        firstErr =
+            ee.getCause() instanceof Exception
+                ? (Exception) ee.getCause()
+                : new RuntimeException(ee.getCause());
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        firstErr = ie;
+      }
+      try {
+        ny = gaussFuture.get();
+      } catch (ExecutionException ee) {
+        if (firstErr == null) {
+          firstErr =
+              ee.getCause() instanceof Exception
+                  ? (Exception) ee.getCause()
+                  : new RuntimeException(ee.getCause());
+        }
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        if (firstErr == null) {
+          firstErr = ie;
+        }
+      }
+      if (firstErr != null) {
+        throw firstErr;
+      }
+      int leftCount = nx == null ? 0 : nx;
+      int rightCount = ny == null ? 0 : ny;
+      return jo("oracle", leftCount > 0, "gauss", rightCount > 0, "valid", leftCount > 0 && rightCount > 0);
     } finally {
-      SqlExecutionEngine.QUERY_LIMIT.remove();
       try {
         a.rollback();
       } finally {
@@ -407,7 +680,8 @@ public class SqlParameterSampler {
         JsonObject sampled = SqlExecutionEngine.executeQuery(a, plan.sample, props);
         a.rollback();
         for (JsonElement row : arr(sampled, "rows")) {
-          pool.putIfAbsent(plan.fill(row.getAsJsonArray(), arr(sampled, "columns"), base, fixed), "联合采样");
+          pool.putIfAbsent(
+              plan.fill(row.getAsJsonArray(), arr(sampled, "columns"), base, fixed), "联合采样");
         }
         if (n(sampled, "count", 0) == 0) {
           reason = "未采到目标数据";

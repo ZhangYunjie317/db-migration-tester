@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0
+
+- **纯内网离线自用零门槛体验**：
+  - 移除面向公网暴露场景的冗余外部鉴权与限制项（`--shared-token`、`--allowed-roots`、`--migration.allow-private-http`、`OgnlSafetyGuard`、`X-App-Token`、SSRF 拦截、MCP `Origin` 校验与强制 `Authorization: Bearer` 请求头），实现零登录门槛与内网免鉴权直连 MCP。
+  - 完整保留核心数据安全机制：数据源密码 AES-128-GCM 本地加密存储、DML 默认事务回滚优先与双端校验、以及 MCP 只读/草稿非写护栏。
+- **并发执行与批量回归提速**：
+  - SELECT 双库比对改为源库/目标库并发执行；批量回归与草稿校验支持并发参数预验证。
+  - 新增 HTTP 接口批量并发回归（`/api/apiBatchRun`）及前端多选批量执行能力。
+- **结果比对与 DML 校验增强**：
+  - 新增多项 Oracle → GaussDB 比对选项：忽略零点时分秒（`ignoreMidnightTime`，兼容 Oracle `DATE` 与 GaussDB `DATE`/`TIMESTAMP`）、忽略指定列（`ignoreColumns`）、数值容差（`numericTolerance`）、无 `ORDER BY` 截断风险提示及列元数据差异提示。
+  - 修复 `/api/align` 行级主键对齐与 `emptyStringAsNull` 判定逻辑不一致的问题。
+  - 前端执行详情新增 DML 变更前、变更后及自定义校验结果的可视化差异对比表；后端 `DmlVerifier` 补全带表别名的 `UPDATE`/`DELETE` 校验支持。
+- **采样器与 Git 扫描升级**：
+  - 引入 **JSqlParser 4.6**，扩展 `SqlParameterSampler` 对 `WITH` CTE、`ROWNUM <= ?`、引号标识符、`JOIN` 与 `OR` 条件的采样覆盖能力。
+  - Git Commit 扫描新增分支 / Tag 选择器（`/api/branches`）；深度 JavaParser 调用链扫描引入基于 Git Blob SHA-1 的 AST 缓存以大幅缩短重复扫描耗时。
+- **HTTP 接口回归增强**：
+  - 支持嵌套 JSON 路径与数组通配忽略（如 `data.traceId`、`data.items[].time`），输出结构化 `fieldDiffs` 差异明细。
+- **分页查询、数据清理与报告导出优化**：
+  - 新增基于 H2 SQL 下推的分页查询接口（`/api/cases/query`、`/api/runs/query`）。
+  - 修复按保留天数与保留条数组合清理历史执行记录时的逻辑问题。
+  - 修复 Excel (`.xlsx`) 超过 26 列时的列坐标编码错误；PDF 导出优化为 O(L) 线性快速渲染并补全页码；HTML 导出新增 `includeRaw` 精简模式开关。
+
 ## 0.3.1
 
 - 修复 INSERT、UPDATE 双端业务值不同仍判通过的问题。DELETE 先比对删除前记录和业务键，缺键、重复键、截断和不完整验证进入复核。

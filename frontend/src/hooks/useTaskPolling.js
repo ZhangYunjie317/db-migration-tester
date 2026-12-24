@@ -1,0 +1,67 @@
+import { useCallback, useEffect, useRef } from 'react';
+import { api } from '../api/client';
+import { isActiveTask, sortJobsDesc } from '../utils/sqlHelpers';
+
+const POLL_PAGES = ['home', 'jobs', 'scan'];
+
+export default function useTaskPolling({
+  page,
+  pageRef,
+  tasks,
+  setTasks,
+  setState,
+  emptyState,
+  setNotice,
+}) {
+  const pollingRef = useRef(false);
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+
+  const poll = useCallback(async () => {
+    if (pollingRef.current || document.hidden) return;
+    pollingRef.current = true;
+    try {
+      const prevTasks = tasksRef.current;
+      const nextJobs = sortJobsDesc(await api('tasks'));
+      setTasks(nextJobs);
+      if (pageRef.current === 'home' && nextJobs.length) {
+        const finishedNow = nextJobs.some(
+          (t) =>
+            !isActiveTask(t) &&
+            !prevTasks.some((x) => x.id === t.id && !isActiveTask(x)),
+        );
+        if (finishedNow) {
+          const nextState = await api('state');
+          if (pageRef.current === 'home') {
+            setState({ ...emptyState, ...nextState });
+          }
+        }
+      }
+    } catch {
+      setNotice('无法连接服务，请检查 JAR 是否运行。', true);
+    } finally {
+      pollingRef.current = false;
+    }
+  }, [pageRef, setTasks, setState, emptyState, setNotice]);
+
+  useEffect(() => {
+    if (!POLL_PAGES.includes(page)) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        poll();
+      }
+    }, 1800);
+    const onVisibility = () => {
+      if (!document.hidden && POLL_PAGES.includes(pageRef.current)) {
+        poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [page, pageRef, poll]);
+
+  return { poll };
+}

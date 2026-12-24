@@ -1,10 +1,10 @@
 package com.dbmigration.tester;
 
+import static com.dbmigration.tester.util.JsonUtil.jo;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.dbmigration.tester.engine.MyBatisSqlRenderer;
 import com.dbmigration.tester.engine.SqlClassifier;
-import com.dbmigration.tester.util.OgnlSafetyGuard;
 import com.dbmigration.tester.engine.SqlParameterSampler.Plan;
 import com.dbmigration.tester.model.BoundSqlResult;
 import java.util.Set;
@@ -19,8 +19,7 @@ class SqlClassifierAndOgnlTest {
         bound.names.add("hi");
         bound.sql = "SELECT * FROM t WHERE id BETWEEN ? AND ? AND note='-- AND /*x*/' "
                 + "AND id IN (SELECT id FROM log WHERE x=1 AND y=2 GROUP BY id) ORDER BY id";
-        Plan plan =
-                new Plan(bound);
+        Plan plan = new Plan(bound);
         assertEquals(2, plan.names.size());
         assertTrue(plan.sample.sql.contains("note='-- AND /*x*/'"));
         assertTrue(plan.sample.sql.contains("x=1 AND y=2 GROUP BY id"));
@@ -31,8 +30,7 @@ class SqlClassifierAndOgnlTest {
                 "SELECT * FROM t a WHERE NOT EXISTS (SELECT 1 FROM u b WHERE b.id=a.id AND b.x=?)",
                 "SELECT * FROM t a WHERE EXISTS (SELECT 1 FROM u b WHERE b.x=?)"}) {
             bound.sql = unsafe;
-            assertThrows(IllegalArgumentException.class,
-                    () -> new Plan(bound));
+            assertThrows(IllegalArgumentException.class, () -> new Plan(bound));
         }
     }
 
@@ -77,38 +75,38 @@ class SqlClassifierAndOgnlTest {
     }
 
     @Test
-    void blocksUnsafeOgnlExpressionsAndAllowsSafeDynamicTags() {
-        assertDoesNotThrow(
-                () ->
-                        OgnlSafetyGuard.validateScript(
-                                "<script>SELECT * FROM users WHERE 1=1 <if test=\"status != null and status != ''\">AND status = #{status}</if></script>"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        OgnlSafetyGuard.validateScript(
-                                "<script>SELECT 1 <if test=\"@java.lang.Runtime@getRuntime().exec('calc')\">AND 1=1</if></script>"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        OgnlSafetyGuard.validateScript(
-                                "<script>SELECT 1 <if test=\"''.getClass().forName('java.lang.Runtime')\">AND 1=1</if></script>"));
-        // Regression: unescaped '>' inside XML attribute must not bypass OgnlSafetyGuard
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        OgnlSafetyGuard.validateScript(
-                                "<script>SELECT 1 <if test=\"1 > 0 and @java.lang.Math@abs(-1) == 1\">AND 1=1</if></script>"));
-        // Regression: OGNL bean-property .class reflection bypass must be blocked
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        OgnlSafetyGuard.validateScript(
-                                "<script>SELECT 1 <if test=\"''.class.declaredMethods != null\">AND 1=1</if></script>"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        OgnlSafetyGuard.validateScript(
-                                "<script>SELECT 1 <if test=\"''['class'].name != null\">AND 1=1</if></script>"));
+    void rendersDynamicIfExpressionsWithBenignKeywordsWithoutFalsePositives() {
+        MyBatisSqlRenderer renderer = new MyBatisSqlRenderer();
+        String script =
+                "<script>SELECT id, status, pay_method FROM orders WHERE 1=1 "
+                        + "<if test=\"newStatus != null and newStatus != ''\">AND status = #{newStatus}</if> "
+                        + "<if test=\"payMethod != null and payMethod == 'Method'\">AND pay_method = #{payMethod}</if> "
+                        + "<if test=\"orderType == 'new'\">AND flag = #{newFlag}</if>"
+                        + "</script>";
+
+        BoundSqlResult rendered =
+                renderer.render(
+                        script,
+                        jo(
+                                "newStatus", "ACTIVE",
+                                "payMethod", "Method",
+                                "orderType", "new",
+                                "newFlag", 1));
+
+        assertTrue(rendered.sql.contains("AND status = ?"), rendered.sql);
+        assertTrue(rendered.sql.contains("AND pay_method = ?"), rendered.sql);
+        assertTrue(rendered.sql.contains("AND flag = ?"), rendered.sql);
+        assertEquals(3, rendered.names.size());
+        assertEquals("ACTIVE", rendered.values.get(0));
+        assertEquals("Method", rendered.values.get(1));
+        assertEquals(1, ((Number) rendered.values.get(2)).intValue());
+
+        Set<String> extracted = renderer.extractParamNames(script);
+        assertTrue(extracted.contains("newStatus"));
+        assertTrue(extracted.contains("payMethod"));
+        assertTrue(extracted.contains("orderType"));
+        assertTrue(extracted.contains("newFlag"));
+        assertFalse(extracted.contains("new"));
     }
 
     @Test

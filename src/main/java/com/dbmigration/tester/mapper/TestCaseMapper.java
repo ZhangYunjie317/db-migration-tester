@@ -14,6 +14,24 @@ public interface TestCaseMapper {
 
   List<TestCaseEntity> findByGroupKey(@Param("groupKey") String groupKey);
 
+  List<TestCaseEntity> queryCases(
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("keyword") String keyword,
+      @Param("pending") Boolean pending,
+      @Param("offset") int offset,
+      @Param("limit") int limit);
+
+  int countCases(
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("keyword") String keyword,
+      @Param("pending") Boolean pending);
+
+  int countBySourceId(@Param("sourceId") String sourceId);
+
+  List<TestCaseEntity> findBySourceIdLike(@Param("sourceId") String sourceId);
+
   int insert(TestCaseEntity entity);
 
   int update(TestCaseEntity entity);

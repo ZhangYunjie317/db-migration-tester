@@ -37,6 +37,62 @@
         ORDER BY seq DESC
     </select>
 
+    <select id="findAllIdAndCreatedOrderBySeqDesc" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, created_at
+        FROM test_runs
+        ORDER BY seq DESC
+    </select>
+
+    <select id="findLatestSummaryByCaseId" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, created_at
+        FROM test_runs
+        WHERE case_id = #{caseId}
+        ORDER BY seq DESC
+        LIMIT 1
+    </select>
+
+    <sql id="runFilterWhere">
+        <where>
+            <if test="caseId != null and caseId != ''">
+                AND case_id = #{caseId}
+            </if>
+            <if test="batchId != null and batchId != ''">
+                AND batch_id = #{batchId}
+            </if>
+            <if test="keyword != null and keyword != ''">
+                AND LOWER(summary_json) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+            </if>
+        </where>
+    </sql>
+
+    <select id="findSummariesFiltered" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, created_at
+        FROM test_runs
+        <include refid="runFilterWhere"/>
+        ORDER BY seq DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countSummariesFiltered" resultType="int">
+        SELECT COUNT(*)
+        FROM test_runs
+        <include refid="runFilterWhere"/>
+    </select>
+
+    <select id="findSummariesByCaseOrBatch" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, created_at
+        FROM test_runs
+        <where>
+            <if test="caseId != null and caseId != ''">
+                AND case_id = #{caseId}
+            </if>
+            <if test="batchId != null and batchId != ''">
+                AND batch_id = #{batchId}
+            </if>
+        </where>
+        ORDER BY seq DESC
+    </select>
+
     <select id="countAll" resultType="int">
         SELECT COUNT(*)
         FROM test_runs

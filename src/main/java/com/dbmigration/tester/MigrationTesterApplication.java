@@ -1,8 +1,6 @@
 package com.dbmigration.tester;
 
 import com.dbmigration.tester.config.DataDirInitializer;
-import com.dbmigration.tester.config.MigrationProperties;
-import com.dbmigration.tester.security.AppSecurityFilter;
 import java.util.ArrayList;
 import java.util.List;
 import org.mybatis.spring.annotation.MapperScan;
@@ -27,10 +25,8 @@ public class MigrationTesterApplication {
                 app.run(springArgs.toArray(new String[0]));
 
         Environment env = ctx.getEnvironment();
-        MigrationProperties props = ctx.getBean(MigrationProperties.class);
-        AppSecurityFilter securityFilter = ctx.getBean(AppSecurityFilter.class);
 
-        String version = env.getProperty("migration.version", "0.3.1");
+        String version = env.getProperty("migration.version", "0.4.0");
         String host = env.getProperty("server.address", "0.0.0.0");
         String port = env.getProperty("local.server.port");
         if (port == null || port.trim().isEmpty()) {
@@ -51,11 +47,6 @@ public class MigrationTesterApplication {
                         + port
                         + " | data: "
                         + dataRoot);
-
-        if (securityFilter.isTokenRequired()) {
-            String token = securityFilter.getEffectiveToken();
-            System.out.println("访问令牌已启用 (Shared Token): " + token);
-        }
     }
 
     static List<String> translateCliArgs(String[] args) {
@@ -81,12 +72,6 @@ public class MigrationTesterApplication {
             } else if (arg.startsWith("--bind=")) {
                 bindExplicit = true;
                 mapped.add("--server.address=" + arg.substring(7).trim());
-            } else if ("--shared".equals(arg)) {
-                mapped.add("--migration.shared=true");
-            } else if (arg.startsWith("--shared-token=")) {
-                mapped.add("--migration.shared-token=" + arg.substring(15));
-            } else if (arg.startsWith("--allowed-roots=")) {
-                mapped.add("--migration.allowed-roots=" + arg.substring(16));
             } else {
                 if (arg.startsWith("--server.address=")) {
                     bindExplicit = true;

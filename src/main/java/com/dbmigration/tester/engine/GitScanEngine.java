@@ -22,8 +22,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -49,8 +51,10 @@ import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.ListBranchCommand;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
+import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
@@ -78,25 +82,9 @@ public class GitScanEngine {
     this.props = props;
   }
 
-  public void validateAllowedPath(Path target) throws Exception {
-    List<Path> allowedRoots = props.getAllowedRootPaths();
-    if (allowedRoots.isEmpty()) {
-      return;
-    }
-    Path realTarget = Files.exists(target) ? target.toRealPath() : target.toAbsolutePath().normalize();
-    for (Path root : allowedRoots) {
-      Path realRoot = Files.exists(root) ? root.toRealPath() : root.toAbsolutePath().normalize();
-      if (realTarget.startsWith(realRoot)) {
-        return;
-      }
-    }
-    throw new IllegalArgumentException("禁止访问允许根目录之外的路径");
-  }
-
   public Git openGit(String path) throws Exception {
     require(path != null && !path.trim().isEmpty(), "请填写仓库路径");
     Path dir = Paths.get(path.trim()).toRealPath();
-    validateAllowedPath(dir);
     return Git.open(dir.toFile());
   }
 
@@ -104,7 +92,6 @@ public class GitScanEngine {
     require(path != null && !path.trim().isEmpty(), "请填写项目根目录");
     Path base = Paths.get(path.trim()).toRealPath();
     require(Files.isDirectory(base), "项目路径必须是目录");
-    validateAllowedPath(base);
 
     JsonArray a = new JsonArray();
     try (Stream<Path> stream = Files.walk(base, 5)) {
@@ -122,12 +109,98 @@ public class GitScanEngine {
     return a;
   }
 
+  public JsonArray branches(String path) throws Exception {
+    List<JsonObject> currentList = new ArrayList<JsonObject>();
+    List<JsonObject> localBranches = new ArrayList<JsonObject>();
+    List<JsonObject> remoteBranches = new ArrayList<JsonObject>();
+    List<JsonObject> tags = new ArrayList<JsonObject>();
+
+    try (Git g = openGit(path)) {
+      Repository repo = g.getRepository();
+      String fullBranch = repo.getFullBranch();
+
+      for (Ref ref : g.branchList().setListMode(ListBranchCommand.ListMode.ALL).call()) {
+        if (ref == null || ref.isSymbolic()) {
+          continue;
+        }
+        String refName = ref.getName();
+        if (refName == null || refName.endsWith("/HEAD")) {
+          continue;
+        }
+        String shortName = Repository.shortenRefName(refName);
+        boolean isCurrent = refName.equals(fullBranch);
+        JsonObject item =
+            jo("name", shortName, "ref", refName, "type", "branch", "current", isCurrent);
+        if (isCurrent) {
+          currentList.add(item);
+        } else if (refName.startsWith("refs/heads/")) {
+          localBranches.add(item);
+        } else {
+          remoteBranches.add(item);
+        }
+      }
+
+      for (Ref ref : g.tagList().call()) {
+        if (ref == null || ref.isSymbolic()) {
+          continue;
+        }
+        String refName = ref.getName();
+        if (refName == null) {
+          continue;
+        }
+        String shortName = Repository.shortenRefName(refName);
+        boolean isCurrent = refName.equals(fullBranch);
+        tags.add(jo("name", shortName, "ref", refName, "type", "tag", "current", isCurrent));
+      }
+    }
+
+    Comparator<JsonObject> byName =
+        new Comparator<JsonObject>() {
+          @Override
+          public int compare(JsonObject a, JsonObject b) {
+            return s(a, "name").compareTo(s(b, "name"));
+          }
+        };
+    Collections.sort(localBranches, byName);
+    Collections.sort(remoteBranches, byName);
+    Collections.sort(tags, byName);
+
+    JsonArray out = new JsonArray();
+    for (JsonObject item : currentList) {
+      out.add(item);
+    }
+    for (JsonObject item : localBranches) {
+      out.add(item);
+    }
+    for (JsonObject item : remoteBranches) {
+      out.add(item);
+    }
+    for (JsonObject item : tags) {
+      out.add(item);
+    }
+    return out;
+  }
+
   public JsonArray commits(String path) throws Exception {
+    return commits(path, null);
+  }
+
+  public JsonArray commits(String path, String ref) throws Exception {
     JsonArray a = new JsonArray();
     try (Git g = openGit(path)) {
-      ObjectId head = g.getRepository().resolve("HEAD");
-      require(head != null, "仓库还没有提交");
-      for (RevCommit c : g.log().setMaxCount(250).call()) {
+      Repository repo = g.getRepository();
+      String trimmedRef = ref == null ? "" : ref.trim();
+      Iterable<RevCommit> log;
+      if (!trimmedRef.isEmpty()) {
+        ObjectId targetId = repo.resolve(trimmedRef + "^{commit}");
+        require(targetId != null, "无法解析分支或标签: " + trimmedRef);
+        log = g.log().add(targetId).setMaxCount(250).call();
+      } else {
+        ObjectId head = repo.resolve("HEAD");
+        require(head != null, "仓库还没有提交");
+        log = g.log().setMaxCount(250).call();
+      }
+      for (RevCommit c : log) {
         a.add(
             jo(
                 "id",
@@ -519,28 +592,40 @@ public class GitScanEngine {
         if (!p.matches("(?i).+\\.(xml|java|yml|yaml|properties|sql)")) {
           continue;
         }
-        snap.paths.put(p, w.getObjectId(0));
+        ObjectId blobId = w.getObjectId(0);
+        snap.paths.put(p, blobId);
         if (p.endsWith(".xml") || (deep && p.endsWith(".java"))) {
           try {
-            String src = snap.readFile(p);
             if (p.endsWith(".java")) {
-              if (progress != null) {
-                progress.accept("索引接口 · " + p);
+              String blobHash = blobId.name();
+              CallIndex.FileSummary cached = CallIndex.getCached(blobHash);
+              if (cached != null) {
+                snap.javaFiles.merge(cached);
+              } else {
+                if (progress != null) {
+                  progress.accept("索引接口 · " + p);
+                }
+                String src = snap.readFile(p);
+                CallIndex.FileSummary parsed = CallIndex.parseFile(src);
+                CallIndex.putCached(blobHash, parsed);
+                snap.javaFiles.merge(parsed);
               }
-              snap.javaFiles.index(src);
-            } else if (src.contains("<mapper")) {
-              if (src.contains("<include")) {
-                snap.includePaths.add(p);
-              }
-              if (src.contains("<sql")) {
-                snap.sqlFragmentPaths.add(p);
-                Document d = xml(src);
-                if ("mapper".equals(d.getDocumentElement().getTagName())) {
-                  String ns = d.getDocumentElement().getAttribute("namespace");
-                  NodeList ll = d.getElementsByTagName("sql");
-                  for (int i = 0; i < ll.getLength(); i++) {
-                    Element e = (Element) ll.item(i);
-                    snap.fragments.put(ns + "." + e.getAttribute("id"), e);
+            } else {
+              String src = snap.readFile(p);
+              if (src.contains("<mapper")) {
+                if (src.contains("<include")) {
+                  snap.includePaths.add(p);
+                }
+                if (src.contains("<sql")) {
+                  snap.sqlFragmentPaths.add(p);
+                  Document d = xml(src);
+                  if ("mapper".equals(d.getDocumentElement().getTagName())) {
+                    String ns = d.getDocumentElement().getAttribute("namespace");
+                    NodeList ll = d.getElementsByTagName("sql");
+                    for (int i = 0; i < ll.getLength(); i++) {
+                      Element e = (Element) ll.item(i);
+                      snap.fragments.put(ns + "." + e.getAttribute("id"), e);
+                    }
                   }
                 }
               }

@@ -2,6 +2,7 @@ package com.dbmigration.tester.report;
 
 import static com.dbmigration.tester.util.JsonUtil.G;
 import static com.dbmigration.tester.util.JsonUtil.arr;
+import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.esc;
 import static com.dbmigration.tester.util.JsonUtil.now;
 import static com.dbmigration.tester.util.JsonUtil.obj;
@@ -20,6 +21,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +77,8 @@ public class ReportService {
       return json(picked);
     }
     if ("html".equals(format)) {
-      return html(picked);
+      boolean includeRaw = req == null || !req.has("includeRaw") || b(req, "includeRaw");
+      return html(picked, includeRaw);
     }
     throw new IllegalArgumentException("格式不支持");
   }
@@ -196,31 +199,109 @@ public class ReportService {
     return utf(G.toJson(array));
   }
 
-  private byte[] html(List<JsonObject> picked) {
+  private int[] tallyCounts(List<JsonObject> picked) {
+    int passed = 0;
+    int review = 0;
+    int failed = 0;
+    for (JsonObject r : picked) {
+      String st = s(r, "status");
+      if ("执行通过".equals(st) || "测试通过".equals(st)) {
+        passed++;
+      } else if (st.contains("失败")) {
+        failed++;
+      } else {
+        review++;
+      }
+    }
+    return new int[] {picked.size(), passed, review, failed};
+  }
+
+  private static String statusBadgeClass(String status) {
+    if ("执行通过".equals(status) || "测试通过".equals(status)) {
+      return "badge-pass";
+    }
+    if (status != null && status.contains("失败")) {
+      return "badge-fail";
+    }
+    return "badge-review";
+  }
+
+  private byte[] html(List<JsonObject> picked, boolean includeRaw) {
+    int[] kpi = tallyCounts(picked);
     StringBuilder out =
         new StringBuilder(
-            "<!doctype html><meta charset=utf-8><title>回归测试报告</title><style>body{font:14px"
-                + " system-ui;margin:5%;color:#163450}article{padding:14px;border-bottom:1px"
-                + " solid"
-                + " #c8d6e2}pre{white-space:pre-wrap;overflow-wrap:anywhere}b{color:#126655}</style><h1>回归测试报告</h1><p>"
+            "<!doctype html><meta charset=utf-8><title>回归测试报告</title><style>"
+                + "body{font:14px/1.6 system-ui,-apple-system,sans-serif;margin:32px auto;max-width:1080px;padding:0 20px;color:#163450;background:#f8fafc}"
+                + "h1{margin:0 0 8px;font-size:22px}"
+                + ".meta{color:#4b6584;margin:0 0 16px}"
+                + ".kpi-bar{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0 22px}"
+                + ".kpi{flex:1;min-width:140px;background:#fff;border:1px solid #d7e2ec;border-radius:8px;padding:12px 16px}"
+                + ".kpi-label{font-size:12px;color:#5c748c}"
+                + ".kpi-val{font-size:22px;font-weight:700;margin-top:2px}"
+                + ".kpi-pass .kpi-val{color:#0f7a53}"
+                + ".kpi-review .kpi-val{color:#b26a00}"
+                + ".kpi-fail .kpi-val{color:#c62828}"
+                + "article{background:#fff;border:1px solid #d7e2ec;border-radius:8px;padding:16px;margin-bottom:14px}"
+                + "article h3{margin:0 0 8px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:16px}"
+                + ".badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}"
+                + ".badge-pass{background:#e8f7f0;color:#0f7a53}"
+                + ".badge-review{background:#fff4e5;color:#b26a00}"
+                + ".badge-fail{background:#fdecec;color:#c62828}"
+                + "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f7fa;padding:10px 12px;border-radius:6px;border:1px solid #e2ebf2}"
+                + "b{color:#126655}"
+                + "</style><h1>回归测试报告</h1>"
+                + "<p class=\"meta\">生成时间："
+                + esc(now())
+                + " · "
                 + esc(overview(picked))
-                + "</p>");
+                + "</p>"
+                + "<div class=\"kpi-bar\">"
+                + "<div class=\"kpi\"><div class=\"kpi-label\">总计</div><div class=\"kpi-val\">"
+                + kpi[0]
+                + "</div></div>"
+                + "<div class=\"kpi kpi-pass\"><div class=\"kpi-label\">通过</div><div class=\"kpi-val\">"
+                + kpi[1]
+                + "</div></div>"
+                + "<div class=\"kpi kpi-review\"><div class=\"kpi-label\">需复核 / 差异</div><div class=\"kpi-val\">"
+                + kpi[2]
+                + "</div></div>"
+                + "<div class=\"kpi kpi-fail\"><div class=\"kpi-label\">失败</div><div class=\"kpi-val\">"
+                + kpi[3]
+                + "</div></div>"
+                + "</div>");
     for (JsonObject r : picked) {
-      out.append("<article><h3>")
+      String st = s(r, "status");
+      out.append("<article><h3><span>")
           .append(esc(s(r, "name")))
-          .append(" · ")
-          .append(esc(s(r, "status")))
-          .append("</h3><p>")
+          .append("</span><span class=\"badge ")
+          .append(statusBadgeClass(st))
+          .append("\">")
+          .append(esc(st))
+          .append("</span></h3><p>")
           .append(esc(batchLabel(r) + " · " + s(r, "time") + " " + s(r, "difference")))
           .append("</p><b>")
           .append(esc(SqlExecutionEngine.brief(r)))
           .append("</b><pre>")
           .append(esc(delta(r)))
-          .append("</pre><details><summary>完整记录</summary><pre>")
-          .append(esc(G.toJson(r)))
-          .append("</pre></details></article>");
+          .append("</pre>");
+      if (includeRaw) {
+        out.append("<details><summary>完整记录</summary><pre>")
+            .append(esc(G.toJson(r)))
+            .append("</pre></details>");
+      }
+      out.append("</article>");
     }
     return utf(out.toString());
+  }
+
+  static String excelColName(int zeroBasedIndex) {
+    int n = zeroBasedIndex;
+    StringBuilder sb = new StringBuilder();
+    while (n >= 0) {
+      sb.append((char) ('A' + (n % 26)));
+      n = (n / 26) - 1;
+    }
+    return sb.reverse().toString();
   }
 
   private byte[] xlsx(List<JsonObject> picked) throws IOException {
@@ -274,7 +355,7 @@ public class ReportService {
           }
           sheet
               .append("<c r=\"")
-              .append((char) ('A' + i))
+              .append(excelColName(i))
               .append(idx)
               .append("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
               .append(esc(v))
@@ -286,6 +367,8 @@ public class ReportService {
     }
     return out.toByteArray();
   }
+
+  private static final String PDF_SECTION_SEP = "\u0000__PDF_SECTION_SEP__";
 
   private byte[] pdf(List<JsonObject> picked) throws Exception {
     try (PDDocument d = new PDDocument()) {
@@ -307,57 +390,130 @@ public class ReportService {
         font = PDType1Font.HELVETICA;
       }
 
+      final boolean asciiOnly = fontPath.isEmpty();
+      final float fontSize = 9f;
+      final float maxWidth = 520f;
+      final Map<Integer, Float> widthCache = new HashMap<Integer, Float>();
+      final Map<Integer, String> glyphCache = new HashMap<Integer, String>();
+      float fallbackWidth;
+      try {
+        fallbackWidth = font.getStringWidth("?") * fontSize / 1000f;
+      } catch (Exception e) {
+        fallbackWidth = 5f;
+      }
+
+      int[] kpi = tallyCounts(picked);
       List<String> lines = new ArrayList<String>();
       lines.add("数据库迁移测试报告 / " + now());
-      lines.add(overview(picked));
-      for (JsonObject r : picked) {
+      lines.add(
+          "汇总：总计 "
+              + kpi[0]
+              + " | 通过 "
+              + kpi[1]
+              + " | 复核/差异 "
+              + kpi[2]
+              + " | 失败 "
+              + kpi[3]
+              + " ("
+              + overview(picked)
+              + ")");
+      lines.add(PDF_SECTION_SEP);
+      for (int idx = 0; idx < picked.size(); idx++) {
+        JsonObject r = picked.get(idx);
         lines.add(
             batchLabel(r) + " | " + s(r, "time") + " | " + s(r, "name") + " | " + s(r, "status"));
         lines.add(s(r, "difference") + " " + SqlExecutionEngine.brief(r));
         lines.add(delta(r));
+        if (idx < picked.size() - 1) {
+          lines.add(PDF_SECTION_SEP);
+        }
       }
 
       List<String> wrapped = new ArrayList<String>();
       for (String rawLine : lines) {
-        String l = rawLine.replaceAll("[\\p{Cntrl}]", " ");
-        if (fontPath.isEmpty()) {
-          StringBuilder q = new StringBuilder();
-          for (char ch : l.toCharArray()) {
-            q.append(
-                ch >= 32 && ch < 127 ? String.valueOf(ch) : String.format("\\u%04x", (int) ch));
-          }
-          l = q.toString();
+        if (PDF_SECTION_SEP.equals(rawLine)) {
+          wrapped.add(PDF_SECTION_SEP);
+          continue;
         }
+        String l = sanitizePdfLine(rawLine, asciiOnly);
         StringBuilder line = new StringBuilder();
+        float lineWidth = 0f;
         for (int k = 0; k < l.length(); ) {
           int cp = l.codePointAt(k);
           k += Character.charCount(cp);
-          String ch = new String(Character.toChars(cp));
-          try {
-            font.getStringWidth(ch);
-          } catch (Exception e) {
-            ch = "?";
+          Float cachedW = widthCache.get(cp);
+          String ch;
+          float w;
+          if (cachedW != null) {
+            w = cachedW.floatValue();
+            ch = glyphCache.get(cp);
+          } else {
+            String candidate = new String(Character.toChars(cp));
+            try {
+              w = font.getStringWidth(candidate) * fontSize / 1000f;
+              ch = candidate;
+            } catch (Exception e) {
+              w = fallbackWidth;
+              ch = "?";
+            }
+            widthCache.put(cp, w);
+            glyphCache.put(cp, ch);
           }
-          if (font.getStringWidth(line.toString() + ch) * 9 / 1000 > 520) {
+          if (line.length() > 0 && lineWidth + w > maxWidth) {
             wrapped.add(line.toString());
             line.setLength(0);
+            lineWidth = 0f;
           }
           line.append(ch);
+          lineWidth += w;
         }
         wrapped.add(line.toString());
       }
 
-      for (int i = 0; i < wrapped.size(); i += 45) {
+      final int linesPerPage = 44;
+      final int totalPages = Math.max(1, (wrapped.size() + linesPerPage - 1) / linesPerPage);
+      for (int pageIdx = 0; pageIdx < totalPages; pageIdx++) {
+        int start = pageIdx * linesPerPage;
+        int end = Math.min(start + linesPerPage, wrapped.size());
         PDPage page = new PDPage();
         d.addPage(page);
         try (PDPageContentStream cs = new PDPageContentStream(d, page)) {
-          cs.beginText();
-          cs.setFont(font, 9);
-          cs.newLineAtOffset(38, 750);
-          for (int j = i; j < Math.min(i + 45, wrapped.size()); j++) {
-            cs.showText(wrapped.get(j));
-            cs.newLineAtOffset(0, -15);
+          // 1. Draw subtle section separator lines and footer rule outside text block
+          cs.setStrokingColor(200f / 255f, 214f / 255f, 226f / 255f);
+          cs.setLineWidth(0.6f);
+          for (int j = start; j < end; j++) {
+            if (PDF_SECTION_SEP.equals(wrapped.get(j))) {
+              float sepY = 750f - (j - start) * 15f + 3f;
+              cs.moveTo(38f, sepY);
+              cs.lineTo(574f, sepY);
+              cs.stroke();
+            }
           }
+          cs.moveTo(38f, 46f);
+          cs.lineTo(574f, 46f);
+          cs.stroke();
+
+          // 2. Render text content and footer page number
+          cs.beginText();
+          cs.setFont(font, fontSize);
+          cs.newLineAtOffset(38f, 750f);
+          for (int j = start; j < end; j++) {
+            String row = wrapped.get(j);
+            if (!PDF_SECTION_SEP.equals(row)) {
+              cs.showText(row);
+            }
+            cs.newLineAtOffset(0f, -15f);
+          }
+          cs.endText();
+
+          String footer =
+              asciiOnly
+                  ? "Page " + (pageIdx + 1) + " / " + totalPages
+                  : "第 " + (pageIdx + 1) + " / " + totalPages + " 页";
+          cs.beginText();
+          cs.setFont(font, 8f);
+          cs.newLineAtOffset(270f, 32f);
+          cs.showText(footer);
           cs.endText();
         }
       }
@@ -366,6 +522,19 @@ public class ReportService {
       d.save(out);
       return out.toByteArray();
     }
+  }
+
+  private static String sanitizePdfLine(String rawLine, boolean asciiOnly) {
+    String l = rawLine == null ? "" : rawLine.replaceAll("[\\p{Cntrl}]", " ");
+    if (!asciiOnly) {
+      return l;
+    }
+    StringBuilder q = new StringBuilder(l.length());
+    for (int i = 0; i < l.length(); i++) {
+      char ch = l.charAt(i);
+      q.append(ch >= 32 && ch < 127 ? String.valueOf(ch) : String.format("\\u%04x", (int) ch));
+    }
+    return q.toString();
   }
 
   private static void zipEntry(ZipOutputStream z, String name, String content) throws IOException {

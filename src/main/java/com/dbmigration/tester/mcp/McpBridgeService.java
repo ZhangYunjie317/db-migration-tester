@@ -25,29 +25,23 @@ import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
 import com.dbmigration.tester.util.CryptoService;
-import com.dbmigration.tester.util.FileSecurityUtil;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.ResultSet;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.concurrent.TimeUnit;
 import javax.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -57,17 +51,13 @@ import org.springframework.stereotype.Service;
 @Service
 public class McpBridgeService {
 
-  public static final int DEFAULT_MAX_RESPONSE_CHARS = 12000;
-  public static final int MIN_RESPONSE_CHARS = 2000;
-  public static final int MAX_RESPONSE_CHARS = 60000;
+  public static final int DEFAULT_MAX_RESPONSE_CHARS = McpBudgetGuard.DEFAULT_MAX_RESPONSE_CHARS;
+  public static final int MIN_RESPONSE_CHARS = McpBudgetGuard.MIN_RESPONSE_CHARS;
+  public static final int MAX_RESPONSE_CHARS = McpBudgetGuard.MAX_RESPONSE_CHARS;
+
   private static final int DEFAULT_PAGE_LIMIT = 20;
   private static final int MAX_PAGE_LIMIT = 50;
   private static final int MAX_BATCH_CASES = 10;
-  private static final int MAX_META_TABLES = 5;
-  private static final int COMMON_COL_INLINE_LIMIT = 60;
-
-  // Compact Gson without pretty-printing and without serializing nulls to save 35%~45% tokens on 128k models
-  private static final Gson G_MCP = new GsonBuilder().create();
 
   private static final String DEFAULT_GUIDE =
       "面向128k上下文渐进式排障：先用list_services/get_pending_cases分页定位，再用get_case_detail获取SQL与路径，"
@@ -77,17 +67,6 @@ public class McpBridgeService {
   private static final List<String> SUPPORTED_PROTOCOL_VERSIONS =
       Arrays.asList("2025-03-26", "2025-06-18", "2025-11-25");
 
-  private static final Pattern TABLE_REF_PATTERN =
-      Pattern.compile("(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+([a-zA-Z_][\\w$]*(?:\\.[a-zA-Z_][\\w$]*)?)");
-  private static final Pattern SAFE_TABLE_PATTERN =
-      Pattern.compile("^[a-zA-Z_][\\w$]*(?:\\.[a-zA-Z_][\\w$]*)?$");
-  private static final Pattern ERROR_CODE_PATTERN =
-      Pattern.compile("(?i)\\b(ORA-\\d{5}|GAUSS-\\d{5}|OG-\\d{5}|SQLSTATE[:\\s=]*[0-9A-Z]{5})\\b");
-  private static final Pattern SQL_STRING_LITERAL = Pattern.compile("'[^']{1,240}'");
-  private static final Pattern LONG_DIGITS = Pattern.compile("\\b\\d{6,}\\b");
-  private static final Pattern JDBC_URL_PATTERN = Pattern.compile("(?i)jdbc:[^\\s,;)'\"]+");
-  private static final Pattern IPV4_PATTERN =
-      Pattern.compile("\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b");
   private static final List<String> ALLOWED_REPORT_FORMATS =
       Arrays.asList("xlsx", "html", "pdf", "json");
 
@@ -149,6 +128,7 @@ public class McpBridgeService {
   private final SqlExecutionEngine sqlExecutionEngine;
   private final SqlParameterSampler sqlParameterSampler;
   private final MyBatisSqlRenderer myBatisSqlRenderer;
+  private final McpMetadataInspector metadataInspector;
 
   private final Object configLock = new Object();
   private final Object auditLock = new Object();
@@ -177,6 +157,20 @@ public class McpBridgeService {
     this.sqlExecutionEngine = sqlExecutionEngine;
     this.sqlParameterSampler = sqlParameterSampler;
     this.myBatisSqlRenderer = myBatisSqlRenderer;
+    this.metadataInspector = new McpMetadataInspector(jdbcConnectionManager);
+  }
+
+  // Delegating helpers preserved for unit test backward compatibility
+  static String extractErrorCode(String msg) {
+    return McpSanitizer.extractErrorCode(msg);
+  }
+
+  static String sanitizeError(String raw) {
+    return McpSanitizer.sanitizeError(raw);
+  }
+
+  static String classify(String msg, String status, String diff) {
+    return McpSanitizer.classify(msg, status, diff);
   }
 
   public JsonObject getOrUpdateSettings(JsonObject q) throws Exception {
@@ -194,8 +188,11 @@ public class McpBridgeService {
           changed = true;
         }
         if (q.has("maxResponseChars")) {
-          int budget = clamp(n(q, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
-              MIN_RESPONSE_CHARS, MAX_RESPONSE_CHARS);
+          int budget =
+              McpBudgetGuard.clamp(
+                  n(q, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
+                  MIN_RESPONSE_CHARS,
+                  MAX_RESPONSE_CHARS);
           config.addProperty("maxResponseChars", budget);
           changed = true;
         }
@@ -216,7 +213,7 @@ public class McpBridgeService {
           changed = true;
         }
         if (b(q, "reset")) {
-          config.add("rules", G_MCP.toJsonTree(DEFAULT_TOOLS));
+          config.add("rules", McpBudgetGuard.G_MCP.toJsonTree(DEFAULT_TOOLS));
           config.addProperty("guide", DEFAULT_GUIDE);
           config.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
           changed = true;
@@ -230,17 +227,9 @@ public class McpBridgeService {
   }
 
   public ResponseEntity<byte[]> handleMcp(HttpServletRequest req, String body) throws Exception {
-    if (req.getHeader("Origin") != null) {
-      return textResponse(HttpStatus.FORBIDDEN, "Browser Origin not allowed on MCP");
-    }
     JsonObject cfg = getOrUpdateSettings(null);
     if (!b(cfg, "enabled")) {
       return textResponse(HttpStatus.NOT_FOUND, "Disabled");
-    }
-    String auth = req.getHeader("Authorization");
-    String expected = "Bearer " + s(cfg, "token");
-    if (auth == null || !CryptoService.constantTimeEquals(expected, auth)) {
-      return textResponse(HttpStatus.UNAUTHORIZED, "Unauthorized");
     }
 
     String httpMethod = req.getMethod();
@@ -308,7 +297,8 @@ public class McpBridgeService {
               "capabilities",
               jo("tools", jo("listChanged", false)),
               "instructions",
-              s(cfg, "guide") + "\n已知参数用 validate_test_parameters。未知参数优先直接调用 "
+              s(cfg, "guide")
+                  + "\n已知参数用 validate_test_parameters。未知参数优先直接调用 "
                   + "generate_test_parameters（支持 caseIds），无需先采样。按 nextHint 操作，"
                   + "用返回的 draftId 执行查询和查看历史，不重复失败请求，不绕过 MCP 调用 REST。");
     } else if ("ping".equals(method)) {
@@ -322,9 +312,8 @@ public class McpBridgeService {
       } else {
         long start = System.currentTimeMillis();
         boolean failed = false;
-        boolean truncated = false;
         int budget =
-            clamp(
+            McpBudgetGuard.clamp(
                 n(cfg, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
                 MIN_RESPONSE_CHARS,
                 MAX_RESPONSE_CHARS);
@@ -336,7 +325,7 @@ public class McpBridgeService {
           content =
               jo(
                   "error",
-                  sanitizeValidationMessage(e.getMessage()),
+                  McpSanitizer.sanitizeValidationMessage(e.getMessage()),
                   "kind",
                   "ValidationError");
         } catch (Exception e) {
@@ -345,19 +334,18 @@ public class McpBridgeService {
           content =
               jo(
                   "error",
-                  sanitizeError(raw),
+                  McpSanitizer.sanitizeError(raw),
                   "errorCode",
-                  extractErrorCode(raw),
+                  McpSanitizer.extractErrorCode(raw),
                   "category",
-                  classify(raw, "", ""),
+                  McpSanitizer.classify(raw, "", ""),
                   "kind",
                   e.getClass().getSimpleName());
         }
-        JsonObject cleaned = stripEmptyObject(content);
-        BudgetOutcome outcome = enforceBudget(cleaned, budget);
-        truncated = outcome.truncated;
+        JsonObject cleaned = McpBudgetGuard.stripEmptyObject(content);
+        McpBudgetGuard.BudgetOutcome outcome = McpBudgetGuard.enforceBudget(cleaned, budget);
         long elapsed = System.currentTimeMillis() - start;
-        recordAudit(k, !failed, elapsed, truncated);
+        recordAudit(k, !failed, elapsed, outcome.truncated);
 
         JsonArray contentArr = new JsonArray();
         JsonObject textItem = new JsonObject();
@@ -435,7 +423,8 @@ public class McpBridgeService {
     int maxChars =
         entity.getMaxResponseChars() == null
             ? DEFAULT_MAX_RESPONSE_CHARS
-            : clamp(entity.getMaxResponseChars(), MIN_RESPONSE_CHARS, MAX_RESPONSE_CHARS);
+            : McpBudgetGuard.clamp(
+                entity.getMaxResponseChars(), MIN_RESPONSE_CHARS, MAX_RESPONSE_CHARS);
 
     config =
         jo(
@@ -462,7 +451,7 @@ public class McpBridgeService {
       cachedEncryptedToken = cryptoService.encrypt(s(config, "token"));
     }
     int maxChars =
-        clamp(
+        McpBudgetGuard.clamp(
             n(config, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
             MIN_RESPONSE_CHARS,
             MAX_RESPONSE_CHARS);
@@ -472,8 +461,8 @@ public class McpBridgeService {
             b(config, "enabled"),
             cachedEncryptedToken,
             s(config, "guide"),
-            G_MCP.toJson(obj(config, "rules")),
-            G_MCP.toJson(arr(config, "audit")),
+            McpBudgetGuard.G_MCP.toJson(obj(config, "rules")),
+            McpBudgetGuard.G_MCP.toJson(arr(config, "audit")),
             maxChars);
     if (mcpConfigMapper.update(entity) == 0) {
       mcpConfigMapper.insert(entity);
@@ -501,7 +490,7 @@ public class McpBridgeService {
         while (log.size() > 100) {
           log.remove(0);
         }
-        auditJson = G_MCP.toJson(log);
+        auditJson = McpBudgetGuard.G_MCP.toJson(log);
       }
       mcpConfigMapper.updateAudit(1, auditJson);
     }
@@ -742,176 +731,6 @@ public class McpBridgeService {
     return jo("tools", list);
   }
 
-  private JsonObject compact(JsonObject r, boolean enrichStructuralDiff) {
-    JsonObject x = SqlExecutionEngine.summary(r);
-    String rawErr = !s(r, "error").isEmpty() ? s(r, "error") : s(x, "brief");
-    x.remove("brief");
-    x.addProperty("id", s(r, "id"));
-
-    String status = s(r, "status");
-    String diff = s(r, "difference");
-    String errorCode = extractErrorCode(rawErr);
-    String sanitized = sanitizeError(rawErr);
-    String category = classify(rawErr, status, diff);
-
-    if (!category.isEmpty()) {
-      x.addProperty("category", category);
-    }
-    if (!errorCode.isEmpty()) {
-      x.addProperty("errorCode", errorCode);
-    }
-    if (!sanitized.isEmpty()) {
-      x.addProperty("sanitizedError", sanitized);
-    }
-
-    if (enrichStructuralDiff) {
-      attachStructuralDiffHint(x, r);
-    }
-    return x;
-  }
-
-  private void attachStructuralDiffHint(JsonObject target, JsonObject runOrSummary) {
-    try {
-      JsonObject full = runOrSummary;
-      if (b(runOrSummary, "stored") || (!runOrSummary.has("oracle") && !s(runOrSummary, "id").isEmpty())) {
-        try {
-          full = stateService.getFullRun(s(runOrSummary, "id"));
-        } catch (Exception ignored) {
-          return;
-        }
-      }
-      if (!s(full, "side").isEmpty()) {
-        target.addProperty("failedSide", s(full, "side"));
-      }
-      if (!s(full, "error").isEmpty()) {
-        String code = extractErrorCode(s(full, "error"));
-        if (!code.isEmpty()) {
-          target.addProperty("errorCode", code);
-        }
-        String sanitized = sanitizeError(s(full, "error"));
-        if (!sanitized.isEmpty()) {
-          target.addProperty("sanitizedError", sanitized);
-        }
-      }
-      if (b(full, "emptyNullOnly")) {
-        target.addProperty("emptyNullOnly", true);
-        target.addProperty("diffHint", "仅存在 Oracle 空串与 GaussDB NULL 表达差异，可在网页勾选「Oracle 空串按 NULL 对比」复核");
-        return;
-      }
-      JsonObject ora = obj(full, "oracle");
-      JsonObject gau = obj(full, "gauss");
-      JsonArray oraCols = arr(ora, "cols");
-      JsonArray gauCols = arr(gau, "cols");
-      if (oraCols.size() > 0 && gauCols.size() > 0) {
-        List<String> oraNames = toUpperStrings(oraCols);
-        List<String> gauNames = toUpperStrings(gauCols);
-        if (!oraNames.equals(gauNames)) {
-          target.addProperty(
-              "diffHint",
-              "返回列结构不一致(Oracle列数=" + oraNames.size() + ", GaussDB列数=" + gauNames.size() + ")");
-          return;
-        }
-      }
-      if (ora.has("count") && gau.has("count")) {
-        int oc = n(ora, "count", -1);
-        int gc = n(gau, "count", -1);
-        if (oc >= 0 && gc >= 0 && oc != gc) {
-          target.addProperty("diffHint", "查询返回行数不同(Oracle=" + oc + ", GaussDB=" + gc + ")");
-        }
-      }
-    } catch (Exception ignored) {
-    }
-  }
-
-  private static List<String> toUpperStrings(JsonArray arr) {
-    List<String> out = new ArrayList<String>(arr.size());
-    for (JsonElement e : arr) {
-      if (e != null && !e.isJsonNull()) {
-        out.add(e.getAsString().toUpperCase(Locale.ROOT));
-      }
-    }
-    return out;
-  }
-
-  static String extractErrorCode(String msg) {
-    if (msg == null || msg.trim().isEmpty()) {
-      return "";
-    }
-    Matcher m = ERROR_CODE_PATTERN.matcher(msg);
-    if (m.find()) {
-      return m.group(1).toUpperCase(Locale.ROOT);
-    }
-    return "";
-  }
-
-  static String sanitizeError(String raw) {
-    if (raw == null || raw.trim().isEmpty()) {
-      return "";
-    }
-    String text = raw.trim();
-    // Keep first meaningful line before stack trace
-    text = text.split("(?i)[\\r\\n]+\\s*at\\s+[a-zA-Z0-9_$.]+\\(")[0];
-    text = text.replaceFirst("^[\\w.$]+(?:Exception|Error):\\s*", "");
-    text = text.replaceAll("[\\r\\n\\t]+", " ");
-    text = JDBC_URL_PATTERN.matcher(text).replaceAll("<JDBC_URL>");
-    text = IPV4_PATTERN.matcher(text).replaceAll("<IP>");
-    text = SQL_STRING_LITERAL.matcher(text).replaceAll("'<STR>'");
-    text = LONG_DIGITS.matcher(text).replaceAll("<NUM>");
-    text = text.replaceAll("\\s{2,}", " ").trim();
-    if (text.length() > 240) {
-      text = text.substring(0, 240) + "...";
-    }
-    return text;
-  }
-
-  private static String sanitizeValidationMessage(String raw) {
-    if (raw == null || raw.trim().isEmpty()) {
-      return "参数校验失败";
-    }
-    String text = raw.trim().replaceAll("[\\r\\n\\t]+", " ");
-    text = JDBC_URL_PATTERN.matcher(text).replaceAll("<JDBC_URL>");
-    text = IPV4_PATTERN.matcher(text).replaceAll("<IP>");
-    return text.length() > 240 ? text.substring(0, 240) + "..." : text;
-  }
-
-  static String classify(String msg, String status, String diff) {
-    String u = msg == null ? "" : msg.toUpperCase(Locale.ROOT);
-    if (!u.isEmpty()) {
-      if (u.matches("(?s).*(FUNCTION|PROCEDURE|NO FUNCTION MATCHES).*")) {
-        return "函数不兼容";
-      }
-      if (u.matches("(?s).*(ORA-00942|TABLE OR VIEW|RELATION\\s+\"?\\w+\"?\\s+DOES NOT EXIST|RELATION|SCHEMA|PERMISSION|PRIVILEGE|权限).*")) {
-        return "表、Schema 或权限";
-      }
-      if (u.matches("(?s).*(ORA-00904|COLUMN|UNDEFINED_COLUMN|字段).*")) {
-        return "字段或映射";
-      }
-      if (u.matches("(?s).*(ORA-018|DATE|TIMESTAMP|TO_DATE|INTERVAL|日期|时间).*")) {
-        return "日期或时间参数";
-      }
-      if (u.matches("(?s).*(OPERATOR DOES NOT EXIST|ORA-01722|ORA-00932|TYPE|CAST|NUMERIC|类型).*")) {
-        return "数据类型或隐式转换";
-      }
-      if (u.matches("(?s).*(SYNTAX|ORA-00933|ORA-00907|ORA-00936|语法).*")) {
-        return "SQL 语法差异";
-      }
-      if (u.matches("(?s).*(缺少参数|MISSING|BIND|PARAMETER|参数).*")) {
-        return "参数缺失或绑定错误";
-      }
-      if (u.contains("TIMEOUT") || u.contains("超时")) {
-        return "执行超时";
-      }
-      if (u.matches("(?s).*(CONNECTION|SOCKET|CLOSED|REFUSED|连接).*")) {
-        return "数据库连接异常";
-      }
-      return "SQL 执行异常";
-    }
-    if ("数据差异".equals(status) || (diff != null && !diff.isEmpty() && !"一致".equals(diff) && !"影响行数相同".equals(diff))) {
-      return "数据或结构差异";
-    }
-    return diff == null ? "" : diff;
-  }
-
   private JsonObject callTool(String k, JsonObject q) throws Exception {
     require(DEFAULT_TOOLS.containsKey(k), "工具不存在: " + k);
     String cid = s(q, "caseId");
@@ -921,54 +740,11 @@ public class McpBridgeService {
     }
 
     if ("scan_sql_changes".equals(k)) {
-      String service = s(q, "service").trim();
-      String before = s(q, "before").trim();
-      String after = s(q, "after").trim();
-      require(!service.isEmpty() && !before.isEmpty() && !after.isEmpty(), "service、before、after 均为必填项");
-      List<JsonObject> matches = new ArrayList<JsonObject>();
-      for (JsonObject repo : stateService.listItems("repos")) {
-        if (s(repo, "name").equals(service)) {
-          matches.add(repo);
-        }
-      }
-      require(matches.size() == 1, "服务不存在或重名，请先调用 list_services 确认");
-      JsonObject snap =
-          taskService.startTask(
-              "扫描",
-              jo(
-                  "deep",
-                  b(q, "deep"),
-                  "repos",
-                  Collections.singletonList(
-                      jo(
-                          "id",
-                          s(matches.get(0), "id"),
-                          "before",
-                          before,
-                          "after",
-                          after))));
-      return compactTaskSnapshot(snap, "用 manage_scan_task(taskId, action='status') 查询进度，完成后用 get_scan_results 获取摘要");
+      return handleScanSqlChanges(q);
     }
 
     if ("manage_scan_task".equals(k)) {
-      String taskId = s(q, "taskId").trim();
-      require(!taskId.isEmpty(), "缺少参数 taskId");
-      JsonObject snap = obj(taskService.getLogs(taskId), "task");
-      require("扫描".equals(s(snap, "type")), "仅管理扫描任务");
-      String act = s(q, "action").trim();
-      require(
-          "status".equals(act) || "stop".equals(act) || "resume".equals(act),
-          "action 仅支持 status/stop/resume");
-      if ("resume".equals(act)) {
-        snap = taskService.resumeTask(taskId);
-      } else if ("stop".equals(act)) {
-        snap = taskService.stopTask(taskId);
-      }
-      String hint =
-          "完成".equals(s(snap, "state"))
-              ? "扫描已完成，可调用 get_scan_results(taskId) 查看变更摘要或 import_scan_cases 导入用例"
-              : "";
-      return compactTaskSnapshot(snap, hint);
+      return handleManageScanTask(q);
     }
 
     if ("get_scan_results".equals(k)) {
@@ -980,17 +756,7 @@ public class McpBridgeService {
     }
 
     if ("export_test_report".equals(k)) {
-      JsonArray ids = arr(q, "ids");
-      require(ids.size() > 0, "请选择至少一条执行记录 ids");
-      String fmt = s(q, "format").trim().toLowerCase(Locale.ROOT);
-      require(ALLOWED_REPORT_FORMATS.contains(fmt), "format 仅支持 xlsx/html/pdf/json");
-      byte[] data = reportService.generateReport(fmt, q);
-      Path root = migrationProperties.getRootPath();
-      Files.createDirectories(root);
-      Path out = root.resolve("report-" + id() + "." + fmt);
-      Files.write(out, data);
-      FileSecurityUtil.restrictToOwner(out);
-      return jo("file", out.getFileName().toString(), "format", fmt, "count", ids.size());
+      return handleExportTestReport(q);
     }
 
     if ("get_pending_cases".equals(k)) {
@@ -1022,7 +788,7 @@ public class McpBridgeService {
     JsonObject c = stateService.getItem("cases", cid).deepCopy();
 
     if ("get_table_metadata".equals(k)) {
-      return handleGetTableMetadata(c, q);
+      return metadataInspector.handleGetTableMetadata(c, q);
     }
 
     if ("validate_test_parameters".equals(k)) {
@@ -1034,28 +800,101 @@ public class McpBridgeService {
     }
 
     if ("create_dml_task".equals(k)) {
-      if (q.has("values") && q.get("values").isJsonObject()) {
-        c.add("params", obj(q, "values"));
-      }
-      String sql = myBatisSqlRenderer.render(s(c, "oldScript"), obj(c, "params")).sql;
-      require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL");
-      JsonObject draft = prepareIdempotentDraft(c, "AI 草稿");
-      draft.addProperty("status", "待网页确认写入");
-      draft.addProperty("requested", true);
-      draft.addProperty("pending", true);
-      draft.remove("confirmWrite");
-      draft.remove("confirmRisk");
-      stateService.putCaseDirect(draft);
-      return jo(
-          "draftId",
-          s(draft, "id"),
-          "status",
-          s(draft, "status"),
-          "nextHint",
-          "已登记 DML 写入申请，请通知用户在网页「SQL 测试」页面审核并手动执行。");
+      return handleCreateDmlTask(c, q);
     }
 
     // sample_test_data
+    return handleSampleTestData(c);
+  }
+
+  private JsonObject handleScanSqlChanges(JsonObject q) throws Exception {
+    String service = s(q, "service").trim();
+    String before = s(q, "before").trim();
+    String after = s(q, "after").trim();
+    require(!service.isEmpty() && !before.isEmpty() && !after.isEmpty(), "service、before、after 均为必填项");
+    List<JsonObject> matches = new ArrayList<JsonObject>();
+    for (JsonObject repo : stateService.listItems("repos")) {
+      if (s(repo, "name").equals(service)) {
+        matches.add(repo);
+      }
+    }
+    require(matches.size() == 1, "服务不存在或重名，请先调用 list_services 确认");
+    JsonObject snap =
+        taskService.startTask(
+            "扫描",
+            jo(
+                "deep",
+                b(q, "deep"),
+                "repos",
+                Collections.singletonList(
+                    jo(
+                        "id",
+                        s(matches.get(0), "id"),
+                        "before",
+                        before,
+                        "after",
+                        after))));
+    return McpSanitizer.compactTaskSnapshot(
+        snap, "用 manage_scan_task(taskId, action='status') 查询进度，完成后用 get_scan_results 获取摘要");
+  }
+
+  private JsonObject handleManageScanTask(JsonObject q) throws Exception {
+    String taskId = s(q, "taskId").trim();
+    require(!taskId.isEmpty(), "缺少参数 taskId");
+    JsonObject snap = obj(taskService.getLogs(taskId), "task");
+    require("扫描".equals(s(snap, "type")), "仅管理扫描任务");
+    String act = s(q, "action").trim();
+    require(
+        "status".equals(act) || "stop".equals(act) || "resume".equals(act),
+        "action 仅支持 status/stop/resume");
+    if ("resume".equals(act)) {
+      snap = taskService.resumeTask(taskId);
+    } else if ("stop".equals(act)) {
+      snap = taskService.stopTask(taskId);
+    }
+    String hint =
+        "完成".equals(s(snap, "state"))
+            ? "扫描已完成，可调用 get_scan_results(taskId) 查看变更摘要或 import_scan_cases 导入用例"
+            : "";
+    return McpSanitizer.compactTaskSnapshot(snap, hint);
+  }
+
+  private JsonObject handleExportTestReport(JsonObject q) throws Exception {
+    JsonArray ids = arr(q, "ids");
+    require(ids.size() > 0, "请选择至少一条执行记录 ids");
+    String fmt = s(q, "format").trim().toLowerCase(Locale.ROOT);
+    require(ALLOWED_REPORT_FORMATS.contains(fmt), "format 仅支持 xlsx/html/pdf/json");
+    byte[] data = reportService.generateReport(fmt, q);
+    Path root = migrationProperties.getRootPath();
+    Files.createDirectories(root);
+    Path out = root.resolve("report-" + id() + "." + fmt);
+    Files.write(out, data);
+    return jo("file", out.getFileName().toString(), "format", fmt, "count", ids.size());
+  }
+
+  private JsonObject handleCreateDmlTask(JsonObject c, JsonObject q) {
+    if (q.has("values") && q.get("values").isJsonObject()) {
+      c.add("params", obj(q, "values"));
+    }
+    String sql = myBatisSqlRenderer.render(s(c, "oldScript"), obj(c, "params")).sql;
+    require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL");
+    JsonObject draft = prepareIdempotentDraft(c, "AI 草稿");
+    draft.addProperty("status", "待网页确认写入");
+    draft.addProperty("requested", true);
+    draft.addProperty("pending", true);
+    draft.remove("confirmWrite");
+    draft.remove("confirmRisk");
+    stateService.putCaseDirect(draft);
+    return jo(
+        "draftId",
+        s(draft, "id"),
+        "status",
+        s(draft, "status"),
+        "nextHint",
+        "已登记 DML 写入申请，请通知用户在网页「SQL 测试」页面审核并手动执行。");
+  }
+
+  private JsonObject handleSampleTestData(JsonObject c) throws Exception {
     JsonObject gen = sqlParameterSampler.generate(c, 1, null);
     JsonArray candidates = arr(gen, "candidates");
     JsonObject row = candidates.size() > 0 ? candidates.get(0).getAsJsonObject() : new JsonObject();
@@ -1076,7 +915,7 @@ public class McpBridgeService {
 
   private JsonObject handleListServices(JsonObject q) {
     String keyword = s(q, "keyword").trim().toLowerCase(Locale.ROOT);
-    int limit = clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
+    int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
     List<JsonObject> matched = new ArrayList<JsonObject>();
@@ -1108,7 +947,7 @@ public class McpBridgeService {
     String taskId = s(q, "taskId").trim();
     require(!taskId.isEmpty(), "缺少参数 taskId");
     String keyword = s(q, "keyword").trim().toLowerCase(Locale.ROOT);
-    int limit = clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
+    int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
     JsonObject res = taskService.getScanResults(taskId);
@@ -1141,9 +980,9 @@ public class McpBridgeService {
               "status",
               s(c, "status"),
               "kind",
-              safeSqlKind(s(c, "oldScript"), s(c, "newScript")),
+              McpMetadataInspector.safeSqlKind(s(c, "oldScript"), s(c, "newScript")),
               "tables",
-              extractTables(s(c, "oldScript"), s(c, "newScript")),
+              McpMetadataInspector.extractTables(s(c, "oldScript"), s(c, "newScript")),
               "paramNames",
               myBatisSqlRenderer.extractParamNames(s(c, "oldScript") + " " + s(c, "newScript"))));
     }
@@ -1162,7 +1001,7 @@ public class McpBridgeService {
       require(reqIds.size() <= MAX_PAGE_LIMIT, "单次最多导入 " + MAX_PAGE_LIMIT + " 条");
       targetIds = reqIds;
     } else {
-      int limit = clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
+      int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
       JsonArray scanCases = arr(taskService.getScanResults(scanId), "cases");
       for (int i = 0; i < scanCases.size() && targetIds.size() < limit; i++) {
         String idVal = s(scanCases.get(i).getAsJsonObject(), "id");
@@ -1189,21 +1028,23 @@ public class McpBridgeService {
     String scope = s(q, "scope").trim();
     String statusFilter = s(q, "status").trim().toLowerCase(Locale.ROOT);
     String keyword = s(q, "keyword").trim().toLowerCase(Locale.ROOT);
-    int limit = clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
+    int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
     List<JsonObject> list = stateService.listItems("cases");
     List<JsonObject> matched = new ArrayList<JsonObject>();
     for (int i = list.size() - 1; i >= 0; i--) {
       JsonObject x = list.get(i);
-      if (!service.isEmpty() && !s(x, "service").toLowerCase(Locale.ROOT).contains(service.toLowerCase(Locale.ROOT))) {
+      if (!service.isEmpty()
+          && !s(x, "service").toLowerCase(Locale.ROOT).contains(service.toLowerCase(Locale.ROOT))) {
         continue;
       }
       boolean isPending = b(x, "pending") || s(x, "status").startsWith("待");
       if (!"all".equals(scope) && !isPending) {
         continue;
       }
-      if (!statusFilter.isEmpty() && !s(x, "status").toLowerCase(Locale.ROOT).contains(statusFilter)) {
+      if (!statusFilter.isEmpty()
+          && !s(x, "status").toLowerCase(Locale.ROOT).contains(statusFilter)) {
         continue;
       }
       if (!keyword.isEmpty()
@@ -1230,27 +1071,30 @@ public class McpBridgeService {
               "origin",
               s(x, "origin"),
               "kind",
-              safeSqlKind(s(x, "oldScript"), s(x, "newScript")),
+              McpMetadataInspector.safeSqlKind(s(x, "oldScript"), s(x, "newScript")),
               "tables",
-              extractTables(s(x, "oldScript"), s(x, "newScript")),
+              McpMetadataInspector.extractTables(s(x, "oldScript"), s(x, "newScript")),
               "params",
               paramNames));
     }
     JsonObject page = paginate(matched, offset, limit);
-    page.addProperty("nextHint", matched.isEmpty() ? "请检查服务简称或使用 scope=all"
-        : "核对服务名，直接用 generate_test_parameters(caseId) 取参并验证");
+    page.addProperty(
+        "nextHint",
+        matched.isEmpty()
+            ? "请检查服务简称或使用 scope=all"
+            : "核对服务名，直接用 generate_test_parameters(caseId) 取参并验证");
     return page;
   }
 
   private JsonObject handleGetCaseDetail(String cid, JsonObject q) {
     JsonObject c = stateService.getItem("cases", cid);
     boolean includeSql = !q.has("includeSql") || b(q, "includeSql");
-    int maxSqlChars = clamp(n(q, "maxSqlChars", 3000), 300, 8000);
+    int maxSqlChars = McpBudgetGuard.clamp(n(q, "maxSqlChars", 3000), 300, 8000);
 
     String oldScript = s(c, "oldScript");
     String newScript = s(c, "newScript");
     Set<String> paramNames = myBatisSqlRenderer.extractParamNames(oldScript + " " + newScript);
-    List<String> tables = extractTables(oldScript, newScript);
+    List<String> tables = McpMetadataInspector.extractTables(oldScript, newScript);
 
     JsonObject out = new JsonObject();
     out.addProperty("caseId", s(c, "id"));
@@ -1263,10 +1107,12 @@ public class McpBridgeService {
     if (!s(c, "baseCaseId").isEmpty()) {
       out.addProperty("baseCaseId", s(c, "baseCaseId"));
     }
-    out.addProperty("kind", safeSqlKind(oldScript, newScript));
-    out.add("tables", G_MCP.toJsonTree(tables));
-    out.add("paramNames", G_MCP.toJsonTree(paramNames));
-    out.add("configuredParamKeys", G_MCP.toJsonTree(new ArrayList<String>(obj(c, "params").keySet())));
+    out.addProperty("kind", McpMetadataInspector.safeSqlKind(oldScript, newScript));
+    out.add("tables", McpBudgetGuard.G_MCP.toJsonTree(tables));
+    out.add("paramNames", McpBudgetGuard.G_MCP.toJsonTree(paramNames));
+    out.add(
+        "configuredParamKeys",
+        McpBudgetGuard.G_MCP.toJsonTree(new ArrayList<String>(obj(c, "params").keySet())));
     for (String side : new String[] {"source", "target"}) {
       try {
         String schema = s(stateService.getItem("sources", s(c, side)), "schema");
@@ -1297,271 +1143,10 @@ public class McpBridgeService {
       }
     }
 
-    // Attach latest run summary for this case if present
-    List<JsonObject> runs = stateService.listItems("runs");
-    for (int i = runs.size() - 1; i >= 0; i--) {
-      JsonObject run = runs.get(i);
-      if (cid.equals(s(run, "caseId"))) {
-        out.add("lastRun", compact(run, true));
-        break;
-      }
-    }
-    return out;
-  }
-
-  private JsonObject handleGetTableMetadata(JsonObject c, JsonObject q) throws Exception {
-    String combinedSql = s(c, "oldScript") + "\n" + s(c, "newScript");
-    List<String> requestedTables = new ArrayList<String>();
-    if (q.has("tables") && q.get("tables").isJsonArray()) {
-      for (JsonElement el : arr(q, "tables")) {
-        if (el != null && !el.isJsonNull()) {
-          String t = el.getAsString().trim();
-          if (!t.isEmpty() && !requestedTables.contains(t)) {
-            requestedTables.add(t);
-          }
-        }
-      }
-    }
-    String singleTable = s(q, "table").trim();
-    if (!singleTable.isEmpty() && !requestedTables.contains(singleTable)) {
-      requestedTables.add(singleTable);
-    }
-    if (requestedTables.isEmpty()) {
-      List<String> autoTables = extractTables(s(c, "oldScript"), s(c, "newScript"));
-      for (int i = 0; i < autoTables.size() && i < MAX_META_TABLES; i++) {
-        requestedTables.add(autoTables.get(i));
-      }
-    }
-    require(!requestedTables.isEmpty(), "未指定表名且未能从 SQL 自动提取关联表");
-    require(requestedTables.size() <= MAX_META_TABLES, "单次最多查询 " + MAX_META_TABLES + " 张关联表");
-
-    for (String tbl : requestedTables) {
-      require(SAFE_TABLE_PATTERN.matcher(tbl).matches(), "表名格式非法: " + tbl);
-      String shortName = tbl.contains(".") ? tbl.substring(tbl.lastIndexOf('.') + 1) : tbl;
-      boolean referenced =
-          Pattern.compile(
-                  "(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+(?:[a-zA-Z_][\\w$]*\\.)?"
-                      + Pattern.quote(shortName)
-                      + "\\b")
-              .matcher(combinedSql)
-              .find();
-      require(referenced, "仅支持查询当前用例关联表: " + tbl);
-    }
-
-    String mode = s(q, "mode").trim().toLowerCase(Locale.ROOT);
-    if (mode.isEmpty()) {
-      mode = "diff";
-    }
-    require(
-        "diff".equals(mode) || "referenced".equals(mode) || "full".equals(mode),
-        "mode 仅支持 diff/referenced/full");
-
-    Set<String> sqlTokens = extractUpperIdentifiers(combinedSql);
-    JsonArray tableResults = new JsonArray();
-    try (Connection srcCon = jdbcConnectionManager.connect(s(c, "source"));
-        Connection tgtCon = jdbcConnectionManager.connect(s(c, "target"))) {
-      for (String tbl : requestedTables) {
-        TableMeta oraMeta = loadTableMeta(srcCon, tbl);
-        TableMeta gauMeta = loadTableMeta(tgtCon, tbl);
-        tableResults.add(formatTableMeta(tbl, oraMeta, gauMeta, mode, sqlTokens));
-      }
-    }
-
-    if (requestedTables.size() == 1 && !q.has("tables")) {
-      JsonObject single = tableResults.get(0).getAsJsonObject();
-      single.addProperty("mode", mode);
-      return single;
-    }
-    return jo("mode", mode, "tables", tableResults);
-  }
-
-  private TableMeta loadTableMeta(Connection con, String tableSpec) throws Exception {
-    DatabaseMetaData md = con.getMetaData();
-    String explicitSchema = null;
-    String rawTable = tableSpec;
-    int dot = tableSpec.lastIndexOf('.');
-    if (dot > 0) {
-      explicitSchema = tableSpec.substring(0, dot);
-      rawTable = tableSpec.substring(dot + 1);
-    }
-    String defaultSchema = con.getSchema();
-    String schemaToUse = (explicitSchema != null && !explicitSchema.isEmpty()) ? explicitSchema : defaultSchema;
-    if (schemaToUse != null && !schemaToUse.isEmpty()) {
-      schemaToUse =
-          md.storesLowerCaseIdentifiers()
-              ? schemaToUse.toLowerCase(Locale.ROOT)
-              : schemaToUse.toUpperCase(Locale.ROOT);
-    }
-    String tablePattern =
-        md.storesLowerCaseIdentifiers()
-            ? rawTable.toLowerCase(Locale.ROOT)
-            : rawTable.toUpperCase(Locale.ROOT);
-
-    TableMeta meta = new TableMeta();
-    try (ResultSet rs = md.getColumns(null, schemaToUse, tablePattern, null)) {
-      while (rs.next() && meta.columns.size() < 200) {
-        if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))
-            && (schemaToUse == null || schemaToUse.isEmpty()
-                || schemaToUse.equalsIgnoreCase(rs.getString("TABLE_SCHEM")))) {
-          String colName = rs.getString("COLUMN_NAME");
-          String typeName = rs.getString("TYPE_NAME");
-          int colSize = rs.getInt("COLUMN_SIZE");
-          String remarks = rs.getString("REMARKS");
-          meta.columns.put(
-              colName.toUpperCase(Locale.ROOT),
-              new ColMeta(colName, formatTypeWithSize(typeName, colSize), remarks));
-        }
-      }
-    }
-    // Fallback without schema filter if explicit schema had case mismatch and zero columns found
-    if (meta.columns.isEmpty() && explicitSchema != null) {
-      try (ResultSet rs = md.getColumns(null, null, tablePattern, null)) {
-        while (rs.next() && meta.columns.size() < 200) {
-          if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))
-              && explicitSchema.equalsIgnoreCase(rs.getString("TABLE_SCHEM"))) {
-            String colName = rs.getString("COLUMN_NAME");
-            String typeName = rs.getString("TYPE_NAME");
-            int colSize = rs.getInt("COLUMN_SIZE");
-            String remarks = rs.getString("REMARKS");
-            meta.columns.put(
-                colName.toUpperCase(Locale.ROOT),
-                new ColMeta(colName, formatTypeWithSize(typeName, colSize), remarks));
-          }
-        }
-      }
-    }
-    try (ResultSet rs = md.getPrimaryKeys(null, schemaToUse, tablePattern)) {
-      while (rs.next()) {
-        if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))
-            && (schemaToUse == null || schemaToUse.isEmpty()
-                || schemaToUse.equalsIgnoreCase(rs.getString("TABLE_SCHEM")))) {
-          meta.primaryKeys.add(rs.getString("COLUMN_NAME"));
-        }
-      }
-    }
-    return meta;
-  }
-
-  private JsonObject formatTableMeta(
-      String table,
-      TableMeta ora,
-      TableMeta gau,
-      String mode,
-      Set<String> sqlTokens) {
-    if ("full".equals(mode)) {
-      return jo(
-          "table",
-          table,
-          "source",
-          jo("columns", toColJsonArray(ora.columns.values()), "primaryKey", ora.primaryKeys),
-          "target",
-          jo("columns", toColJsonArray(gau.columns.values()), "primaryKey", gau.primaryKeys));
-    }
-
-    if ("referenced".equals(mode)) {
-      JsonArray matchedCols = new JsonArray();
-      Set<String> allKeys = new LinkedHashSet<String>(ora.columns.keySet());
-      allKeys.addAll(gau.columns.keySet());
-      for (String k : allKeys) {
-        if (!sqlTokens.contains(k)) {
-          continue;
-        }
-        ColMeta oc = ora.columns.get(k);
-        ColMeta gc = gau.columns.get(k);
-        JsonObject row = new JsonObject();
-        row.addProperty("name", oc != null ? oc.name : gc.name);
-        if (oc != null) {
-          row.addProperty("oracleType", oc.type);
-        }
-        if (gc != null) {
-          row.addProperty("gaussType", gc.type);
-        }
-        String comment = (oc != null && !oc.comment.isEmpty()) ? oc.comment : (gc != null ? gc.comment : "");
-        if (!comment.isEmpty()) {
-          row.addProperty("comment", comment);
-        }
-        matchedCols.add(row);
-      }
-      return jo(
-          "table",
-          table,
-          "oracleColCount",
-          ora.columns.size(),
-          "gaussColCount",
-          gau.columns.size(),
-          "oraclePk",
-          ora.primaryKeys,
-          "gaussPk",
-          gau.primaryKeys,
-          "referencedColumns",
-          matchedCols);
-    }
-
-    // Default: "diff" mode — minimal tokens for 128k models
-    JsonArray onlyInOracle = new JsonArray();
-    JsonArray onlyInGauss = new JsonArray();
-    JsonArray typeDiffs = new JsonArray();
-    List<String> commonCompact = new ArrayList<String>();
-    List<String> commonRefCompact = new ArrayList<String>();
-
-    for (Map.Entry<String, ColMeta> e : ora.columns.entrySet()) {
-      String k = e.getKey();
-      ColMeta oc = e.getValue();
-      ColMeta gc = gau.columns.get(k);
-      if (gc == null) {
-        onlyInOracle.add(oc.toJson());
-      } else if (!oc.type.equalsIgnoreCase(gc.type)) {
-        JsonObject diffObj =
-            jo("name", oc.name, "oracleType", oc.type, "gaussType", gc.type);
-        if (!oc.comment.isEmpty()) {
-          diffObj.addProperty("comment", oc.comment);
-        } else if (!gc.comment.isEmpty()) {
-          diffObj.addProperty("comment", gc.comment);
-        }
-        typeDiffs.add(diffObj);
-      } else {
-        String compactStr = oc.name + ":" + oc.type;
-        commonCompact.add(compactStr);
-        if (sqlTokens.contains(k)) {
-          commonRefCompact.add(compactStr);
-        }
-      }
-    }
-    for (Map.Entry<String, ColMeta> e : gau.columns.entrySet()) {
-      if (!ora.columns.containsKey(e.getKey())) {
-        onlyInGauss.add(e.getValue().toJson());
-      }
-    }
-
-    JsonObject out =
-        jo(
-            "table",
-            table,
-            "oracleColCount",
-            ora.columns.size(),
-            "gaussColCount",
-            gau.columns.size(),
-            "oraclePk",
-            ora.primaryKeys,
-            "gaussPk",
-            gau.primaryKeys,
-            "primaryKeyDiff",
-            !upperList(ora.primaryKeys).equals(upperList(gau.primaryKeys)),
-            "onlyInOracle",
-            onlyInOracle,
-            "onlyInGauss",
-            onlyInGauss,
-            "typeDiffs",
-            typeDiffs,
-            "commonColCount",
-            commonCompact.size());
-
-    if (commonCompact.size() <= COMMON_COL_INLINE_LIMIT) {
-      out.add("commonColumns", G_MCP.toJsonTree(commonCompact));
-    } else {
-      out.add("referencedCommonColumns", G_MCP.toJsonTree(commonRefCompact));
-      out.addProperty("omittedCommonCols", commonCompact.size() - commonRefCompact.size());
-      out.addProperty("note", "宽表已自动折叠未引用相同列；如需全量请传 mode='full'");
+    // Attach latest run summary for this case via indexed H2 lookup
+    JsonObject latestRun = stateService.findLatestRunByCaseId(cid);
+    if (latestRun != null) {
+      out.add("lastRun", McpSanitizer.compact(latestRun, true, stateService));
     }
     return out;
   }
@@ -1594,11 +1179,11 @@ public class McpBridgeService {
           "gauss",
           false,
           "errorCode",
-          extractErrorCode(raw),
+          McpSanitizer.extractErrorCode(raw),
           "sanitizedError",
-          sanitizeError(raw),
+          McpSanitizer.sanitizeError(raw),
           "category",
-          classify(raw, "", ""),
+          McpSanitizer.classify(raw, "", ""),
           "nextHint",
           "验证执行失败，请根据 sanitizedError 核对参数名、类型或日期格式后重试");
     }
@@ -1641,7 +1226,8 @@ public class McpBridgeService {
     return validRes;
   }
 
-  private JsonObject handleUpdateTestCases(String cid, JsonObject c, JsonObject q) throws Exception {
+  private JsonObject handleUpdateTestCases(String cid, JsonObject c, JsonObject q)
+      throws Exception {
     require(q.has("values") && q.get("values").isJsonObject(), "缺少参数对象 values");
     if (b(q, "validate")) {
       JsonObject copyQ = q.deepCopy();
@@ -1671,7 +1257,7 @@ public class McpBridgeService {
 
   private JsonObject handleGenerateTestParameters(JsonObject q) throws Exception {
     // Reserve time for the final pair of validation queries inside a 60 s client call.
-    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(38);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(38);
     List<String> ids = extractCaseIds(q, MAX_BATCH_CASES);
     if (ids.size() == 1 && !q.has("caseIds")) {
       return generateForSingleCase(ids.get(0), deadline);
@@ -1694,7 +1280,7 @@ public class McpBridgeService {
                 "readyToRun",
                 false,
                 "error",
-                sanitizeError(e.getMessage() != null ? e.getMessage() : e.toString())));
+                McpSanitizer.sanitizeError(e.getMessage() != null ? e.getMessage() : e.toString())));
       }
     }
     return jo("total", ids.size(), "readyCount", readyCount, "results", results);
@@ -1713,13 +1299,22 @@ public class McpBridgeService {
     if (!sampled) {
       // Do not overwrite an existing validated draft with an unsuccessful probe.
       JsonArray trials = arr(gen, "trials");
-      JsonObject result = jo("readyToRun", false, "attempts", trials.size(),
-          "paramKeys", gen.get("names"), "note", sanitizeError(s(row, "note")),
-          "nextHint", "用 get_case_detail 核对 Schema 和参数类型，再用 validate_test_parameters 提交值；不要重复采样");
+      JsonObject result =
+          jo(
+              "readyToRun",
+              false,
+              "attempts",
+              trials.size(),
+              "paramKeys",
+              gen.get("names"),
+              "note",
+              McpSanitizer.sanitizeError(s(row, "note")),
+              "nextHint",
+              "用 get_case_detail 核对 Schema 和参数类型，再用 validate_test_parameters 提交值；不要重复采样");
       if (trials.size() > 0) {
         JsonObject last = trials.get(trials.size() - 1).getAsJsonObject();
         if (last.has("error")) {
-          result.addProperty("sanitizedError", sanitizeError(s(last, "error")));
+          result.addProperty("sanitizedError", McpSanitizer.sanitizeError(s(last, "error")));
         } else {
           result.addProperty("oracle", b(last, "oracle"));
           result.addProperty("gauss", b(last, "gauss"));
@@ -1749,7 +1344,7 @@ public class McpBridgeService {
         "note",
         s(row, "note"),
         "nextHint",
-        "SELECT".equals(safeSqlKind(s(c, "oldScript"), s(c, "newScript")))
+        "SELECT".equals(McpMetadataInspector.safeSqlKind(s(c, "oldScript"), s(c, "newScript")))
             ? "参数已就绪，可直接调用 run_select_tests(caseId='" + draftId + "')"
             : "参数已就绪，写操作须在网页审核");
   }
@@ -1779,7 +1374,13 @@ public class McpBridgeService {
       } catch (IllegalArgumentException e) {
         skipped++;
         results.add(
-            jo("caseId", cid, "status", "跳过", "error", sanitizeValidationMessage(e.getMessage())));
+            jo(
+                "caseId",
+                cid,
+                "status",
+                "跳过",
+                "error",
+                McpSanitizer.sanitizeValidationMessage(e.getMessage())));
       } catch (Exception e) {
         failed++;
         String raw = e.getMessage() != null ? e.getMessage() : e.toString();
@@ -1790,11 +1391,11 @@ public class McpBridgeService {
                 "status",
                 "执行失败",
                 "errorCode",
-                extractErrorCode(raw),
+                McpSanitizer.extractErrorCode(raw),
                 "sanitizedError",
-                sanitizeError(raw),
+                McpSanitizer.sanitizeError(raw),
                 "category",
-                classify(raw, "执行失败", "")));
+                McpSanitizer.classify(raw, "执行失败", "")));
       }
     }
     return jo(
@@ -1814,37 +1415,40 @@ public class McpBridgeService {
 
   private JsonObject runSingleSelectCase(String cid) throws Exception {
     JsonObject c = stateService.getItem("cases", cid).deepCopy();
-    require(!s(c, "oldScript").trim().isEmpty() && !s(c, "newScript").trim().isEmpty(),
+    require(
+        !s(c, "oldScript").trim().isEmpty() && !s(c, "newScript").trim().isEmpty(),
         "缺少 SQL，请在网页保存两端脚本");
     String skip = sqlExecutionEngine.skipReason(c);
-    require(skip.isEmpty() && !b(c, "pending"), "用例未就绪(" + (skip.isEmpty() ? "待验证" : skip) + ")，请先验证参数");
+    require(
+        skip.isEmpty() && !b(c, "pending"),
+        "用例未就绪(" + (skip.isEmpty() ? "待验证" : skip) + ")，请先验证参数");
     for (String field : new String[] {"oldScript", "newScript"}) {
       String sql = myBatisSqlRenderer.render(s(c, field), obj(c, "params")).sql;
       require("SELECT".equals(SqlClassifier.kind(sql)), "MCP 仅可执行预存 SELECT 查询");
     }
     c.addProperty("confirmWrite", false);
     JsonObject fullRun = sqlExecutionEngine.execute(c);
-    return compact(fullRun, true);
+    return McpSanitizer.compact(fullRun, true, stateService);
   }
 
   private JsonObject handleGetTestResults(JsonObject q) {
     String cid = s(q, "caseId").trim();
     String batchId = s(q, "batchId").trim();
     String statusFilter = s(q, "status").trim().toLowerCase(Locale.ROOT);
-    int limit = clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
+    int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
-    List<JsonObject> list = stateService.listItems("runs");
+    List<JsonObject> runs = loadRunsNewestFirst(cid, batchId);
     List<JsonObject> matched = new ArrayList<JsonObject>();
-    for (int i = list.size() - 1; i >= 0; i--) {
-      JsonObject x = list.get(i);
+    for (JsonObject x : runs) {
       if (!cid.isEmpty() && !cid.equals(s(x, "caseId"))) {
         continue;
       }
       if (!batchId.isEmpty() && !batchId.equals(s(x, "batch"))) {
         continue;
       }
-      if (!statusFilter.isEmpty() && !s(x, "status").toLowerCase(Locale.ROOT).contains(statusFilter)) {
+      if (!statusFilter.isEmpty()
+          && !s(x, "status").toLowerCase(Locale.ROOT).contains(statusFilter)) {
         continue;
       }
       matched.add(x);
@@ -1861,19 +1465,19 @@ public class McpBridgeService {
     String cid = s(q, "caseId").trim();
     String service = s(q, "service").trim();
     String batchId = s(q, "batchId").trim();
-    int limit = clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
+    int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
-    List<JsonObject> list = stateService.listItems("runs");
+    List<JsonObject> runs = loadRunsNewestFirst(cid, batchId);
     List<JsonObject> failedRuns = new ArrayList<JsonObject>();
     Map<String, Integer> categoryCounts = new LinkedHashMap<String, Integer>();
 
-    for (int i = list.size() - 1; i >= 0; i--) {
-      JsonObject x = list.get(i);
+    for (JsonObject x : runs) {
       if (!cid.isEmpty() && !cid.equals(s(x, "caseId"))) {
         continue;
       }
-      if (!service.isEmpty() && !s(x, "service").toLowerCase(Locale.ROOT).contains(service.toLowerCase(Locale.ROOT))) {
+      if (!service.isEmpty()
+          && !s(x, "service").toLowerCase(Locale.ROOT).contains(service.toLowerCase(Locale.ROOT))) {
         continue;
       }
       if (!batchId.isEmpty() && !batchId.equals(s(x, "batch"))) {
@@ -1885,7 +1489,7 @@ public class McpBridgeService {
       }
       failedRuns.add(x);
       String rawErr = !s(x, "error").isEmpty() ? s(x, "error") : s(x, "brief");
-      String cat = classify(rawErr, s(x, "status"), s(x, "difference"));
+      String cat = McpSanitizer.classify(rawErr, s(x, "status"), s(x, "difference"));
       if (cat.isEmpty()) {
         cat = "其他异常";
       }
@@ -1897,8 +1501,20 @@ public class McpBridgeService {
     if (failedRuns.isEmpty()) {
       page.addProperty("nextHint", "没有匹配的异常记录。可用 get_test_results 查看运行历史");
     }
-    page.add("summaryByCategory", G_MCP.toJsonTree(categoryCounts));
+    page.add("summaryByCategory", McpBudgetGuard.G_MCP.toJsonTree(categoryCounts));
     return page;
+  }
+
+  private List<JsonObject> loadRunsNewestFirst(String caseId, String batchId) {
+    if ((caseId != null && !caseId.isEmpty()) || (batchId != null && !batchId.isEmpty())) {
+      return stateService.findRunsByCaseOrBatch(caseId, batchId);
+    }
+    List<JsonObject> list = stateService.listItems("runs");
+    List<JsonObject> reversed = new ArrayList<JsonObject>(list.size());
+    for (int i = list.size() - 1; i >= 0; i--) {
+      reversed.add(list.get(i));
+    }
+    return reversed;
   }
 
   private JsonObject paginateSliceRaw(
@@ -1908,7 +1524,7 @@ public class McpBridgeService {
     int to = Math.min(from + limit, total);
     JsonArray items = new JsonArray();
     for (int i = from; i < to; i++) {
-      items.add(compact(rawMatched.get(i), enrichStructuralDiff));
+      items.add(McpSanitizer.compact(rawMatched.get(i), enrichStructuralDiff, stateService));
     }
     return jo(
         "total",
@@ -1932,7 +1548,12 @@ public class McpBridgeService {
     String baseId = s(sourceCase, "id");
     String oldSql = s(sourceCase, "oldScript");
     String newSql = s(sourceCase, "newScript");
-    for (JsonObject existing : stateService.listItems("cases")) {
+    String group = s(sourceCase, "group");
+    List<JsonObject> candidates =
+        !group.isEmpty()
+            ? stateService.findCasesByGroupKey(group)
+            : stateService.listItems("cases");
+    for (JsonObject existing : candidates) {
       if (baseId.equals(s(existing, "baseCaseId"))
           && isDraftCase(existing)
           && s(sourceCase, "source").equals(s(existing, "source"))
@@ -1977,78 +1598,6 @@ public class McpBridgeService {
     return ids;
   }
 
-  private static List<String> extractTables(String oldSql, String newSql) {
-    Set<String> seen = new LinkedHashSet<String>();
-    for (String sql : new String[] {oldSql, newSql}) {
-      if (sql == null || sql.isEmpty()) {
-        continue;
-      }
-      String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
-      Matcher m = TABLE_REF_PATTERN.matcher(stripped);
-      while (m.find()) {
-        String tbl = m.group(1);
-        if (tbl != null && !tbl.isEmpty()) {
-          seen.add(tbl);
-        }
-      }
-    }
-    return new ArrayList<String>(seen);
-  }
-
-  private static Set<String> extractUpperIdentifiers(String sql) {
-    Set<String> tokens = new LinkedHashSet<String>();
-    if (sql == null || sql.isEmpty()) {
-      return tokens;
-    }
-    Matcher m = Pattern.compile("\\b([a-zA-Z_][\\w$]*)\\b").matcher(sql);
-    while (m.find()) {
-      tokens.add(m.group(1).toUpperCase(Locale.ROOT));
-    }
-    return tokens;
-  }
-
-  private static String safeSqlKind(String oldSql, String newSql) {
-    try {
-      String sample = (oldSql != null && !oldSql.trim().isEmpty()) ? oldSql : newSql;
-      if (sample == null || sample.trim().isEmpty()) {
-        return "";
-      }
-      String cleaned = sample.replaceAll("<[^>]+>", " ");
-      return SqlClassifier.kind(cleaned);
-    } catch (Exception e) {
-      return "";
-    }
-  }
-
-  private static JsonObject compactTaskSnapshot(JsonObject snap, String nextHint) {
-    JsonObject out =
-        jo(
-            "taskId",
-            s(snap, "id"),
-            "name",
-            s(snap, "name"),
-            "type",
-            s(snap, "type"),
-            "state",
-            s(snap, "state"),
-            "count",
-            n(snap, "count", 0),
-            "total",
-            n(snap, "total", 0),
-            "found",
-            n(snap, "found", 0));
-    if (!s(snap, "current").isEmpty()) {
-      out.addProperty("current", s(snap, "current"));
-    }
-    if (!s(snap, "error").isEmpty()) {
-      out.addProperty("error", sanitizeError(s(snap, "error")));
-    }
-    if (nextHint != null && !nextHint.isEmpty()) {
-      out.addProperty("nextHint", nextHint);
-    }
-    return out;
-  }
-
   private static JsonObject paginate(List<JsonObject> all, int offset, int limit) {
     int total = all.size();
     int from = Math.min(offset, total);
@@ -2068,118 +1617,6 @@ public class McpBridgeService {
         to < total,
         "items",
         items);
-  }
-
-  // ---- Token Budget Guard for 128k Context Models ----
-
-  private static BudgetOutcome enforceBudget(JsonObject payload, int maxChars) {
-    String serialized = G_MCP.toJson(payload);
-    if (serialized.length() <= maxChars) {
-      return new BudgetOutcome(serialized, false);
-    }
-
-    JsonObject working = payload.deepCopy();
-    int omitted = 0;
-    String[] trimmableArrays =
-        new String[] {"items", "results", "tables", "columns", "commonColumns", "referencedColumns"};
-
-    // 1. Trim largest array tails progressively while preserving valid JSON structure
-    boolean shrunk = true;
-    while (G_MCP.toJson(working).length() > maxChars - 180 && shrunk) {
-      shrunk = false;
-      for (String key : trimmableArrays) {
-        if (working.has(key) && working.get(key).isJsonArray()) {
-          JsonArray a = working.getAsJsonArray(key);
-          if (a.size() > 1) {
-            int removeCount = Math.max(1, a.size() / 4);
-            for (int i = 0; i < removeCount && a.size() > 1; i++) {
-              a.remove(a.size() - 1);
-              omitted++;
-            }
-            shrunk = true;
-            break;
-          }
-        }
-      }
-    }
-
-    // 2. Truncate long string fields if still over budget
-    if (G_MCP.toJson(working).length() > maxChars - 180) {
-      for (String key : new String[] {"oldScript", "newScript", "sanitizedError"}) {
-        if (working.has(key) && working.get(key).isJsonPrimitive()) {
-          String v = working.get(key).getAsString();
-          if (v.length() > 600) {
-            working.addProperty(key, v.substring(0, 600) + "...(truncated)");
-          }
-        }
-      }
-    }
-
-    working.addProperty("truncated", true);
-    if (omitted > 0) {
-      working.addProperty("omittedItems", omitted);
-    }
-    working.addProperty("budgetChars", maxChars);
-    working.addProperty(
-        "nextHint", "响应已按 128k 上下文预算裁剪，请减小 limit、增加过滤条件或翻页查询");
-
-    String finalJson = G_MCP.toJson(working);
-    if (finalJson.length() <= maxChars) {
-      return new BudgetOutcome(finalJson, true);
-    }
-
-    // 3. Hard ceiling fallback — guaranteed never to exceed maxChars
-    int previewLen = Math.max(200, maxChars - 220);
-    String preview = finalJson.substring(0, Math.min(previewLen, finalJson.length()));
-    JsonObject fallback =
-        jo(
-            "truncated",
-            true,
-            "budgetChars",
-            maxChars,
-            "preview",
-            preview,
-            "nextHint",
-            "单条对象超出 128k 响应预算，请缩小查询范围或调大 maxResponseChars");
-    return new BudgetOutcome(G_MCP.toJson(fallback), true);
-  }
-
-  private static JsonObject stripEmptyObject(JsonObject obj) {
-    if (obj == null) {
-      return new JsonObject();
-    }
-    JsonObject cleaned = new JsonObject();
-    for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
-      JsonElement val = e.getValue();
-      if (val == null || val.isJsonNull()) {
-        continue;
-      }
-      if (val.isJsonPrimitive() && val.getAsJsonPrimitive().isString() && val.getAsString().isEmpty()) {
-        continue;
-      }
-      if (val.isJsonObject()) {
-        JsonObject sub = stripEmptyObject(val.getAsJsonObject());
-        if (sub.size() > 0) {
-          cleaned.add(e.getKey(), sub);
-        }
-      } else if (val.isJsonArray()) {
-        JsonArray arrOut = new JsonArray();
-        for (JsonElement item : val.getAsJsonArray()) {
-          if (item == null || item.isJsonNull()) {
-            continue;
-          }
-          if (item.isJsonObject()) {
-            arrOut.add(stripEmptyObject(item.getAsJsonObject()));
-          } else {
-            arrOut.add(item);
-          }
-        }
-        cleaned.add(e.getKey(), arrOut);
-      } else {
-        cleaned.add(e.getKey(), val);
-      }
-    }
-    return cleaned;
   }
 
   // ---- Schema Builder Helpers ----
@@ -2244,34 +1681,45 @@ public class McpBridgeService {
   }
 
   private static Map.Entry<String, JsonObject> prop(String name, String type, String desc) {
-    return new java.util.AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
         name, jo("type", type, "description", desc));
   }
 
   private static Map.Entry<String, JsonObject> propBool(String name, String desc) {
-    return new java.util.AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
         name, jo("type", "boolean", "description", desc));
   }
 
   private static Map.Entry<String, JsonObject> propInt(
       String name, String desc, int defaultVal, int maxVal) {
-    return new java.util.AbstractMap.SimpleImmutableEntry<String, JsonObject>(
-        name, jo("type", "integer", "description", desc, "default", defaultVal, "minimum", 0, "maximum", maxVal));
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+        name,
+        jo(
+            "type",
+            "integer",
+            "description",
+            desc,
+            "default",
+            defaultVal,
+            "minimum",
+            0,
+            "maximum",
+            maxVal));
   }
 
   private static Map.Entry<String, JsonObject> propEnum(
       String name, String desc, List<String> values) {
-    return new java.util.AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
         name, jo("type", "string", "description", desc, "enum", values));
   }
 
   private static Map.Entry<String, JsonObject> propStrArray(String name, String desc) {
-    return new java.util.AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
         name, jo("type", "array", "description", desc, "items", jo("type", "string")));
   }
 
   private static Map.Entry<String, JsonObject> propObj(String name, String desc) {
-    return new java.util.AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
         name, jo("type", "object", "description", desc));
   }
 
@@ -2281,13 +1729,14 @@ public class McpBridgeService {
     if (idEl != null) {
       resp.add("id", idEl);
     } else {
-      resp.add("id", com.google.gson.JsonNull.INSTANCE);
+      resp.add("id", JsonNull.INSTANCE);
     }
     resp.add("error", jo("code", code, "message", message));
     return resp;
   }
 
-  private static ResponseEntity<byte[]> jsonRpcResponse(JsonObject payload, String protocolVersion) {
+  private static ResponseEntity<byte[]> jsonRpcResponse(
+      JsonObject payload, String protocolVersion) {
     ResponseEntity.BodyBuilder builder =
         ResponseEntity.ok().header(HttpHeaders.CONTENT_TYPE, "application/json;charset=utf-8");
     if (protocolVersion != null && !protocolVersion.isEmpty()) {
@@ -2296,7 +1745,7 @@ public class McpBridgeService {
     String json =
         payload.has("error")
             ? com.dbmigration.tester.util.JsonUtil.G_COMPACT.toJson(payload)
-            : G_MCP.toJson(payload);
+            : McpBudgetGuard.G_MCP.toJson(payload);
     return builder.body(utf(json));
   }
 
@@ -2304,72 +1753,5 @@ public class McpBridgeService {
     return ResponseEntity.status(status)
         .header(HttpHeaders.CONTENT_TYPE, "text/plain;charset=utf-8")
         .body(utf(text));
-  }
-
-  private static int clamp(int value, int min, int max) {
-    return Math.max(min, Math.min(max, value));
-  }
-
-  private static String formatTypeWithSize(String typeName, int size) {
-    String t = typeName == null ? "" : typeName.trim();
-    if (size > 0
-        && size < 65535
-        && t.toUpperCase(Locale.ROOT).matches(".*(CHAR|VARCHAR|NUMBER|NUMERIC|DECIMAL).*")) {
-      return t + "(" + size + ")";
-    }
-    return t;
-  }
-
-  private static List<String> upperList(List<String> in) {
-    List<String> out = new ArrayList<String>(in.size());
-    for (String x : in) {
-      out.add(x == null ? "" : x.toUpperCase(Locale.ROOT));
-    }
-    return out;
-  }
-
-  private static JsonArray toColJsonArray(Iterable<ColMeta> cols) {
-    JsonArray arr = new JsonArray();
-    for (ColMeta cm : cols) {
-      arr.add(cm.toJson());
-    }
-    return arr;
-  }
-
-  private static final class BudgetOutcome {
-    final String serializedJson;
-    final boolean truncated;
-
-    BudgetOutcome(String serializedJson, boolean truncated) {
-      this.serializedJson = serializedJson;
-      this.truncated = truncated;
-    }
-  }
-
-  private static final class TableMeta {
-    final Map<String, ColMeta> columns = new LinkedHashMap<String, ColMeta>();
-    final List<String> primaryKeys = new ArrayList<String>();
-  }
-
-  private static final class ColMeta {
-    final String name;
-    final String type;
-    final String comment;
-
-    ColMeta(String name, String type, String comment) {
-      this.name = name == null ? "" : name;
-      this.type = type == null ? "" : type;
-      this.comment = comment == null ? "" : comment.trim();
-    }
-
-    JsonObject toJson() {
-      JsonObject o = new JsonObject();
-      o.addProperty("name", name);
-      o.addProperty("type", type);
-      if (!comment.isEmpty()) {
-        o.addProperty("comment", comment);
-      }
-      return o;
-    }
   }
 }

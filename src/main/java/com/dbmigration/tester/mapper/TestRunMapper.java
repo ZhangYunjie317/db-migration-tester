@@ -19,6 +19,26 @@ public interface TestRunMapper {
 
   List<String> findAllIdsOrderBySeqDesc();
 
+  List<TestRunEntity> findAllIdAndCreatedOrderBySeqDesc();
+
+  TestRunEntity findLatestSummaryByCaseId(@Param("caseId") String caseId);
+
+  List<TestRunEntity> findSummariesFiltered(
+      @Param("caseId") String caseId,
+      @Param("batchId") String batchId,
+      @Param("keyword") String keyword,
+      @Param("offset") int offset,
+      @Param("limit") int limit);
+
+  int countSummariesFiltered(
+      @Param("caseId") String caseId,
+      @Param("batchId") String batchId,
+      @Param("keyword") String keyword);
+
+  List<TestRunEntity> findSummariesByCaseOrBatch(
+      @Param("caseId") String caseId,
+      @Param("batchId") String batchId);
+
   int countAll();
 
   int insert(TestRunEntity entity);

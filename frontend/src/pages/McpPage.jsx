@@ -44,22 +44,15 @@ export default function McpPage({
               transportType: 'streamable-http',
               timeout: 60,
               url,
-              headers: { Authorization: `Bearer ${mcp.token}` },
             },
           },
         }),
       );
-      setNotice('已复制含访问令牌的 MCP 配置 JSON，请勿外传或提交到代码仓库。');
+      setNotice('已复制 MCP 直连配置 JSON，可直接粘贴至客户端配置文件。');
     });
 
   const handleToggle = () =>
     runAction('mcpToggle', () => onEditMcp({ enabled: !mcp.enabled }));
-
-  const handleRotate = () =>
-    runAction('rotate', async () => {
-      if (!window.confirm('令牌更换后旧客户端需重新配置。确定？')) return;
-      await onEditMcp({ rotate: true });
-    });
 
   const handleReset = () =>
     runAction('resetRules', () => onEditMcp({ reset: true }));
@@ -79,11 +72,11 @@ export default function McpPage({
 
   return (
     <div id="mcp-body" className="card">
-      <h2>MCP 服务（128k 上下文优化 · 支持内网 AI 接入）</h2>
+      <h2>MCP 服务（128k 上下文优化 · 纯内网直连）</h2>
       <Badge text={mcp.enabled ? '已开启' : '已关闭'} />
       <p>{url}</p>
       <p className="muted">
-        支持本机及内网 HTTP MCP 客户端（JSON-RPC 2.0，强制 Bearer Token 鉴权、禁止浏览器跨源访问）。
+        支持本机及内网 HTTP MCP 客户端直接接入（JSON-RPC 2.0 Streamable HTTP，纯内网直连模式，无需配置 Bearer Token）。
         内置 {ruleKeys.length} 项只读/草稿工具，默认紧凑序列化并启用单次输出字符预算护栏，增删改仅支持登记申请，绝不自动写入业务库。
       </p>
 
@@ -103,14 +96,6 @@ export default function McpPage({
           onClick={handleCopyConfig}
         >
           复制配置 JSON
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === 'rotate'}
-          onClick={handleRotate}
-        >
-          更换令牌
         </button>
         <button
           type="button"

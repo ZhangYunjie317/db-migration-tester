@@ -33,7 +33,6 @@ import com.dbmigration.tester.model.TaskScanFileEntity;
 import com.dbmigration.tester.model.TestCaseEntity;
 import com.dbmigration.tester.model.TestRunEntity;
 import com.dbmigration.tester.util.CryptoService;
-import com.dbmigration.tester.util.FileSecurityUtil;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -125,7 +124,6 @@ public class LegacyStateMigrator {
     try {
       Path backupPath = root.resolve("state-legacy-" + System.currentTimeMillis() + ".bak");
       Files.copy(stateFile, backupPath, StandardCopyOption.REPLACE_EXISTING);
-      FileSecurityUtil.restrictToOwner(backupPath);
       log.info("Backed up legacy state.json to {}", backupPath.getFileName());
 
       JsonObject state =

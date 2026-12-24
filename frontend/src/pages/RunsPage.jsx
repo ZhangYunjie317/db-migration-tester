@@ -54,7 +54,7 @@ function CleanupForm({ onConfirm }) {
     <div>
       <h2>清理旧执行记录</h2>
       <div className="subtle">
-        清理超过保留天数的历史执行记录，以释放本地存储空间。
+        同时满足「超过保留天数」且「不在最新保留条数内」的旧记录将被清理（天数为 0 时仅按条数清理）。
       </div>
       <label htmlFor="cleanupDays">保留最近天数（0 表示按保留条数清理）</label>
       <input
@@ -121,6 +121,7 @@ export default function RunsPage({
   closeModal,
 }) {
   const [searchInput, setSearchInput] = useState(runSearch);
+  const [includeRaw, setIncludeRaw] = useState(true);
 
   useEffect(() => {
     setSearchInput(runSearch);
@@ -228,7 +229,8 @@ export default function RunsPage({
       if (!ids.length) {
         throw new Error('请先勾选要导出的记录');
       }
-      const blob = await api(`report/${fmt}`, { ids }, true);
+      const payload = fmt === 'html' ? { ids, includeRaw } : { ids };
+      const blob = await api(`report/${fmt}`, payload, true);
       const a = document.createElement('a');
       const url = URL.createObjectURL(blob);
       a.href = url;
@@ -330,6 +332,16 @@ export default function RunsPage({
           </button>
         ))}
       </div>
+
+      <label className="check" style={{ margin: '4px 0 10px' }}>
+        <input
+          id="htmlIncludeRaw"
+          type="checkbox"
+          checked={includeRaw}
+          onChange={(e) => setIncludeRaw(e.target.checked)}
+        />
+        HTML 导出包含完整技术 JSON（默认勾选；大批量导出可取消以减小文件体积）
+      </label>
 
       <div className="table-wrap">
         <table>

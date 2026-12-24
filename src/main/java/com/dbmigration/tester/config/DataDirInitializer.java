@@ -1,6 +1,5 @@
 package com.dbmigration.tester.config;
 
-import com.dbmigration.tester.util.FileSecurityUtil;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -81,7 +80,6 @@ public class DataDirInitializer
       Files.createDirectories(normalized.resolve("drivers"));
 
       if (lockedRoot != null && lockedRoot.equals(normalized) && dataLock != null && dataLock.isValid()) {
-        restrictExistingKey(normalized);
         String forwardSlashPath = toForwardSlash(normalized);
         System.setProperty(RESOLVED_DATA_DIR_PROPERTY, forwardSlashPath);
         return normalized;
@@ -111,8 +109,6 @@ public class DataDirInitializer
       lockedRoot = normalized;
       registerShutdownHook();
 
-      restrictExistingKey(normalized);
-
       String forwardSlashPath = toForwardSlash(normalized);
       System.setProperty(RESOLVED_DATA_DIR_PROPERTY, forwardSlashPath);
       log.info("Initialized data directory at {}", normalized);
@@ -139,13 +135,6 @@ public class DataDirInitializer
       lockChannel = null;
     }
     lockedRoot = null;
-  }
-
-  private static void restrictExistingKey(Path root) {
-    Path keyFile = root.resolve("local.key");
-    if (Files.exists(keyFile)) {
-      FileSecurityUtil.restrictToOwner(keyFile);
-    }
   }
 
   private static void registerShutdownHook() {

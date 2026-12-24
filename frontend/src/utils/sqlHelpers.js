@@ -1,6 +1,79 @@
 /**
- * Strip leading MyBatis <script> tags, block comments (/* ... *\/), XML comments (<!-- ... -->),
- * and single-line comments (-- ...) before checking whether the statement begins with SELECT.
+ * Strip block comments (/* ... *\/), single-line comments (-- ...),
+ * XML comments (<!-- ... -->), and single-quoted string literals ('...' with '' escapes),
+ * matching backend SqlClassifier.stripCommentsAndLiterals().
+ */
+export function stripCommentsAndLiterals(sql) {
+  if (!sql || typeof sql !== 'string') return '';
+  let out = '';
+  const len = sql.length;
+  let i = 0;
+  while (i < len) {
+    const c = sql[i];
+    if (c === '/' && i + 1 < len && sql[i + 1] === '*') {
+      out += ' ';
+      i += 2;
+      while (i < len) {
+        if (sql[i] === '*' && i + 1 < len && sql[i + 1] === '/') {
+          i += 2;
+          break;
+        }
+        i++;
+      }
+    } else if (c === '-' && i + 1 < len && sql[i + 1] === '-') {
+      out += ' ';
+      i += 2;
+      while (i < len && sql[i] !== '\n' && sql[i] !== '\r') {
+        i++;
+      }
+    } else if (
+      c === '<' &&
+      i + 3 < len &&
+      sql[i + 1] === '!' &&
+      sql[i + 2] === '-' &&
+      sql[i + 3] === '-'
+    ) {
+      out += ' ';
+      i += 4;
+      while (i < len) {
+        if (
+          sql[i] === '-' &&
+          i + 2 < len &&
+          sql[i + 1] === '-' &&
+          sql[i + 2] === '>'
+        ) {
+          i += 3;
+          break;
+        }
+        i++;
+      }
+    } else if (c === "'") {
+      i++;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (i + 1 < len && sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += "''";
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * Strip leading whitespace, MyBatis <script> tags, block comments (/* ... *\/),
+ * XML comments (<!-- ... -->), and single-line comments (-- ...) before checking
+ * whether the statement is a read-only SELECT or read-only WITH ... SELECT CTE,
+ * matching backend SqlClassifier.
  */
 export function isSelectSql(sql) {
   if (!sql || typeof sql !== 'string') return false;
@@ -14,7 +87,20 @@ export function isSelectSql(sql) {
     s = s.replace(/^--[^\r\n]*/, '');
     s = s.replace(/^<!--[\s\S]*?-->/, '');
   } while (s !== prev);
-  return /^select\b/i.test(s);
+
+  if (/^select\b/i.test(s)) {
+    return true;
+  }
+
+  if (/^with\b/i.test(s)) {
+    const cleaned = stripCommentsAndLiterals(s);
+    return (
+      /\bselect\b/i.test(cleaned) &&
+      !/\b(insert|update|delete|merge)\b/i.test(cleaned)
+    );
+  }
+
+  return false;
 }
 
 export function isFailOrPendingRun(run) {

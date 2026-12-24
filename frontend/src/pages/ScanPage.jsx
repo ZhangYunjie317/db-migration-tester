@@ -4,11 +4,68 @@ import { prettyJson } from '../utils/jsonExact';
 import Badge from '../components/Badge';
 import JobList from '../components/JobList';
 
+function normalizeBranches(res) {
+  if (!res) return [];
+  const items = [];
+  const pushEntry = (entry, fallbackType = '', currentName = '') => {
+    if (!entry) return;
+    if (typeof entry === 'string') {
+      const ref = entry.trim();
+      if (!ref) return;
+      const prefix = fallbackType === 'tag' ? '[Tag] ' : '';
+      const suffix = currentName && ref === currentName ? '（当前）' : '';
+      items.push({
+        ref,
+        label: `${prefix}${ref}${suffix}`,
+        current: Boolean(currentName && ref === currentName),
+      });
+      return;
+    }
+    if (typeof entry === 'object') {
+      const ref = String(entry.name || entry.ref || entry.id || '').trim();
+      if (!ref) return;
+      const type = entry.type || fallbackType;
+      const isCurrent = Boolean(entry.current || (currentName && ref === currentName));
+      const prefix = type === 'tag' ? '[Tag] ' : '';
+      const suffix = isCurrent ? '（当前）' : '';
+      items.push({
+        ref,
+        label: entry.label || `${prefix}${ref}${suffix}`,
+        current: isCurrent,
+      });
+    }
+  };
+
+  if (Array.isArray(res)) {
+    for (const entry of res) pushEntry(entry);
+  } else if (typeof res === 'object') {
+    const currentName = typeof res.current === 'string' ? res.current.trim() : '';
+    if (Array.isArray(res.branches)) {
+      for (const b of res.branches) pushEntry(b, 'branch', currentName);
+    }
+    if (Array.isArray(res.tags)) {
+      for (const t of res.tags) pushEntry(t, 'tag', currentName);
+    }
+    if (Array.isArray(res.refs)) {
+      for (const r of res.refs) pushEntry(r, '', currentName);
+    }
+  }
+
+  const seen = new Set();
+  return items.filter((item) => {
+    if (seen.has(item.ref)) return false;
+    seen.add(item.ref);
+    return true;
+  });
+}
+
 export default function ScanPage({
   repos,
   tasks,
   scanLists,
   setScanLists,
+  scanBranches = {},
+  setScanBranches,
   scanSettings,
   setScanSettings,
   scanDeep,
@@ -32,28 +89,63 @@ export default function ScanPage({
   resultsCardRef,
 }) {
   const [checkedCases, setCheckedCases] = useState(() => new Set());
+  const [localBranches, setLocalBranches] = useState({});
+
+  const branchesMap = setScanBranches ? scanBranches : localBranches;
+  const updateBranchesMap = setScanBranches || setLocalBranches;
 
   useEffect(() => {
     setCheckedCases(new Set((scanResult || []).map((_, i) => i)));
   }, [scanResult]);
 
   const getSetting = (id) =>
-    scanSettings[id] || { before: '', after: '', checked: false };
+    scanSettings[id] || { before: '', after: '', ref: '', checked: false };
 
   const updateSetting = (id, patch) => {
     setScanSettings((prev) => ({
       ...prev,
-      [id]: { ...(prev[id] || { before: '', after: '', checked: false }), ...patch },
+      [id]: {
+        ...(prev[id] || { before: '', after: '', ref: '', checked: false }),
+        ...patch,
+      },
     }));
   };
 
   const handleLoadCommits = (repo) =>
     runAction(`loadCommits:${repo.id}`, async () => {
-      const list = await api('commits', { path: repo.path });
+      const [list, branchesRes] = await Promise.all([
+        api('commits', { path: repo.path }),
+        api('branches', { path: repo.path }).catch(() => null),
+      ]);
+      const branchItems = normalizeBranches(branchesRes);
+      const currentRef =
+        (branchesRes && !Array.isArray(branchesRes) && branchesRes.current) ||
+        branchItems.find((b) => b.current)?.ref ||
+        '';
+      updateBranchesMap((prev) => ({ ...prev, [repo.id]: branchItems }));
       setScanLists((prev) => ({ ...prev, [repo.id]: list }));
       setScanSettings((prev) => ({
         ...prev,
         [repo.id]: {
+          ...(prev[repo.id] || {}),
+          ref: currentRef,
+          before: list[0]?.parent || '',
+          after: list[0]?.id || '',
+          checked: true,
+        },
+      }));
+    });
+
+  const handleChangeRef = (repo, ref) =>
+    runAction(`loadCommits:${repo.id}`, async () => {
+      const payload = ref ? { path: repo.path, ref } : { path: repo.path };
+      const list = await api('commits', payload);
+      setScanLists((prev) => ({ ...prev, [repo.id]: list }));
+      setScanSettings((prev) => ({
+        ...prev,
+        [repo.id]: {
+          ...(prev[repo.id] || {}),
+          ref,
           before: list[0]?.parent || '',
           after: list[0]?.id || '',
           checked: true,
@@ -118,12 +210,13 @@ export default function ScanPage({
       <div className="card">
         <h2>选择微服务和版本</h2>
         <div className="subtle">
-          每个微服务可选择不同 Commit。扫描仅读取版本快照，不切换本地分支。
+          每个微服务可选择不同分支/标签与 Commit。扫描仅读取版本快照，不切换本地分支。
         </div>
 
         {(repos || []).map((x) => {
           const cfg = getSetting(x.id);
           const list = scanLists[x.id];
+          const branchItems = branchesMap[x.id] || [];
           const choices = list
             ? list.map((c) => ({
                 id: c.id,
@@ -165,6 +258,25 @@ export default function ScanPage({
               <div id={`commit-${x.id}`}>
                 {list ? (
                   <>
+                    {branchItems.length > 0 ? (
+                      <>
+                        <label htmlFor={`branch-${x.id}`}>分支 / 标签</label>
+                        <select
+                          id={`branch-${x.id}`}
+                          value={cfg.ref || ''}
+                          disabled={busyKey === `loadCommits:${x.id}`}
+                          onChange={(e) => handleChangeRef(x, e.target.value)}
+                        >
+                          <option value="">当前 HEAD（默认）</option>
+                          {branchItems.map((b) => (
+                            <option key={b.ref} value={b.ref}>
+                              {b.label}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    ) : null}
+
                     <label htmlFor={`before-${x.id}`}>改造前 Commit</label>
                     <select
                       id={`before-${x.id}`}

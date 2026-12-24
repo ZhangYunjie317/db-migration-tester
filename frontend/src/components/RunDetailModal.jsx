@@ -1,8 +1,116 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
+
+function formatAnyValue(val) {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof JSON.isRawJSON === 'function' && JSON.isRawJSON(val)) {
+    return String(val.rawJSON);
+  }
+  if (typeof val === 'object') {
+    if (val.$type === 'decimal') return String(val.value);
+    return JSON.stringify(val);
+  }
+  return String(val);
+}
+
+function buildClientAlignment(oracle, gauss, keysStr) {
+  if (!oracle?.columns?.length || !gauss?.columns?.length) {
+    return null;
+  }
+  const oCols = oracle.columns;
+  const gCols = gauss.columns;
+  if (oCols.length !== gCols.length) {
+    return { message: '两端列数不一致，无法按列对齐，以下并排展示原始结果。' };
+  }
+  const sameNames = oCols.every(
+    (c, idx) =>
+      String(c.name || '').toLowerCase() ===
+      String(gCols[idx]?.name || '').toLowerCase(),
+  );
+  if (!sameNames) {
+    return { message: '两端列名不一致，无法按列对齐，以下并排展示原始结果。' };
+  }
+
+  const oRows = oracle.rows || [];
+  const gRows = gauss.rows || [];
+  const colNamesLower = oCols.map((c) => String(c.name || '').toLowerCase());
+
+  const findDiffFields = (oIdx, gIdx) => {
+    if (oIdx < 0 || gIdx < 0) return [];
+    const diffs = [];
+    for (let i = 0; i < oCols.length; i++) {
+      if (formatCellOrNull(oRows[oIdx]?.[i]) !== formatCellOrNull(gRows[gIdx]?.[i])) {
+        diffs.push(i);
+      }
+    }
+    return diffs;
+  };
+
+  const rawKeys = String(keysStr || 'id')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const keyIndices = rawKeys.map((k) => colNamesLower.indexOf(k.toLowerCase()));
+
+  if (keyIndices.length > 0 && keyIndices.every((idx) => idx >= 0)) {
+    const buildMap = (rows) => {
+      const map = new Map();
+      for (let i = 0; i < rows.length; i++) {
+        const keyVal = keyIndices
+          .map((idx) => formatCellOrNull(rows[i]?.[idx]))
+          .join('\u0001');
+        if (map.has(keyVal)) return null;
+        map.set(keyVal, i);
+      }
+      return map;
+    };
+    const oMap = buildMap(oRows);
+    const gMap = buildMap(gRows);
+    if (oMap && gMap) {
+      const seen = new Set();
+      const allKeys = [];
+      for (const k of oMap.keys()) {
+        seen.add(k);
+        allKeys.push(k);
+      }
+      for (const k of gMap.keys()) {
+        if (!seen.has(k)) allKeys.push(k);
+      }
+      let diffs = 0;
+      const pairs = allKeys.map((k) => {
+        const a = oMap.has(k) ? oMap.get(k) : -1;
+        const b = gMap.has(k) ? gMap.get(k) : -1;
+        const fields = findDiffFields(a, b);
+        if (a < 0 || b < 0 || fields.length > 0) diffs++;
+        return { a, b, fields };
+      });
+      return {
+        keys: rawKeys.join(','),
+        pairs,
+        diffs,
+      };
+    }
+  }
+
+  const maxLen = Math.max(oRows.length, gRows.length);
+  let diffs = 0;
+  const pairs = [];
+  for (let i = 0; i < maxLen; i++) {
+    const a = i < oRows.length ? i : -1;
+    const b = i < gRows.length ? i : -1;
+    const fields = findDiffFields(a, b);
+    if (a < 0 || b < 0 || fields.length > 0) diffs++;
+    pairs.push({ a, b, fields });
+  }
+  return {
+    keys: '行序',
+    pairs,
+    diffs,
+  };
+}
 
 function RawSideTable({ data }) {
   const columns = data?.columns || [];
@@ -43,7 +151,7 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
   if (!aligned?.pairs) {
     return (
       <>
-        <p className="subtle">{aligned?.message || ''}</p>
+        {aligned?.message ? <p className="subtle">{aligned.message}</p> : null}
         <div className="split">
           <RawSideTable data={oracle} />
           <RawSideTable data={gauss} />
@@ -123,6 +231,201 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
   );
 }
 
+function DmlCompareSection({
+  title,
+  oracle,
+  gauss,
+  verificationKeys,
+  comparison,
+  defaultOpen,
+}) {
+  const [onlyRows, setOnlyRows] = useState(false);
+
+  const aligned = useMemo(
+    () => buildClientAlignment(oracle, gauss, verificationKeys),
+    [oracle, gauss, verificationKeys],
+  );
+
+  if (!oracle && !gauss) return null;
+
+  const oCount = oracle?.count ?? oracle?.rows?.length ?? 0;
+  const gCount = gauss?.count ?? gauss?.rows?.length ?? 0;
+  const statusSuffix = comparison?.status ? ` · ${comparison.status}` : '';
+  const diffSuffix =
+    aligned?.pairs && aligned.diffs > 0 ? ` · ${aligned.diffs} 行差异` : '';
+
+  return (
+    <details open={defaultOpen}>
+      <summary>
+        {title}（Oracle {oCount} 行 / GaussDB {gCount} 行{statusSuffix}
+        {diffSuffix}）
+      </summary>
+      {aligned?.pairs ? (
+        <div className="row" style={{ marginBottom: 6 }}>
+          <label className="check" style={{ margin: 0 }}>
+            <input
+              type="checkbox"
+              checked={onlyRows}
+              onChange={(e) => setOnlyRows(e.target.checked)}
+            />
+            仅看差异行
+          </label>
+        </div>
+      ) : null}
+      <CompareTable
+        oracle={oracle}
+        gauss={gauss}
+        aligned={aligned}
+        onlyRows={onlyRows}
+      />
+    </details>
+  );
+}
+
+function ColumnMetaDiffsSection({ diffs }) {
+  if (!Array.isArray(diffs) || diffs.length === 0) return null;
+  return (
+    <details>
+      <summary>列类型元数据差异（{diffs.length} 项）</summary>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>列</th>
+              <th>Oracle 元数据</th>
+              <th>GaussDB 元数据</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            {diffs.map((d, idx) => {
+              if (typeof d === 'string') {
+                return (
+                  <tr key={idx}>
+                    <td colSpan={4}>{d}</td>
+                  </tr>
+                );
+              }
+              const colLabel =
+                d.column ||
+                d.name ||
+                (d.index !== undefined ? `第 ${d.index + 1} 列` : `#${idx + 1}`);
+              const oracleMeta =
+                d.oracle ??
+                d.oracleTypeName ??
+                d.oracleType ??
+                d.left ??
+                '—';
+              const gaussMeta =
+                d.gauss ??
+                d.gaussTypeName ??
+                d.gaussType ??
+                d.right ??
+                '—';
+              const note = d.reason || d.message || d.detail || '';
+              return (
+                <tr key={idx}>
+                  <td>{colLabel}</td>
+                  <td>{formatAnyValue(oracleMeta)}</td>
+                  <td>{formatAnyValue(gaussMeta)}</td>
+                  <td>{note || '—'}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
+function HttpRunSection({ run }) {
+  const oracle = run.oracle || {};
+  const gauss = run.gauss || {};
+  const fieldDiffs = run.comparison?.fieldDiffs || [];
+  const hasError = Boolean(oracle.error || gauss.error);
+  const hasBody = oracle.body !== undefined || gauss.body !== undefined;
+
+  return (
+    <>
+      <div className="table-wrap" style={{ marginTop: 10 }}>
+        <table>
+          <thead>
+            <tr>
+              <th>指标</th>
+              <th>Oracle</th>
+              <th>GaussDB</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>HTTP 状态码</td>
+              <td>{oracle.code !== undefined ? formatCell(oracle.code) : '—'}</td>
+              <td>{gauss.code !== undefined ? formatCell(gauss.code) : '—'}</td>
+            </tr>
+            <tr>
+              <td>响应耗时</td>
+              <td>{typeof oracle.ms === 'number' ? `${oracle.ms} ms` : '—'}</td>
+              <td>{typeof gauss.ms === 'number' ? `${gauss.ms} ms` : '—'}</td>
+            </tr>
+            {hasError ? (
+              <tr>
+                <td>错误信息</td>
+                <td className="issue">{oracle.error || '—'}</td>
+                <td className="issue">{gauss.error || '—'}</td>
+              </tr>
+            ) : null}
+          </tbody>
+        </table>
+      </div>
+
+      {fieldDiffs.length > 0 ? (
+        <div style={{ marginTop: 12 }}>
+          <h3>JSON 字段差异（{fieldDiffs.length} 处）</h3>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>path</th>
+                  <th>Oracle</th>
+                  <th>GaussDB</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fieldDiffs.map((d, idx) => {
+                  const path = d.path ?? d.field ?? '$';
+                  const leftVal = d.oracle !== undefined ? d.oracle : d.left;
+                  const rightVal = d.gauss !== undefined ? d.gauss : d.right;
+                  return (
+                    <tr key={`${path}-${idx}`}>
+                      <td>
+                        <code>{path}</code>
+                      </td>
+                      <td>
+                        <mark className="minus">{formatAnyValue(leftVal)}</mark>
+                      </td>
+                      <td>
+                        <mark className="plus">{formatAnyValue(rightVal)}</mark>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {hasBody ? (
+        <details>
+          <summary>响应正文对比</summary>
+          <DiffBox left={oracle.body || ''} right={gauss.body || ''} />
+        </details>
+      ) : null}
+    </>
+  );
+}
+
 export default function RunDetailModal({ run, onOpenRun, onError }) {
   const [aligned, setAligned] = useState(run?.alignment || null);
   const [keys, setKeys] = useState(run?.alignment?.keys || '');
@@ -142,6 +445,14 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
   const err =
     run.brief ||
     (run.error || '').split(/\n|; SQL statement/)[0].slice(0, 160);
+
+  const beforeHasDiff = Boolean(
+    run.beforeComparison &&
+      (run.beforeComparison.rowsEqual === false ||
+        run.beforeComparison.structureEqual === false ||
+        (run.beforeComparison.status &&
+          run.beforeComparison.status !== '测试通过')),
+  );
 
   const handleAlign = async () => {
     const targetId = run.id;
@@ -200,33 +511,80 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
           <DiffBox left={run.old.sql} right={run.new?.sql} />
         </details>
       ) : null}
+
+      {run.type === 'HTTP' ? <HttpRunSection run={run} /> : null}
+
       {run.oracleAffected !== undefined ? (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>指标</th>
-                <th>Oracle</th>
-                <th>GaussDB</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>影响行数</td>
-                <td>{formatCell(run.oracleAffected)}</td>
-                <td>{formatCell(run.gaussAffected)}</td>
-              </tr>
-              <tr>
-                <td>事务提交</td>
-                <td>{run.oracleCommitted ? '是' : '否'}</td>
-                <td>{run.gaussCommitted ? '是' : '否'}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <>
+          {run.commitBlocked ? (
+            <p className="issue">
+              已阻止提交：双库写入前后校验未通过，事务已回滚，未产生真实提交。
+            </p>
+          ) : null}
+          {run.verificationKeys ? (
+            <p className="muted">校验业务键：{run.verificationKeys}</p>
+          ) : null}
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>指标</th>
+                  <th>Oracle</th>
+                  <th>GaussDB</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>影响行数</td>
+                  <td>{formatCell(run.oracleAffected)}</td>
+                  <td>{formatCell(run.gaussAffected)}</td>
+                </tr>
+                <tr>
+                  <td>事务提交</td>
+                  <td>{run.oracleCommitted ? '是' : '否'}</td>
+                  <td>{run.gaussCommitted ? '是' : '否'}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <DmlCompareSection
+            title="写入前数据对比"
+            oracle={run.beforeOracle}
+            gauss={run.beforeGauss}
+            verificationKeys={run.verificationKeys}
+            comparison={run.beforeComparison}
+            defaultOpen={beforeHasDiff}
+          />
+          <DmlCompareSection
+            title="写入后数据对比"
+            oracle={run.afterOracle}
+            gauss={run.afterGauss}
+            verificationKeys={run.verificationKeys}
+            comparison={run.comparison}
+            defaultOpen
+          />
+          {run.customAfterOracle || run.customAfterGauss ? (
+            <DmlCompareSection
+              title="自定义验证对比"
+              oracle={run.customAfterOracle}
+              gauss={run.customAfterGauss}
+              verificationKeys={run.verificationKeys}
+              comparison={run.customComparison}
+              defaultOpen
+            />
+          ) : null}
+        </>
       ) : null}
+
       {run.oracle?.columns && run.gauss?.columns ? (
         <>
+          {run.comparison?.unorderedTruncated ? (
+            <p className="issue">
+              警告：查询未包含 ORDER BY 且结果集达到最大行数截断上限，双库返回的行顺序不确定，可能产生误报差异。建议补充 ORDER BY 或缩小查询条件。
+            </p>
+          ) : null}
+          <ColumnMetaDiffsSection diffs={run.comparison?.columnMetaDiffs} />
           <div className="row">
             <h3>
               {run.oracle.count} / {run.gauss.count} 行 · {run.oracle.ms} /{' '}
@@ -267,6 +625,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
           </div>
         </>
       ) : null}
+
       <details>
         <summary>完整技术记录</summary>
         <pre>{prettyJson(run)}</pre>

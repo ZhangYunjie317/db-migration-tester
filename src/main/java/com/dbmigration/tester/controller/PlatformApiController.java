@@ -129,10 +129,16 @@ public class PlatformApiController {
         return json(gitScanEngine.discover(s(q, "path")));
     }
 
+    @PostMapping("/api/branches")
+    public ResponseEntity<byte[]> branches(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(gitScanEngine.branches(s(q, "path")));
+    }
+
     @PostMapping("/api/commits")
     public ResponseEntity<byte[]> commits(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
-        return json(gitScanEngine.commits(s(q, "path")));
+        return json(gitScanEngine.commits(s(q, "path"), s(q, "ref")));
     }
 
     @PostMapping("/api/infer")
@@ -174,7 +180,21 @@ public class PlatformApiController {
     public ResponseEntity<byte[]> align(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
         JsonObject r = stateService.getFullRun(s(q, "id"));
-        return json(comparator.align(obj(r, "oracle"), obj(r, "gauss"), s(q, "keys")));
+        JsonObject merged = r.deepCopy();
+        for (String optKey :
+                new String[] {
+                    "emptyStringAsNull",
+                    "ignoreMidnightTime",
+                    "numericTolerance",
+                    "ignoreColumns",
+                    "compareOptions"
+                }) {
+            if (q.has(optKey)) {
+                merged.add(optKey, q.get(optKey));
+            }
+        }
+        ResultComparator.CompareOptions opts = ResultComparator.CompareOptions.fromJson(merged);
+        return json(comparator.align(obj(r, "oracle"), obj(r, "gauss"), s(q, "keys"), opts));
     }
 
     @PostMapping("/api/batchName")
@@ -188,6 +208,36 @@ public class PlatformApiController {
     public ResponseEntity<byte[]> apiRun(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
         return json(httpTestService.apiRun(q));
+    }
+
+    @PostMapping("/api/apiBatchRun")
+    public ResponseEntity<byte[]> apiBatchRun(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(httpTestService.apiBatchRun(q));
+    }
+
+    @PostMapping("/api/cases/query")
+    public ResponseEntity<byte[]> queryCases(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        Boolean pending =
+                q.has("pending") && !q.get("pending").isJsonNull()
+                        ? Boolean.valueOf(q.get("pending").getAsBoolean())
+                        : null;
+        int offset = Math.max(0, n(q, "offset", 0));
+        int limit = Math.max(1, Math.min(200, n(q, "limit", 25)));
+        return json(
+                stateService.queryCases(
+                        s(q, "service"), s(q, "status"), s(q, "keyword"), pending, offset, limit));
+    }
+
+    @PostMapping("/api/runs/query")
+    public ResponseEntity<byte[]> queryRuns(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        int offset = Math.max(0, n(q, "offset", 0));
+        int limit = Math.max(1, Math.min(200, n(q, "limit", 25)));
+        return json(
+                stateService.queryRuns(
+                        s(q, "caseId"), s(q, "batchId"), s(q, "keyword"), offset, limit));
     }
 
     @PostMapping("/api/tasks")
@@ -243,7 +293,8 @@ public class PlatformApiController {
     public ResponseEntity<byte[]> cleanup(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
         int keep = n(q, "keep", n(q, "keepCount", 200));
-        int removed = stateService.cleanupOldRuns(keep);
+        int days = n(q, "days", n(q, "keepDays", 0));
+        int removed = stateService.cleanupOldRuns(keep, days);
         return json(jo("removed", removed, "state", stateService.publicState()));
     }
 

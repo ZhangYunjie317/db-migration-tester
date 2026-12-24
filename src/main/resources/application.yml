@@ -31,12 +31,8 @@ mybatis:
     map-underscore-to-camel-case: true
 
 migration:
-  version: "0.3.1"
+  version: "0.4.0"
   data-dir: ${migration.data:migration-data}
-  shared: true
-  shared-token: ""
-  allowed-roots: ""
-  allow-private-http: true
   max-rows: 500
   max-cell-chars: 4096
   query-timeout-seconds: 30

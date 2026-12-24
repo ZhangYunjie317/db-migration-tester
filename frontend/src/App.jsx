@@ -1,17 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  api,
-  ensureSession,
-  getToken,
-  onAuthRequired,
-  setToken,
-} from './api/client';
+import { api } from './api/client';
 import { prettyJson } from './utils/jsonExact';
-import { isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
+import { sortJobsDesc } from './utils/sqlHelpers';
+import useTaskPolling from './hooks/useTaskPolling';
 import DiffBox from './components/DiffBox';
 import ModalDialog from './components/ModalDialog';
 import RunDetailModal from './components/RunDetailModal';
-import TokenModal from './components/TokenModal';
 import HomePage from './pages/HomePage';
 import DriversPage from './pages/DriversPage';
 import SourcesPage from './pages/SourcesPage';
@@ -68,16 +62,12 @@ export default function App() {
   const [notice, setNoticeState] = useState({ msg: '', bad: false });
   const [busyKey, setBusyKey] = useState('');
   const [modal, setModal] = useState({ open: false, content: null, error: '' });
-  const [authPrompt, setAuthPrompt] = useState({
-    open: false,
-    required: false,
-    message: '',
-  });
 
   // Persistent page states across tab switches
   const [projectRoot, setProjectRoot] = useState('');
   const [discovered, setDiscovered] = useState([]);
   const [scanLists, setScanLists] = useState({});
+  const [scanBranches, setScanBranches] = useState({});
   const [scanSettings, setScanSettings] = useState({});
   const [scanDeep, setScanDeep] = useState(false);
   const [scanResult, setScanResult] = useState([]);
@@ -104,8 +94,6 @@ export default function App() {
   const pageRef = useRef(page);
   const modalOpenRef = useRef(false);
   const refreshNumRef = useRef(0);
-  const pollingRef = useRef(false);
-  const tasksRef = useRef(tasks);
   const draftsRef = useRef(drafts);
   const runningActionsRef = useRef(new Set());
   const scanResultsRef = useRef(null);
@@ -113,7 +101,6 @@ export default function App() {
 
   pageRef.current = page;
   modalOpenRef.current = modal.open;
-  tasksRef.current = tasks;
   draftsRef.current = drafts;
 
   const setNotice = useCallback((msg, bad = false) => {
@@ -163,13 +150,6 @@ export default function App() {
       }, 50);
     }
   }, [page, scanResult]);
-
-  // Listen for 401 auth required events from API client
-  useEffect(() => {
-    return onAuthRequired((msg) => {
-      setAuthPrompt({ open: true, required: true, message: msg });
-    });
-  }, []);
 
   const loadMcp = useCallback(async () => {
     const data = await api('mcp/settings');
@@ -232,72 +212,21 @@ export default function App() {
     [setNotice, setModalError],
   );
 
-  // Initial session bootstrap & data load
+  // Initial data load
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const session = await ensureSession();
-      if (cancelled || session.authRequired) return;
-      await runAction('init-refresh', refresh);
-    })();
-    return () => {
-      cancelled = true;
-    };
+    runAction('init-refresh', refresh);
   }, [refresh, runAction]);
 
   // Background polling (1.8s) on home, jobs, scan; paused when document.hidden is true
-  const poll = useCallback(async () => {
-    if (pollingRef.current || document.hidden || authPrompt.open) return;
-    pollingRef.current = true;
-    try {
-      const prevTasks = tasksRef.current;
-      const nextJobs = sortJobsDesc(await api('tasks'));
-      setTasks(nextJobs);
-      if (pageRef.current === 'home' && nextJobs.length) {
-        const finishedNow = nextJobs.some(
-          (t) =>
-            !isActiveTask(t) &&
-            !prevTasks.some((x) => x.id === t.id && !isActiveTask(x)),
-        );
-        if (finishedNow) {
-          const nextState = await api('state');
-          if (pageRef.current === 'home') {
-            setState({ ...EMPTY_STATE, ...nextState });
-          }
-        }
-      }
-    } catch (e) {
-      if (e?.authRequired) return;
-      const msg = e?.message || '';
-      setNotice(
-        msg.includes('无效会话')
-          ? '服务已重启，请刷新浏览器重新连接。'
-          : '无法连接服务，请检查 JAR 是否运行。',
-        true,
-      );
-    } finally {
-      pollingRef.current = false;
-    }
-  }, [authPrompt.open, setNotice]);
-
-  useEffect(() => {
-    if (!['home', 'jobs', 'scan'].includes(page)) return;
-    const timer = setInterval(() => {
-      if (!document.hidden) {
-        poll();
-      }
-    }, 1800);
-    const onVisibility = () => {
-      if (!document.hidden && ['home', 'jobs', 'scan'].includes(pageRef.current)) {
-        poll();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [page, poll]);
+  const { poll } = useTaskPolling({
+    page,
+    pageRef,
+    tasks,
+    setTasks,
+    setState,
+    emptyState: EMPTY_STATE,
+    setNotice,
+  });
 
   const navigate = useCallback(
     (nextPage) => {
@@ -689,16 +618,6 @@ export default function App() {
     await loadMcp();
   }, [loadMcp]);
 
-  const handleTokenSubmit = useCallback(
-    async (newToken) => {
-      setToken(newToken);
-      setAuthPrompt({ open: false, required: false, message: '' });
-      setNotice('', false);
-      await runAction('token-refresh', refresh);
-    },
-    [setNotice, runAction, refresh],
-  );
-
   const pageTitle = PAGES.find(([k]) => k === page)?.[1] || '工作台';
 
   return (
@@ -708,7 +627,7 @@ export default function App() {
           <span className="logo">↔</span>
           <div>
             迁移测试平台
-            <small>DB Migration Tester · 0.3.1</small>
+            <small>DB Migration Tester · 0.4.0</small>
           </div>
         </div>
         <nav id="nav">
@@ -746,23 +665,6 @@ export default function App() {
             刷新数据
           </button>
         </header>
-
-        {authPrompt.required && !authPrompt.open ? (
-          <div className="token-banner">
-            <span>
-              {authPrompt.message || '当前为共享访问模式，需要输入访问令牌。'}
-            </span>
-            <button
-              type="button"
-              className="primary"
-              onClick={() =>
-                setAuthPrompt((prev) => ({ ...prev, open: true }))
-              }
-            >
-              输入访问令牌
-            </button>
-          </div>
-        ) : null}
 
         <div
           id="notice"
@@ -840,6 +742,8 @@ export default function App() {
               tasks={tasks}
               scanLists={scanLists}
               setScanLists={setScanLists}
+              scanBranches={scanBranches}
+              setScanBranches={setScanBranches}
               scanSettings={scanSettings}
               setScanSettings={setScanSettings}
               scanDeep={scanDeep}
@@ -933,6 +837,9 @@ export default function App() {
               apis={state.apis}
               cases={state.cases}
               busyKey={busyKey}
+              runAction={runAction}
+              setNotice={setNotice}
+              onRefresh={refresh}
               onEditApi={openApiEditorModal}
               onOpenCase={handleOpenCase}
               onDelete={handleDelete}
@@ -985,14 +892,6 @@ export default function App() {
       >
         {modal.content}
       </ModalDialog>
-
-      <TokenModal
-        open={authPrompt.open}
-        message={authPrompt.message}
-        initialToken={getToken()}
-        onSubmit={handleTokenSubmit}
-        onCancel={() => setAuthPrompt((prev) => ({ ...prev, open: false }))}
-      />
     </>
   );
 }

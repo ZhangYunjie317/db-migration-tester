@@ -22,6 +22,51 @@
         ORDER BY seq ASC
     </select>
 
+    <sql id="caseFilterWhere">
+        <where>
+            <if test="service != null and service != ''">
+                AND LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+            </if>
+            <if test="status != null and status != ''">
+                AND LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{status}), '%')
+            </if>
+            <if test="pending != null">
+                AND pending = #{pending}
+            </if>
+            <if test="keyword != null and keyword != ''">
+                AND (LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                     OR LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                     OR LOWER(payload_json) LIKE CONCAT('%', LOWER(#{keyword}), '%'))
+            </if>
+        </where>
+    </sql>
+
+    <select id="queryCases" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        <include refid="caseFilterWhere"/>
+        ORDER BY seq ASC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countCases" resultType="int">
+        SELECT COUNT(*)
+        FROM test_cases
+        <include refid="caseFilterWhere"/>
+    </select>
+
+    <select id="countBySourceId" resultType="int">
+        SELECT COUNT(*)
+        FROM test_cases
+        WHERE payload_json LIKE CONCAT('%', #{sourceId}, '%')
+    </select>
+
+    <select id="findBySourceIdLike" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        WHERE payload_json LIKE CONCAT('%', #{sourceId}, '%')
+    </select>
+
     <insert id="insert" parameterType="com.dbmigration.tester.model.TestCaseEntity">
         INSERT INTO test_cases (id, payload_json, service, status, pending, group_key, scan_id, updated_at)
         VALUES (#{id}, #{payloadJson}, #{service}, #{status}, #{pending}, #{groupKey}, #{scanId}, #{updatedAt})

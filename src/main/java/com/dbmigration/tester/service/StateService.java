@@ -29,7 +29,6 @@ import com.dbmigration.tester.model.RepoEntity;
 import com.dbmigration.tester.model.TestCaseEntity;
 import com.dbmigration.tester.model.TestRunEntity;
 import com.dbmigration.tester.util.CryptoService;
-import com.dbmigration.tester.util.FileSecurityUtil;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -40,7 +39,8 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -62,6 +62,8 @@ public class StateService {
 
   private static final Logger log = LoggerFactory.getLogger(StateService.class);
   private static final int MAX_DRIVER_BYTES = 80 * 1024 * 1024;
+  private static final DateTimeFormatter RUN_TIME_FMT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   private static final List<String> SAVEABLE_TYPES =
       Arrays.asList("repos", "cases", "apis", "sources", "presets");
   private static final List<String> DELETABLE_TYPES =
@@ -267,7 +269,6 @@ public class StateService {
           "微服务名称和仓库路径不能为空");
       require(
           s(o, "source").isEmpty() || !s(o, "source").equals(s(o, "target")), "源库和目标库不能相同");
-      validateAllowedRoot(s(o, "path"));
       String itemId = s(o, "id").isEmpty() ? id() : s(o, "id");
       o.addProperty("id", itemId);
       RepoEntity entity =
@@ -388,11 +389,13 @@ public class StateService {
     }
 
     if ("sources".equals(type)) {
-      for (TestCaseEntity cEntity : testCaseMapper.findAll()) {
-        JsonObject c = parse(cEntity.getPayloadJson());
-        require(
-            !s(c, "source").equals(id) && !s(c, "target").equals(id),
-            "数据源仍被 SQL 用例引用，请先调整用例");
+      if (testCaseMapper.countBySourceId(id) > 0) {
+        for (TestCaseEntity cEntity : testCaseMapper.findBySourceIdLike(id)) {
+          JsonObject c = parse(cEntity.getPayloadJson());
+          require(
+              !s(c, "source").equals(id) && !s(c, "target").equals(id),
+              "数据源仍被 SQL 用例引用，请先调整用例");
+        }
       }
       require(repoMapper.countBySourceOrTarget(id) == 0, "数据源仍被微服务引用");
       jdbcConnectionManager.evictSource(id);
@@ -447,7 +450,6 @@ public class StateService {
     try {
       Files.createDirectories(driversDir);
       Files.write(jarPath, jarBytes);
-      FileSecurityUtil.restrictToOwner(jarPath);
 
       try (JarFile jf = new JarFile(jarPath.toFile())) {
         if (resolvedClass.isEmpty()) {
@@ -693,14 +695,128 @@ public class StateService {
     }
   }
 
+  public JsonObject queryCases(
+      String service, String status, String keyword, Boolean pending, int offset, int limit) {
+    String cleanService = trimToNull(service);
+    String cleanStatus = trimToNull(status);
+    String cleanKeyword = trimToNull(keyword);
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = limit <= 0 ? 50 : Math.min(limit, 1000);
+
+    int total = testCaseMapper.countCases(cleanService, cleanStatus, cleanKeyword, pending);
+    JsonArray items = new JsonArray();
+    if (total > 0 && safeOffset < total) {
+      List<TestCaseEntity> rows =
+          testCaseMapper.queryCases(
+              cleanService, cleanStatus, cleanKeyword, pending, safeOffset, safeLimit);
+      for (TestCaseEntity row : rows) {
+        items.add(parse(row.getPayloadJson()));
+      }
+    }
+    JsonObject out = new JsonObject();
+    out.addProperty("total", total);
+    out.addProperty("offset", safeOffset);
+    out.addProperty("limit", safeLimit);
+    out.addProperty("hasMore", safeOffset + items.size() < total);
+    out.add("items", items);
+    return out;
+  }
+
+  public JsonObject queryRuns(
+      String caseId, String batchId, String keyword, int offset, int limit) {
+    String cleanCaseId = trimToNull(caseId);
+    String cleanBatchId = trimToNull(batchId);
+    String cleanKeyword = trimToNull(keyword);
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = limit <= 0 ? 50 : Math.min(limit, 1000);
+
+    int total = testRunMapper.countSummariesFiltered(cleanCaseId, cleanBatchId, cleanKeyword);
+    JsonArray items = new JsonArray();
+    if (total > 0 && safeOffset < total) {
+      List<TestRunEntity> rows =
+          testRunMapper.findSummariesFiltered(
+              cleanCaseId, cleanBatchId, cleanKeyword, safeOffset, safeLimit);
+      for (TestRunEntity row : rows) {
+        items.add(parse(row.getSummaryJson()));
+      }
+    }
+    JsonObject out = new JsonObject();
+    out.addProperty("total", total);
+    out.addProperty("offset", safeOffset);
+    out.addProperty("limit", safeLimit);
+    out.addProperty("hasMore", safeOffset + items.size() < total);
+    out.add("items", items);
+    return out;
+  }
+
+  public JsonObject findLatestRunByCaseId(String caseId) {
+    String cleanCaseId = trimToNull(caseId);
+    if (cleanCaseId == null) {
+      return null;
+    }
+    TestRunEntity entity = testRunMapper.findLatestSummaryByCaseId(cleanCaseId);
+    return entity == null ? null : parse(entity.getSummaryJson());
+  }
+
+  public List<JsonObject> findRunsByCaseOrBatch(String caseId, String batchId) {
+    String cleanCaseId = trimToNull(caseId);
+    String cleanBatchId = trimToNull(batchId);
+    List<TestRunEntity> entities =
+        testRunMapper.findSummariesByCaseOrBatch(cleanCaseId, cleanBatchId);
+    List<JsonObject> result = new ArrayList<JsonObject>(entities.size());
+    for (TestRunEntity entity : entities) {
+      result.add(parse(entity.getSummaryJson()));
+    }
+    return result;
+  }
+
+  public List<JsonObject> findCasesByGroupKey(String groupKey) {
+    String cleanGroupKey = trimToNull(groupKey);
+    if (cleanGroupKey == null) {
+      return Collections.emptyList();
+    }
+    List<TestCaseEntity> entities = testCaseMapper.findByGroupKey(cleanGroupKey);
+    List<JsonObject> result = new ArrayList<JsonObject>(entities.size());
+    for (TestCaseEntity entity : entities) {
+      result.add(parse(entity.getPayloadJson()));
+    }
+    return result;
+  }
+
   @Transactional
   public int cleanupOldRuns(int keepLatest) {
+    return cleanupOldRuns(keepLatest, 0);
+  }
+
+  @Transactional
+  public int cleanupOldRuns(int keepLatest, int keepDays) {
     int keep = Math.max(0, keepLatest);
-    List<String> allIds = testRunMapper.findAllIdsOrderBySeqDesc();
-    if (allIds.size() <= keep) {
-      return 0;
+    int days = Math.max(0, keepDays);
+    List<String> toDelete;
+    if (days == 0) {
+      List<String> allIds = testRunMapper.findAllIdsOrderBySeqDesc();
+      if (allIds.size() <= keep) {
+        return 0;
+      }
+      toDelete = allIds.subList(keep, allIds.size());
+    } else {
+      String cutoff = LocalDateTime.now().minusDays(days).format(RUN_TIME_FMT);
+      List<TestRunEntity> allRows = testRunMapper.findAllIdAndCreatedOrderBySeqDesc();
+      if (allRows.size() <= keep) {
+        return 0;
+      }
+      toDelete = new ArrayList<String>();
+      for (int i = keep; i < allRows.size(); i++) {
+        TestRunEntity row = allRows.get(i);
+        String created = row.getCreatedAt();
+        if (created != null && !created.isEmpty() && created.compareTo(cutoff) < 0) {
+          toDelete.add(row.getId());
+        }
+      }
+      if (toDelete.isEmpty()) {
+        return 0;
+      }
     }
-    List<String> toDelete = allIds.subList(keep, allIds.size());
     int deleted = 0;
     int chunkSize = 500;
     for (int i = 0; i < toDelete.size(); i += chunkSize) {
@@ -710,20 +826,12 @@ public class StateService {
     return deleted;
   }
 
-  private void validateAllowedRoot(String repoPath) {
-    List<Path> allowedRoots = properties.getAllowedRootPaths();
-    if (allowedRoots.isEmpty()) {
-      return;
+  private static String trimToNull(String value) {
+    if (value == null) {
+      return null;
     }
-    Path normalized = Paths.get(repoPath).toAbsolutePath().normalize();
-    boolean matched = false;
-    for (Path root : allowedRoots) {
-      if (normalized.startsWith(root)) {
-        matched = true;
-        break;
-      }
-    }
-    require(matched, "仓库路径不在允许的根目录范围内");
+    String trimmed = value.trim();
+    return trimmed.isEmpty() ? null : trimmed;
   }
 
   private void deleteDriverJarQuietly(String fileName) {

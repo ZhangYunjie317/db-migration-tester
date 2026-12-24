@@ -7,7 +7,6 @@ import com.dbmigration.tester.config.DataDirInitializer;
 import com.dbmigration.tester.engine.SqlExecutionEngine;
 import com.dbmigration.tester.mcp.McpBridgeService;
 import com.dbmigration.tester.report.ReportService;
-import com.dbmigration.tester.security.AppSecurityFilter;
 import com.dbmigration.tester.service.HttpTestService;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
@@ -24,8 +23,9 @@ import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.Arrays;
 import java.util.Collections;
-import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -37,18 +37,26 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PlatformIntegrationTest {
 
     private static Path tempRoot;
 
-    @BeforeAll
-    static void setupTempDataDir() throws Exception {
+    @DynamicPropertySource
+    static void registerProps(DynamicPropertyRegistry registry) throws Exception {
         tempRoot = Files.createTempDirectory("dmt-spring-it-");
-        String dataDir = tempRoot.resolve("data").toAbsolutePath().toString();
-        System.setProperty("migration.data", dataDir);
-        DataDirInitializer.prepareDataDir(new String[0]);
+        Path dataDir = tempRoot.resolve("data").toAbsolutePath().normalize();
+        registry.add("migration.data-dir", () -> dataDir.toString());
+    }
+
+    @AfterAll
+    static void releaseLock() {
+        DataDirInitializer.releaseLock();
     }
 
     @LocalServerPort
@@ -56,9 +64,6 @@ class PlatformIntegrationTest {
 
     @Autowired
     private TestRestTemplate restTemplate;
-
-    @Autowired
-    private AppSecurityFilter securityFilter;
 
     @Autowired
     private StateService stateService;
@@ -84,7 +89,6 @@ class PlatformIntegrationTest {
 
     private JsonObject postApi(String path, JsonObject body) {
         HttpHeaders headers = new HttpHeaders();
-        headers.set("X-App-Token", securityFilter.getEffectiveToken());
         headers.setContentType(MediaType.APPLICATION_JSON);
         ResponseEntity<String> resp =
                 restTemplate.exchange(
@@ -157,7 +161,7 @@ class PlatformIntegrationTest {
         assertFalse(b(stateService.getItem("cases", single), "pending"));
         assertFalse(stateService.markValidated(originalWithDifferentParams(original)));
         JsonObject job = postApi("start", jo("type", "执行", "ids",
-                java.util.Arrays.asList(single, legacy, cid)));
+                Arrays.asList(single, legacy, cid)));
         JsonObject snapshot = jo();
         for (int i = 0; i < 100; i++) {
             snapshot = obj(postApi("logs", jo("id", s(job, "id"))), "task");
@@ -192,14 +196,14 @@ class PlatformIntegrationTest {
     }
 
     @Test
-    void fullEndToEndWorkflowWithAllFixesVerified() throws Exception {
-        // 1. Index HTML injects session token in open mode & built-in Oracle/openGauss drivers exist
+    void fullEndToEndWorkflowWithIntranetOpenModeVerified() throws Exception {
+        // 1. Direct open access without any token header + built-in Oracle/openGauss drivers exist
         ResponseEntity<String> indexResp = restTemplate.getForEntity(baseUrl() + "/", String.class);
         assertEquals(HttpStatus.OK, indexResp.getStatusCode());
         assertNotNull(indexResp.getBody());
-        assertTrue(indexResp.getBody().contains(securityFilter.getEffectiveToken()));
 
         JsonObject initialState = postApi("state", new JsonObject());
+        assertEquals("0.4.0", s(initialState, "version"));
         JsonArray initialDrivers = arr(initialState, "drivers");
         boolean hasOracle = false;
         boolean hasOpenGauss = false;
@@ -214,12 +218,11 @@ class PlatformIntegrationTest {
                 IllegalArgumentException.class,
                 () -> stateService.deleteItem("drivers", "builtin-oracle-ojdbc8"));
 
-        // 2. Upload H2 driver with URI-encoded Chinese filename
+        // 2. Upload H2 driver with URI-encoded Chinese filename (open POST without token)
         Path h2Jar = Paths.get("versions/v0.2.1-reconstructed/lib/h2-2.2.224.jar").toAbsolutePath();
         assertTrue(Files.exists(h2Jar), "Reference H2 jar missing at " + h2Jar);
         byte[] jarBytes = Files.readAllBytes(h2Jar);
         HttpHeaders upHeaders = new HttpHeaders();
-        upHeaders.set("X-App-Token", securityFilter.getEffectiveToken());
         upHeaders.set("X-Driver-Name", URLEncoder.encode("集成测试驱动-h2.jar", "UTF-8"));
         upHeaders.set("X-Name-Encoding", "uri");
         upHeaders.set("X-Driver-Class", "org.h2.Driver");
@@ -234,16 +237,30 @@ class PlatformIntegrationTest {
         JsonObject driver = parse(upResp.getBody());
         assertEquals("集成测试驱动-h2.jar", s(driver, "name"));
 
-        // 3. Create dual H2 datasources & verify connection + hidden password
+        // 3. Create dual H2 datasources via /api/save & verify connection + hidden password
         String oraUrl = "jdbc:h2:" + tempRoot.resolve("ora").toAbsolutePath();
         String gauUrl = "jdbc:h2:" + tempRoot.resolve("gau").toAbsolutePath();
         initH2(oraUrl);
         initH2(gauUrl);
 
-        JsonObject s1 =
-                stateService.saveItem(
-                        "sources",
-                        jo("name", "OracleSim", "driver", s(driver, "id"), "role", "source", "url", oraUrl, "user", "sa", "password", ""));
+        JsonObject savedState1 =
+                postApi(
+                        "save",
+                        jo(
+                                "type", "sources",
+                                "item",
+                                        jo(
+                                                "name", "OracleSim",
+                                                "driver", s(driver, "id"),
+                                                "role", "source",
+                                                "url", oraUrl,
+                                                "user", "sa",
+                                                "password", "")));
+        assertTrue(arr(savedState1, "sources").size() >= 1);
+        JsonObject s1 = arr(savedState1, "sources").get(arr(savedState1, "sources").size() - 1).getAsJsonObject();
+        assertFalse(s1.has("password"));
+        assertFalse(s1.has("encrypted"));
+
         JsonObject s2 =
                 stateService.saveItem(
                         "sources",
@@ -258,6 +275,7 @@ class PlatformIntegrationTest {
                         "cases",
                         jo(
                                 "name", "select-pass",
+                                "service", "core-svc",
                                 "source", s(s1, "id"),
                                 "target", s(s2, "id"),
                                 "oldScript", "SELECT id, name FROM users WHERE id=#{id}",
@@ -274,6 +292,7 @@ class PlatformIntegrationTest {
                         "cases",
                         jo(
                                 "name", "select-diff",
+                                "service", "core-svc",
                                 "source", s(s1, "id"),
                                 "target", s(s2, "id"),
                                 "oldScript", "SELECT id, name FROM users ORDER BY id",
@@ -283,6 +302,15 @@ class PlatformIntegrationTest {
                                 "pending", false));
         JsonObject diffRun = postApi("run", diffCase);
         assertEquals("数据差异", s(diffRun, "status"), "Row-count mismatch must be marked 数据差异, not 执行通过");
+
+        // 5b. Open POST to /api/cases/query and /api/runs/query
+        JsonObject casesPage = postApi("cases/query", jo("service", "core-svc", "offset", 0, "limit", 10));
+        assertTrue(n(casesPage, "total", 0) >= 2);
+        assertTrue(arr(casesPage, "items").size() >= 2);
+
+        JsonObject runsPage = postApi("runs/query", jo("caseId", s(passCase, "id"), "offset", 0, "limit", 10));
+        assertTrue(n(runsPage, "total", 0) >= 1);
+        assertTrue(arr(runsPage, "items").size() >= 1);
 
         // 6. Batch execution tally: passCase -> passed=1, diffCase -> review=1
         JsonArray ids = new JsonArray();
@@ -322,7 +350,7 @@ class PlatformIntegrationTest {
 
         verifyBatchDmlReport(dmlReq);
 
-        // 8. HTTP PATCH native support + SSRF cloud metadata block
+        // 8. HTTP PATCH native support + /api/apiBatchRun (open mode)
         HttpServer mockHttp = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockHttp.createContext(
                 "/patch-test",
@@ -348,30 +376,22 @@ class PlatformIntegrationTest {
             JsonObject apiRun = postApi("apiRun", jo("id", s(apiItem, "id"), "confirm", true));
             assertEquals("响应一致", s(apiRun, "status"));
 
-            // SSRF block check on 169.254.169.254
-            JsonObject ssrfItem =
-                    stateService.saveItem(
-                            "apis",
-                            jo(
-                                    "method", "GET",
-                                    "path", "/latest/meta-data/",
-                                    "oracleBase", "http://169.254.169.254",
-                                    "gaussBase", mockBase,
-                                    "headers", new JsonObject()));
-            JsonObject ssrfRun = postApi("apiRun", jo("id", s(ssrfItem, "id"), "side", "oracle", "confirm", true));
-            assertEquals("执行失败", s(ssrfRun, "status"));
+            JsonArray batchApiIds = new JsonArray();
+            batchApiIds.add(s(apiItem, "id"));
+            JsonObject apiBatchResp = postApi("apiBatchRun", jo("ids", batchApiIds, "confirm", true));
+            assertEquals(1, n(apiBatchResp, "total", -1));
+            assertEquals(1, n(apiBatchResp, "passed", -1));
+            assertEquals(0, n(apiBatchResp, "failed", -1));
         } finally {
             mockHttp.stop(0);
         }
 
-        // 9. MCP V2 (128k-optimized): protocol compliance, 17 tools, compact JSON, metadata diff,
-        //    idempotent draft validation -> select execution, batch run, failure analysis, budget guard
-        JsonObject mcpCfg = postApi("mcp/settings", jo("enabled", true, "maxResponseChars", 12000));
+        // 9. MCP V2 (128k-optimized) in direct intranet open mode — NO Bearer token required!
+        postApi("mcp/settings", jo("enabled", true, "maxResponseChars", 12000));
         HttpHeaders mcpHeaders = new HttpHeaders();
-        mcpHeaders.set("Authorization", "Bearer " + s(mcpCfg, "token"));
         mcpHeaders.setContentType(MediaType.APPLICATION_JSON);
 
-        // 9a. initialize + MCP-Protocol-Version header
+        // 9a. initialize + MCP-Protocol-Version header (direct open POST without Authorization)
         ResponseEntity<String> mcpResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
@@ -384,7 +404,7 @@ class PlatformIntegrationTest {
         assertEquals("2025-11-25", mcpResp.getHeaders().getFirst("MCP-Protocol-Version"));
         assertFalse(mcpResp.getBody().contains("\n  "), "MCP response must be compact JSON without pretty-print");
         JsonObject mcpResult = obj(parse(mcpResp.getBody()), "result");
-        assertEquals("0.3.1", s(obj(mcpResult, "serverInfo"), "version"));
+        assertEquals("0.4.0", s(obj(mcpResult, "serverInfo"), "version"));
 
         // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 200
         ResponseEntity<String> parseErrResp =
@@ -528,6 +548,7 @@ class PlatformIntegrationTest {
         postApi("mcp/settings", jo("maxResponseChars", 12000));
 
         verifyDraftWorkflow(mcpHeaders, s1, s2);
+
         // 10. All 4 report exports
         JsonArray expIds = new JsonArray();
         expIds.add(s(passRun, "id"));
@@ -536,10 +557,19 @@ class PlatformIntegrationTest {
             assertTrue(bytes.length > 50, "Report too small for " + fmt);
         }
 
-        // 11. Commits endpoint on current repo returns parents count
+        // 11. Open POST to /api/branches and /api/commits on current repo
         HttpHeaders h = new HttpHeaders();
-        h.set("X-App-Token", securityFilter.getEffectiveToken());
         h.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> branchesResp =
+                restTemplate.exchange(
+                        baseUrl() + "/api/branches",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(G.toJson(jo("path", new File(".").getAbsolutePath())), h),
+                        String.class);
+        assertEquals(HttpStatus.OK, branchesResp.getStatusCode());
+        JsonArray branches = parseElement(branchesResp.getBody()).getAsJsonArray();
+        assertTrue(branches.size() >= 1);
+
         ResponseEntity<String> commitsResp =
                 restTemplate.exchange(
                         baseUrl() + "/api/commits",
@@ -550,6 +580,13 @@ class PlatformIntegrationTest {
         JsonArray commits = parseElement(commitsResp.getBody()).getAsJsonArray();
         assertTrue(commits.size() >= 1);
         assertTrue(commits.get(0).getAsJsonObject().has("parents"));
+
+        // 12. Open POST to /api/cleanup
+        int runsBeforeCleanup = stateService.listItems("runs").size();
+        assertTrue(runsBeforeCleanup > 2);
+        JsonObject cleanupResp = postApi("cleanup", jo("keep", 2, "days", 0));
+        assertEquals(runsBeforeCleanup - 2, n(cleanupResp, "removed", -1));
+        assertEquals(2, arr(obj(cleanupResp, "state"), "runs").size());
     }
 
     private void verifyBatchDmlReport(JsonObject template) throws Exception {

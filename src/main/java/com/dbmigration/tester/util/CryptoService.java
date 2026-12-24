@@ -55,7 +55,6 @@ public class CryptoService {
           secureRandom.nextBytes(generated);
           Files.write(keyPath, generated, StandardOpenOption.CREATE_NEW);
         }
-        FileSecurityUtil.restrictToOwner(keyPath);
         byte[] loaded = Files.readAllBytes(keyPath);
         JsonUtil.require(loaded.length == KEY_BYTES, "密钥无效");
         this.key = loaded;

@@ -23,6 +23,12 @@ function buildInitialFields(caseItem, draft) {
     oldVerify: c.oldVerify || '',
     newVerify: c.newVerify || '',
     emptyStringAsNull: Boolean(c.emptyStringAsNull),
+    ignoreMidnightTime: Boolean(c.ignoreMidnightTime),
+    ignoreColumns: c.ignoreColumns || '',
+    numericTolerance:
+      c.numericTolerance !== undefined && c.numericTolerance !== null
+        ? String(c.numericTolerance)
+        : '',
   };
 }
 
@@ -104,6 +110,13 @@ export function CaseEditor({
         '绑定参数需填写 JSON 对象，例如 {"id":10}。无参数时填 {}。',
       );
     }
+    const numericTolerance = (fields.numericTolerance || '').trim();
+    if (
+      numericTolerance &&
+      !/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(numericTolerance)
+    ) {
+      throw new Error('数值误差容忍度需填写非负数字，例如 0.0001');
+    }
     const unchanged = Boolean(id && !draft);
     return {
       ...(caseItem || {}),
@@ -118,6 +131,9 @@ export function CaseEditor({
       oldVerify: fields.oldVerify,
       newVerify: fields.newVerify,
       emptyStringAsNull: Boolean(fields.emptyStringAsNull),
+      ignoreMidnightTime: Boolean(fields.ignoreMidnightTime),
+      ignoreColumns: (fields.ignoreColumns || '').trim(),
+      numericTolerance,
       commit,
       confirmWrite,
       confirmRisk,
@@ -462,6 +478,41 @@ export function CaseEditor({
         />
         Oracle 空串按 NULL 对比
       </label>
+
+      <details>
+        <summary>高级比对选项</summary>
+        <label className="check">
+          <input
+            id="ignoreMidnightTime"
+            type="checkbox"
+            checked={Boolean(fields.ignoreMidnightTime)}
+            onChange={(e) =>
+              updateField('ignoreMidnightTime', e.target.checked)
+            }
+          />
+          忽略零点时分秒（Oracle DATE 与 GaussDB DATE/TIMESTAMP 兼容）
+        </label>
+        <label htmlFor="ignoreColumns">
+          忽略比对列（英文逗号分隔，如 ROWNUM,UPDATE_TIME）
+        </label>
+        <input
+          id="ignoreColumns"
+          type="text"
+          value={fields.ignoreColumns || ''}
+          placeholder="例如 ROWNUM,UPDATE_TIME"
+          onChange={(e) => updateField('ignoreColumns', e.target.value)}
+        />
+        <label htmlFor="numericTolerance">
+          数值误差容忍度（可选，如 0.0001）
+        </label>
+        <input
+          id="numericTolerance"
+          type="text"
+          value={fields.numericTolerance || ''}
+          placeholder="例如 0.0001"
+          onChange={(e) => updateField('numericTolerance', e.target.value)}
+        />
+      </details>
 
       <label className="check">
         <input
