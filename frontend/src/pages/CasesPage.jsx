@@ -1,0 +1,1015 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api/client';
+import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
+import {
+  getLatestRun,
+  isFailOrPendingRun,
+  isSelectSql,
+} from '../utils/sqlHelpers';
+import Badge from '../components/Badge';
+import DiffBox from '../components/DiffBox';
+
+function buildInitialFields(caseItem, draft) {
+  if (draft) return { ...draft };
+  const c = caseItem || {};
+  return {
+    name: c.name || '',
+    source: c.source || '',
+    target: c.target || '',
+    oldScript: c.oldScript || '',
+    newScript: c.newScript || '',
+    paramsText: prettyJson(c.params || {}),
+    oldVerify: c.oldVerify || '',
+    newVerify: c.newVerify || '',
+    emptyStringAsNull: Boolean(c.emptyStringAsNull),
+  };
+}
+
+export function CaseEditor({
+  caseItem,
+  sources,
+  apis,
+  runs,
+  cap,
+  draft,
+  busyKey,
+  inModal = false,
+  runAction,
+  setNotice,
+  onDraftChange,
+  onDiscardDraft,
+  onSaveCase,
+  onDeleteCase,
+  onShowSqlDiff,
+  onOpenRun,
+  onLinkApi,
+  onEditApi,
+  onAfterRun,
+}) {
+  const id = caseItem?.id || '';
+  const [fields, setFields] = useState(() => buildInitialFields(caseItem, draft));
+  // Rollback-first safety: commit defaults to UNCHECKED (false)
+  const [commit, setCommit] = useState(false);
+  const [confirmWrite, setConfirmWrite] = useState(false);
+  const [confirmRisk, setConfirmRisk] = useState(false);
+  const [candidatesData, setCandidatesData] = useState(null);
+  const [previewData, setPreviewData] = useState(null);
+  const activeCaseIdRef = useRef(id);
+  const prevCaseItemRef = useRef(caseItem);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => {
+    const idChanged = activeCaseIdRef.current !== id;
+    const itemChanged = prevCaseItemRef.current !== caseItem;
+    activeCaseIdRef.current = id;
+    prevCaseItemRef.current = caseItem;
+
+    if (idChanged) {
+      setFields(buildInitialFields(caseItem, draftRef.current));
+      setCommit(false);
+      setConfirmWrite(false);
+      setConfirmRisk(false);
+      setCandidatesData(null);
+      setPreviewData(null);
+    } else if (itemChanged && !draftRef.current) {
+      setFields(buildInitialFields(caseItem, null));
+    }
+  }, [id, caseItem]);
+
+  const updateField = (key, value) => {
+    setFields((prev) => {
+      const next = { ...prev, [key]: value };
+      if (id && onDraftChange) {
+        onDraftChange(id, next);
+      }
+      return next;
+    });
+    setPreviewData(null);
+    if (key !== 'paramsText') {
+      setCandidatesData(null);
+    }
+  };
+
+  const buildPayload = () => {
+    let params;
+    try {
+      params = parseExact(fields.paramsText);
+      if (!isPlainJsonObject(params)) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error(
+        '绑定参数需填写 JSON 对象，例如 {"id":10}。无参数时填 {}。',
+      );
+    }
+    const unchanged = Boolean(id && !draft);
+    return {
+      ...(caseItem || {}),
+      id,
+      name: fields.name.trim(),
+      source: fields.source,
+      target: fields.target,
+      oldScript: fields.oldScript,
+      newScript: fields.newScript,
+      params,
+      oldVerify: fields.oldVerify,
+      newVerify: fields.newVerify,
+      emptyStringAsNull: Boolean(fields.emptyStringAsNull),
+      commit,
+      confirmWrite,
+      confirmRisk,
+      status: unchanged ? caseItem.status : '人工填写',
+      pending: unchanged ? Boolean(caseItem.pending) : false,
+      origin: unchanged ? caseItem.origin : '人工填写',
+    };
+  };
+
+  const handleInfer = () =>
+    runAction(`infer:${id}`, async () => {
+      const targetId = id;
+      const payload = buildPayload();
+      const res = await api('infer', payload);
+      if (activeCaseIdRef.current !== targetId) return;
+      setFields((prev) => {
+        const next = { ...prev };
+        if (res.source?.matches?.length === 1) {
+          next.source = res.source.matches[0].id;
+        }
+        if (res.target?.matches?.length === 1) {
+          next.target = res.target.matches[0].id;
+        }
+        if (id && onDraftChange) {
+          onDraftChange(id, next);
+        }
+        return next;
+      });
+      setPreviewData({ type: 'infer', data: res });
+    });
+
+  const handleGenerate = () =>
+    runAction(`generate:${id}`, async () => {
+      const targetId = id;
+      const payload = buildPayload();
+      const res = await api('generate', { ...payload, max: cap });
+      if (activeCaseIdRef.current !== targetId) return;
+      setCandidatesData(res);
+    });
+
+  const handleRender = () =>
+    runAction(`render:${id}`, async () => {
+      const targetId = id;
+      const payload = buildPayload();
+      const res = await api('render', payload);
+      if (activeCaseIdRef.current !== targetId) return;
+      setPreviewData({ type: 'render', data: res });
+    });
+
+  const handleApplyCandidate = (paramsObj) => {
+    updateField('paramsText', prettyJson(paramsObj));
+  };
+
+  const handleSave = () =>
+    runAction(`caseSave:${id}`, async () => {
+      const payload = buildPayload();
+      await onSaveCase(payload, { isCopy: false, inModal });
+      setNotice('用例已保存');
+    });
+
+  const handleCopy = () =>
+    runAction(`caseCopy:${id}`, async () => {
+      const payload = buildPayload();
+      payload.id = '';
+      payload.name = `${payload.name} / 分支`;
+      await onSaveCase(payload, { isCopy: true, inModal });
+    });
+
+  const handleRun = () =>
+    runAction(`caseRun:${id}`, async () => {
+      const payload = buildPayload();
+      if (!id) throw new Error('请先保存用例');
+      if (!payload.name) throw new Error('请填写测试项名称');
+      if (!payload.source || !payload.target || payload.source === payload.target) {
+        throw new Error('请选择两个不同的数据源');
+      }
+      if (
+        payload.confirmWrite &&
+        !window.confirm(
+          payload.commit
+            ? '本次将向两个测试库真实提交，确认继续？'
+            : '本次写入后回滚，确认继续？',
+        )
+      ) {
+        return;
+      }
+      const hadDraft = Boolean(draft);
+      if (payload.confirmWrite) setConfirmWrite(false);
+      if (payload.confirmRisk) setConfirmRisk(false);
+      const result = await api('run', payload);
+      await onAfterRun({ id, payload, hadDraft, result });
+    });
+
+  const lastRun = id ? getLatestRun(runs, id) : null;
+  const linkedApis = id ? (apis || []).filter((a) => a.caseId === id) : [];
+
+  return (
+    <div>
+      <h2>SQL 测试用例</h2>
+      {id && draft ? (
+        <div id="draftNotice">
+          当前用例有未保存的修改，关闭网页后将丢失。{' '}
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              if (window.confirm('确定放弃当前用例未保存的修改？')) {
+                onDiscardDraft(id);
+                setFields(buildInitialFields(caseItem, null));
+              }
+            }}
+          >
+            放弃修改
+          </button>
+        </div>
+      ) : null}
+
+      {id ? (
+        <>
+          <div className="row">
+            <Badge text={caseItem.status || '待确认'} />
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => onShowSqlDiff(caseItem)}
+            >
+              查看 SQL 差异
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              disabled={busyKey === `delete:cases:${id}`}
+              onClick={() => onDeleteCase(id)}
+            >
+              删除用例
+            </button>
+            {lastRun ? (
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => onOpenRun(lastRun.id)}
+              >
+                最近结果
+              </button>
+            ) : null}
+          </div>
+          <p className="muted">
+            {caseItem.path || caseItem.name} ·{' '}
+            {caseItem.origin || caseItem.warning || ''}
+          </p>
+          {caseItem.trials ? (
+            <details>
+              <summary>参数验证记录</summary>
+              <pre>{prettyJson(caseItem.trials)}</pre>
+            </details>
+          ) : null}
+        </>
+      ) : null}
+
+      <label htmlFor="cname">测试项名称</label>
+      <input
+        id="cname"
+        type="text"
+        value={fields.name}
+        onChange={(e) => updateField('name', e.target.value)}
+      />
+
+      <label htmlFor="csource">Oracle 数据源</label>
+      <select
+        id="csource"
+        value={fields.source}
+        onChange={(e) => updateField('source', e.target.value)}
+      >
+        <option value="">请选择</option>
+        {(sources || []).map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.name}
+          </option>
+        ))}
+      </select>
+
+      <label htmlFor="ctarget">GaussDB 数据源</label>
+      <select
+        id="ctarget"
+        value={fields.target}
+        onChange={(e) => updateField('target', e.target.value)}
+      >
+        <option value="">请选择</option>
+        {(sources || []).map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.name}
+          </option>
+        ))}
+      </select>
+
+      <div className="split">
+        <div>
+          <label htmlFor="cold">Oracle SQL / MyBatis script</label>
+          <textarea
+            id="cold"
+            value={fields.oldScript}
+            onChange={(e) => updateField('oldScript', e.target.value)}
+          />
+        </div>
+        <div>
+          <label htmlFor="cnew">GaussDB SQL / MyBatis script</label>
+          <textarea
+            id="cnew"
+            value={fields.newScript}
+            onChange={(e) => updateField('newScript', e.target.value)}
+          />
+        </div>
+      </div>
+
+      <details>
+        <summary>Git 原始 Mapper 与识别说明</summary>
+        <pre>{caseItem?.oldRaw || ''}</pre>
+        <pre>{caseItem?.newRaw || ''}</pre>
+        <div>{caseItem?.warning || ''}</div>
+      </details>
+
+      <label htmlFor="cparams">
+        {'绑定参数 JSON；直接 JDBC ? 使用 {"_args":[...]}'}
+      </label>
+      <textarea
+        id="cparams"
+        value={fields.paramsText}
+        onChange={(e) => updateField('paramsText', e.target.value)}
+      />
+
+      <div className="toolbar">
+        <button
+          type="button"
+          className="quiet"
+          disabled={busyKey === `infer:${id}`}
+          onClick={handleInfer}
+        >
+          辅助识别数据源
+        </button>
+        <button
+          type="button"
+          className="quiet"
+          disabled={busyKey === `generate:${id}`}
+          onClick={handleGenerate}
+        >
+          自动生成候选
+        </button>
+        <button
+          type="button"
+          className="quiet"
+          disabled={busyKey === `render:${id}`}
+          onClick={handleRender}
+        >
+          预览最终 SQL
+        </button>
+      </div>
+
+      <div id="candidates">
+        {candidatesData ? (
+          <>
+            {(candidatesData.candidates || []).map((cand, idx) => (
+              <div className="box" key={idx} style={{ marginBottom: 8 }}>
+                {cand.note}
+                <pre>{prettyJson(cand.params)}</pre>
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => handleApplyCandidate(cand.params)}
+                >
+                  采用参数
+                </button>
+              </div>
+            ))}
+            <details>
+              <summary>验证记录</summary>
+              <pre>{prettyJson(candidatesData.trials)}</pre>
+            </details>
+          </>
+        ) : null}
+      </div>
+
+      <div id="preview">
+        {previewData?.type === 'render' ? (
+          <>
+            <DiffBox
+              left={previewData.data.oracle?.sql}
+              right={previewData.data.gauss?.sql}
+            />
+            <details>
+              <summary>绑定参数</summary>
+              <pre>{prettyJson(previewData.data)}</pre>
+            </details>
+          </>
+        ) : null}
+        {previewData?.type === 'infer' ? (
+          <pre>{prettyJson(previewData.data)}</pre>
+        ) : null}
+      </div>
+
+      <details>
+        <summary>自定义验证查询</summary>
+        <div className="split">
+          <div>
+            <label htmlFor="cverify1">Oracle 自定义验证 SELECT（可选）</label>
+            <textarea
+              id="cverify1"
+              value={fields.oldVerify}
+              onChange={(e) => updateField('oldVerify', e.target.value)}
+            />
+          </div>
+          <div>
+            <label htmlFor="cverify2">
+              GaussDB 自定义验证 SELECT（可选）
+            </label>
+            <textarea
+              id="cverify2"
+              value={fields.newVerify}
+              onChange={(e) => updateField('newVerify', e.target.value)}
+            />
+          </div>
+        </div>
+      </details>
+
+      <div className="subtle">
+        增删改需确认。真实写入可能导致数据变化及单边提交。仅连接测试库。
+      </div>
+
+      <label className="check">
+        <input
+          id="emptyStringAsNull"
+          type="checkbox"
+          checked={Boolean(fields.emptyStringAsNull)}
+          onChange={(e) => updateField('emptyStringAsNull', e.target.checked)}
+        />
+        Oracle 空串按 NULL 对比
+      </label>
+
+      <label className="check">
+        <input
+          id="commit"
+          type="checkbox"
+          checked={commit}
+          onChange={(e) => setCommit(e.target.checked)}
+        />
+        真实写入（取消则执行后回滚）
+      </label>
+
+      <label className="check">
+        <input
+          id="write"
+          type="checkbox"
+          checked={confirmWrite}
+          onChange={(e) => setConfirmWrite(e.target.checked)}
+        />
+        确认允许本次增删改
+      </label>
+
+      <label className="check">
+        <input
+          id="risk"
+          type="checkbox"
+          checked={confirmRisk}
+          onChange={(e) => setConfirmRisk(e.target.checked)}
+        />
+        二次确认高风险或无法估算的写入
+      </label>
+
+      <div className="toolbar">
+        <button
+          type="button"
+          className="primary"
+          disabled={busyKey === `caseSave:${id}`}
+          onClick={handleSave}
+        >
+          保存用例
+        </button>
+        <button
+          type="button"
+          className="quiet"
+          disabled={busyKey === `caseCopy:${id}`}
+          onClick={handleCopy}
+        >
+          另存为独立用例
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={busyKey === `caseRun:${id}`}
+          onClick={handleRun}
+        >
+          立即执行
+        </button>
+      </div>
+
+      <details>
+        <summary>关联接口候选</summary>
+        {(caseItem?.endpoints || []).length ? (
+          caseItem.endpoints.map((ep, idx) => (
+            <div className="box" key={idx} style={{ marginBottom: 8 }}>
+              <Badge text={ep.method} /> {ep.path} · {ep.controller}
+              <br />
+              <span className="muted">{ep.confidence}</span>{' '}
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => onLinkApi(caseItem, ep)}
+              >
+                创建接口用例
+              </button>
+            </div>
+          ))
+        ) : (
+          <span className="muted">
+            未识别到关联接口，可以在接口模块手工创建。
+          </span>
+        )}
+        <div className="toolbar" style={{ marginTop: 8 }}>
+          {linkedApis.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              className="quiet"
+              onClick={() => onEditApi(a.id)}
+            >
+              打开 {a.path}
+            </button>
+          ))}
+        </div>
+      </details>
+    </div>
+  );
+}
+
+function BatchExecuteModal({ ids, writeCount, onConfirm }) {
+  const [mode, setMode] = useState('read');
+  const [submitting, setSubmitting] = useState(false);
+
+  return (
+    <div>
+      <h2>执行 {ids.length} 个用例</h2>
+      <p>其中 {writeCount} 条为写入或操作类型待确认。未就绪用例会跳过。</p>
+      <div className="subtle">
+        两库独立提交。高风险写入仍须逐条确认。回滚无法撤销外部副作用。
+      </div>
+      <label htmlFor="batchMode">本次执行方式</label>
+      <select
+        id="batchMode"
+        value={mode}
+        onChange={(e) => setMode(e.target.value)}
+      >
+        <option value="read">仅查询</option>
+        <option value="rollback">查询 + 写入后回滚</option>
+        <option value="commit">查询 + 真实提交</option>
+      </select>
+      <div style={{ marginTop: 12 }}>
+        <button
+          type="button"
+          className="primary"
+          disabled={submitting}
+          onClick={async () => {
+            if (
+              mode === 'commit' &&
+              !window.confirm('确定向两个测试库提交真实变更？')
+            ) {
+              return;
+            }
+            setSubmitting(true);
+            try {
+              await onConfirm(mode);
+            } finally {
+              setSubmitting(false);
+            }
+          }}
+        >
+          确认执行
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export default function CasesPage({
+  cases,
+  sources,
+  apis,
+  runs,
+  selectedId,
+  setSelectedId,
+  selectedIds,
+  setSelectedIds,
+  caseSearch,
+  setCaseSearch,
+  caseService,
+  setCaseService,
+  caseFilter,
+  setCaseFilter,
+  casePage,
+  setCasePage,
+  cap,
+  setCap,
+  drafts,
+  busyKey,
+  runAction,
+  setNotice,
+  onDraftChange,
+  onDiscardDraft,
+  onSaveCase,
+  onDeleteCase,
+  onOpenNewCaseModal,
+  onShowSqlDiff,
+  onOpenRun,
+  onLinkApi,
+  onEditApi,
+  onAfterRun,
+  onLaunch,
+  openModal,
+}) {
+  const [searchInput, setSearchInput] = useState(caseSearch);
+
+  useEffect(() => {
+    setSearchInput(caseSearch);
+  }, [caseSearch]);
+
+  const services = useMemo(
+    () => [...new Set((cases || []).map((x) => x.service).filter(Boolean))],
+    [cases],
+  );
+
+  const filteredCases = useMemo(() => {
+    const q = (caseSearch || '').toLowerCase();
+    return (cases || []).filter((x) => {
+      if (q && !`${x.name || ''} ${x.path || ''}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (caseService && x.service !== caseService) {
+        return false;
+      }
+      if (!caseFilter) return true;
+      const lastRun = getLatestRun(runs, x.id);
+      if (caseFilter === 'ready') return x.status === '参数已就绪';
+      if (caseFilter === 'fail') return isFailOrPendingRun(lastRun);
+      if (caseFilter === 'pending') return Boolean(x.pending);
+      if (caseFilter === 'delta') return /差异/.test(lastRun?.difference || '');
+      if (caseFilter === 'read') return isSelectSql(x.oldScript);
+      return true;
+    });
+  }, [cases, runs, caseSearch, caseService, caseFilter]);
+
+  const groups = useMemo(() => {
+    const map = new Map();
+    for (const c of filteredCases) {
+      const k = `${c.group || c.id}|${c.after || ''}`;
+      if (!map.has(k)) map.set(k, []);
+      map.get(k).push(c);
+    }
+    return Array.from(map.values());
+  }, [filteredCases]);
+
+  const totalPages = Math.max(1, Math.ceil(groups.length / 25));
+  const safePage = Math.min(casePage, totalPages - 1);
+  const pageGroups = groups.slice(safePage * 25, safePage * 25 + 25);
+  const visibleCases = useMemo(() => pageGroups.flat(), [pageGroups]);
+
+  useEffect(() => {
+    if (safePage !== casePage) {
+      setCasePage(safePage);
+    }
+  }, [safePage, casePage, setCasePage]);
+
+  useEffect(() => {
+    if (!visibleCases.some((c) => c.id === selectedId)) {
+      const fallback = visibleCases[0]?.id || '';
+      if (fallback !== selectedId) {
+        setSelectedId(fallback);
+      }
+    }
+  }, [visibleCases, selectedId, setSelectedId]);
+
+  const validFilteredIds = useMemo(
+    () => new Set(filteredCases.map((c) => c.id)),
+    [filteredCases],
+  );
+
+  const selectedCount = useMemo(
+    () => filteredCases.filter((c) => selectedIds.has(c.id)).length,
+    [filteredCases, selectedIds],
+  );
+
+  const applyFilter = (nextSearch, nextService, nextFilter) => {
+    setCaseSearch(nextSearch.trim());
+    setCaseService(nextService);
+    setCaseFilter(nextFilter);
+    setCasePage(0);
+    setSelectedIds(new Set());
+  };
+
+  const getValidatedSelectedIds = () => {
+    const ids = filteredCases
+      .filter((c) => selectedIds.has(c.id))
+      .map((c) => c.id);
+    if (!ids.length) {
+      throw new Error('请勾选用例');
+    }
+    const unsaved = ids.find((cid) => drafts.has(cid));
+    if (unsaved) {
+      const found = (cases || []).find((c) => c.id === unsaved);
+      throw new Error(
+        `${found?.name || unsaved} 有未保存修改，请先保存或放弃修改后再批量操作`,
+      );
+    }
+    return ids;
+  };
+
+  const handleBatchParams = () =>
+    runAction('params', async () => {
+      const ids = getValidatedSelectedIds();
+      await onLaunch({ type: '参数', ids, max: cap });
+    });
+
+  const handleOpenBatchModal = () =>
+    runAction('batch', async () => {
+      const ids = getValidatedSelectedIds();
+      const caseById = new Map((cases || []).map((c) => [c.id, c]));
+      const writeCount = ids.filter(
+        (cid) => !isSelectSql(caseById.get(cid)?.oldScript),
+      ).length;
+      openModal(
+        <BatchExecuteModal
+          ids={ids}
+          writeCount={writeCount}
+          busyKey={busyKey}
+          onConfirm={(mode) =>
+            runAction('doBatch', async () => {
+              const latestIds = getValidatedSelectedIds();
+              await onLaunch({
+                type: '执行',
+                ids: latestIds,
+                commit: mode === 'commit',
+                confirmWrite: mode !== 'read',
+              });
+            })
+          }
+        />,
+      );
+    });
+
+  const activeCase = (cases || []).find((c) => c.id === selectedId) || null;
+
+  return (
+    <>
+      <div className="card">
+        <div className="toolbar">
+          <input
+            id="caseSearch"
+            placeholder="查找 SQL ID 或文件"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                applyFilter(searchInput, caseService, caseFilter);
+              }
+            }}
+          />
+          <select
+            id="caseService"
+            value={caseService}
+            onChange={(e) => applyFilter(searchInput, e.target.value, caseFilter)}
+          >
+            <option value="">全部微服务</option>
+            {services.map((svc) => (
+              <option key={svc} value={svc}>
+                {svc}
+              </option>
+            ))}
+          </select>
+          <select
+            id="caseFilter"
+            value={caseFilter}
+            onChange={(e) =>
+              applyFilter(searchInput, caseService, e.target.value)
+            }
+          >
+            <option value="">全部状态</option>
+            <option value="ready">参数已就绪</option>
+            <option value="fail">失败或待确认</option>
+            <option value="pending">AI 待处理</option>
+            <option value="read">仅查询</option>
+            <option value="delta">有数据差异</option>
+          </select>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => applyFilter(searchInput, caseService, caseFilter)}
+          >
+            筛选
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            onClick={onOpenNewCaseModal}
+          >
+            新增手工用例
+          </button>
+        </div>
+
+        <div className="toolbar">
+          <button
+            type="button"
+            className="quiet"
+            onClick={() =>
+              setSelectedIds(new Set(filteredCases.map((c) => c.id)))
+            }
+          >
+            全选筛选结果
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() =>
+              setSelectedIds((prev) => {
+                const next = new Set(
+                  [...prev].filter((id) => validFilteredIds.has(id)),
+                );
+                for (const c of visibleCases) next.add(c.id);
+                return next;
+              })
+            }
+          >
+            全选本页
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() =>
+              setSelectedIds(
+                new Set(
+                  filteredCases
+                    .filter((c) => !selectedIds.has(c.id))
+                    .map((c) => c.id),
+                ),
+              )
+            }
+          >
+            反选
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => setSelectedIds(new Set())}
+          >
+            清空
+          </button>
+          <span id="picked">已选 {selectedCount} 条</span>
+          <label htmlFor="cap">每条上限</label>
+          <input
+            type="number"
+            min="1"
+            max="10"
+            id="cap"
+            value={cap}
+            onChange={(e) => {
+              const n = Math.min(10, Math.max(1, parseInt(e.target.value, 10) || 3));
+              setCap(n);
+            }}
+          />
+          <button
+            type="button"
+            className="primary"
+            disabled={busyKey === 'params'}
+            onClick={handleBatchParams}
+          >
+            批量生成参数
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={busyKey === 'batch'}
+            onClick={handleOpenBatchModal}
+          >
+            批量执行
+          </button>
+        </div>
+      </div>
+
+      <div className="workbench">
+        <section className="card collection">
+          {pageGroups.length ? (
+            pageGroups.map((g, gIdx) => (
+              <details
+                className="group"
+                open
+                key={`${g[0].group || g[0].id}-${g[0].after || ''}-${gIdx}`}
+              >
+                <summary>
+                  {g[0].name}{' '}
+                  <small>
+                    {g[0].service || '手动'} · {g.length} 条
+                    {g[0].after ? ` · ${g[0].after.slice(0, 7)}` : ''}
+                  </small>
+                </summary>
+                {g.map((x, idx) => {
+                  const lr = getLatestRun(runs, x.id);
+                  return (
+                    <div
+                      key={x.id}
+                      className={`row leaf${x.id === selectedId ? ' active' : ''}`}
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label="选择记录"
+                        className="pick"
+                        checked={selectedIds.has(x.id)}
+                        onChange={(e) => {
+                          const on = e.target.checked;
+                          setSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            if (on) next.add(x.id);
+                            else next.delete(x.id);
+                            return next;
+                          });
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => setSelectedId(x.id)}
+                      >
+                        用例 {idx + 1}
+                      </button>
+                      <Badge text={lr?.status || x.status || '待确认'} />
+                      {lr?.retryId ? <small>另有复测</small> : null}
+                    </div>
+                  );
+                })}
+              </details>
+            ))
+          ) : (
+            <div>暂无匹配的用例</div>
+          )}
+
+          <div className="row pager">
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setCasePage(Math.max(0, safePage - 1));
+                window.scrollTo(0, 0);
+              }}
+            >
+              上一页
+            </button>
+            <span>
+              {safePage + 1} / {totalPages}
+            </span>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                setCasePage(Math.min(totalPages - 1, safePage + 1));
+                window.scrollTo(0, 0);
+              }}
+            >
+              下一页
+            </button>
+          </div>
+        </section>
+
+        <section id="editor" className="card">
+          {activeCase ? (
+            <CaseEditor
+              caseItem={activeCase}
+              sources={sources}
+              apis={apis}
+              runs={runs}
+              cap={cap}
+              draft={drafts.get(activeCase.id) || null}
+              busyKey={busyKey}
+              runAction={runAction}
+              setNotice={setNotice}
+              onDraftChange={onDraftChange}
+              onDiscardDraft={onDiscardDraft}
+              onSaveCase={onSaveCase}
+              onDeleteCase={onDeleteCase}
+              onShowSqlDiff={onShowSqlDiff}
+              onOpenRun={onOpenRun}
+              onLinkApi={onLinkApi}
+              onEditApi={onEditApi}
+              onAfterRun={onAfterRun}
+            />
+          ) : (
+            '先从变更分析导入，或新增手工用例。'
+          )}
+        </section>
+      </div>
+    </>
+  );
+}

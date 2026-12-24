@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.TestCaseMapper">
+
+    <select id="findAll" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        ORDER BY seq ASC
+    </select>
+
+    <select id="findById" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        WHERE id = #{id}
+    </select>
+
+    <select id="findByGroupKey" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        WHERE group_key = #{groupKey}
+        ORDER BY seq ASC
+    </select>
+
+    <insert id="insert" parameterType="com.dbmigration.tester.model.TestCaseEntity">
+        INSERT INTO test_cases (id, payload_json, service, status, pending, group_key, scan_id, updated_at)
+        VALUES (#{id}, #{payloadJson}, #{service}, #{status}, #{pending}, #{groupKey}, #{scanId}, #{updatedAt})
+    </insert>
+
+    <update id="update" parameterType="com.dbmigration.tester.model.TestCaseEntity">
+        UPDATE test_cases
+        SET payload_json = #{payloadJson},
+            service = #{service},
+            status = #{status},
+            pending = #{pending},
+            group_key = #{groupKey},
+            scan_id = #{scanId},
+            updated_at = #{updatedAt}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM test_cases
+        WHERE id = #{id}
+    </delete>
+
+</mapper>

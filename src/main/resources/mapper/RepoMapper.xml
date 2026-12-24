@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.RepoMapper">
+
+    <select id="findAll" resultType="com.dbmigration.tester.model.RepoEntity">
+        SELECT id, name, project, path, source_id, target_id, created_at
+        FROM repos
+        ORDER BY created_at ASC, id ASC
+    </select>
+
+    <select id="findById" resultType="com.dbmigration.tester.model.RepoEntity">
+        SELECT id, name, project, path, source_id, target_id, created_at
+        FROM repos
+        WHERE id = #{id}
+    </select>
+
+    <select id="countBySourceOrTarget" resultType="int">
+        SELECT COUNT(*)
+        FROM repos
+        WHERE source_id = #{sourceId} OR target_id = #{sourceId}
+    </select>
+
+    <insert id="insert" parameterType="com.dbmigration.tester.model.RepoEntity">
+        INSERT INTO repos (id, name, project, path, source_id, target_id, created_at)
+        VALUES (#{id}, #{name}, #{project}, #{path}, #{sourceId}, #{targetId}, #{createdAt})
+    </insert>
+
+    <update id="update" parameterType="com.dbmigration.tester.model.RepoEntity">
+        UPDATE repos
+        SET name = #{name},
+            project = #{project},
+            path = #{path},
+            source_id = #{sourceId},
+            target_id = #{targetId}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM repos
+        WHERE id = #{id}
+    </delete>
+
+</mapper>

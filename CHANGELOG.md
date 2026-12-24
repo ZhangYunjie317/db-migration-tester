@@ -1,9 +1,24 @@
 # Changelog
 
-## Version inventory (pending artifact verification)
+## 0.3.0
+
+- **架构升级**：使用 **JDK 1.8 + Spring Boot 2.7.18 + MyBatis 3.5.19 + Maven + React 18 (Vite)** 全面重构平台，完整保留全部原有业务流程与 UI 样式，保留 `versions/v0.2.1-reconstructed` 历史快照。
+- **安全加固**：
+  - `--shared` 共享模式强制访问令牌鉴权（不向未鉴权首页泄漏 Token），支持 `--shared-token` 与 `--allowed-roots` 仓库根目录白名单，使用常量时间比较验证 Token/Bearer。
+  - 增加 `OgnlSafetyGuard` 拦截 MyBatis 动态标签中的危险 OGNL 表达式；HTTP 接口测试接入 Apache HttpClient（原生支持 `PATCH`）并阻止云元数据/链路本地地址 SSRF。
+  - 补全 Windows NTFS ACL 属主权限限制（`FileSecurityUtil`），并对 MCP Bearer Token 采用 AES-128-GCM 加密存储。
+  - 改进 `SqlClassifier`（先剥离注释与字符串字面量再做分号、`INTO`、`FOR UPDATE/SHARE`、`WHERE` 检查，支持只读 `WITH` CTE）。
+- **Oracle → GaussDB 正确性与比对增强**：
+  - 修复数据/行数差异误标为「执行通过」与计入批量 `passed` 的问题，统一标记为「数据差异」并计入 `review` 与警告徽章。
+  - 统一 `DATE`/`TIMESTAMP`、`CLOB`/`VARCHAR` 兼容类型类别，安全处理 `Blob`/`NClob`/`SQLXML` 与 `NaN`/`Infinity`，新增 `Oracle 空串按 NULL 对比` 开关与 `emptyNullOnly` 诊断提示。
+  - 增强 `DmlVerifier`（支持含单引号与函数表达式的 `UPDATE`/`INSERT` 校验）、`MyBatisSqlRenderer`（支持 `<foreach collection>` 与 Yoda 条件参数提取）、`SqlParameterSampler` 与 `CallIndex` Mapper 类名亲和度过滤。
+- **性能、持久化与前端体验**：
+  - 使用 MyBatis + 嵌入式 H2 替代全量 `state.json` 重写（启动自动备份并迁移旧版 `state.json`/`records/`/`tasks/`/`mcp.json`）。
+  - 新增按数据源隔离的轻量 JDBC 连接池（`JdbcConnectionManager`），删除驱动/记录时同步清理 JAR、类加载器、连接池与明细数据，并新增任务删除与历史执行记录清理接口。
+  - 前端默认取消勾选「真实写入」（回滚优先），修复带注释 SQL 的只读识别、接口请求头 JSON 校验与后台页签暂停轮询。
+
+## Version inventory (historical snapshots)
 
 - `0.1.0`: historical JAR/source files are present in the working artifact area, but exact source-to-binary correspondence has not yet been verified. Not published as a release.
-- `0.2.0`: source archive and JAR are available locally. Source archive contents have been inventoried; public upload is pending file-transfer capability and final license/security review.
-- `0.2.1`: JAR and user guide are available inside `migration-021.zip`. A matching standalone source snapshot has not yet been verified.
-
-No release tag is created until its source and binary artifacts can be matched and checksummed.
+- `0.2.0`: source archive and JAR are available locally.
+- `0.2.1`: backend parity reconstructed and bytecode-verified on JDK 8 under `versions/v0.2.1-reconstructed`.

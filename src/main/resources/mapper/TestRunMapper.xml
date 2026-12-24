@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.TestRunMapper">
+
+    <select id="findAllSummaries" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, created_at
+        FROM test_runs
+        ORDER BY seq ASC
+    </select>
+
+    <select id="findAllFull" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, detail_json, created_at
+        FROM test_runs
+        ORDER BY seq ASC
+    </select>
+
+    <select id="findById" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, detail_json, created_at
+        FROM test_runs
+        WHERE id = #{id}
+    </select>
+
+    <select id="findByIds" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, detail_json, created_at
+        FROM test_runs
+        WHERE id IN
+        <foreach collection="ids" item="item" open="(" separator="," close=")">
+            #{item}
+        </foreach>
+        ORDER BY seq ASC
+    </select>
+
+    <select id="findAllIdsOrderBySeqDesc" resultType="java.lang.String">
+        SELECT id
+        FROM test_runs
+        ORDER BY seq DESC
+    </select>
+
+    <select id="countAll" resultType="int">
+        SELECT COUNT(*)
+        FROM test_runs
+    </select>
+
+    <insert id="insert" parameterType="com.dbmigration.tester.model.TestRunEntity">
+        INSERT INTO test_runs (id, case_id, batch_id, summary_json, detail_json, created_at)
+        VALUES (#{id}, #{caseId}, #{batchId}, #{summaryJson}, #{detailJson}, #{createdAt})
+    </insert>
+
+    <update id="update" parameterType="com.dbmigration.tester.model.TestRunEntity">
+        UPDATE test_runs
+        SET case_id = #{caseId},
+            batch_id = #{batchId},
+            summary_json = #{summaryJson},
+            detail_json = #{detailJson},
+            created_at = #{createdAt}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM test_runs
+        WHERE id = #{id}
+    </delete>
+
+    <delete id="deleteByIds">
+        DELETE FROM test_runs
+        WHERE id IN
+        <foreach collection="ids" item="item" open="(" separator="," close=")">
+            #{item}
+        </foreach>
+    </delete>
+
+</mapper>

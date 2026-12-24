@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.TaskMapper">
+
+    <select id="findAllTasks" resultType="com.dbmigration.tester.model.AsyncTaskEntity">
+        SELECT id, epoch, type, state, info_json, request_json
+        FROM async_tasks
+        ORDER BY epoch DESC
+    </select>
+
+    <select id="findTaskById" resultType="com.dbmigration.tester.model.AsyncTaskEntity">
+        SELECT id, epoch, type, state, info_json, request_json
+        FROM async_tasks
+        WHERE id = #{id}
+    </select>
+
+    <insert id="insertTask" parameterType="com.dbmigration.tester.model.AsyncTaskEntity">
+        INSERT INTO async_tasks (id, epoch, type, state, info_json, request_json)
+        VALUES (#{id}, #{epoch}, #{type}, #{state}, #{infoJson}, #{requestJson})
+    </insert>
+
+    <update id="updateTask" parameterType="com.dbmigration.tester.model.AsyncTaskEntity">
+        UPDATE async_tasks
+        SET epoch = #{epoch},
+            type = #{type},
+            state = #{state},
+            info_json = #{infoJson},
+            request_json = #{requestJson}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteTaskById">
+        DELETE FROM async_tasks
+        WHERE id = #{id}
+    </delete>
+
+    <select id="findScanFilesByTaskId" resultType="com.dbmigration.tester.model.TaskScanFileEntity">
+        SELECT task_id, file_key, seq, result_json
+        FROM task_scan_files
+        WHERE task_id = #{taskId}
+        ORDER BY seq ASC
+    </select>
+
+    <select id="findScanFile" resultType="com.dbmigration.tester.model.TaskScanFileEntity">
+        SELECT task_id, file_key, seq, result_json
+        FROM task_scan_files
+        WHERE task_id = #{taskId} AND file_key = #{fileKey}
+    </select>
+
+    <insert id="insertScanFile" parameterType="com.dbmigration.tester.model.TaskScanFileEntity">
+        INSERT INTO task_scan_files (task_id, file_key, result_json)
+        VALUES (#{taskId}, #{fileKey}, #{resultJson})
+    </insert>
+
+    <update id="updateScanFile" parameterType="com.dbmigration.tester.model.TaskScanFileEntity">
+        UPDATE task_scan_files
+        SET result_json = #{resultJson}
+        WHERE task_id = #{taskId} AND file_key = #{fileKey}
+    </update>
+
+    <delete id="deleteScanFilesByTaskId">
+        DELETE FROM task_scan_files
+        WHERE task_id = #{taskId}
+    </delete>
+
+</mapper>

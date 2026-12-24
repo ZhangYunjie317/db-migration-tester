@@ -1,0 +1,208 @@
+package com.dbmigration.tester.util;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.sql.Date;
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+public final class JsonUtil {
+
+  public static final Gson G = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
+  private static final DateTimeFormatter TIME_FMT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+  private JsonUtil() {}
+
+  public static String s(JsonObject o, String k) {
+    return o != null && o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : "";
+  }
+
+  public static boolean b(JsonObject o, String k) {
+    return o != null
+        && o.has(k)
+        && !o.get(k).isJsonNull()
+        && o.get(k).isJsonPrimitive()
+        && o.get(k).getAsBoolean();
+  }
+
+  public static int n(JsonObject o, String k, int d) {
+    if (o == null || !o.has(k) || o.get(k).isJsonNull()) {
+      return d;
+    }
+    try {
+      return o.get(k).getAsInt();
+    } catch (Exception e) {
+      return d;
+    }
+  }
+
+  public static JsonArray arr(JsonObject o, String k) {
+    return o != null && o.has(k) && o.get(k).isJsonArray()
+        ? o.getAsJsonArray(k)
+        : new JsonArray();
+  }
+
+  public static JsonObject obj(JsonObject o, String k) {
+    return o != null && o.has(k) && o.get(k).isJsonObject()
+        ? o.getAsJsonObject(k)
+        : new JsonObject();
+  }
+
+  public static JsonObject jo(Object... a) {
+    JsonObject o = new JsonObject();
+    for (int i = 0; i < a.length; i += 2) {
+      o.add((String) a[i], G.toJsonTree(a[i + 1]));
+    }
+    return o;
+  }
+
+  public static JsonObject parse(String x) {
+    return JsonParser.parseString(x).getAsJsonObject();
+  }
+
+  public static JsonElement parseElement(String x) {
+    return JsonParser.parseString(x);
+  }
+
+  public static String id() {
+    return UUID.randomUUID().toString();
+  }
+
+  public static String now() {
+    return LocalDateTime.now().format(TIME_FMT);
+  }
+
+  public static byte[] utf(String x) {
+    return x == null ? new byte[0] : x.getBytes(StandardCharsets.UTF_8);
+  }
+
+  public static void require(boolean x, String m) {
+    if (!x) {
+      throw new IllegalArgumentException(m);
+    }
+  }
+
+  public static String esc(String x) {
+    if (x == null) {
+      return "";
+    }
+    return x.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;");
+  }
+
+  public static Object value(JsonElement e) {
+    if (e == null || e.isJsonNull()) {
+      return null;
+    }
+    if (e.isJsonObject()) {
+      JsonObject typed = e.getAsJsonObject();
+      if (typed.has("$type") && typed.has("value")) {
+        String t = s(typed, "$type");
+        String v = s(typed, "value");
+        if ("date".equals(t)) {
+          return Date.valueOf(v);
+        }
+        if ("timestamp".equals(t)) {
+          return Timestamp.valueOf(v);
+        }
+        if ("bytes".equals(t)) {
+          return Base64.getDecoder().decode(v);
+        }
+        if ("decimal".equals(t)) {
+          return new BigDecimal(v);
+        }
+        if ("long".equals(t)) {
+          return Long.valueOf(v);
+        }
+      }
+      Map<String, Object> m = new LinkedHashMap<String, Object>();
+      for (Map.Entry<String, JsonElement> x : typed.entrySet()) {
+        m.put(x.getKey(), value(x.getValue()));
+      }
+      return m;
+    }
+    if (e.isJsonArray()) {
+      List<Object> l = new ArrayList<Object>();
+      for (JsonElement x : e.getAsJsonArray()) {
+        l.add(value(x));
+      }
+      return l;
+    }
+    JsonPrimitive p = e.getAsJsonPrimitive();
+    if (p.isBoolean()) {
+      return p.getAsBoolean();
+    }
+    if (p.isNumber()) {
+      return p.getAsBigDecimal();
+    }
+    return p.getAsString();
+  }
+
+  public static boolean has(JsonObject p, String name) {
+    if (p == null || name == null || name.isEmpty()) {
+      return false;
+    }
+    JsonObject cur = p;
+    String[] parts = name.split("\\.");
+    for (int i = 0; i < parts.length; i++) {
+      if (!cur.has(parts[i])) {
+        return false;
+      }
+      if (i < parts.length - 1) {
+        if (!cur.get(parts[i]).isJsonObject()) {
+          return false;
+        }
+        cur = obj(cur, parts[i]);
+      }
+    }
+    return true;
+  }
+
+  public static void put(JsonObject o, String name, JsonElement v) {
+    if (o == null || name == null || name.isEmpty()) {
+      return;
+    }
+    JsonObject cur = o;
+    String[] parts = name.split("\\.");
+    for (int i = 0; i < parts.length - 1; i++) {
+      if (!cur.has(parts[i]) || !cur.get(parts[i]).isJsonObject()) {
+        cur.add(parts[i], new JsonObject());
+      }
+      cur = cur.getAsJsonObject(parts[i]);
+    }
+    cur.add(parts[parts.length - 1], v);
+  }
+
+  public static void merge(JsonObject dst, JsonObject src) {
+    if (dst == null || src == null) {
+      return;
+    }
+    for (Map.Entry<String, JsonElement> e : src.entrySet()) {
+      if (e.getValue().isJsonObject()
+          && dst.has(e.getKey())
+          && dst.get(e.getKey()).isJsonObject()) {
+        merge(obj(dst, e.getKey()), e.getValue().getAsJsonObject());
+      } else {
+        dst.add(e.getKey(), e.getValue().deepCopy());
+      }
+    }
+  }
+}

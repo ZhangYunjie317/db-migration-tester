@@ -1,0 +1,40 @@
+server:
+  address: 127.0.0.1
+  port: 8080
+
+spring:
+  application:
+    name: db-migration-tester
+  servlet:
+    multipart:
+      max-file-size: 80MB
+      max-request-size: 80MB
+  datasource:
+    driver-class-name: org.h2.Driver
+    url: jdbc:h2:file:${migration.data.resolved}/platform;DB_CLOSE_DELAY=-1;MODE=Regular
+    username: sa
+    password: ""
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+      encoding: UTF-8
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  type-aliases-package: com.dbmigration.tester.model
+  configuration:
+    map-underscore-to-camel-case: true
+
+migration:
+  version: "0.3.0"
+  data-dir: ${migration.data:migration-data}
+  shared: false
+  shared-token: ""
+  allowed-roots: ""
+  allow-private-http: true
+  max-rows: 500
+  max-cell-chars: 4096
+  query-timeout-seconds: 30
+  sample-timeout-seconds: 8
+  pdf-font: ${migration.pdfFont:}

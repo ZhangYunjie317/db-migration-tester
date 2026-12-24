@@ -1,0 +1,756 @@
+package com.dbmigration.tester.service;
+
+import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.b;
+import static com.dbmigration.tester.util.JsonUtil.id;
+import static com.dbmigration.tester.util.JsonUtil.jo;
+import static com.dbmigration.tester.util.JsonUtil.merge;
+import static com.dbmigration.tester.util.JsonUtil.now;
+import static com.dbmigration.tester.util.JsonUtil.obj;
+import static com.dbmigration.tester.util.JsonUtil.parse;
+import static com.dbmigration.tester.util.JsonUtil.require;
+import static com.dbmigration.tester.util.JsonUtil.s;
+
+import com.dbmigration.tester.config.MigrationProperties;
+import com.dbmigration.tester.mapper.ApiCaseMapper;
+import com.dbmigration.tester.mapper.BatchMapper;
+import com.dbmigration.tester.mapper.DataSourceMapper;
+import com.dbmigration.tester.mapper.DriverMapper;
+import com.dbmigration.tester.mapper.PresetMapper;
+import com.dbmigration.tester.mapper.RepoMapper;
+import com.dbmigration.tester.mapper.TestCaseMapper;
+import com.dbmigration.tester.mapper.TestRunMapper;
+import com.dbmigration.tester.model.ApiCaseEntity;
+import com.dbmigration.tester.model.BatchEntity;
+import com.dbmigration.tester.model.DataSourceEntity;
+import com.dbmigration.tester.model.DriverEntity;
+import com.dbmigration.tester.model.PresetEntity;
+import com.dbmigration.tester.model.RepoEntity;
+import com.dbmigration.tester.model.TestCaseEntity;
+import com.dbmigration.tester.model.TestRunEntity;
+import com.dbmigration.tester.util.CryptoService;
+import com.dbmigration.tester.util.FileSecurityUtil;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class StateService {
+
+  private static final Logger log = LoggerFactory.getLogger(StateService.class);
+  private static final int MAX_DRIVER_BYTES = 80 * 1024 * 1024;
+  private static final List<String> SAVEABLE_TYPES =
+      Arrays.asList("repos", "cases", "apis", "sources", "presets");
+  private static final List<String> DELETABLE_TYPES =
+      Arrays.asList("drivers", "sources", "repos", "cases", "runs", "apis", "presets");
+
+  private final DriverMapper driverMapper;
+  private final DataSourceMapper dataSourceMapper;
+  private final RepoMapper repoMapper;
+  private final TestCaseMapper testCaseMapper;
+  private final TestRunMapper testRunMapper;
+  private final ApiCaseMapper apiCaseMapper;
+  private final BatchMapper batchMapper;
+  private final PresetMapper presetMapper;
+  private final CryptoService cryptoService;
+  private final JdbcConnectionManager jdbcConnectionManager;
+  private final MigrationProperties properties;
+
+  public StateService(
+      DriverMapper driverMapper,
+      DataSourceMapper dataSourceMapper,
+      RepoMapper repoMapper,
+      TestCaseMapper testCaseMapper,
+      TestRunMapper testRunMapper,
+      ApiCaseMapper apiCaseMapper,
+      BatchMapper batchMapper,
+      PresetMapper presetMapper,
+      CryptoService cryptoService,
+      JdbcConnectionManager jdbcConnectionManager,
+      MigrationProperties properties) {
+    this.driverMapper = driverMapper;
+    this.dataSourceMapper = dataSourceMapper;
+    this.repoMapper = repoMapper;
+    this.testCaseMapper = testCaseMapper;
+    this.testRunMapper = testRunMapper;
+    this.apiCaseMapper = apiCaseMapper;
+    this.batchMapper = batchMapper;
+    this.presetMapper = presetMapper;
+    this.cryptoService = cryptoService;
+    this.jdbcConnectionManager = jdbcConnectionManager;
+    this.properties = properties;
+  }
+
+  public JsonObject publicState() {
+    JsonObject out = new JsonObject();
+    out.addProperty("version", properties.getVersion());
+    out.add("drivers", toArray(listItems("drivers")));
+
+    JsonArray sourcesArr = new JsonArray();
+    for (DataSourceEntity entity : dataSourceMapper.findAll()) {
+      sourcesArr.add(toSourceJson(entity, false));
+    }
+    out.add("sources", sourcesArr);
+
+    out.add("repos", toArray(listItems("repos")));
+    out.add("cases", toArray(listItems("cases")));
+    out.add("runs", toArray(listItems("runs")));
+    out.add("apis", toArray(listItems("apis")));
+    out.add("batches", toArray(listItems("batches")));
+    out.add("presets", toArray(listItems("presets")));
+    return out;
+  }
+
+  public JsonObject getItem(String type, String id) {
+    require(id != null && !id.isEmpty(), "记录不存在: " + type);
+    if ("drivers".equals(type)) {
+      DriverEntity e = driverMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return toDriverJson(e);
+    }
+    if ("sources".equals(type)) {
+      DataSourceEntity e = dataSourceMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return toSourceJson(e, false);
+    }
+    if ("repos".equals(type)) {
+      RepoEntity e = repoMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return toRepoJson(e);
+    }
+    if ("cases".equals(type)) {
+      TestCaseEntity e = testCaseMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return parse(e.getPayloadJson());
+    }
+    if ("runs".equals(type)) {
+      TestRunEntity e = testRunMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return parse(e.getSummaryJson());
+    }
+    if ("apis".equals(type)) {
+      ApiCaseEntity e = apiCaseMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return parse(e.getPayloadJson());
+    }
+    if ("batches".equals(type)) {
+      BatchEntity e = batchMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return toBatchJson(e);
+    }
+    if ("presets".equals(type)) {
+      PresetEntity e = presetMapper.findById(id);
+      require(e != null, "记录不存在: " + type);
+      return toPresetJson(e);
+    }
+    throw new IllegalArgumentException("记录不存在: " + type);
+  }
+
+  public List<JsonObject> listItems(String type) {
+    List<JsonObject> list = new ArrayList<JsonObject>();
+    if ("drivers".equals(type)) {
+      for (DriverEntity e : driverMapper.findAll()) {
+        list.add(toDriverJson(e));
+      }
+      return list;
+    }
+    if ("sources".equals(type)) {
+      for (DataSourceEntity e : dataSourceMapper.findAll()) {
+        list.add(toSourceJson(e, false));
+      }
+      return list;
+    }
+    if ("repos".equals(type)) {
+      for (RepoEntity e : repoMapper.findAll()) {
+        list.add(toRepoJson(e));
+      }
+      return list;
+    }
+    if ("cases".equals(type)) {
+      for (TestCaseEntity e : testCaseMapper.findAll()) {
+        list.add(parse(e.getPayloadJson()));
+      }
+      return list;
+    }
+    if ("runs".equals(type)) {
+      for (TestRunEntity e : testRunMapper.findAllSummaries()) {
+        list.add(parse(e.getSummaryJson()));
+      }
+      return list;
+    }
+    if ("apis".equals(type)) {
+      for (ApiCaseEntity e : apiCaseMapper.findAll()) {
+        list.add(parse(e.getPayloadJson()));
+      }
+      return list;
+    }
+    if ("batches".equals(type)) {
+      for (BatchEntity e : batchMapper.findAll()) {
+        list.add(toBatchJson(e));
+      }
+      return list;
+    }
+    if ("presets".equals(type)) {
+      for (PresetEntity e : presetMapper.findAll()) {
+        list.add(toPresetJson(e));
+      }
+      return list;
+    }
+    throw new IllegalArgumentException("无效类型");
+  }
+
+  @Transactional
+  public JsonObject saveItem(String type, JsonObject item) {
+    require(SAVEABLE_TYPES.contains(type), "类型不支持");
+    JsonObject o = item == null ? new JsonObject() : item.deepCopy();
+
+    if ("repos".equals(type)) {
+      require(
+          !s(o, "name").trim().isEmpty() && !s(o, "path").trim().isEmpty(),
+          "微服务名称和仓库路径不能为空");
+      require(
+          s(o, "source").isEmpty() || !s(o, "source").equals(s(o, "target")), "源库和目标库不能相同");
+      validateAllowedRoot(s(o, "path"));
+      String itemId = s(o, "id").isEmpty() ? id() : s(o, "id");
+      o.addProperty("id", itemId);
+      RepoEntity entity =
+          new RepoEntity(
+              itemId,
+              s(o, "name"),
+              s(o, "project"),
+              s(o, "path"),
+              s(o, "source"),
+              s(o, "target"),
+              now());
+      if (repoMapper.update(entity) == 0) {
+        repoMapper.insert(entity);
+      }
+      return toRepoJson(entity);
+    }
+
+    if ("apis".equals(type)) {
+      o.remove("oracleResponse");
+      o.remove("gaussResponse");
+      putApiDirect(o);
+      return o;
+    }
+
+    if ("cases".equals(type)) {
+      require(!s(o, "name").trim().isEmpty(), "请填写测试项名称");
+      require(!o.has("params") || o.get("params").isJsonObject(), "参数必须是 JSON 对象");
+      o.remove("confirmWrite");
+      o.remove("confirmRisk");
+      o.remove("commit");
+      putCaseDirect(o);
+      return o;
+    }
+
+    if ("sources".equals(type)) {
+      require(!s(o, "name").trim().isEmpty(), "请填写数据源名称");
+      require(s(o, "url").startsWith("jdbc:"), "请填写以 jdbc: 开头的连接串");
+      require(!s(o, "driver").isEmpty(), "请选择已上传的驱动");
+      require(driverMapper.findById(s(o, "driver")) != null, "记录不存在: drivers");
+
+      String existingId = s(o, "id");
+      String pass = s(o, "password");
+      String encrypted;
+      if (!pass.isEmpty()) {
+        encrypted = cryptoService.encrypt(pass);
+      } else if (!existingId.isEmpty()) {
+        DataSourceEntity existing = dataSourceMapper.findById(existingId);
+        require(existing != null, "记录不存在: sources");
+        encrypted = existing.getEncryptedPassword() == null ? "" : existing.getEncryptedPassword();
+      } else {
+        encrypted = "";
+      }
+      o.remove("password");
+      o.remove("encrypted");
+
+      String itemId = existingId.isEmpty() ? id() : existingId;
+      o.addProperty("id", itemId);
+      DataSourceEntity entity =
+          new DataSourceEntity(
+              itemId,
+              s(o, "name"),
+              s(o, "driver"),
+              s(o, "role"),
+              s(o, "url"),
+              s(o, "user"),
+              encrypted,
+              now());
+      if (dataSourceMapper.update(entity) == 0) {
+        dataSourceMapper.insert(entity);
+      }
+      jdbcConnectionManager.evictSource(itemId);
+      return toSourceJson(entity, false);
+    }
+
+    if ("presets".equals(type)) {
+      require(!s(o, "scope").trim().isEmpty(), "请填写预设作用域");
+      require(!o.has("params") || o.get("params").isJsonObject(), "参数必须是 JSON 对象");
+      String itemId = s(o, "id").isEmpty() ? id() : s(o, "id");
+      o.addProperty("id", itemId);
+      PresetEntity entity = new PresetEntity(itemId, s(o, "scope"), G.toJson(obj(o, "params")));
+      if (presetMapper.update(entity) == 0) {
+        presetMapper.insert(entity);
+      }
+      return toPresetJson(entity);
+    }
+
+    throw new IllegalArgumentException("类型不支持");
+  }
+
+  @Transactional
+  public void deleteItem(String type, String id) {
+    require(DELETABLE_TYPES.contains(type), "无效类型");
+
+    if ("drivers".equals(type)) {
+      require(dataSourceMapper.countByDriverId(id) == 0, "驱动仍被数据源引用");
+      DriverEntity existing = driverMapper.findById(id);
+      jdbcConnectionManager.evictDriver(id);
+      driverMapper.deleteById(id);
+      if (existing != null
+          && existing.getFileName() != null
+          && !existing.getFileName().isEmpty()) {
+        deleteDriverJarQuietly(existing.getFileName());
+      }
+      return;
+    }
+
+    if ("sources".equals(type)) {
+      for (TestCaseEntity cEntity : testCaseMapper.findAll()) {
+        JsonObject c = parse(cEntity.getPayloadJson());
+        require(
+            !s(c, "source").equals(id) && !s(c, "target").equals(id),
+            "数据源仍被 SQL 用例引用，请先调整用例");
+      }
+      require(repoMapper.countBySourceOrTarget(id) == 0, "数据源仍被微服务引用");
+      jdbcConnectionManager.evictSource(id);
+      dataSourceMapper.deleteById(id);
+      return;
+    }
+
+    if ("repos".equals(type)) {
+      repoMapper.deleteById(id);
+      return;
+    }
+    if ("cases".equals(type)) {
+      testCaseMapper.deleteById(id);
+      return;
+    }
+    if ("runs".equals(type)) {
+      testRunMapper.deleteById(id);
+      return;
+    }
+    if ("apis".equals(type)) {
+      apiCaseMapper.deleteById(id);
+      return;
+    }
+    if ("presets".equals(type)) {
+      presetMapper.deleteById(id);
+    }
+  }
+
+  @Transactional
+  public JsonObject uploadDriver(
+      String name, String clazz, String nameEncoding, boolean trusted, byte[] jarBytes) {
+    String decodedName = name;
+    if ("uri".equals(nameEncoding) && decodedName != null) {
+      try {
+        decodedName = URLDecoder.decode(decodedName, "UTF-8");
+      } catch (Exception e) {
+        throw new IllegalArgumentException("驱动文件名解码失败");
+      }
+    }
+    require(
+        decodedName != null && decodedName.toLowerCase(Locale.ROOT).endsWith(".jar"), "请选择 JAR");
+    require(trusted, "请确认可信驱动");
+    require(jarBytes != null && jarBytes.length > 0, "请选择 JAR");
+    require(jarBytes.length <= MAX_DRIVER_BYTES, "内容超过限制");
+
+    String uid = id();
+    String fileName = uid + ".jar";
+    Path driversDir = properties.getRootPath().resolve("drivers").normalize();
+    Path jarPath = driversDir.resolve(fileName).normalize();
+    String resolvedClass = clazz == null ? "" : clazz.trim();
+
+    try {
+      Files.createDirectories(driversDir);
+      Files.write(jarPath, jarBytes);
+      FileSecurityUtil.restrictToOwner(jarPath);
+
+      try (JarFile jf = new JarFile(jarPath.toFile())) {
+        if (resolvedClass.isEmpty()) {
+          JarEntry spi = jf.getJarEntry("META-INF/services/java.sql.Driver");
+          if (spi != null) {
+            String spiContent = readBoundedString(jf.getInputStream(spi), 4096);
+            for (String line : spiContent.split("\\r?\\n")) {
+              String trimmed = line.trim();
+              if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                resolvedClass = trimmed;
+                break;
+              }
+            }
+          }
+        }
+        require(!resolvedClass.isEmpty(), "请输入 JDBC Driver 类名");
+        require(
+            jf.getJarEntry(resolvedClass.replace('.', '/') + ".class") != null,
+            "JAR 中未发现指定驱动类");
+      }
+    } catch (RuntimeException e) {
+      safeDeleteFile(jarPath);
+      throw e;
+    } catch (Exception e) {
+      safeDeleteFile(jarPath);
+      throw new IllegalArgumentException("无法解析驱动 JAR: " + e.getMessage(), e);
+    }
+
+    DriverEntity entity = new DriverEntity(uid, decodedName, resolvedClass, fileName, now());
+    driverMapper.insert(entity);
+    return toDriverJson(entity);
+  }
+
+  @Transactional
+  public void persistRun(JsonObject fullRun, JsonObject summaryRun) {
+    require(fullRun != null && summaryRun != null, "执行记录不能为空");
+    String runId = s(fullRun, "id");
+    if (runId.isEmpty()) {
+      runId = s(summaryRun, "id");
+    }
+    if (runId.isEmpty()) {
+      runId = id();
+    }
+    fullRun.addProperty("id", runId);
+    summaryRun.addProperty("id", runId);
+    summaryRun.addProperty("stored", true);
+
+    String caseId = s(fullRun, "caseId");
+    String batchId = s(fullRun, "batch");
+    String createdAt = s(fullRun, "time").isEmpty() ? now() : s(fullRun, "time");
+
+    TestRunEntity entity =
+        new TestRunEntity(
+            runId, null, caseId, batchId, G.toJson(summaryRun), G.toJson(fullRun), createdAt);
+    if (testRunMapper.update(entity) == 0) {
+      testRunMapper.insert(entity);
+    }
+  }
+
+  public JsonObject getFullRun(String runId) {
+    require(runId != null && !runId.isEmpty(), "记录不存在: runs");
+    TestRunEntity entity = testRunMapper.findById(runId);
+    require(entity != null, "记录不存在: runs");
+    return parse(entity.getDetailJson());
+  }
+
+  public List<JsonObject> getFullRunsByIds(Collection<String> ids) {
+    List<TestRunEntity> entities;
+    if (ids == null) {
+      entities = testRunMapper.findAllFull();
+    } else if (ids.isEmpty()) {
+      return Collections.emptyList();
+    } else {
+      entities = testRunMapper.findByIds(ids);
+    }
+    List<JsonObject> result = new ArrayList<JsonObject>(entities.size());
+    for (TestRunEntity entity : entities) {
+      result.add(parse(entity.getDetailJson()));
+    }
+    return result;
+  }
+
+  @Transactional
+  public void createBatch(String id, String name, String note, String time) {
+    String batchId = (id == null || id.isEmpty()) ? id() : id;
+    String batchTime = (time == null || time.isEmpty()) ? now() : time;
+    BatchEntity entity =
+        new BatchEntity(
+            batchId, null, name == null ? "" : name, note == null ? "" : note, batchTime);
+    if (batchMapper.update(entity) == 0) {
+      batchMapper.insert(entity);
+    }
+  }
+
+  @Transactional
+  public void updateBatch(String id, String name, String note) {
+    BatchEntity existing = batchMapper.findById(id);
+    require(existing != null, "记录不存在: batches");
+    existing.setName(name == null ? "" : name);
+    existing.setNote(note == null ? "" : note);
+    batchMapper.update(existing);
+  }
+
+  public String getBatchLabel(String batchId) {
+    if (batchId == null || batchId.isEmpty()) {
+      return "单次";
+    }
+    BatchEntity batch = batchMapper.findById(batchId);
+    if (batch == null) {
+      return "单次";
+    }
+    String name = batch.getName() == null ? "" : batch.getName();
+    String note = batch.getNote() == null ? "" : batch.getNote();
+    return name + " " + note;
+  }
+
+  public JsonObject getPresetDefaults(JsonObject testCase) {
+    JsonObject out = new JsonObject();
+    String repoId = s(testCase, "repoId");
+    String project = "";
+    if (!repoId.isEmpty()) {
+      RepoEntity repo = repoMapper.findById(repoId);
+      if (repo != null && repo.getProject() != null) {
+        project = repo.getProject();
+      }
+    }
+    String[] scopes = new String[] {"global", "project:" + project, "repo:" + repoId};
+    for (String scope : scopes) {
+      for (PresetEntity preset : presetMapper.findByScope(scope)) {
+        if (preset.getParamsJson() != null && !preset.getParamsJson().isEmpty()) {
+          merge(out, parse(preset.getParamsJson()));
+        }
+      }
+    }
+    return out;
+  }
+
+  @Transactional
+  public synchronized void addScannedCases(JsonArray casesList) {
+    if (casesList == null || casesList.size() == 0) {
+      return;
+    }
+    List<JsonObject> existingCases = listItems("cases");
+    for (JsonElement element : casesList) {
+      if (element == null || !element.isJsonObject()) {
+        continue;
+      }
+      JsonObject c = element.getAsJsonObject().deepCopy();
+      if (s(c, "id").isEmpty()) {
+        c.addProperty("id", id());
+      }
+      JsonArray history = new JsonArray();
+      boolean exists = false;
+      String group = s(c, "group");
+      String cid = s(c, "id");
+      for (JsonObject old : existingCases) {
+        if (s(old, "id").equals(cid)) {
+          exists = true;
+        }
+        if (!group.isEmpty()
+            && group.equals(s(old, "group"))
+            && obj(old, "params").size() > 0
+            && !history.contains(obj(old, "params"))) {
+          history.add(obj(old, "params").deepCopy());
+        }
+      }
+      if (!exists) {
+        c.addProperty("pending", true);
+        c.add("history", history);
+        if (history.size() > 0) {
+          c.add("params", history.get(history.size() - 1).deepCopy());
+          c.addProperty("status", "历史参数待验证");
+        }
+        putCaseDirect(c);
+        existingCases.add(c);
+      }
+    }
+  }
+
+  @Transactional
+  public void putCaseDirect(JsonObject testCase) {
+    require(testCase != null, "用例不能为空");
+    String cid = s(testCase, "id");
+    if (cid.isEmpty()) {
+      cid = id();
+      testCase.addProperty("id", cid);
+    }
+    TestCaseEntity entity =
+        new TestCaseEntity(
+            cid,
+            null,
+            G.toJson(testCase),
+            s(testCase, "service"),
+            s(testCase, "status"),
+            b(testCase, "pending"),
+            s(testCase, "group"),
+            s(testCase, "scanId"),
+            now());
+    if (testCaseMapper.update(entity) == 0) {
+      testCaseMapper.insert(entity);
+    }
+  }
+
+  @Transactional
+  public void putApiDirect(JsonObject apiCase) {
+    require(apiCase != null, "接口用例不能为空");
+    String aid = s(apiCase, "id");
+    if (aid.isEmpty()) {
+      aid = id();
+      apiCase.addProperty("id", aid);
+    }
+    ApiCaseEntity entity = new ApiCaseEntity(aid, null, G.toJson(apiCase));
+    if (apiCaseMapper.update(entity) == 0) {
+      apiCaseMapper.insert(entity);
+    }
+  }
+
+  @Transactional
+  public int cleanupOldRuns(int keepLatest) {
+    int keep = Math.max(0, keepLatest);
+    List<String> allIds = testRunMapper.findAllIdsOrderBySeqDesc();
+    if (allIds.size() <= keep) {
+      return 0;
+    }
+    List<String> toDelete = allIds.subList(keep, allIds.size());
+    int deleted = 0;
+    int chunkSize = 500;
+    for (int i = 0; i < toDelete.size(); i += chunkSize) {
+      List<String> chunk = toDelete.subList(i, Math.min(i + chunkSize, toDelete.size()));
+      deleted += testRunMapper.deleteByIds(chunk);
+    }
+    return deleted;
+  }
+
+  private void validateAllowedRoot(String repoPath) {
+    List<Path> allowedRoots = properties.getAllowedRootPaths();
+    if (allowedRoots.isEmpty()) {
+      return;
+    }
+    Path normalized = Paths.get(repoPath).toAbsolutePath().normalize();
+    boolean matched = false;
+    for (Path root : allowedRoots) {
+      if (normalized.startsWith(root)) {
+        matched = true;
+        break;
+      }
+    }
+    require(matched, "仓库路径不在允许的根目录范围内");
+  }
+
+  private void deleteDriverJarQuietly(String fileName) {
+    if (fileName.contains("..") || fileName.contains("/") || fileName.contains("\\")) {
+      return;
+    }
+    Path driversDir = properties.getRootPath().resolve("drivers").normalize();
+    Path target = driversDir.resolve(fileName).normalize();
+    if (!target.startsWith(driversDir)) {
+      return;
+    }
+    safeDeleteFile(target);
+  }
+
+  private void safeDeleteFile(Path p) {
+    try {
+      Files.deleteIfExists(p);
+    } catch (IOException e) {
+      log.warn("Failed to delete file {}: {}", p, e.getMessage());
+    }
+  }
+
+  private String readBoundedString(InputStream in, int maxBytes) throws IOException {
+    try {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buf = new byte[4096];
+      int read;
+      while ((read = in.read(buf)) != -1) {
+        if (out.size() + read > maxBytes) {
+          throw new IOException("内容超过限制");
+        }
+        out.write(buf, 0, read);
+      }
+      return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    } finally {
+      in.close();
+    }
+  }
+
+  private JsonObject toDriverJson(DriverEntity e) {
+    return jo("id", e.getId(), "name", e.getName(), "class", e.getDriverClass(), "file", e.getFileName());
+  }
+
+  private JsonObject toSourceJson(DataSourceEntity e, boolean includeSecret) {
+    JsonObject o =
+        jo(
+            "id",
+            e.getId(),
+            "name",
+            e.getName(),
+            "driver",
+            e.getDriverId(),
+            "role",
+            e.getRole() == null ? "" : e.getRole(),
+            "url",
+            e.getUrl(),
+            "user",
+            e.getUsername() == null ? "" : e.getUsername());
+    if (includeSecret && e.getEncryptedPassword() != null) {
+      o.addProperty("encrypted", e.getEncryptedPassword());
+    }
+    return o;
+  }
+
+  private JsonObject toRepoJson(RepoEntity e) {
+    return jo(
+        "id",
+        e.getId(),
+        "name",
+        e.getName(),
+        "project",
+        e.getProject() == null ? "" : e.getProject(),
+        "path",
+        e.getPath(),
+        "source",
+        e.getSourceId() == null ? "" : e.getSourceId(),
+        "target",
+        e.getTargetId() == null ? "" : e.getTargetId());
+  }
+
+  private JsonObject toBatchJson(BatchEntity e) {
+    return jo(
+        "id",
+        e.getId(),
+        "name",
+        e.getName() == null ? "" : e.getName(),
+        "note",
+        e.getNote() == null ? "" : e.getNote(),
+        "time",
+        e.getTimeStr() == null ? "" : e.getTimeStr());
+  }
+
+  private JsonObject toPresetJson(PresetEntity e) {
+    JsonObject params =
+        (e.getParamsJson() == null || e.getParamsJson().isEmpty())
+            ? new JsonObject()
+            : parse(e.getParamsJson());
+    return jo("id", e.getId(), "scope", e.getScope(), "params", params);
+  }
+
+  private JsonArray toArray(List<JsonObject> items) {
+    JsonArray array = new JsonArray();
+    for (JsonObject item : items) {
+      array.add(item);
+    }
+    return array;
+  }
+}

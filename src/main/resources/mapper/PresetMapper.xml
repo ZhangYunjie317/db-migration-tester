@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.PresetMapper">
+
+    <select id="findAll" resultType="com.dbmigration.tester.model.PresetEntity">
+        SELECT id, scope, params_json
+        FROM presets
+        ORDER BY id ASC
+    </select>
+
+    <select id="findById" resultType="com.dbmigration.tester.model.PresetEntity">
+        SELECT id, scope, params_json
+        FROM presets
+        WHERE id = #{id}
+    </select>
+
+    <select id="findByScope" resultType="com.dbmigration.tester.model.PresetEntity">
+        SELECT id, scope, params_json
+        FROM presets
+        WHERE scope = #{scope}
+        ORDER BY id ASC
+    </select>
+
+    <insert id="insert" parameterType="com.dbmigration.tester.model.PresetEntity">
+        INSERT INTO presets (id, scope, params_json)
+        VALUES (#{id}, #{scope}, #{paramsJson})
+    </insert>
+
+    <update id="update" parameterType="com.dbmigration.tester.model.PresetEntity">
+        UPDATE presets
+        SET scope = #{scope},
+            params_json = #{paramsJson}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM presets
+        WHERE id = #{id}
+    </delete>
+
+</mapper>

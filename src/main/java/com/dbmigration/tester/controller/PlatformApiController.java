@@ -1,0 +1,303 @@
+package com.dbmigration.tester.controller;
+
+import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.jo;
+import static com.dbmigration.tester.util.JsonUtil.n;
+import static com.dbmigration.tester.util.JsonUtil.obj;
+import static com.dbmigration.tester.util.JsonUtil.parse;
+import static com.dbmigration.tester.util.JsonUtil.require;
+import static com.dbmigration.tester.util.JsonUtil.s;
+import static com.dbmigration.tester.util.JsonUtil.utf;
+
+import com.dbmigration.tester.engine.GitScanEngine;
+import com.dbmigration.tester.engine.MyBatisSqlRenderer;
+import com.dbmigration.tester.engine.ResultComparator;
+import com.dbmigration.tester.engine.SqlExecutionEngine;
+import com.dbmigration.tester.engine.SqlParameterSampler;
+import com.dbmigration.tester.mcp.McpBridgeService;
+import com.dbmigration.tester.report.ReportService;
+import com.dbmigration.tester.service.HttpTestService;
+import com.dbmigration.tester.service.JdbcConnectionManager;
+import com.dbmigration.tester.service.StateService;
+import com.dbmigration.tester.service.TaskService;
+import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.util.regex.Pattern;
+import javax.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class PlatformApiController {
+
+    private static final int MAX_JSON_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_UPLOAD_BYTES = 80 * 1024 * 1024;
+    private static final String JSON_CONTENT_TYPE = "application/json;charset=utf-8";
+    private static final Pattern REPORT_FORMAT_PATTERN = Pattern.compile("^[a-zA-Z0-9]+$");
+
+    private final StateService stateService;
+    private final JdbcConnectionManager jdbcConnectionManager;
+    private final TaskService taskService;
+    private final HttpTestService httpTestService;
+    private final GitScanEngine gitScanEngine;
+    private final MyBatisSqlRenderer renderer;
+    private final SqlExecutionEngine sqlExecutionEngine;
+    private final SqlParameterSampler sampler;
+    private final ResultComparator comparator;
+    private final ReportService reportService;
+    private final McpBridgeService mcpBridgeService;
+
+    public PlatformApiController(
+            StateService stateService,
+            JdbcConnectionManager jdbcConnectionManager,
+            TaskService taskService,
+            HttpTestService httpTestService,
+            GitScanEngine gitScanEngine,
+            MyBatisSqlRenderer renderer,
+            SqlExecutionEngine sqlExecutionEngine,
+            SqlParameterSampler sampler,
+            ResultComparator comparator,
+            ReportService reportService,
+            McpBridgeService mcpBridgeService) {
+        this.stateService = stateService;
+        this.jdbcConnectionManager = jdbcConnectionManager;
+        this.taskService = taskService;
+        this.httpTestService = httpTestService;
+        this.gitScanEngine = gitScanEngine;
+        this.renderer = renderer;
+        this.sqlExecutionEngine = sqlExecutionEngine;
+        this.sampler = sampler;
+        this.comparator = comparator;
+        this.reportService = reportService;
+        this.mcpBridgeService = mcpBridgeService;
+    }
+
+    @PostMapping("/api/state")
+    public ResponseEntity<byte[]> state() throws Exception {
+        return json(stateService.publicState());
+    }
+
+    @PostMapping("/api/save")
+    public ResponseEntity<byte[]> save(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        stateService.saveItem(s(q, "type"), obj(q, "item"));
+        return json(stateService.publicState());
+    }
+
+    @PostMapping("/api/delete")
+    public ResponseEntity<byte[]> delete(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        stateService.deleteItem(s(q, "type"), s(q, "id"));
+        return json(stateService.publicState());
+    }
+
+    @PostMapping("/api/upload")
+    public ResponseEntity<byte[]> upload(HttpServletRequest request) throws Exception {
+        byte[] bytes = readBytes(request.getInputStream(), MAX_UPLOAD_BYTES);
+        String name = request.getHeader("X-Driver-Name");
+        String clazz = request.getHeader("X-Driver-Class");
+        String nameEncoding = request.getHeader("X-Name-Encoding");
+        boolean trusted = "true".equals(request.getHeader("X-Trusted"));
+        return json(stateService.uploadDriver(name, clazz, nameEncoding, trusted, bytes));
+    }
+
+    @PostMapping("/api/testConnection")
+    public ResponseEntity<byte[]> testConnection(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        try (Connection c = jdbcConnectionManager.connect(s(q, "id"))) {
+            return json(
+                    jo(
+                            "message",
+                            "连接成功",
+                            "product",
+                            c.getMetaData().getDatabaseProductName(),
+                            "version",
+                            c.getMetaData().getDatabaseProductVersion()));
+        }
+    }
+
+    @PostMapping("/api/discover")
+    public ResponseEntity<byte[]> discover(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(gitScanEngine.discover(s(q, "path")));
+    }
+
+    @PostMapping("/api/commits")
+    public ResponseEntity<byte[]> commits(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(gitScanEngine.commits(s(q, "path")));
+    }
+
+    @PostMapping("/api/infer")
+    public ResponseEntity<byte[]> infer(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(sqlExecutionEngine.inferDatasources(q));
+    }
+
+    @PostMapping("/api/render")
+    public ResponseEntity<byte[]> render(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(
+                jo(
+                        "oracle",
+                        renderer.render(s(q, "oldScript"), obj(q, "params")).toJson(),
+                        "gauss",
+                        renderer.render(s(q, "newScript"), obj(q, "params")).toJson()));
+    }
+
+    @PostMapping("/api/generate")
+    public ResponseEntity<byte[]> generate(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(sampler.generate(q, n(q, "max", 3), null));
+    }
+
+    @PostMapping("/api/run")
+    public ResponseEntity<byte[]> run(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(sqlExecutionEngine.execute(q));
+    }
+
+    @PostMapping("/api/record")
+    public ResponseEntity<byte[]> record(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(stateService.getFullRun(s(q, "id")));
+    }
+
+    @PostMapping("/api/align")
+    public ResponseEntity<byte[]> align(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        JsonObject r = stateService.getFullRun(s(q, "id"));
+        return json(comparator.align(obj(r, "oracle"), obj(r, "gauss"), s(q, "keys")));
+    }
+
+    @PostMapping("/api/batchName")
+    public ResponseEntity<byte[]> batchName(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        stateService.updateBatch(s(q, "id"), s(q, "name"), s(q, "note"));
+        return json(stateService.publicState());
+    }
+
+    @PostMapping("/api/apiRun")
+    public ResponseEntity<byte[]> apiRun(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(httpTestService.apiRun(q));
+    }
+
+    @PostMapping("/api/tasks")
+    public ResponseEntity<byte[]> tasks() throws Exception {
+        return json(taskService.listTasks());
+    }
+
+    @PostMapping("/api/start")
+    public ResponseEntity<byte[]> start(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(taskService.startTask(s(q, "type"), q));
+    }
+
+    @PostMapping("/api/logs")
+    public ResponseEntity<byte[]> logs(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(taskService.getLogs(s(q, "id")));
+    }
+
+    @PostMapping("/api/stop")
+    public ResponseEntity<byte[]> stop(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(taskService.stopTask(s(q, "id")));
+    }
+
+    @PostMapping("/api/resume")
+    public ResponseEntity<byte[]> resume(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(taskService.resumeTask(s(q, "id")));
+    }
+
+    @PostMapping("/api/results")
+    public ResponseEntity<byte[]> results(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(taskService.getScanResults(s(q, "id")));
+    }
+
+    @PostMapping("/api/import")
+    public ResponseEntity<byte[]> importCases(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        taskService.importScanCases(q);
+        return json(jo("ok", true));
+    }
+
+    @PostMapping("/api/task/delete")
+    public ResponseEntity<byte[]> deleteTask(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        taskService.deleteTask(s(q, "id"));
+        return json(jo("ok", true));
+    }
+
+    @PostMapping("/api/cleanup")
+    public ResponseEntity<byte[]> cleanup(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        int keep = n(q, "keep", n(q, "keepCount", 200));
+        int removed = stateService.cleanupOldRuns(keep);
+        return json(jo("removed", removed, "state", stateService.publicState()));
+    }
+
+    @PostMapping("/api/mcp/settings")
+    public ResponseEntity<byte[]> mcpSettings(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(mcpBridgeService.getOrUpdateSettings(q));
+    }
+
+    @PostMapping("/api/report/{format}")
+    public ResponseEntity<byte[]> report(
+            @PathVariable("format") String format, HttpServletRequest request) throws Exception {
+        require(
+                format != null && REPORT_FORMAT_PATTERN.matcher(format).matches(),
+                "格式不支持");
+        JsonObject q = parseBody(request);
+        byte[] data = reportService.generateReport(format, q);
+        String contentType = reportService.contentType(format);
+        return ResponseEntity.ok()
+                .header(
+                        HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=migration-report." + format)
+                .header(HttpHeaders.CONTENT_TYPE, contentType)
+                .body(data);
+    }
+
+    private ResponseEntity<byte[]> json(Object payload) {
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
+                .body(utf(G.toJson(payload)));
+    }
+
+    private JsonObject parseBody(HttpServletRequest request) throws IOException {
+        byte[] raw = readBytes(request.getInputStream(), MAX_JSON_BYTES);
+        if (raw.length == 0) {
+            return new JsonObject();
+        }
+        String text = new String(raw, StandardCharsets.UTF_8).trim();
+        if (text.isEmpty()) {
+            return new JsonObject();
+        }
+        return parse(text);
+    }
+
+    private static byte[] readBytes(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int len;
+        while ((len = in.read(buf)) != -1) {
+            if (out.size() + len > maxBytes) {
+                throw new IOException("内容超过限制");
+            }
+            out.write(buf, 0, len);
+        }
+        return out.toByteArray();
+    }
+}

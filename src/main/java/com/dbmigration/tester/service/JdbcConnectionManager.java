@@ -1,0 +1,369 @@
+package com.dbmigration.tester.service;
+
+import com.dbmigration.tester.config.MigrationProperties;
+import com.dbmigration.tester.mapper.DataSourceMapper;
+import com.dbmigration.tester.mapper.DriverMapper;
+import com.dbmigration.tester.model.DataSourceEntity;
+import com.dbmigration.tester.model.DriverEntity;
+import com.dbmigration.tester.util.CryptoService;
+import com.dbmigration.tester.util.JsonUtil;
+import java.io.IOException;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Driver;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import javax.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+@Service
+public class JdbcConnectionManager {
+
+  private static final Logger log = LoggerFactory.getLogger(JdbcConnectionManager.class);
+  private static final int MAX_IDLE_PER_SOURCE = 6;
+  private static final long IDLE_TTL_MS = 5L * 60L * 1000L;
+  private static final int VALID_TIMEOUT_SEC = 3;
+
+  private final DataSourceMapper dataSourceMapper;
+  private final DriverMapper driverMapper;
+  private final CryptoService cryptoService;
+  private final MigrationProperties properties;
+
+  private final ConcurrentHashMap<String, LoadedDriver> driverCache =
+      new ConcurrentHashMap<String, LoadedDriver>();
+  private final ConcurrentHashMap<String, LinkedBlockingDeque<PooledConn>> pools =
+      new ConcurrentHashMap<String, LinkedBlockingDeque<PooledConn>>();
+  private final ConcurrentHashMap<String, AtomicLong> sourceEpochs =
+      new ConcurrentHashMap<String, AtomicLong>();
+  private final ConcurrentHashMap<String, String> sourceToDriver =
+      new ConcurrentHashMap<String, String>();
+  private final Object driverLoadLock = new Object();
+  private volatile boolean shuttingDown = false;
+
+  public JdbcConnectionManager(
+      DataSourceMapper dataSourceMapper,
+      DriverMapper driverMapper,
+      CryptoService cryptoService,
+      MigrationProperties properties) {
+    this.dataSourceMapper = dataSourceMapper;
+    this.driverMapper = driverMapper;
+    this.cryptoService = cryptoService;
+    this.properties = properties;
+  }
+
+  public Connection connect(String sourceId) throws Exception {
+    JsonUtil.require(!shuttingDown, "连接池正在关闭");
+    DataSourceEntity ds = dataSourceMapper.findById(sourceId);
+    JsonUtil.require(ds != null, "记录不存在: sources");
+    sourceToDriver.put(sourceId, ds.getDriverId());
+
+    AtomicLong epochCounter = getOrCreateEpoch(sourceId);
+    long capturedEpoch = epochCounter.get();
+    LinkedBlockingDeque<PooledConn> deque = getOrCreatePool(sourceId);
+
+    PooledConn pooled;
+    while ((pooled = deque.pollFirst()) != null) {
+      long age = System.currentTimeMillis() - pooled.returnedAt;
+      if (age <= IDLE_TTL_MS && isHealthy(pooled.physical)) {
+        try {
+          if (!pooled.physical.getAutoCommit()) {
+            pooled.physical.setAutoCommit(true);
+          }
+          if (pooled.physical.isReadOnly()) {
+            pooled.physical.setReadOnly(false);
+          }
+          return wrapConnection(sourceId, pooled.physical, deque, capturedEpoch);
+        } catch (Exception e) {
+          closeQuietly(pooled.physical);
+        }
+      } else {
+        closeQuietly(pooled.physical);
+      }
+    }
+
+    LoadedDriver loaded = getOrLoadDriver(ds.getDriverId());
+    Properties props = new Properties();
+    props.setProperty("user", ds.getUsername() == null ? "" : ds.getUsername());
+    String encrypted = ds.getEncryptedPassword();
+    String password =
+        (encrypted == null || encrypted.isEmpty()) ? "" : cryptoService.decrypt(encrypted);
+    props.setProperty("password", password);
+
+    Connection physical = loaded.driver.connect(ds.getUrl(), props);
+    JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
+    return wrapConnection(sourceId, physical, deque, capturedEpoch);
+  }
+
+  public void evictSource(String sourceId) {
+    if (sourceId == null) {
+      return;
+    }
+    getOrCreateEpoch(sourceId).incrementAndGet();
+    LinkedBlockingDeque<PooledConn> deque = pools.remove(sourceId);
+    if (deque != null) {
+      PooledConn pc;
+      while ((pc = deque.pollFirst()) != null) {
+        closeQuietly(pc.physical);
+      }
+    }
+    sourceToDriver.remove(sourceId);
+  }
+
+  public void evictDriver(String driverId) {
+    if (driverId == null) {
+      return;
+    }
+    Set<String> affectedSources = new HashSet<String>();
+    for (Map.Entry<String, String> entry : sourceToDriver.entrySet()) {
+      if (driverId.equals(entry.getValue())) {
+        affectedSources.add(entry.getKey());
+      }
+    }
+    try {
+      List<DataSourceEntity> dbSources = dataSourceMapper.findByDriverId(driverId);
+      if (dbSources != null) {
+        for (DataSourceEntity ds : dbSources) {
+          affectedSources.add(ds.getId());
+        }
+      }
+    } catch (Exception e) {
+      log.warn("Failed to query data sources for driver {}: {}", driverId, e.getMessage());
+    }
+
+    for (String sourceId : affectedSources) {
+      evictSource(sourceId);
+    }
+
+    LoadedDriver loaded;
+    synchronized (driverLoadLock) {
+      loaded = driverCache.remove(driverId);
+    }
+    if (loaded != null) {
+      closeClassLoaderQuietly(loaded.classLoader, driverId);
+    }
+  }
+
+  @PreDestroy
+  public void shutdown() {
+    shuttingDown = true;
+    Set<String> sourceIds = new HashSet<String>(pools.keySet());
+    for (String sourceId : sourceIds) {
+      evictSource(sourceId);
+    }
+    Set<String> driverIds;
+    synchronized (driverLoadLock) {
+      driverIds = new HashSet<String>(driverCache.keySet());
+    }
+    for (String driverId : driverIds) {
+      LoadedDriver loaded;
+      synchronized (driverLoadLock) {
+        loaded = driverCache.remove(driverId);
+      }
+      if (loaded != null) {
+        closeClassLoaderQuietly(loaded.classLoader, driverId);
+      }
+    }
+    log.info("JdbcConnectionManager shutdown complete");
+  }
+
+  private LoadedDriver getOrLoadDriver(String driverId) throws Exception {
+    LoadedDriver cached = driverCache.get(driverId);
+    if (cached != null) {
+      return cached;
+    }
+    synchronized (driverLoadLock) {
+      cached = driverCache.get(driverId);
+      if (cached != null) {
+        return cached;
+      }
+      DriverEntity driverEntity = driverMapper.findById(driverId);
+      JsonUtil.require(driverEntity != null, "记录不存在: drivers");
+
+      Path driversDir = properties.getRootPath().resolve("drivers").normalize();
+      Path jarPath = driversDir.resolve(driverEntity.getFileName()).normalize();
+      JsonUtil.require(jarPath.startsWith(driversDir) && Files.exists(jarPath), "驱动 JAR 文件不存在");
+
+      URLClassLoader cl =
+          new URLClassLoader(
+              new URL[] {jarPath.toUri().toURL()}, JdbcConnectionManager.class.getClassLoader());
+      try {
+        Class<?> cls = Class.forName(driverEntity.getDriverClass(), true, cl);
+        Object instance = cls.getDeclaredConstructor().newInstance();
+        JsonUtil.require(instance instanceof Driver, "指定类未实现 java.sql.Driver");
+        LoadedDriver loaded = new LoadedDriver((Driver) instance, cl);
+        driverCache.put(driverId, loaded);
+        return loaded;
+      } catch (Exception e) {
+        closeClassLoaderQuietly(cl, driverId);
+        throw e;
+      }
+    }
+  }
+
+  private Connection wrapConnection(
+      final String sourceId,
+      final Connection physical,
+      final LinkedBlockingDeque<PooledConn> deque,
+      final long capturedEpoch) {
+    final AtomicBoolean closed = new AtomicBoolean(false);
+    InvocationHandler handler =
+        new InvocationHandler() {
+          @Override
+          public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            String name = method.getName();
+            if ("equals".equals(name) && method.getParameterTypes().length == 1) {
+              return proxy == args[0];
+            }
+            if ("hashCode".equals(name) && method.getParameterTypes().length == 0) {
+              return System.identityHashCode(proxy);
+            }
+            if ("toString".equals(name) && method.getParameterTypes().length == 0) {
+              return "PooledConnectionProxy[" + sourceId + "]";
+            }
+            if ("close".equals(name) && method.getParameterTypes().length == 0) {
+              if (closed.compareAndSet(false, true)) {
+                returnToPool(sourceId, physical, deque, capturedEpoch);
+              }
+              return null;
+            }
+            if ("isClosed".equals(name) && method.getParameterTypes().length == 0) {
+              return closed.get() || physical.isClosed();
+            }
+            if (closed.get()) {
+              throw new SQLException("Connection is closed");
+            }
+            try {
+              return method.invoke(physical, args);
+            } catch (InvocationTargetException e) {
+              throw e.getTargetException();
+            }
+          }
+        };
+    return (Connection)
+        Proxy.newProxyInstance(
+            Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, handler);
+  }
+
+  private void returnToPool(
+      String sourceId,
+      Connection physical,
+      LinkedBlockingDeque<PooledConn> deque,
+      long capturedEpoch) {
+    if (shuttingDown || getOrCreateEpoch(sourceId).get() != capturedEpoch) {
+      closeQuietly(physical);
+      return;
+    }
+    try {
+      if (physical.isClosed()) {
+        return;
+      }
+      if (!physical.getAutoCommit()) {
+        physical.rollback();
+        physical.setAutoCommit(true);
+      }
+      if (physical.isReadOnly()) {
+        physical.setReadOnly(false);
+      }
+      if (!deque.offerFirst(new PooledConn(physical, System.currentTimeMillis()))) {
+        closeQuietly(physical);
+      }
+    } catch (Exception e) {
+      closeQuietly(physical);
+    }
+  }
+
+  private boolean isHealthy(Connection conn) {
+    try {
+      if (conn.isClosed()) {
+        return false;
+      }
+      try {
+        return conn.isValid(VALID_TIMEOUT_SEC);
+      } catch (SQLFeatureNotSupportedException e) {
+        return true;
+      } catch (AbstractMethodError e) {
+        return true;
+      }
+    } catch (Throwable t) {
+      return false;
+    }
+  }
+
+  private AtomicLong getOrCreateEpoch(String sourceId) {
+    AtomicLong existing = sourceEpochs.get(sourceId);
+    if (existing != null) {
+      return existing;
+    }
+    AtomicLong created = new AtomicLong(0L);
+    AtomicLong prev = sourceEpochs.putIfAbsent(sourceId, created);
+    return prev != null ? prev : created;
+  }
+
+  private LinkedBlockingDeque<PooledConn> getOrCreatePool(String sourceId) {
+    LinkedBlockingDeque<PooledConn> existing = pools.get(sourceId);
+    if (existing != null) {
+      return existing;
+    }
+    LinkedBlockingDeque<PooledConn> created =
+        new LinkedBlockingDeque<PooledConn>(MAX_IDLE_PER_SOURCE);
+    LinkedBlockingDeque<PooledConn> prev = pools.putIfAbsent(sourceId, created);
+    return prev != null ? prev : created;
+  }
+
+  private void closeQuietly(Connection conn) {
+    if (conn != null) {
+      try {
+        conn.close();
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  private void closeClassLoaderQuietly(URLClassLoader cl, String driverId) {
+    if (cl != null) {
+      try {
+        cl.close();
+      } catch (IOException e) {
+        log.warn("Failed to close URLClassLoader for driver {}: {}", driverId, e.getMessage());
+      }
+    }
+  }
+
+  private static final class LoadedDriver {
+    final Driver driver;
+    final URLClassLoader classLoader;
+
+    LoadedDriver(Driver driver, URLClassLoader classLoader) {
+      this.driver = driver;
+      this.classLoader = classLoader;
+    }
+  }
+
+  private static final class PooledConn {
+    final Connection physical;
+    final long returnedAt;
+
+    PooledConn(Connection physical, long returnedAt) {
+      this.physical = physical;
+      this.returnedAt = returnedAt;
+    }
+  }
+}

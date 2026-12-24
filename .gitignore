@@ -1,5 +1,9 @@
 # Build outputs and runtime data
+target/
 versions/*/build/
+frontend/node_modules/
+frontend/dist/
+src/main/resources/static/
 migration-data/
 *.bak
 *.log

@@ -1,0 +1,31 @@
+package com.dbmigration.tester.mapper;
+
+import com.dbmigration.tester.model.AsyncTaskEntity;
+import com.dbmigration.tester.model.TaskScanFileEntity;
+import java.util.List;
+import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
+
+@Mapper
+public interface TaskMapper {
+
+  List<AsyncTaskEntity> findAllTasks();
+
+  AsyncTaskEntity findTaskById(@Param("id") String id);
+
+  int insertTask(AsyncTaskEntity entity);
+
+  int updateTask(AsyncTaskEntity entity);
+
+  int deleteTaskById(@Param("id") String id);
+
+  List<TaskScanFileEntity> findScanFilesByTaskId(@Param("taskId") String taskId);
+
+  TaskScanFileEntity findScanFile(@Param("taskId") String taskId, @Param("fileKey") String fileKey);
+
+  int insertScanFile(TaskScanFileEntity entity);
+
+  int updateScanFile(TaskScanFileEntity entity);
+
+  int deleteScanFilesByTaskId(@Param("taskId") String taskId);
+}

@@ -1,0 +1,684 @@
+package com.dbmigration.tester.service;
+
+import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.arr;
+import static com.dbmigration.tester.util.JsonUtil.b;
+import static com.dbmigration.tester.util.JsonUtil.id;
+import static com.dbmigration.tester.util.JsonUtil.jo;
+import static com.dbmigration.tester.util.JsonUtil.n;
+import static com.dbmigration.tester.util.JsonUtil.now;
+import static com.dbmigration.tester.util.JsonUtil.obj;
+import static com.dbmigration.tester.util.JsonUtil.parse;
+import static com.dbmigration.tester.util.JsonUtil.require;
+import static com.dbmigration.tester.util.JsonUtil.s;
+import static com.dbmigration.tester.util.JsonUtil.utf;
+
+import com.dbmigration.tester.engine.GitScanEngine;
+import com.dbmigration.tester.engine.SqlExecutionEngine;
+import com.dbmigration.tester.engine.SqlParameterSampler;
+import com.dbmigration.tester.mapper.TaskMapper;
+import com.dbmigration.tester.model.AsyncTaskEntity;
+import com.dbmigration.tester.model.TaskScanFileEntity;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import javax.annotation.PreDestroy;
+import org.eclipse.jgit.api.Git;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.annotation.Order;
+import org.springframework.stereotype.Service;
+
+@Service
+public class TaskService {
+
+  private static final Logger log = LoggerFactory.getLogger(TaskService.class);
+  private static final List<String> ACTIVE_STATES = Arrays.asList("运行中", "排队中", "取消中");
+  private static final List<String> ALLOWED_TYPES = Arrays.asList("扫描", "执行", "参数");
+  private static final List<String> REPO_COPY_KEYS =
+      Arrays.asList("path", "name", "source", "target", "project");
+
+  private final TaskMapper taskMapper;
+  private final StateService stateService;
+  private final GitScanEngine gitScanEngine;
+  private final SqlExecutionEngine sqlExecutionEngine;
+  private final SqlParameterSampler sqlParameterSampler;
+
+  private final Map<String, Job> jobs = new ConcurrentHashMap<String, Job>();
+  private final Object caseUpdateLock = new Object();
+  private final ExecutorService pool;
+
+  public TaskService(
+      TaskMapper taskMapper,
+      StateService stateService,
+      GitScanEngine gitScanEngine,
+      SqlExecutionEngine sqlExecutionEngine,
+      SqlParameterSampler sqlParameterSampler) {
+    this.taskMapper = taskMapper;
+    this.stateService = stateService;
+    this.gitScanEngine = gitScanEngine;
+    this.sqlExecutionEngine = sqlExecutionEngine;
+    this.sqlParameterSampler = sqlParameterSampler;
+    final AtomicInteger threadCounter = new AtomicInteger(1);
+    this.pool =
+        Executors.newFixedThreadPool(
+            3,
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "migration-task-" + threadCounter.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+              }
+            });
+  }
+
+  @EventListener(ApplicationReadyEvent.class)
+  @Order(2)
+  public void restoreTasks() {
+    try {
+      List<AsyncTaskEntity> entities = taskMapper.findAllTasks();
+      if (entities == null) {
+        return;
+      }
+      for (AsyncTaskEntity entity : entities) {
+        if (entity == null || entity.getInfoJson() == null || entity.getInfoJson().isEmpty()) {
+          continue;
+        }
+        JsonObject info = parse(entity.getInfoJson());
+        // Never keep request payloads resident in memory.
+        info.remove("request");
+        Job j = new Job(info);
+        jobs.put(j.uid, j);
+        if (ACTIVE_STATES.contains(s(j.info, "state"))) {
+          j.set(
+              "state",
+              "已中止",
+              "error",
+              "执行".equals(s(j.info, "type")) ? "中断，写入状态须人工核对" : "重启后可继续");
+          persistJob(j, entity.getRequestJson());
+        }
+      }
+    } catch (Exception e) {
+      log.warn("Failed to restore persisted async tasks: {}", e.getMessage(), e);
+    }
+  }
+
+  @PreDestroy
+  public void shutdown() {
+    for (Job j : jobs.values()) {
+      j.stop = true;
+    }
+    pool.shutdownNow();
+  }
+
+  public JsonArray listTasks() {
+    List<Job> sorted = new ArrayList<Job>(jobs.values());
+    Collections.sort(
+        sorted,
+        new Comparator<Job>() {
+          @Override
+          public int compare(Job a, Job b) {
+            return Long.compare(a.epoch(), b.epoch()) * -1;
+          }
+        });
+    JsonArray list = new JsonArray();
+    for (Job j : sorted) {
+      list.add(j.snapshot());
+    }
+    return list;
+  }
+
+  public JsonObject startTask(String type, JsonObject req) throws Exception {
+    require(ALLOWED_TYPES.contains(type), "未知任务");
+    JsonObject q = req == null ? new JsonObject() : req.deepCopy();
+    String uid = id();
+    String title = type + " · " + now() + " · " + uid.substring(0, 5);
+
+    if ("扫描".equals(type)) {
+      require(arr(q, "repos").size() > 0, "请选择微服务");
+      for (JsonElement el : arr(q, "repos")) {
+        JsonObject rp = el.getAsJsonObject();
+        JsonObject reg = stateService.getItem("repos", s(rp, "id"));
+        for (String key : REPO_COPY_KEYS) {
+          rp.addProperty(key, s(reg, key));
+        }
+        for (String key : new String[] {"before", "after"}) {
+          require(s(rp, key).matches("[a-fA-F0-9]{7,40}"), "请输入有效 Commit ID");
+        }
+        require(!s(rp, "before").equals(s(rp, "after")), "版本相同");
+      }
+    } else {
+      require(arr(q, "ids").size() > 0, "请选择用例");
+      JsonArray list = new JsonArray();
+      Set<String> seen = new HashSet<String>();
+      for (JsonElement el : arr(q, "ids")) {
+        String caseId = el.getAsString();
+        if (seen.add(caseId)) {
+          list.add(stateService.getItem("cases", caseId).deepCopy());
+        }
+      }
+      q.add("items", list);
+      if ("执行".equals(type)) {
+        stateService.createBatch(uid, title, "", now());
+      }
+    }
+
+    JsonObject info =
+        jo(
+            "id",
+            uid,
+            "name",
+            title,
+            "time",
+            now(),
+            "epoch",
+            System.currentTimeMillis(),
+            "type",
+            type,
+            "done",
+            new JsonArray(),
+            "count",
+            0,
+            "total",
+            arr(q, "items").size(),
+            "log",
+            new JsonArray(),
+            "found",
+            0);
+    Job j = new Job(info);
+    if ("执行".equals(type)) {
+      j.set("passed", 0, "failed", 0, "review", 0, "skipped", 0);
+    }
+    jobs.put(uid, j);
+    launch(j, q);
+    return j.snapshot();
+  }
+
+  public JsonObject getLogs(String taskId) {
+    return find(taskId).logs();
+  }
+
+  public JsonObject stopTask(String taskId) {
+    Job j = find(taskId);
+    synchronized (j) {
+      if (j.active) {
+        j.set("state", "取消中");
+        j.stop = true;
+      }
+    }
+    return j.snapshot();
+  }
+
+  public JsonObject resumeTask(String taskId) throws Exception {
+    Job j = find(taskId);
+    launch(j, null);
+    return j.snapshot();
+  }
+
+  public JsonObject getScanResults(String taskId) {
+    Job j = find(taskId);
+    require("扫描".equals(s(j.info, "type")), "需要扫描任务");
+    JsonArray paths = new JsonArray();
+    JsonArray cases = new JsonArray();
+    List<TaskScanFileEntity> files = taskMapper.findScanFilesByTaskId(j.uid);
+    if (files != null) {
+      for (TaskScanFileEntity file : files) {
+        if (file == null || file.getResultJson() == null || file.getResultJson().isEmpty()) {
+          continue;
+        }
+        JsonObject f = parse(file.getResultJson());
+        paths.addAll(arr(f, "changes"));
+        cases.addAll(arr(f, "cases"));
+      }
+    }
+    return jo("changes", paths, "cases", cases);
+  }
+
+  public void importScanCases(JsonObject req) {
+    if (req.has("scanId")) {
+      Set<String> selected = new HashSet<String>();
+      for (JsonElement el : arr(req, "ids")) {
+        selected.add(el.getAsString());
+      }
+      JsonArray chosen = new JsonArray();
+      for (JsonElement el : arr(getScanResults(s(req, "scanId")), "cases")) {
+        if (selected.contains(s(el.getAsJsonObject(), "id"))) {
+          chosen.add(el);
+        }
+      }
+      require(chosen.size() > 0 && chosen.size() == selected.size(), "请选择有效的扫描结果");
+      stateService.addScannedCases(chosen);
+    } else {
+      stateService.addScannedCases(arr(req, "items"));
+    }
+  }
+
+  public void deleteTask(String taskId) {
+    Job j = find(taskId);
+    synchronized (j) {
+      require(!j.active, "运行中的任务不可删除，请先停止");
+      taskMapper.deleteScanFilesByTaskId(j.uid);
+      taskMapper.deleteTaskById(j.uid);
+      jobs.remove(j.uid);
+    }
+  }
+
+  private void launch(final Job j, JsonObject initialRequest) throws Exception {
+    final JsonObject requestPayload;
+    final String persistedRequestJson;
+    synchronized (j) {
+      require(!j.active && !"完成".equals(s(j.info, "state")), "任务正在执行或已完成");
+      require(
+          !"执行".equals(s(j.info, "type")) || n(j.info, "started", 0) == 0,
+          "执行批次禁止自动重放，请重新选择");
+
+      if (initialRequest != null) {
+        requestPayload = initialRequest.deepCopy();
+        persistedRequestJson = G.toJson(requestPayload);
+      } else {
+        AsyncTaskEntity stored = taskMapper.findTaskById(j.uid);
+        require(
+            stored != null && stored.getRequestJson() != null && !stored.getRequestJson().isEmpty(),
+            "任务请求参数已清理或不存在，无法继续");
+        persistedRequestJson = stored.getRequestJson();
+        requestPayload = parse(persistedRequestJson);
+      }
+
+      j.stop = false;
+      j.set("state", "排队中", "started", 1, "error", "");
+      try {
+        persistJob(j, persistedRequestJson);
+      } catch (Exception e) {
+        j.set("state", "保存失败", "error", e.toString());
+        throw e;
+      }
+      j.active = true;
+    }
+
+    pool.submit(
+        new Runnable() {
+          @Override
+          public void run() {
+            // Local reference to request payload is released automatically when this worker finishes.
+            JsonObject req = requestPayload;
+            try {
+              j.set("state", "运行中");
+              persistJob(j, persistedRequestJson);
+              if ("扫描".equals(s(j.info, "type"))) {
+                scanJob(j, req, persistedRequestJson);
+              } else {
+                batchJob(j, req, persistedRequestJson);
+              }
+              j.set("state", j.stop ? "已中止" : "完成", "current", "");
+            } catch (CancellationException e) {
+              j.set("state", "已中止");
+            } catch (Throwable e) {
+              j.set("state", "失败", "error", e.toString());
+              j.log(e.toString());
+            } finally {
+              synchronized (j) {
+                j.active = false;
+                try {
+                  persistJob(j, persistedRequestJson);
+                } catch (Exception e) {
+                  j.set("state", "保存失败", "error", e.toString());
+                }
+              }
+            }
+          }
+        });
+  }
+
+  private void scanJob(final Job j, JsonObject q, String persistedRequestJson) throws Exception {
+    int total = 0;
+    BooleanSupplier cancelled =
+        new BooleanSupplier() {
+          @Override
+          public boolean getAsBoolean() {
+            return j.stop;
+          }
+        };
+    Consumer<String> progress =
+        new Consumer<String>() {
+          @Override
+          public void accept(String msg) {
+            j.set("current", msg);
+          }
+        };
+    Consumer<String> logger =
+        new Consumer<String>() {
+          @Override
+          public void accept(String msg) {
+            j.log(msg);
+          }
+        };
+
+    for (JsonElement el : arr(q, "repos")) {
+      j.check();
+      JsonObject rp = el.getAsJsonObject();
+      j.set("current", "比对版本和公共 SQL 依赖 · " + s(rp, "name"));
+      try (Git g = gitScanEngine.openGit(s(rp, "path"))) {
+        GitScanEngine.Snapshot a =
+            gitScanEngine.openSnapshot(
+                g.getRepository(), s(rp, "before"), false, cancelled, progress, logger);
+        GitScanEngine.Snapshot z =
+            gitScanEngine.openSnapshot(
+                g.getRepository(), s(rp, "after"), b(q, "deep"), cancelled, progress, logger);
+
+        Set<String> paths = new TreeSet<String>(a.paths.keySet());
+        paths.addAll(z.paths.keySet());
+        Iterator<String> it = paths.iterator();
+        while (it.hasNext()) {
+          String p = it.next();
+          if (Objects.equals(a.paths.get(p), z.paths.get(p))) {
+            it.remove();
+          }
+        }
+        boolean shared = false;
+        for (String p : paths) {
+          if (a.hasSqlFragment(p) || z.hasSqlFragment(p)) {
+            shared = true;
+            break;
+          }
+        }
+        if (shared) {
+          paths.addAll(z.getIncludePaths());
+        }
+
+        total += paths.size();
+        j.set("total", Math.max(total, n(j.info, "total", 0)));
+
+        for (String path : paths) {
+          j.check();
+          String key = UUID.nameUUIDFromBytes(utf(s(rp, "id") + ":" + path)).toString();
+          if (j.done(key)) {
+            continue;
+          }
+          j.set("current", s(rp, "name") + " / " + path);
+          JsonObject found;
+          try {
+            found =
+                gitScanEngine.analyze(
+                    rp,
+                    a.one(path),
+                    z.one(path),
+                    a.fragments,
+                    z.fragments,
+                    b(q, "deep") ? z.javaFiles : null);
+            for (JsonElement c : arr(found, "cases")) {
+              JsonObject o = c.getAsJsonObject();
+              o.addProperty("repoId", s(rp, "id"));
+              o.addProperty("service", s(rp, "name"));
+              o.addProperty("group", s(rp, "id") + "|" + s(o, "name"));
+              o.addProperty("scanId", j.uid);
+            }
+          } catch (Exception e) {
+            String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
+            found =
+                jo(
+                    "changes",
+                    Collections.singletonList(jo("path", path, "status", "未处理 · " + errMsg)));
+            j.log(errMsg);
+          }
+          TaskScanFileEntity fileEntity =
+              new TaskScanFileEntity(j.uid, key, null, G.toJson(found));
+          if (taskMapper.updateScanFile(fileEntity) == 0) {
+            taskMapper.insertScanFile(fileEntity);
+          }
+          j.finish(key, arr(found, "cases").size());
+          persistJob(j, persistedRequestJson);
+        }
+      }
+    }
+  }
+
+  private void batchJob(Job j, JsonObject q, String persistedRequestJson) throws Exception {
+    for (JsonElement el : arr(q, "items")) {
+      j.check();
+      JsonObject c = el.getAsJsonObject();
+      String key = s(c, "id");
+      if (j.done(key)) {
+        continue;
+      }
+      j.set("current", s(c, "name"));
+      int added = 0;
+      try {
+        if ("参数".equals(s(j.info, "type"))) {
+          JsonObject gen =
+              sqlParameterSampler.generate(c, n(c, "variant", 1) > 1 ? 1 : n(q, "max", 3), null);
+          JsonArray candidates = arr(gen, "candidates");
+          synchronized (caseUpdateLock) {
+            JsonObject live = stateService.getItem("cases", key);
+            require(live.equals(c), "用例已被编辑，跳过覆盖");
+            List<JsonObject> existingCases = stateService.listItems("cases");
+            for (JsonElement item : candidates) {
+              JsonObject candidate = item.getAsJsonObject();
+              if (added > 0 && !b(candidate, "sampled")) {
+                continue;
+              }
+              JsonObject saved = c.deepCopy();
+              if (added > 0) {
+                saved.addProperty("id", id());
+              }
+              if (s(saved, "group").isEmpty()) {
+                saved.addProperty("group", key);
+              }
+              saved.add("params", obj(candidate, "params"));
+              if (added > 0) {
+                boolean dup = false;
+                for (JsonObject old : existingCases) {
+                  if (!s(old, "group").equals(s(saved, "group"))
+                      || !s(old, "scanId").equals(s(saved, "scanId"))) {
+                    continue;
+                  }
+                  if (s(old, "oldScript").equals(s(saved, "oldScript"))
+                      && s(old, "newScript").equals(s(saved, "newScript"))
+                      && s(old, "source").equals(s(saved, "source"))
+                      && s(old, "target").equals(s(saved, "target"))
+                      && obj(old, "params").equals(obj(saved, "params"))) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (dup) {
+                  continue;
+                }
+              }
+              if (!b(candidate, "sampled")) {
+                j.tally("pending");
+              }
+              saved.addProperty("origin", s(candidate, "note"));
+              saved.addProperty("status", b(candidate, "sampled") ? "参数已就绪" : "待 AI / 人工补充");
+              saved.addProperty("pending", !b(candidate, "sampled"));
+              saved.add("trials", arr(gen, "trials"));
+              saved.addProperty("variant", added == 0 ? n(c, "variant", 1) : added + 1);
+              saved.addProperty("paramJob", j.uid);
+              stateService.putCaseDirect(saved);
+              existingCases.add(saved);
+              added++;
+            }
+          }
+        } else {
+          JsonObject runCase = c.deepCopy();
+          runCase.addProperty("batch", j.uid);
+          runCase.addProperty("confirmWrite", b(q, "confirmWrite"));
+          runCase.addProperty("commit", b(q, "commit"));
+          runCase.addProperty("confirmRisk", false);
+          String why = sqlExecutionEngine.skipReason(runCase);
+          if (!why.isEmpty()) {
+            j.tally("skipped");
+            sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", why));
+          } else {
+            JsonObject r = sqlExecutionEngine.execute(runCase);
+            String st = s(r, "status");
+            if ("执行通过".equals(st) || "测试通过".equals(st)) {
+              j.tally("passed");
+            } else if (st.contains("失败")) {
+              j.tally("failed");
+            } else {
+              j.tally("review");
+            }
+            added = 1;
+          }
+        }
+      } catch (Exception e) {
+        String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
+        j.tally("执行".equals(s(j.info, "type")) ? "skipped" : "pending");
+        j.log(s(c, "name") + " · " + errMsg);
+        if ("执行".equals(s(j.info, "type"))) {
+          JsonObject runCase = c.deepCopy();
+          runCase.addProperty("batch", j.uid);
+          sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", errMsg));
+        } else {
+          synchronized (caseUpdateLock) {
+            JsonObject live;
+            try {
+              live = stateService.getItem("cases", key);
+            } catch (IllegalArgumentException ignored) {
+              live = null;
+            }
+            if (live != null && live.equals(c)) {
+              live.addProperty("pending", true);
+              live.addProperty("status", "待 AI / 人工补充");
+              live.addProperty("origin", errMsg);
+              stateService.putCaseDirect(live);
+            }
+          }
+        }
+      }
+      j.finish(key, added);
+      persistJob(j, persistedRequestJson);
+    }
+  }
+
+  private void persistJob(Job j, String requestJson) {
+    synchronized (j) {
+      String reqJson = requestJson;
+      if (reqJson == null) {
+        AsyncTaskEntity existing = taskMapper.findTaskById(j.uid);
+        reqJson = existing == null ? null : existing.getRequestJson();
+      }
+      AsyncTaskEntity entity =
+          new AsyncTaskEntity(
+              j.uid,
+              j.epoch(),
+              s(j.info, "type"),
+              s(j.info, "state"),
+              G.toJson(j.info),
+              reqJson);
+      if (taskMapper.updateTask(entity) == 0) {
+        taskMapper.insertTask(entity);
+      }
+    }
+  }
+
+  private Job find(String taskId) {
+    require(taskId != null && !taskId.isEmpty(), "任务不存在");
+    Job j = jobs.get(taskId);
+    require(j != null, "任务不存在");
+    return j;
+  }
+
+  private static final class Job {
+    final JsonObject info;
+    final String uid;
+    volatile boolean stop;
+    volatile boolean active;
+
+    Job(JsonObject o) {
+      this.info = o;
+      this.uid = s(o, "id");
+    }
+
+    synchronized long epoch() {
+      try {
+        return info.has("epoch") && !info.get("epoch").isJsonNull()
+            ? info.get("epoch").getAsLong()
+            : 0L;
+      } catch (Exception e) {
+        return 0L;
+      }
+    }
+
+    synchronized JsonObject snapshot() {
+      JsonObject q = new JsonObject();
+      for (Map.Entry<String, JsonElement> e : info.entrySet()) {
+        String k = e.getKey();
+        if (!"request".equals(k) && !"done".equals(k) && !"log".equals(k)) {
+          q.add(k, e.getValue().deepCopy());
+        }
+      }
+      return q;
+    }
+
+    synchronized void set(Object... kv) {
+      for (int i = 0; i < kv.length; i += 2) {
+        info.add((String) kv[i], G.toJsonTree(kv[i + 1]));
+      }
+      info.addProperty("updated", now());
+    }
+
+    synchronized void log(String msg) {
+      JsonArray l = arr(info, "log");
+      if (!info.has("log") || !info.get("log").isJsonArray()) {
+        info.add("log", l);
+      }
+      l.add(now() + "  " + msg);
+      while (l.size() > 100) {
+        l.remove(0);
+      }
+    }
+
+    void check() {
+      if (stop) {
+        throw new CancellationException();
+      }
+    }
+
+    synchronized void tally(String key) {
+      set(key, n(info, key, 0) + 1);
+    }
+
+    synchronized void finish(String key, int added) {
+      JsonArray done = arr(info, "done");
+      if (!info.has("done") || !info.get("done").isJsonArray()) {
+        info.add("done", done);
+      }
+      done.add(key);
+      set("count", done.size(), "found", n(info, "found", 0) + added);
+      log(s(info, "current") + " · " + added + " 项");
+    }
+
+    synchronized boolean done(String key) {
+      return arr(info, "done").contains(new JsonPrimitive(key));
+    }
+
+    synchronized JsonObject logs() {
+      return jo("log", arr(info, "log").deepCopy(), "task", snapshot());
+    }
+  }
+}

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.DriverMapper">
+
+    <select id="findAll" resultType="com.dbmigration.tester.model.DriverEntity">
+        SELECT id, name, driver_class, file_name, created_at
+        FROM drivers
+        ORDER BY created_at ASC, id ASC
+    </select>
+
+    <select id="findById" resultType="com.dbmigration.tester.model.DriverEntity">
+        SELECT id, name, driver_class, file_name, created_at
+        FROM drivers
+        WHERE id = #{id}
+    </select>
+
+    <insert id="insert" parameterType="com.dbmigration.tester.model.DriverEntity">
+        INSERT INTO drivers (id, name, driver_class, file_name, created_at)
+        VALUES (#{id}, #{name}, #{driverClass}, #{fileName}, #{createdAt})
+    </insert>
+
+    <update id="update" parameterType="com.dbmigration.tester.model.DriverEntity">
+        UPDATE drivers
+        SET name = #{name},
+            driver_class = #{driverClass},
+            file_name = #{fileName},
+            created_at = #{createdAt}
+        WHERE id = #{id}
+    </update>
+
+    <delete id="deleteById">
+        DELETE FROM drivers
+        WHERE id = #{id}
+    </delete>
+
+</mapper>

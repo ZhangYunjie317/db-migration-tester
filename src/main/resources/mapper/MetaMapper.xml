@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.MetaMapper">
+
+    <select id="get" resultType="java.lang.String">
+        SELECT meta_value
+        FROM kv_meta
+        WHERE meta_key = #{key}
+    </select>
+
+    <insert id="insert">
+        INSERT INTO kv_meta (meta_key, meta_value)
+        VALUES (#{key}, #{value})
+    </insert>
+
+    <update id="update">
+        UPDATE kv_meta
+        SET meta_value = #{value}
+        WHERE meta_key = #{key}
+    </update>
+
+    <delete id="delete">
+        DELETE FROM kv_meta
+        WHERE meta_key = #{key}
+    </delete>
+
+</mapper>
