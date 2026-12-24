@@ -1,12 +1,17 @@
 * {
   box-sizing: border-box;
 }
+html,
 body {
   margin: 0;
   background: #f4f6f9;
   color: #172436;
-  font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
   font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 aside {
   position: fixed;
@@ -39,7 +44,7 @@ aside {
 }
 small {
   display: block;
-  font-size: 10px;
+  font-size: 12px;
   color: #9db1c7;
   margin-top: 4px;
   font-weight: 400;
@@ -96,7 +101,7 @@ h3 {
 .eyebrow,
 .muted {
   font-size: 12px;
-  color: #697b90;
+  color: #4f667a;
 }
 .card {
   background: #fff;
@@ -144,18 +149,28 @@ button {
   padding: 9px 13px;
   font: inherit;
   font-size: 13px;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 button:hover {
-  filter: brightness(0.92);
+  background: #005b56;
+  border-color: #005b56;
 }
 button.quiet {
   background: white;
   color: #285c84;
   border-color: #ccd9e6;
 }
+button.quiet:hover {
+  background: #f1f6f9;
+  border-color: #adc5d3;
+}
 button.danger {
   background: #a23e3d;
   border-color: #a23e3d;
+}
+button.danger:hover {
+  background: #8a302f;
+  border-color: #8a302f;
 }
 button:disabled {
   opacity: 0.5;
@@ -182,7 +197,7 @@ input[type="checkbox"] {
   width: auto;
 }
 textarea {
-  font-family: Consolas, monospace;
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
   min-height: 75px;
   resize: vertical;
 }
@@ -200,8 +215,9 @@ td {
   overflow-wrap: anywhere;
 }
 th {
-  color: #5e7185;
+  color: #3f5568;
   font-size: 12px;
+  font-weight: 600;
   background: #f7f9fc;
 }
 td button {
@@ -210,6 +226,7 @@ td button {
   font-size: 12px;
 }
 pre {
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
   background: #f1f5f9;
   padding: 12px;
   border-radius: 7px;
@@ -387,6 +404,11 @@ button.metric {
   font-weight: 500;
   border-top: 3px solid #258e86;
 }
+button.metric:hover {
+  background: #f7fbfc;
+  border-color: #b7d2d9;
+  border-top-color: #006e68;
+}
 .stat {
   color: #15364e;
   font-size: 30px;
@@ -431,11 +453,11 @@ summary {
   color: #255171;
 }
 small {
-  color: #617c92;
-  font-size: 11px;
+  color: #4f697f;
+  font-size: 12px;
 }
 .brand small {
-  color: #aac3d2;
+  color: #b7d0df;
 }
 .group summary {
   padding: 4px 8px 10px;
@@ -452,6 +474,10 @@ small {
 .leaf button {
   border: 0;
   background: transparent;
+}
+.leaf button:hover {
+  background: transparent;
+  border-color: transparent;
 }
 .leaf .badge {
   font-size: 11px;
@@ -683,9 +709,9 @@ button:disabled {
 }
 .sider-footer .foot {
   margin-top: 0;
-  line-height: 1.4;
-  font-size: 11px;
-  color: #7e9bb3;
+  line-height: 1.45;
+  font-size: 12px;
+  color: #9cb8cd;
   padding: 0 2px;
 }
 .foot-single {
@@ -698,11 +724,11 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #93afc5;
+  color: #b8d1e3;
   min-width: 0;
 }
 .foot-sep {
-  opacity: 0.55;
+  opacity: 0.65;
   flex-shrink: 0;
 }
 .foot-java {
@@ -710,25 +736,24 @@ button:disabled {
   flex-shrink: 0;
 }
 .mon-mono {
-  font-family: Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
+  font-family: "Cascadia Mono", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, Monaco, monospace;
   font-variant-numeric: tabular-nums;
 }
 .engine-card {
   padding: 10px 11px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.045);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  color: #cbd8e6;
-  font-size: 11px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: #dce8f2;
+  font-size: 12px;
   cursor: pointer;
-  transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.18s ease;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 .engine-card:hover,
 .engine-card:focus-visible {
   outline: none;
-  border-color: rgba(76, 223, 194, 0.48);
-  background: rgba(255, 255, 255, 0.085);
-  transform: translateY(-1px);
+  border-color: rgba(76, 223, 194, 0.55);
+  background: rgba(255, 255, 255, 0.095);
 }
 .engine-card-head {
   display: flex;
@@ -742,22 +767,20 @@ button:disabled {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  font-weight: 500;
-  color: #eef6fb;
+  font-weight: 600;
+  color: #f6fbff;
   white-space: nowrap;
 }
 .engine-dot,
 .monitor-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: currentColor;
   display: inline-block;
   flex-shrink: 0;
 }
 .monitor-dot {
-  width: 7px;
-  height: 7px;
   color: #006e68;
 }
 .engine-dot.is-pulse,
@@ -777,8 +800,8 @@ button:disabled {
   }
 }
 .engine-meta-tag {
-  font-size: 11px;
-  color: #7ea1bc;
+  font-size: 11.5px;
+  color: #a4c1d7;
   white-space: nowrap;
 }
 .engine-metrics {
@@ -796,12 +819,12 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  font-size: 11px;
-  color: #9eb7cb;
+  font-size: 11.5px;
+  color: #bdd3e4;
 }
 .engine-metric-row strong {
-  color: #eef6fb;
-  font-weight: 500;
+  color: #ffffff;
+  font-weight: 600;
 }
 .engine-wait-alert {
   color: #fca5a5 !important;
@@ -812,9 +835,9 @@ button:disabled {
 }
 .engine-bar,
 .engine-stacked-bar {
-  height: 3.5px;
+  height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.12);
   overflow: hidden;
   display: flex;
   width: 100%;
@@ -1106,5 +1129,122 @@ button:disabled {
   }
   .pool-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* 2K / 4K High-Resolution Display Adaptation */
+@media (min-width: 1920px) {
+  html,
+  body {
+    font-size: 15px;
+  }
+  aside {
+    width: 234px;
+    padding: 28px 16px;
+  }
+  main {
+    margin-left: 234px;
+    padding: 32px 3.5%;
+    max-width: 2200px;
+  }
+  nav button {
+    font-size: 15px;
+    padding: 12px 16px;
+  }
+  h1 {
+    font-size: 27px;
+  }
+  h2 {
+    font-size: 18px;
+  }
+  h3 {
+    font-size: 15px;
+  }
+  table {
+    font-size: 14px;
+  }
+  th,
+  label,
+  .eyebrow,
+  .muted,
+  .badge {
+    font-size: 13px;
+  }
+  button {
+    font-size: 14px;
+    padding: 10px 15px;
+  }
+  .stat {
+    font-size: 34px;
+  }
+  .engine-card {
+    padding: 12px 13px;
+  }
+  .engine-status-label {
+    font-size: 13px;
+  }
+  .engine-meta-tag,
+  .engine-metric-row,
+  .sider-footer .foot {
+    font-size: 12px;
+  }
+  .monitor-drawer {
+    width: min(720px, 95vw);
+  }
+  .pool-kpi-label,
+  .pool-kpi-sub,
+  .monitor-runtime-strip,
+  .pool-legend-row,
+  .pool-item-metrics,
+  .mon-pill {
+    font-size: 12px;
+  }
+  .pool-kpi-val {
+    font-size: 24px;
+  }
+}
+
+@media (min-width: 2400px) {
+  html,
+  body {
+    font-size: 16px;
+  }
+  aside {
+    width: 256px;
+    padding: 30px 18px;
+  }
+  main {
+    margin-left: 256px;
+    padding: 36px 4%;
+    max-width: 2600px;
+  }
+  nav button {
+    font-size: 16px;
+    padding: 13px 16px;
+  }
+  h1 {
+    font-size: 30px;
+  }
+  h2 {
+    font-size: 19px;
+  }
+  table,
+  textarea,
+  pre {
+    font-size: 15px;
+  }
+  .stat {
+    font-size: 38px;
+  }
+  .engine-status-label {
+    font-size: 14px;
+  }
+  .engine-meta-tag,
+  .engine-metric-row,
+  .sider-footer .foot {
+    font-size: 13px;
+  }
+  .monitor-drawer {
+    width: min(780px, 95vw);
   }
 }
