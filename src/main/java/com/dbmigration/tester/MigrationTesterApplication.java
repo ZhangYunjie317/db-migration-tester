@@ -30,7 +30,7 @@ public class MigrationTesterApplication {
         MigrationProperties props = ctx.getBean(MigrationProperties.class);
         AppSecurityFilter securityFilter = ctx.getBean(AppSecurityFilter.class);
 
-        String version = env.getProperty("migration.version", "0.3.0");
+        String version = env.getProperty("migration.version", "0.3.1");
         String host = env.getProperty("server.address", "0.0.0.0");
         String port = env.getProperty("local.server.port");
         if (port == null || port.trim().isEmpty()) {

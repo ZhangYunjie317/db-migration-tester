@@ -44,4 +44,9 @@
         WHERE id = #{id}
     </delete>
 
+    <update id="markReady">
+        UPDATE test_cases
+        SET pending = FALSE, status = '参数已就绪', payload_json = #{payload}, updated_at = #{updatedAt}
+        WHERE id = #{id} AND payload_json = #{previous}
+    </update>
 </mapper>

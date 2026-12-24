@@ -91,6 +91,7 @@ public class JdbcConnectionManager {
           if (pooled.physical.isReadOnly()) {
             pooled.physical.setReadOnly(false);
           }
+          applySchema(pooled.physical, ds.getSchemaName());
           return wrapConnection(sourceId, pooled.physical, deque, capturedEpoch);
         } catch (Exception e) {
           closeQuietly(pooled.physical);
@@ -118,7 +119,43 @@ public class JdbcConnectionManager {
       physical = loaded.driver.connect(ogUrl, props);
     }
     JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
-    return wrapConnection(sourceId, physical, deque, capturedEpoch);
+    try {
+      applySchema(physical, ds.getSchemaName());
+      return wrapConnection(sourceId, physical, deque, capturedEpoch);
+    } catch (Exception e) {
+      closeQuietly(physical);
+      throw e;
+    }
+  }
+
+  static void validateSchema(String schema) {
+    JsonUtil.require(schema.isEmpty() || schema.matches("[A-Za-z_][A-Za-z0-9_$]{0,127}"),
+        "Schema 仅支持普通标识符，请勿填写引号、点或 SQL");
+  }
+
+  private static void applySchema(Connection c, String schema) throws SQLException {
+    if (schema == null || schema.isEmpty()) {
+      return;
+    }
+    validateSchema(schema);
+    String product = c.getMetaData().getDatabaseProductName().toLowerCase(java.util.Locale.ROOT);
+    boolean oracle = product.contains("oracle");
+    boolean h2 = product.equals("h2");
+    String name = oracle || h2 ? schema.toUpperCase(java.util.Locale.ROOT)
+        : schema.toLowerCase(java.util.Locale.ROOT);
+    try (java.sql.Statement st = c.createStatement()) {
+      String prefix = oracle ? "ALTER SESSION SET CURRENT_SCHEMA = "
+          : h2 ? "SET SCHEMA " : "SET search_path TO ";
+      st.execute(prefix + "\"" + name + "\"");
+      // GaussDB can accept a search path even when the schema is inaccessible.
+      String check = oracle ? "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL"
+          : "SELECT CURRENT_SCHEMA";
+      try (java.sql.ResultSet rs = st.executeQuery(check)) {
+        if (!rs.next() || !name.equals(rs.getString(1))) {
+          throw new SQLException("Schema 不存在或当前用户无权访问");
+        }
+      }
+    }
   }
 
   public void evictSource(String sourceId) {

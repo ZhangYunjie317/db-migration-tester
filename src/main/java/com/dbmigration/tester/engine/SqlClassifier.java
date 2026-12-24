@@ -33,6 +33,14 @@ public final class SqlClassifier {
    * 字面量替换为 ''，注释替换为空格。
    */
   public static String stripCommentsAndLiterals(String sql) {
+    return strip(sql, true);
+  }
+
+  static String stripComments(String sql) {
+    return strip(sql, false);
+  }
+
+  private static String strip(String sql, boolean maskLiterals) {
     if (sql == null || sql.isEmpty()) {
       return "";
     }
@@ -58,7 +66,7 @@ public final class SqlClassifier {
           i++;
         }
       } else if (c == '\'') {
-        out.append("''");
+        int start = i;
         i++;
         while (i < len) {
           if (sql.charAt(i) == '\'') {
@@ -71,6 +79,7 @@ public final class SqlClassifier {
           }
           i++;
         }
+        out.append(maskLiterals ? "''" : sql.substring(start, i));
       } else {
         out.append(c);
         i++;

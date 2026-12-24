@@ -18,5 +18,8 @@ public interface TestCaseMapper {
 
   int update(TestCaseEntity entity);
 
+  int markReady(@Param("id") String id, @Param("previous") String previous,
+      @Param("payload") String payload, @Param("updatedAt") String updatedAt);
+
   int deleteById(@Param("id") String id);
 }

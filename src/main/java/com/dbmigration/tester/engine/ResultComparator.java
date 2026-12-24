@@ -186,15 +186,17 @@ public class ResultComparator {
     return index;
   }
 
-  private static Map<String, Integer> keyed(JsonObject q, String names) {
+  static Map<String, Integer> keyed(JsonObject q, String names) {
     Map<String, Integer> out = new LinkedHashMap<String, Integer>();
     int i = 0;
     for (JsonElement el : arr(q, "rows")) {
       JsonArray value = new JsonArray();
       JsonArray row = el.getAsJsonArray();
-      for (String key : names.split(",")) {
+      for (String key : names.split(",", -1)) {
         int ix = col(q, key.trim());
-        if (ix < 0 || ix >= row.size() || row.get(ix).isJsonNull()) {
+        if (ix < 0 || ix >= row.size() || row.get(ix).isJsonNull()
+            || (row.get(ix).isJsonPrimitive() && row.get(ix).getAsJsonPrimitive().isString()
+                && row.get(ix).getAsString().trim().isEmpty())) {
           return null;
         }
         value.add(row.get(ix));

@@ -708,7 +708,7 @@ export default function App() {
           <span className="logo">↔</span>
           <div>
             迁移测试平台
-            <small>DB Migration Tester · 0.3.0</small>
+            <small>DB Migration Tester · 0.3.1</small>
           </div>
         </div>
         <nav id="nav">

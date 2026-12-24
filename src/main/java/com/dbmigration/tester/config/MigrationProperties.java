@@ -11,7 +11,7 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "migration")
 public class MigrationProperties {
 
-  private String version = "0.3.0";
+  private String version = "0.3.1";
   private String dataDir = "migration-data";
   private boolean shared = false;
   private String sharedToken = "";

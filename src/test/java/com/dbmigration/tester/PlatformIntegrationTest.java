@@ -96,9 +96,94 @@ class PlatformIntegrationTest {
         return parse(resp.getBody());
     }
 
+    private void verifyDraftWorkflow(HttpHeaders headers, JsonObject left, JsonObject right)
+            throws Exception {
+        for (JsonObject ds : new JsonObject[] {left, right}) {
+            ds.addProperty("schema", "bad;schema");
+            assertThrows(IllegalArgumentException.class, () -> stateService.saveItem("sources", ds));
+            ds.addProperty("schema", "demo");
+            stateService.saveItem("sources", ds);
+            assertEquals("demo", s(stateService.getItem("sources", s(ds, "id")), "schema"));
+        }
+        String sql = "SELECT a.id FROM sample_row a WHERE a.id=#{id} AND EXISTS "
+                + "(SELECT 1 FROM sample_row b WHERE b.id=a.id AND b.label='A AND B')";
+        JsonObject original = stateService.saveItem("cases", jo("name", "nested", "service", "Example_Orders",
+                "oldScript", sql, "newScript", sql, "source", s(left, "id"), "target", s(right, "id"),
+                "params", jo(), "pending", true, "status", "待验证"));
+        String cid = s(original, "id");
+        JsonObject page = callMcpTool(headers, "get_pending_cases", jo("service", "orders", "limit", 1));
+        assertEquals(cid, s(arr(page, "items").get(0).getAsJsonObject(), "caseId"));
+        JsonObject metadata = callMcpTool(headers, "get_table_metadata", jo("caseId", cid, "table", "sample_row", "mode", "full"));
+        assertEquals("demo", s(callMcpTool(headers, "get_case_detail", jo("caseId", cid)), "sourceSchema"));
+        assertEquals(2, arr(obj(metadata, "target"), "columns").size());
+        JsonObject draft = callMcpTool(headers, "generate_test_parameters", jo("caseId", cid));
+        assertTrue(b(draft, "readyToRun"), draft.toString());
+        String draftId = s(draft, "draftId");
+        assertFalse(draftId.isEmpty());
+        assertNotEquals(cid, draftId);
+        assertEquals(7, n(obj(stateService.getItem("cases", draftId), "params"), "id", -1));
+        assertEquals("执行通过", s(callMcpTool(headers, "run_select_tests", jo("caseId", draftId)), "status"));
+        assertTrue(b(stateService.getItem("cases", cid), "pending"));
+        String nested = "SELECT a.id FROM sample_row a WHERE /* keep filters */ a.label='A AND B' "
+                + "AND EXISTS (SELECT 1 FROM events e WHERE e.row_id=a.id AND e.event_day=#{day})";
+        JsonObject dated = original.deepCopy();
+        dated.remove("id");
+        dated.addProperty("oldScript", nested);
+        dated.addProperty("newScript", nested);
+        String datedId = s(stateService.saveItem("cases", dated), "id");
+        JsonObject datedDraft = callMcpTool(headers, "generate_test_parameters", jo("caseId", datedId));
+        assertTrue(b(datedDraft, "readyToRun"), datedDraft.toString());
+        JsonObject values = obj(stateService.getItem("cases", s(datedDraft, "draftId")), "params");
+        assertEquals("date", s(obj(values, "day"), "$type"));
+        assertFalse(datedDraft.toString().contains("2022-03-04"));
+        JsonObject missing = original.deepCopy();
+        missing.remove("id");
+        missing.addProperty("oldScript", sql + " AND a.id=99");
+        String missingId = s(stateService.saveItem("cases", missing), "id");
+        JsonObject noHit = callMcpTool(headers, "generate_test_parameters", jo("caseId", missingId));
+        assertFalse(b(noHit, "readyToRun"));
+        assertFalse(noHit.has("draftId"));
+        assertFalse(s(noHit, "nextHint").isEmpty());
+        JsonObject args = jo("caseId", cid, "values", jo("id", 7));
+        String single = s(callMcpTool(headers, "update_test_cases", args), "draftId");
+        assertEquals(draftId, single);
+        JsonObject copy = stateService.getItem("cases", single);
+        copy.remove("id");
+        copy.remove("baseCaseId");
+        String legacy = s(stateService.saveItem("cases", copy), "id");
+        JsonObject saved = stateService.getItem("cases", single);
+        assertTrue(b(saved, "pending"));
+        assertEquals("执行通过", s(postApi("run", saved), "status"));
+        assertFalse(b(stateService.getItem("cases", single), "pending"));
+        assertFalse(stateService.markValidated(originalWithDifferentParams(original)));
+        JsonObject job = postApi("start", jo("type", "执行", "ids",
+                java.util.Arrays.asList(single, legacy, cid)));
+        JsonObject snapshot = jo();
+        for (int i = 0; i < 100; i++) {
+            snapshot = obj(postApi("logs", jo("id", s(job, "id"))), "task");
+            if ("完成".equals(s(snapshot, "state"))) break;
+            Thread.sleep(100);
+        }
+        assertEquals(2, n(snapshot, "passed", -1), snapshot.toString());
+        assertEquals(1, n(snapshot, "skipped", -1));
+        assertFalse(b(stateService.getItem("cases", legacy), "pending"));
+        assertTrue(b(stateService.getItem("cases", cid), "pending"));
+    }
+
+    private JsonObject originalWithDifferentParams(JsonObject original) {
+        JsonObject edited = original.deepCopy();
+        edited.add("params", jo("id", 7));
+        return edited;
+    }
+
     private void initH2(String url) throws Exception {
         try (Connection c = DriverManager.getConnection(url, "sa", "");
                 Statement st = c.createStatement()) {
+            st.execute("CREATE SCHEMA demo");
+            st.execute("CREATE TABLE demo.sample_row(id INT PRIMARY KEY, label VARCHAR(40))");
+            st.execute("INSERT INTO demo.sample_row VALUES(7,'A AND B'),(9,'ignored')");
+            st.execute("CREATE TABLE demo.events(row_id INT, event_day DATE)");
+            st.execute("INSERT INTO demo.events VALUES (7, DATE '2022-03-04')");
             st.execute("CREATE TABLE dept(id INT PRIMARY KEY, code VARCHAR(20))");
             st.execute("CREATE TABLE users(id INT PRIMARY KEY, dept_id INT, name VARCHAR(40), status INT)");
             st.execute("INSERT INTO dept VALUES(1,'D001'),(2,'D002')");
@@ -235,6 +320,8 @@ class PlatformIntegrationTest {
         assertFalse(b(dmlRun, "gaussCommitted"));
         assertTrue(s(dmlRun, "status").contains("已回滚"));
 
+        verifyBatchDmlReport(dmlReq);
+
         // 8. HTTP PATCH native support + SSRF cloud metadata block
         HttpServer mockHttp = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockHttp.createContext(
@@ -297,7 +384,7 @@ class PlatformIntegrationTest {
         assertEquals("2025-11-25", mcpResp.getHeaders().getFirst("MCP-Protocol-Version"));
         assertFalse(mcpResp.getBody().contains("\n  "), "MCP response must be compact JSON without pretty-print");
         JsonObject mcpResult = obj(parse(mcpResp.getBody()), "result");
-        assertEquals("0.3.0", s(obj(mcpResult, "serverInfo"), "version"));
+        assertEquals("0.3.1", s(obj(mcpResult, "serverInfo"), "version"));
 
         // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 200
         ResponseEntity<String> parseErrResp =
@@ -440,6 +527,7 @@ class PlatformIntegrationTest {
         assertTrue(G_COMPACT.toJson(budgeted).length() <= 2000);
         postApi("mcp/settings", jo("maxResponseChars", 12000));
 
+        verifyDraftWorkflow(mcpHeaders, s1, s2);
         // 10. All 4 report exports
         JsonArray expIds = new JsonArray();
         expIds.add(s(passRun, "id"));
@@ -462,6 +550,34 @@ class PlatformIntegrationTest {
         JsonArray commits = parseElement(commitsResp.getBody()).getAsJsonArray();
         assertTrue(commits.size() >= 1);
         assertTrue(commits.get(0).getAsJsonObject().has("parents"));
+    }
+
+    private void verifyBatchDmlReport(JsonObject template) throws Exception {
+        JsonObject item = template.deepCopy();
+        item.remove("id");
+        item.addProperty("name", "batch-dml-difference");
+        item.addProperty("oldScript", "UPDATE users SET status=11 WHERE id=10");
+        item.addProperty("newScript", "UPDATE users SET status=12 WHERE id=10");
+        JsonObject saved = stateService.saveItem("cases", item);
+        JsonObject job = postApi("start", jo("type", "执行", "confirmWrite", true,
+                "ids", Collections.singletonList(s(saved, "id"))));
+        JsonObject task = jo();
+        for (int i = 0; i < 100; i++) {
+            task = obj(postApi("logs", jo("id", s(job, "id"))), "task");
+            if ("完成".equals(s(task, "state"))) break;
+            Thread.sleep(100);
+        }
+        assertEquals("完成", s(task, "state"));
+        assertEquals(0, n(task, "passed", -1));
+        assertEquals(1, n(task, "review", -1), task.toString());
+        JsonObject run = stateService.listItems("runs").stream()
+                .filter(r -> s(job, "id").equals(s(r, "batch"))).findFirst().get();
+        assertEquals("数据差异", s(run, "status"));
+        JsonObject req = jo("ids", Collections.singletonList(s(run, "id")));
+        String report = new String(reportService.generateReport("json", req), StandardCharsets.UTF_8);
+        JsonObject exported = parseElement(report).getAsJsonArray().get(0).getAsJsonObject();
+        assertEquals("数据差异", s(exported, "status"));
+        assertEquals("数据差异", s(exported, "difference"));
     }
 
     private JsonObject callMcpTool(HttpHeaders headers, String toolName, JsonObject arguments) {

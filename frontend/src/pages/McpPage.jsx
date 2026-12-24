@@ -41,7 +41,8 @@ export default function McpPage({
         prettyJson({
           mcpServers: {
             'migration-tester': {
-              type: 'http',
+              transportType: 'streamable-http',
+              timeout: 60,
               url,
               headers: { Authorization: `Bearer ${mcp.token}` },
             },

@@ -19,6 +19,7 @@ function buildInitialFields(caseItem, draft) {
     oldScript: c.oldScript || '',
     newScript: c.newScript || '',
     paramsText: prettyJson(c.params || {}),
+    keys: c.keys || '',
     oldVerify: c.oldVerify || '',
     newVerify: c.newVerify || '',
     emptyStringAsNull: Boolean(c.emptyStringAsNull),
@@ -113,6 +114,7 @@ export function CaseEditor({
       oldScript: fields.oldScript,
       newScript: fields.newScript,
       params,
+      keys: (fields.keys || '').trim(),
       oldVerify: fields.oldVerify,
       newVerify: fields.newVerify,
       emptyStringAsNull: Boolean(fields.emptyStringAsNull),
@@ -415,6 +417,14 @@ export function CaseEditor({
         ) : null}
       </div>
 
+      <label htmlFor="caseKeys">业务键（多列用英文逗号分隔）</label>
+      <input
+        id="caseKeys"
+        value={fields.keys || ''}
+        placeholder="例如 tenant_id,order_no"
+        onChange={(e) => updateField('keys', e.target.value)}
+      />
+      <p className="muted">增删改留空按 id 校验。业务键缺失、重复、为空，或双库结果不一致时禁止提交。</p>
       <details>
         <summary>自定义验证查询</summary>
         <div className="split">

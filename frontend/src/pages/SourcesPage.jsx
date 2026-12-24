@@ -6,6 +6,7 @@ export function SourceEditorForm({ source, drivers, onSave, onError }) {
   const [driver, setDriver] = useState(source?.driver || '');
   const [role, setRole] = useState(source?.role || '');
   const [url, setUrl] = useState(source?.url || '');
+  const [schema, setSchema] = useState(source?.schema || '');
   const [user, setUser] = useState(source?.user || '');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -39,6 +40,7 @@ export function SourceEditorForm({ source, drivers, onSave, onError }) {
         driver,
         role,
         url: url.trim(),
+        schema: schema.trim(),
         user,
         password,
       });
@@ -124,6 +126,15 @@ export function SourceEditorForm({ source, drivers, onSave, onError }) {
         </button>
       </details>
 
+      <label htmlFor="sschema">默认 Schema（可选）</label>
+      <input
+        id="sschema"
+        value={schema}
+        onChange={(e) => setSchema(e.target.value)}
+        maxLength={128}
+        placeholder="留空使用数据库默认值"
+      />
+      <p className="muted">填写普通名称，不加引号。保存后请测试连接。已带 Schema 的表名仍按原 SQL 执行。</p>
       <label htmlFor="suser">数据库用户</label>
       <input
         id="suser"
@@ -212,6 +223,7 @@ export default function SourcesPage({
               <th>名称</th>
               <th>JDBC URL</th>
               <th>用户</th>
+              <th>默认 Schema</th>
               <th>驱动</th>
               <th>操作</th>
             </tr>
@@ -223,6 +235,7 @@ export default function SourcesPage({
                   <td>{x.name}</td>
                   <td>{x.url}</td>
                   <td>{x.user}</td>
+                  <td>{x.schema || '数据库默认'}</td>
                   <td>{driverNameById(x.driver)}</td>
                   <td>
                     <button
@@ -253,7 +266,7 @@ export default function SourcesPage({
               ))
             ) : (
               <tr>
-                <td colSpan={5} className="muted">
+                <td colSpan={6} className="muted">
                   暂无记录
                 </td>
               </tr>

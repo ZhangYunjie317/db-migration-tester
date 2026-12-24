@@ -6,6 +6,7 @@ public class DataSourceEntity {
   private String name;
   private String driverId;
   private String role;
+  private String schemaName;
   private String url;
   private String username;
   private String encryptedPassword;
@@ -54,6 +55,14 @@ public class DataSourceEntity {
 
   public void setDriverId(String driverId) {
     this.driverId = driverId;
+  }
+
+  public String getSchemaName() {
+    return schemaName;
+  }
+
+  public void setSchemaName(String schemaName) {
+    this.schemaName = schemaName;
   }
 
   public String getRole() {

@@ -308,7 +308,9 @@ public class McpBridgeService {
               "capabilities",
               jo("tools", jo("listChanged", false)),
               "instructions",
-              s(cfg, "guide"));
+              s(cfg, "guide") + "\n已知参数用 validate_test_parameters。未知参数优先直接调用 "
+                  + "generate_test_parameters（支持 caseIds），无需先采样。按 nextHint 操作，"
+                  + "用返回的 draftId 执行查询和查看历史，不重复失败请求，不绕过 MCP 调用 REST。");
     } else if ("ping".equals(method)) {
       result = new JsonObject();
     } else if ("tools/list".equals(method)) {
@@ -580,7 +582,7 @@ public class McpBridgeService {
             "get_pending_cases",
             ruleDesc(rules, "get_pending_cases"),
             propsOf(
-                prop("service", "string", "按微服务名过滤（可选）"),
+                prop("service", "string", "按微服务名片段过滤，忽略大小写（可选）"),
                 propEnum("scope", "查询范围：pending=待补参/待验证，all=全部用例", Arrays.asList("pending", "all")),
                 prop("status", "string", "按状态关键字过滤（可选）"),
                 prop("keyword", "string", "按用例名或路径模糊过滤（可选）"),
@@ -716,7 +718,7 @@ public class McpBridgeService {
             ruleDesc(rules, "analyze_failed_cases"),
             propsOf(
                 prop("caseId", "string", "按用例 ID 过滤（可选）"),
-                prop("service", "string", "按微服务名过滤（可选）"),
+                prop("service", "string", "按微服务名片段过滤，忽略大小写（可选）"),
                 prop("batchId", "string", "按批次 ID 过滤（可选）"),
                 propInt("limit", "返回明细条数，默认20，最大50", DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT),
                 propInt("offset", "分页偏移量，默认0", 0, 100000)),
@@ -1194,7 +1196,7 @@ public class McpBridgeService {
     List<JsonObject> matched = new ArrayList<JsonObject>();
     for (int i = list.size() - 1; i >= 0; i--) {
       JsonObject x = list.get(i);
-      if (!service.isEmpty() && !service.equals(s(x, "service"))) {
+      if (!service.isEmpty() && !s(x, "service").toLowerCase(Locale.ROOT).contains(service.toLowerCase(Locale.ROOT))) {
         continue;
       }
       boolean isPending = b(x, "pending") || s(x, "status").startsWith("待");
@@ -1234,7 +1236,10 @@ public class McpBridgeService {
               "params",
               paramNames));
     }
-    return paginate(matched, offset, limit);
+    JsonObject page = paginate(matched, offset, limit);
+    page.addProperty("nextHint", matched.isEmpty() ? "请检查服务简称或使用 scope=all"
+        : "核对服务名，直接用 generate_test_parameters(caseId) 取参并验证");
+    return page;
   }
 
   private JsonObject handleGetCaseDetail(String cid, JsonObject q) {
@@ -1262,6 +1267,14 @@ public class McpBridgeService {
     out.add("tables", G_MCP.toJsonTree(tables));
     out.add("paramNames", G_MCP.toJsonTree(paramNames));
     out.add("configuredParamKeys", G_MCP.toJsonTree(new ArrayList<String>(obj(c, "params").keySet())));
+    for (String side : new String[] {"source", "target"}) {
+      try {
+        String schema = s(stateService.getItem("sources", s(c, side)), "schema");
+        out.addProperty(side + "Schema", schema.isEmpty() ? "数据库默认" : schema);
+      } catch (IllegalArgumentException missing) {
+        out.addProperty(side + "Schema", "数据源未配置");
+      }
+    }
     out.addProperty("historyCount", arr(c, "history").size());
     if (!s(c, "warning").isEmpty()) {
       out.addProperty("warning", s(c, "warning"));
@@ -1387,7 +1400,9 @@ public class McpBridgeService {
     TableMeta meta = new TableMeta();
     try (ResultSet rs = md.getColumns(null, schemaToUse, tablePattern, null)) {
       while (rs.next() && meta.columns.size() < 200) {
-        if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))) {
+        if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))
+            && (schemaToUse == null || schemaToUse.isEmpty()
+                || schemaToUse.equalsIgnoreCase(rs.getString("TABLE_SCHEM")))) {
           String colName = rs.getString("COLUMN_NAME");
           String typeName = rs.getString("TYPE_NAME");
           int colSize = rs.getInt("COLUMN_SIZE");
@@ -1417,7 +1432,9 @@ public class McpBridgeService {
     }
     try (ResultSet rs = md.getPrimaryKeys(null, schemaToUse, tablePattern)) {
       while (rs.next()) {
-        if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))) {
+        if (rawTable.equalsIgnoreCase(rs.getString("TABLE_NAME"))
+            && (schemaToUse == null || schemaToUse.isEmpty()
+                || schemaToUse.equalsIgnoreCase(rs.getString("TABLE_SCHEM")))) {
           meta.primaryKeys.add(rs.getString("COLUMN_NAME"));
         }
       }
@@ -1552,6 +1569,7 @@ public class McpBridgeService {
   private JsonObject handleValidateTestParameters(String cid, JsonObject c, JsonObject q)
       throws Exception {
     require(q.has("values") && q.get("values").isJsonObject(), "缺少参数对象 values");
+    require(!s(c, "source").equals(s(c, "target")), "需要不同的两端数据源");
     boolean saveDraft = !q.has("saveDraft") || b(q, "saveDraft");
     JsonObject values = obj(q, "values");
 
@@ -1589,6 +1607,7 @@ public class McpBridgeService {
     if (saveDraft) {
       synchronized (caseValidateLock) {
         JsonObject live = stateService.getItem("cases", cid);
+        require(live.equals(c), "用例已变更，请重新获取详情");
         boolean updateInPlace =
             isDraftCase(live)
                 || (obj(live, "params").equals(values)
@@ -1651,15 +1670,17 @@ public class McpBridgeService {
   }
 
   private JsonObject handleGenerateTestParameters(JsonObject q) throws Exception {
+    // Reserve time for the final pair of validation queries inside a 60 s client call.
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(38);
     List<String> ids = extractCaseIds(q, MAX_BATCH_CASES);
     if (ids.size() == 1 && !q.has("caseIds")) {
-      return generateForSingleCase(ids.get(0));
+      return generateForSingleCase(ids.get(0), deadline);
     }
     JsonArray results = new JsonArray();
     int readyCount = 0;
     for (String idVal : ids) {
       try {
-        JsonObject single = generateForSingleCase(idVal);
+        JsonObject single = generateForSingleCase(idVal, deadline);
         single.addProperty("caseId", idVal);
         if (b(single, "readyToRun")) {
           readyCount++;
@@ -1679,17 +1700,38 @@ public class McpBridgeService {
     return jo("total", ids.size(), "readyCount", readyCount, "results", results);
   }
 
-  private JsonObject generateForSingleCase(String cid) throws Exception {
+  private JsonObject generateForSingleCase(String cid, long deadline) throws Exception {
     JsonObject c = stateService.getItem("cases", cid).deepCopy();
-    JsonObject gen = sqlParameterSampler.generate(c, 1, null);
+    if (System.nanoTime() - deadline >= 0) {
+      return jo("readyToRun", false, "deferred", true, "nextHint", "时间不足，仅对未处理的编号另起小批次");
+    }
+    JsonObject gen = sqlParameterSampler.generate(c, 1, null, deadline);
     JsonArray candidates = arr(gen, "candidates");
     JsonObject row = candidates.size() > 0 ? candidates.get(0).getAsJsonObject() : new JsonObject();
     boolean sampled = b(row, "sampled");
 
+    if (!sampled) {
+      // Do not overwrite an existing validated draft with an unsuccessful probe.
+      JsonArray trials = arr(gen, "trials");
+      JsonObject result = jo("readyToRun", false, "attempts", trials.size(),
+          "paramKeys", gen.get("names"), "note", sanitizeError(s(row, "note")),
+          "nextHint", "用 get_case_detail 核对 Schema 和参数类型，再用 validate_test_parameters 提交值；不要重复采样");
+      if (trials.size() > 0) {
+        JsonObject last = trials.get(trials.size() - 1).getAsJsonObject();
+        if (last.has("error")) {
+          result.addProperty("sanitizedError", sanitizeError(s(last, "error")));
+        } else {
+          result.addProperty("oracle", b(last, "oracle"));
+          result.addProperty("gauss", b(last, "gauss"));
+        }
+      }
+      return result;
+    }
+    require(stateService.getItem("cases", cid).equals(c), "用例已变更，请重新获取详情");
     JsonObject draft = prepareIdempotentDraft(c, "MCP 采样");
     draft.add("params", obj(row, "params").deepCopy());
-    draft.addProperty("pending", !sampled);
-    draft.addProperty("status", sampled ? "参数已就绪" : "待 AI / 人工补充");
+    draft.addProperty("pending", false);
+    draft.addProperty("status", "参数已就绪");
     draft.remove("confirmWrite");
     draft.remove("confirmRisk");
     stateService.putCaseDirect(draft);
@@ -1707,9 +1749,9 @@ public class McpBridgeService {
         "note",
         s(row, "note"),
         "nextHint",
-        sampled
+        "SELECT".equals(safeSqlKind(s(c, "oldScript"), s(c, "newScript")))
             ? "参数已就绪，可直接调用 run_select_tests(caseId='" + draftId + "')"
-            : "自动采样未命中，请用 get_case_detail 分析后调用 validate_test_parameters");
+            : "参数已就绪，写操作须在网页审核");
   }
 
   private JsonObject handleRunSelectTests(JsonObject q) throws Exception {
@@ -1772,6 +1814,8 @@ public class McpBridgeService {
 
   private JsonObject runSingleSelectCase(String cid) throws Exception {
     JsonObject c = stateService.getItem("cases", cid).deepCopy();
+    require(!s(c, "oldScript").trim().isEmpty() && !s(c, "newScript").trim().isEmpty(),
+        "缺少 SQL，请在网页保存两端脚本");
     String skip = sqlExecutionEngine.skipReason(c);
     require(skip.isEmpty() && !b(c, "pending"), "用例未就绪(" + (skip.isEmpty() ? "待验证" : skip) + ")，请先验证参数");
     for (String field : new String[] {"oldScript", "newScript"}) {
@@ -1807,6 +1851,9 @@ public class McpBridgeService {
     }
 
     JsonObject page = paginateSliceRaw(matched, offset, limit, false);
+    if (matched.isEmpty()) {
+      page.addProperty("nextHint", "没有匹配记录。请检查筛选条件，查询草稿请用 draftId 执行并查看结果");
+    }
     return page;
   }
 
@@ -1826,7 +1873,7 @@ public class McpBridgeService {
       if (!cid.isEmpty() && !cid.equals(s(x, "caseId"))) {
         continue;
       }
-      if (!service.isEmpty() && !service.equals(s(x, "service"))) {
+      if (!service.isEmpty() && !s(x, "service").toLowerCase(Locale.ROOT).contains(service.toLowerCase(Locale.ROOT))) {
         continue;
       }
       if (!batchId.isEmpty() && !batchId.equals(s(x, "batch"))) {
@@ -1847,6 +1894,9 @@ public class McpBridgeService {
     }
 
     JsonObject page = paginateSliceRaw(failedRuns, offset, limit, true);
+    if (failedRuns.isEmpty()) {
+      page.addProperty("nextHint", "没有匹配的异常记录。可用 get_test_results 查看运行历史");
+    }
     page.add("summaryByCategory", G_MCP.toJsonTree(categoryCounts));
     return page;
   }
@@ -1885,6 +1935,8 @@ public class McpBridgeService {
     for (JsonObject existing : stateService.listItems("cases")) {
       if (baseId.equals(s(existing, "baseCaseId"))
           && isDraftCase(existing)
+          && s(sourceCase, "source").equals(s(existing, "source"))
+          && s(sourceCase, "target").equals(s(existing, "target"))
           && oldSql.equals(s(existing, "oldScript"))
           && newSql.equals(s(existing, "newScript"))) {
         JsonObject reused = existing.deepCopy();

@@ -52,7 +52,7 @@ public class SqlExecutionEngine {
   private static final Pattern TABLE_EXTRACT_PATTERN =
       Pattern.compile("(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+([a-zA-Z_][\\w.$]*(?:@[\\w.$]+)?)");
   private static final String[] SUMMARY_KEYS =
-      "id caseId batch name time status type difference oracleAffected gaussAffected oracleCommitted gaussCommitted retryOf retryId retryStatus service mode variant"
+      "id caseId batch name time status type difference oracleAffected gaussAffected oracleCommitted gaussCommitted commitBlocked retryOf retryId retryStatus service mode variant"
           .split(" ");
   private static final String[] RECORD_COPY_KEYS =
       new String[] {
@@ -271,6 +271,78 @@ public class SqlExecutionEngine {
     return executeQuery(c, b, props);
   }
 
+  private BoundSqlResult verificationQuery(JsonObject c, String field, JsonObject params) {
+    require(!s(c, field).trim().isEmpty(), "自定义验证需要同时提供两端查询");
+    BoundSqlResult bound = renderer.render(s(c, field), params);
+    renderer.checkRequired(bound);
+    require("SELECT".equals(SqlClassifier.kind(bound.sql)), "验证语句必须为 SELECT");
+    return bound;
+  }
+
+  private String verifyChanges(JsonObject result, String kind, String keys,
+      BoundSqlResult left, BoundSqlResult right, JsonObject preA, JsonObject preZ,
+      JsonObject postA, JsonObject postZ, int x, int y, boolean emptyNull) {
+    if (x != y) {
+      return "影响行数差异";
+    }
+    if (x <= 0) {
+      return "零影响待确认";
+    }
+    if (preA == null || preZ == null || postA == null || postZ == null) {
+      return "无法定位受影响记录，待确认";
+    }
+    JsonObject before = resultComparator.compare(preA, preZ, false, emptyNull);
+    JsonObject after = resultComparator.compare(postA, postZ, false, emptyNull);
+    result.add("beforeComparison", before);
+    result.add("comparison", "DELETE".equals(kind) ? before : after);
+    if (b(before, "truncated") || b(after, "truncated")) {
+      return "部分验证";
+    }
+    if (!b(before, "structureEqual") || !b(after, "structureEqual")) {
+      return "结构差异";
+    }
+    if (!b(before, "rowsEqual") || !b(after, "rowsEqual")) {
+      return "数据差异";
+    }
+    result.addProperty("verificationKeys", keys);
+    if (!validTransition(kind, keys, preA, postA, x)
+        || !validTransition(kind, keys, preZ, postZ, y)) {
+      return "业务键或变更范围待确认";
+    }
+    if ("UPDATE".equals(kind)
+        && (!dmlVerifier.updateVerified(left, preA, postA, x)
+            || !dmlVerifier.updateVerified(right, preZ, postZ, y))) {
+      return "变更字段待确认";
+    }
+    return "测试通过";
+  }
+
+  private static boolean validTransition(String kind, String keys, JsonObject pre,
+      JsonObject post, int affected) {
+    java.util.Map<String, Integer> first = ResultComparator.keyed(pre, keys);
+    java.util.Map<String, Integer> last = ResultComparator.keyed(post, keys);
+    if (first == null || last == null) {
+      return false;
+    }
+    if ("DELETE".equals(kind)) {
+      return first.size() == affected && last.isEmpty();
+    }
+    if ("UPDATE".equals(kind)) {
+      return first.size() == affected && first.keySet().equals(last.keySet());
+    }
+    if (!"INSERT".equals(kind) || last.size() - first.size() != affected) {
+      return false;
+    }
+    for (String key : first.keySet()) {
+      Integer index = last.get(key);
+      if (index == null || !ResultComparator.norm(arr(pre, "rows").get(first.get(key)))
+          .equals(ResultComparator.norm(arr(post, "rows").get(index)))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public JsonObject doRun(JsonObject req) throws Exception {
     JsonObject c = req;
     JsonObject params = obj(c, "params");
@@ -340,14 +412,12 @@ public class SqlExecutionEngine {
         result.add("comparison", d);
         result.addProperty("status", s(d, "status"));
       } else {
-        BoundSqlResult va =
-            s(c, "oldVerify").isEmpty()
-                ? dmlVerifier.verifyBound(old)
-                : renderer.render(s(c, "oldVerify"), params);
-        BoundSqlResult vz =
-            s(c, "newVerify").isEmpty()
-                ? dmlVerifier.verifyBound(ne)
-                : renderer.render(s(c, "newVerify"), params);
+        // Custom checks supplement the actual affected rows, never replace them.
+        BoundSqlResult va = dmlVerifier.verifyBound(old);
+        BoundSqlResult vz = dmlVerifier.verifyBound(ne);
+        boolean custom = !s(c, "oldVerify").isEmpty() || !s(c, "newVerify").isEmpty();
+        BoundSqlResult extraA = custom ? verificationQuery(c, "oldVerify", params) : null;
+        BoundSqlResult extraZ = custom ? verificationQuery(c, "newVerify", params) : null;
         if (va != null) {
           renderer.checkRequired(va);
           require("SELECT".equals(SqlClassifier.kind(va.sql)), "验证语句必须为 SELECT");
@@ -362,6 +432,10 @@ public class SqlExecutionEngine {
         result.add("beforeOracle", G.toJsonTree(preA));
         result.add("beforeGauss", G.toJsonTree(preZ));
 
+        if (custom) {
+          result.add("customBeforeOracle", query(a, extraA));
+          result.add("customBeforeGauss", query(z, extraZ));
+        }
         boolean risk =
             (!s(c, "oldVerify").isEmpty()
                 || !s(c, "newVerify").isEmpty()
@@ -392,51 +466,29 @@ public class SqlExecutionEngine {
         result.add("afterOracle", G.toJsonTree(postA));
         result.add("afterGauss", G.toJsonTree(postZ));
 
-        String status = "待人工确认";
-        if (x != y) {
-          status = "影响行数差异";
-        } else if (x == 0) {
-          status = "零影响待确认";
-        } else if ("DELETE".equals(k)
-            && preA != null
-            && preZ != null
-            && postA != null
-            && postZ != null
-            && n(postA, "count", -1) == 0
-            && n(postZ, "count", -1) == 0
-            && n(preA, "count", -1) == x
-            && n(preZ, "count", -1) == y) {
-          status = "测试通过";
-        } else if ("UPDATE".equals(k)
-            && s(c, "oldVerify").isEmpty()
-            && s(c, "newVerify").isEmpty()
-            && dmlVerifier.updateVerified(old, preA, postA, x)
-            && dmlVerifier.updateVerified(ne, preZ, postZ, y)) {
-          status = "测试通过";
-        } else if ("INSERT".equals(k)
-            && s(c, "oldVerify").isEmpty()
-            && s(c, "newVerify").isEmpty()
-            && preA != null
-            && preZ != null
-            && postA != null
-            && postZ != null
-            && !b(preA, "truncated")
-            && !b(preZ, "truncated")
-            && !b(postA, "truncated")
-            && !b(postZ, "truncated")
-            && n(postA, "count", 0) - n(preA, "count", 0) == x
-            && n(postZ, "count", 0) - n(preZ, "count", 0) == y) {
-          status = "测试通过";
-        } else if (postA != null && postZ != null) {
-          JsonObject d = resultComparator.compare(postA, postZ, false, b(req, "emptyStringAsNull"));
-          result.add("comparison", d);
-          status = "数据差异".equals(s(d, "status")) ? "数据差异" : "执行成功，需确认预期值";
+        String keys = s(c, "keys").trim();
+        if (keys.isEmpty()) {
+          keys = "id";
+        }
+        boolean emptyNull = b(c, "emptyStringAsNull");
+        String status = verifyChanges(result, k, keys, old, ne, preA, preZ, postA, postZ,
+            x, y, emptyNull);
+        if (custom) {
+          JsonObject extraLeft = query(a, extraA);
+          JsonObject extraRight = query(z, extraZ);
+          result.add("customAfterOracle", extraLeft);
+          result.add("customAfterGauss", extraRight);
+          JsonObject check = resultComparator.compare(extraLeft, extraRight, false, emptyNull);
+          result.add("customComparison", check);
+          if ("测试通过".equals(status) && !"测试通过".equals(s(check, "status"))) {
+            status = s(check, "status");
+          }
         }
         result.addProperty("status", status);
-
-        if (commit && (x != y || x == 0)) {
-          result.addProperty("mode", "影响行数不一致或为零，已请求回滚");
-          result.addProperty("status", status + " · 已回滚");
+        result.addProperty("difference", "测试通过".equals(status) ? "一致" : status);
+        if (commit && !"测试通过".equals(status)) {
+          result.addProperty("mode", "禁止提交：" + status);
+          result.addProperty("commitBlocked", true);
         } else if (commit) {
           result.addProperty("commitStarted", true);
           a.commit();
@@ -482,6 +534,10 @@ public class SqlExecutionEngine {
         }
         result.addProperty("error", s(result, "error") + " 回滚异常，请核查两库");
       }
+      if (b(result, "commitBlocked") && !result.has("oracleRollbackError")
+          && !result.has("gaussRollbackError")) {
+        result.addProperty("status", s(result, "status") + " · 已回滚");
+      }
       result.addProperty("oracleCommitted", ca);
       result.addProperty("gaussCommitted", cz);
     }
@@ -510,6 +566,10 @@ public class SqlExecutionEngine {
       int x = n(a, "count", 0);
       int y = n(z, "count", 0);
       retry = (x > 0) != (y > 0);
+      if (x > 0 && y > 0 && s(c, "retryOf").isEmpty()
+          && (b(c, "pending") || s(c, "status").startsWith("历史参数"))) {
+        stateService.markValidated(c);
+      }
 
       String status;
       if (x == 0 || y == 0) {
@@ -537,7 +597,7 @@ public class SqlExecutionEngine {
                           : "一致";
       r.addProperty("difference", b(d, "truncated") ? "截断 · " + diff : diff);
       r.add("alignment", resultComparator.align(a, z, s(c, "keys")));
-    } else if (r.has("oracleAffected")) {
+    } else if (r.has("oracleAffected") && !r.has("difference")) {
       r.addProperty(
           "difference",
           s(r, "oracleAffected").equals(s(r, "gaussAffected")) ? "影响行数相同" : "影响行数差异");
@@ -624,6 +684,35 @@ public class SqlExecutionEngine {
     return t;
   }
 
+  public String batchSkipReason(JsonObject c) {
+    if (b(c, "pending") || s(c, "status").startsWith("历史参数")) {
+      // Old AI drafts may have complete values but no persisted validation flag.
+      try {
+        for (String key : new String[] {"oldScript", "newScript"}) {
+          BoundSqlResult bound = renderer.render(s(c, key), obj(c, "params"));
+          require("SELECT".equals(SqlClassifier.kind(bound.sql)), "写操作参数待验证，请先人工确认");
+          renderer.checkRequired(bound);
+          require(!bound.names.isEmpty() || renderer.extractParamNames(s(c, key)).isEmpty(),
+              "动态条件未绑定，请先确认参数");
+        }
+        require(!s(c, "source").equals(s(c, "target")), "请选择不同的数据源");
+        try (Connection a = connectionManager.connect(s(c, "source"));
+            Connection z = connectionManager.connect(s(c, "target"))) {
+          a.setReadOnly(true);
+          z.setReadOnly(true);
+          a.setAutoCommit(false);
+          z.setAutoCommit(false);
+          JsonObject check = sampler.validate(a, z, c, obj(c, "params"));
+          require(b(check, "valid"), "参数未双端命中，请重新取参");
+        }
+        return "";
+      } catch (Exception e) {
+        return e.getMessage() == null ? "参数验证失败" : e.getMessage();
+      }
+    }
+    return skipReason(c);
+  }
+
   public String skipReason(JsonObject c) {
     try {
       require(!b(c, "pending") && !s(c, "status").startsWith("历史参数"), "参数待验证");
@@ -670,7 +759,13 @@ public class SqlExecutionEngine {
             }
             String[] parts = table.split("\\.");
             String name = parts[parts.length - 1];
-            String schema = parts.length > 1 ? parts[parts.length - 2] : null;
+            String schema = parts.length > 1 ? parts[parts.length - 2] : s(ds, "schema");
+            if (schema.isEmpty()) {
+              schema = null;
+            } else {
+              schema = conn.getMetaData().storesLowerCaseIdentifiers()
+                  ? schema.toLowerCase(Locale.ROOT) : schema.toUpperCase(Locale.ROOT);
+            }
             boolean found = false;
             for (String variant :
                 new String[] {

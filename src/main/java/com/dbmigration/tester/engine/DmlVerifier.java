@@ -203,8 +203,8 @@ public class DmlVerifier {
           }
         }
         verifiedParams++;
-      } else if (qMarks > 0) {
-        // 含函数封装的 ? 赋值无法静态推导预期值，交由人工复核
+      } else {
+        // 任一赋值无法静态推导时均需人工复核。
         return false;
       }
       paramIdx += qMarks;

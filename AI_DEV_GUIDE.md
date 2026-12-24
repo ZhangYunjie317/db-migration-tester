@@ -14,7 +14,7 @@
 ## 1. 项目概览与架构定位
 
 - **项目名称**：Database Migration Tester（`db-migration-tester`）
-- **当前版本**：`0.3.0`
+- **当前版本**：`0.3.1`
 - **远程仓库**：`https://github.com/ZhangYunjie317/db-migration-tester.git`（主分支 `main`）
 - **核心定位**：面向 **Oracle → GaussDB / openGauss** 数据库迁移场景的一站式 SQL 与 HTTP 接口回归测试辅助平台。
 - **核心交付形态**：**单一可执行 Fat JAR**（`target/db-migration-tester.jar`）+ 跨平台一键启停脚本（`start.bat`/`stop.bat`/`start.sh`/`stop.sh`），支持**完全离线运行**与**内网开箱即用**：

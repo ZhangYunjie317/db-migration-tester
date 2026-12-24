@@ -5,10 +5,36 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.dbmigration.tester.engine.MyBatisSqlRenderer;
 import com.dbmigration.tester.engine.SqlClassifier;
 import com.dbmigration.tester.util.OgnlSafetyGuard;
+import com.dbmigration.tester.engine.SqlParameterSampler.Plan;
+import com.dbmigration.tester.model.BoundSqlResult;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class SqlClassifierAndOgnlTest {
+
+    @Test
+    void samplingPreservesNestedFiltersAndRejectsAmbiguousRewrites() {
+        BoundSqlResult bound = new BoundSqlResult();
+        bound.names.add("lo");
+        bound.names.add("hi");
+        bound.sql = "SELECT * FROM t WHERE id BETWEEN ? AND ? AND note='-- AND /*x*/' "
+                + "AND id IN (SELECT id FROM log WHERE x=1 AND y=2 GROUP BY id) ORDER BY id";
+        Plan plan =
+                new Plan(bound);
+        assertEquals(2, plan.names.size());
+        assertTrue(plan.sample.sql.contains("note='-- AND /*x*/'"));
+        assertTrue(plan.sample.sql.contains("x=1 AND y=2 GROUP BY id"));
+        assertFalse(plan.sample.sql.contains("ORDER BY"));
+        for (String unsafe : new String[] {
+                "SELECT * FROM t WHERE a=? OR b=1",
+                "SELECT * FROM t WHERE a=?; DELETE FROM t",
+                "SELECT * FROM t a WHERE NOT EXISTS (SELECT 1 FROM u b WHERE b.id=a.id AND b.x=?)",
+                "SELECT * FROM t a WHERE EXISTS (SELECT 1 FROM u b WHERE b.x=?)"}) {
+            bound.sql = unsafe;
+            assertThrows(IllegalArgumentException.class,
+                    () -> new Plan(bound));
+        }
+    }
 
     @Test
     void allowsSemicolonInsideStringLiteralsAndBlocksMultiStatement() {

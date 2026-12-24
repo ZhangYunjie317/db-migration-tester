@@ -528,9 +528,10 @@ public class TaskService {
           runCase.addProperty("confirmWrite", b(q, "confirmWrite"));
           runCase.addProperty("commit", b(q, "commit"));
           runCase.addProperty("confirmRisk", false);
-          String why = sqlExecutionEngine.skipReason(runCase);
+          String why = sqlExecutionEngine.batchSkipReason(runCase);
           if (!why.isEmpty()) {
             j.tally("skipped");
+            j.log(s(c, "name") + " · 跳过：" + why);
             sqlExecutionEngine.record(runCase, jo("status", "跳过", "error", why));
           } else {
             JsonObject r = sqlExecutionEngine.execute(runCase);

@@ -4,19 +4,19 @@
 <mapper namespace="com.dbmigration.tester.mapper.DataSourceMapper">
 
     <select id="findAll" resultType="com.dbmigration.tester.model.DataSourceEntity">
-        SELECT id, name, driver_id, role, url, username, encrypted_password, created_at
+        SELECT id, name, driver_id, role, schema_name, url, username, encrypted_password, created_at
         FROM data_sources
         ORDER BY created_at ASC, id ASC
     </select>
 
     <select id="findById" resultType="com.dbmigration.tester.model.DataSourceEntity">
-        SELECT id, name, driver_id, role, url, username, encrypted_password, created_at
+        SELECT id, name, driver_id, role, schema_name, url, username, encrypted_password, created_at
         FROM data_sources
         WHERE id = #{id}
     </select>
 
     <select id="findByDriverId" resultType="com.dbmigration.tester.model.DataSourceEntity">
-        SELECT id, name, driver_id, role, url, username, encrypted_password, created_at
+        SELECT id, name, driver_id, role, schema_name, url, username, encrypted_password, created_at
         FROM data_sources
         WHERE driver_id = #{driverId}
     </select>
@@ -28,8 +28,8 @@
     </select>
 
     <insert id="insert" parameterType="com.dbmigration.tester.model.DataSourceEntity">
-        INSERT INTO data_sources (id, name, driver_id, role, url, username, encrypted_password, created_at)
-        VALUES (#{id}, #{name}, #{driverId}, #{role}, #{url}, #{username}, #{encryptedPassword}, #{createdAt})
+        INSERT INTO data_sources (id, name, driver_id, role, schema_name, url, username, encrypted_password, created_at)
+        VALUES (#{id}, #{name}, #{driverId}, #{role}, #{schemaName}, #{url}, #{username}, #{encryptedPassword}, #{createdAt})
     </insert>
 
     <update id="update" parameterType="com.dbmigration.tester.model.DataSourceEntity">
@@ -37,6 +37,7 @@
         SET name = #{name},
             driver_id = #{driverId},
             role = #{role},
+            schema_name = #{schemaName},
             url = #{url},
             username = #{username},
             encrypted_password = #{encryptedPassword}

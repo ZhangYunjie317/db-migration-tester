@@ -1,24 +1,30 @@
-// Keep large database identifiers and decimal values intact on round trips through the editor.
+// Read tokens before JavaScript converts decimals and exponents to binary floats.
 export function parseExact(text) {
-  if (!/\d{15}|\d+\.\d{9}/.test(text)) return JSON.parse(text);
-  if (typeof JSON.rawJSON === 'function') {
-    return JSON.parse(text, (_, v, ctx) =>
-      typeof v === 'number' &&
-      ctx?.source &&
-      (!Number.isSafeInteger(v) || ctx.source.length >= 16)
-        ? JSON.rawJSON(ctx.source)
-        : v,
+  const source = String(text);
+  if (!/[0-9][.eE]|\d{16}/.test(source)) return JSON.parse(source);
+  const raw = typeof JSON.rawJSON === 'function';
+  // Validate the original grammar before the legacy transformation.
+  if (!raw) JSON.parse(source);
+  const exact = (token) => {
+    const exponent = /[eE]([+-]?\d+)$/.exec(token);
+    if (exponent && Math.abs(Number(exponent[1])) > 10000) {
+      throw new RangeError('JSON 数字指数超出支持范围（-10000 至 10000）');
+    }
+    return /[.eE]/.test(token) || !Number.isSafeInteger(Number(token));
+  };
+  if (raw) {
+    return JSON.parse(source, (_, value, context) =>
+      typeof value === 'number' && exact(context.source)
+        ? JSON.rawJSON(context.source)
+        : value,
     );
   }
-  // Legacy browsers cannot attach number tokens directly. Use the same typed-value convention as dates.
-  JSON.parse(text);
   return JSON.parse(
-    text.replace(
+    source.replace(
       /"(?:[^"\\]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?/g,
-      (n) =>
-        n[0] === '"' || (n.length < 16 && Number.isSafeInteger(Number(n)))
-          ? n
-          : JSON.stringify({ $type: 'decimal', value: n }),
+      (token) => token[0] !== '"' && exact(token)
+        ? JSON.stringify({ $type: 'decimal', value: token })
+        : token,
     ),
   );
 }

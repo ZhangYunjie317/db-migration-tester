@@ -335,6 +335,15 @@ public class StateService {
               s(o, "user"),
               encrypted,
               now());
+      String schema = s(o, "schema").trim();
+      if (!o.has("schema") && !existingId.isEmpty()) {
+        DataSourceEntity prior = dataSourceMapper.findById(existingId);
+        if (prior != null && prior.getSchemaName() != null) {
+          schema = prior.getSchemaName();
+        }
+      }
+      JdbcConnectionManager.validateSchema(schema);
+      entity.setSchemaName(schema);
       if (dataSourceMapper.update(entity) == 0) {
         dataSourceMapper.insert(entity);
       }
@@ -618,6 +627,34 @@ public class StateService {
     }
   }
 
+  // A run may finish after someone has edited or deleted the case.
+  @Transactional
+  public boolean markValidated(JsonObject tested) {
+    String cid = s(tested, "id");
+    if (cid.isEmpty()) {
+      return false;
+    }
+    TestCaseEntity entity = testCaseMapper.findById(cid);
+    if (entity == null) {
+      return false;
+    }
+    JsonObject live = parse(entity.getPayloadJson());
+    for (String field : new String[] {"source", "target", "oldScript", "newScript"}) {
+      if (!s(live, field).equals(s(tested, field))) {
+        return false;
+      }
+    }
+    if (!G.toJson(obj(live, "params")).equals(G.toJson(obj(tested, "params")))) {
+      return false;
+    }
+    if (!b(live, "pending") && !s(live, "status").startsWith("历史参数")) {
+      return true;
+    }
+    live.addProperty("pending", false);
+    live.addProperty("status", "参数已就绪");
+    return testCaseMapper.markReady(cid, entity.getPayloadJson(), G.toJson(live), now()) == 1;
+  }
+
   @Transactional
   public void putCaseDirect(JsonObject testCase) {
     require(testCase != null, "用例不能为空");
@@ -741,6 +778,8 @@ public class StateService {
             e.getDriverId(),
             "role",
             e.getRole() == null ? "" : e.getRole(),
+            "schema",
+            e.getSchemaName() == null ? "" : e.getSchemaName(),
             "url",
             e.getUrl(),
             "user",

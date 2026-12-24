@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.3.0）
+## 核心特性与功能模块（V0.3.1）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -143,6 +143,22 @@ java -jar target/db-migration-tester.jar \
 
 ---
 
+## v0.3.1 写入校验与参数精度
+
+仅连接获授权的测试库。默认回滚。用例中的业务键填写两端对应的唯一非空列名，复合键使用英文逗号。留空时按 id 检查，请确认它确实是业务键。只在校验结果集内检查唯一性，不推断数据库主键。两端列名或顺序无法对应时需要复核。
+
+- INSERT 比较写入前后两端的完整结果，检查新增键数量及原有记录是否保持不变。UPDATE 还要求目标键集合稳定、可验证赋值且发生变化。DELETE 比较删除前记录并确认删除后目标集合为空。
+- 自定义校验必须成对提供，不能替代自动核对。影响行数必须相同且大于零。未命中、结果截断、字段差异、无法验证或缺少业务键时，禁止提交。批量执行也遵守此规则。
+- 即使校验通过，仍需明确授权真实提交。两端按顺序提交，无法保证跨库原子性。若出现单边提交警告或提交状态待确认，停止重试，按运行记录逐库核对后人工处置。
+- 高精度小数和科学计数法保留数值文本。旧浏览器使用 decimal 类型包装。编辑器拒绝指数绝对值大于 10000 的数字。目标库的取值范围和小数位仍由实际字段决定。
+- 使用 Node 24 在 frontend 目录运行 npm test 可检查原生及兼容解析路径。后端运行 mvn clean package，双库回归使用两套隔离 H2 数据。
+
+## 默认 Schema 和批量执行
+
+在「数据源」中分别编辑源库和目标库，填写默认 Schema，保存后点击「连接测试」。支持普通标识符，例如源端 DEMO、目标端 demo。留空沿用数据库默认设置。旧库启动时自动补列。选择 Schema 不会授予额外权限，也不会替换 SQL 中已经明确指定的表前缀。名称不正确或无权限时请先检查数据源配置。
+
+已保存的 SELECT 用例单条执行后，若两端均有数据且脚本、参数和数据源没有变化，参数会标记为就绪。结果是否一致仍由比对结论决定。批量执行旧草稿时，平台会先只读验证待确认的 SELECT。缺参、两端未同时命中或写操作待审核时，请查看任务日志中的跳过原因。
+
 ## 内置 HTTP MCP Server（面向 128k 上下文深度优化）
 
 在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`），强制校验 `Authorization: Bearer <token>` 并拒绝浏览器跨源 `Origin` 请求。
@@ -156,6 +172,18 @@ java -jar target/db-migration-tester.jar \
 - **安全执行、诊断与报告**：`run_select_tests`（支持单条/小批量）、`create_dml_task`、`get_test_results`、`analyze_failed_cases`（按错误类别聚合 + 结构差异提示）、`export_test_report`
 
 ---
+
+### 给内网 AI 的最短操作步骤
+
+从 MCP 页面重新复制配置。连接项使用 `"transportType": "streamable-http"` 和数字 `"timeout": 60`。保管好含令牌的配置。
+
+1. 调用 `get_pending_cases({"service":"orders"})`。按服务名片段匹配，忽略大小写。核对完整服务名再选择用例。默认每页 20 条，按实际返回条数递增 offset，limit 最大 50。已知 caseId 时可以直接进入下一步。
+2. 调用 `generate_test_parameters({"caseId":"用例编号"})`。平台在库内采样并用原 SQL 验证两端。readyToRun 为 true 时，保留原用例并生成独立草稿。记录 draftId，不必重复采样、更新和验证。已知参数可直接调用 `validate_test_parameters` 并提供 values。
+3. 需要执行查询时，调用 `run_select_tests({"caseId":"上一步的 draftId"})`。查运行历史也使用这个编号。写操作转交网页人工审核。
+
+失败时先看 nextHint，避免循环重试。用 `get_case_detail({"caseId":"用例编号"})` 获取两端 Schema 配置、关联表和参数名，按需调用 get_table_metadata。参数草稿通过 update_test_cases 创建后，应向 validate_test_parameters 传入草稿编号和相同的 values。readyToRun 表示保存的用例是否已就绪。
+
+采样保留无绑定参数的子查询过滤，支持部分含参数的正向关联 EXISTS（单表别名、SELECT 1、等值关联）。对于外层 OR、复杂嵌套或无法安全推导的条件，提供明确的 values 或人工复核。不要通过 REST 绕过 MCP 执行任意探测语句。采样值留在平台，工具返回摘要。客户端超时不等于数据库查询时限。
 
 ## 本地开发模式（前后端热更新）
 
@@ -175,8 +203,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.3.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.3.0 React 18 + Vite 5 前端源码（11 个业务模块）
+- `pom.xml`、`src/` — V0.3.1 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.3.1 React 18 + Vite 5 前端源码（11 个业务模块）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录

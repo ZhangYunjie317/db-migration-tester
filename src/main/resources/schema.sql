@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS data_sources (
     created_at VARCHAR(32)
 );
 
+ALTER TABLE data_sources ADD COLUMN IF NOT EXISTS schema_name VARCHAR(128);
+
 CREATE TABLE IF NOT EXISTS repos (
     id VARCHAR(64) PRIMARY KEY,
     name VARCHAR(256) NOT NULL,
