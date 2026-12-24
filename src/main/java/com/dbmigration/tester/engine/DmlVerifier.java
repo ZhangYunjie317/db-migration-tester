@@ -174,7 +174,7 @@ public class DmlVerifier {
       if (paramIdx + qMarks > x.values.size()) {
         return false;
       }
-      if (lhs.matches("[\\w$]+") && "?".equals(rhs) && qMarks == 1) {
+      if (lhs.matches("[\\w$]+") && ("?".equals(rhs) && qMarks == 1 || qMarks == 0 && isSimpleLiteral(rhs))) {
         if (Pattern.compile("(?i)\\b" + Pattern.quote(lhs) + "\\b")
             .matcher(strippedWhere)
             .find()) {
@@ -189,7 +189,9 @@ public class DmlVerifier {
         if (ix < 0) {
           return false;
         }
-        String expected = ResultComparator.norm(G.toJsonTree(x.values.get(paramIdx)));
+        Object expectedVal =
+            "?".equals(rhs) ? x.values.get(paramIdx) : parseSimpleLiteral(rhs);
+        String expected = ResultComparator.norm(G.toJsonTree(expectedVal));
         for (JsonElement row : arr(post, "rows")) {
           if (!ResultComparator.norm(row.getAsJsonArray().get(ix)).equals(expected)) {
             return false;
@@ -208,6 +210,40 @@ public class DmlVerifier {
       paramIdx += qMarks;
     }
     return verifiedParams > 0 && changed;
+  }
+
+  private static boolean isSimpleLiteral(String rhs) {
+    if (rhs == null || rhs.isEmpty()) {
+      return false;
+    }
+    if ("NULL".equalsIgnoreCase(rhs)
+        || "TRUE".equalsIgnoreCase(rhs)
+        || "FALSE".equalsIgnoreCase(rhs)) {
+      return true;
+    }
+    if (rhs.matches("-?\\d+(?:\\.\\d+)?")) {
+      return true;
+    }
+    return rhs.length() >= 2
+        && rhs.charAt(0) == '\''
+        && rhs.charAt(rhs.length() - 1) == '\''
+        && rhs.substring(1, rhs.length() - 1).replace("''", "").indexOf('\'') < 0;
+  }
+
+  private static Object parseSimpleLiteral(String rhs) {
+    if ("NULL".equalsIgnoreCase(rhs)) {
+      return null;
+    }
+    if ("TRUE".equalsIgnoreCase(rhs)) {
+      return Boolean.TRUE;
+    }
+    if ("FALSE".equalsIgnoreCase(rhs)) {
+      return Boolean.FALSE;
+    }
+    if (rhs.matches("-?\\d+(?:\\.\\d+)?")) {
+      return new java.math.BigDecimal(rhs);
+    }
+    return rhs.substring(1, rhs.length() - 1).replace("''", "'");
   }
 
   static List<String> splitTopLevelCommas(String input) {

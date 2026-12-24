@@ -49,7 +49,7 @@ export default function JobList({
               <Badge text={x.state} />
               <span>
                 {x.count} / {x.total || '—'}{' '}
-                {x.type === '扫描' ? '个文件' : '条用例'}　
+                {x.type === '扫描' ? '个文件' : '条用例'} ·{' '}
                 {x.type === '扫描' ? '识别' : '处理'} {x.found} 项
               </span>
               <span className="muted">

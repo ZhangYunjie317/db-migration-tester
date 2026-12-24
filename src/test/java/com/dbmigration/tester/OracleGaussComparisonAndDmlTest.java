@@ -80,5 +80,26 @@ class OracleGaussComparisonAndDmlTest {
         assertTrue(insCheck.sql.contains("id = ?"));
         assertTrue(insCheck.sql.contains("name = ?"));
         assertEquals(2, insCheck.values.size());
+
+        // Regression: literal-only UPDATE SET name = 'Updated' WHERE id = ? must verify as changed
+        BoundSqlResult litUpd = new BoundSqlResult();
+        litUpd.sql = "UPDATE users SET name = 'Updated' WHERE id = ?";
+        litUpd.values.add(10);
+        JsonArray cols = new JsonArray();
+        cols.add(jo("name", "ID", "type", "INT", "jdbcType", Types.INTEGER));
+        cols.add(jo("name", "NAME", "type", "VARCHAR", "jdbcType", Types.VARCHAR));
+        JsonArray preRows = new JsonArray();
+        JsonArray pr = new JsonArray();
+        pr.add(10);
+        pr.add("Alice");
+        preRows.add(pr);
+        JsonArray postRows = new JsonArray();
+        JsonArray po = new JsonArray();
+        po.add(10);
+        po.add("Updated");
+        postRows.add(po);
+        JsonObject pre = jo("columns", cols, "rows", preRows, "count", 1, "truncated", false);
+        JsonObject post = jo("columns", cols, "rows", postRows, "count", 1, "truncated", false);
+        assertTrue(verifier.updateVerified(litUpd, pre, post, 1));
     }
 }

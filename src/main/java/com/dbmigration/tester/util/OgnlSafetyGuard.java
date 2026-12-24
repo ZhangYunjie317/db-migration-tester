@@ -7,8 +7,10 @@ public final class OgnlSafetyGuard {
 
   private static final String ERROR_MSG = "检测到不安全的动态 SQL 表达式";
 
+  // Quote-aware dynamic tag pattern so unescaped '>' inside attribute values (e.g. test="1 > 0 ...") cannot truncate matching
   private static final Pattern DYNAMIC_TAG_PATTERN =
-      Pattern.compile("(?is)<\\s*(?:if|when|bind|foreach)\\b([^>]*)>");
+      Pattern.compile(
+          "(?is)<\\s*(?:if|when|bind|foreach)\\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>");
 
   private static final Pattern ATTR_PATTERN =
       Pattern.compile("(?is)\\b(test|value|collection)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')");
@@ -22,9 +24,19 @@ public final class OgnlSafetyGuard {
         Pattern.compile("\\bRuntime\\b"),
         Pattern.compile("(?i)\\bProcessBuilder\\b"),
         Pattern.compile("(?i)\\bClass\\s*\\.\\s*forName\\b"),
+        Pattern.compile("(?i)\\bforName\\b"),
         Pattern.compile("(?i)\\bgetClass\\b"),
+        Pattern.compile("(?i)\\.\\s*class\\b"),
+        Pattern.compile("(?i)\\[\\s*['\"]class['\"]\\s*\\]"),
         Pattern.compile("(?i)\\bclassLoader\\b"),
         Pattern.compile("(?i)\\bgetClassLoader\\b"),
+        Pattern.compile("(?i)\\bdeclaredMethods\\b"),
+        Pattern.compile("(?i)\\bdeclaredFields\\b"),
+        Pattern.compile("(?i)\\bgetDeclaredMethod\\b"),
+        Pattern.compile("(?i)\\bgetMethod\\b"),
+        Pattern.compile("(?i)\\bprotectionDomain\\b"),
+        Pattern.compile("(?i)\\binvoke\\s*\\("),
+        Pattern.compile("(?i)\\bexec\\s*\\("),
         Pattern.compile("\\bnew\\s+"),
         Pattern.compile("(?i)\\bjava\\s*\\.\\s*lang\\s*\\."),
         Pattern.compile("(?i)\\bjava\\s*\\.\\s*io\\s*\\."),
@@ -46,6 +58,8 @@ public final class OgnlSafetyGuard {
     Matcher tagMatcher = DYNAMIC_TAG_PATTERN.matcher(script);
     while (tagMatcher.find()) {
       String tagAttrs = tagMatcher.group(1);
+      // Defense-in-depth: also inspect entire attribute segment after entity decoding
+      checkExpression(tagAttrs);
       Matcher attrMatcher = ATTR_PATTERN.matcher(tagAttrs);
       while (attrMatcher.find()) {
         String rawExpr =

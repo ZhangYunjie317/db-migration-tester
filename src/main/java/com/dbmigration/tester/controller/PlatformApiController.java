@@ -1,6 +1,6 @@
 package com.dbmigration.tester.controller;
 
-import static com.dbmigration.tester.util.JsonUtil.G;
+import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
 import static com.dbmigration.tester.util.JsonUtil.obj;
@@ -273,7 +273,7 @@ public class PlatformApiController {
     private ResponseEntity<byte[]> json(Object payload) {
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
-                .body(utf(G.toJson(payload)));
+                .body(utf(G_COMPACT.toJson(payload)));
     }
 
     private JsonObject parseBody(HttpServletRequest request) throws IOException {

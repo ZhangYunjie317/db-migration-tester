@@ -23,6 +23,7 @@ import java.util.UUID;
 public final class JsonUtil {
 
   public static final Gson G = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
+  public static final Gson G_COMPACT = new GsonBuilder().serializeNulls().create();
   private static final DateTimeFormatter TIME_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 

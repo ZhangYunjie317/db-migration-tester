@@ -301,6 +301,7 @@ export default function App() {
 
   const navigate = useCallback(
     (nextPage) => {
+      pageRef.current = nextPage;
       setPage(nextPage);
       setNotice('', false);
       if (nextPage === 'mcp') {

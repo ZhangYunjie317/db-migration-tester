@@ -66,6 +66,23 @@ class SqlClassifierAndOgnlTest {
                 () ->
                         OgnlSafetyGuard.validateScript(
                                 "<script>SELECT 1 <if test=\"''.getClass().forName('java.lang.Runtime')\">AND 1=1</if></script>"));
+        // Regression: unescaped '>' inside XML attribute must not bypass OgnlSafetyGuard
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        OgnlSafetyGuard.validateScript(
+                                "<script>SELECT 1 <if test=\"1 > 0 and @java.lang.Math@abs(-1) == 1\">AND 1=1</if></script>"));
+        // Regression: OGNL bean-property .class reflection bypass must be blocked
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        OgnlSafetyGuard.validateScript(
+                                "<script>SELECT 1 <if test=\"''.class.declaredMethods != null\">AND 1=1</if></script>"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        OgnlSafetyGuard.validateScript(
+                                "<script>SELECT 1 <if test=\"''['class'].name != null\">AND 1=1</if></script>"));
     }
 
     @Test
