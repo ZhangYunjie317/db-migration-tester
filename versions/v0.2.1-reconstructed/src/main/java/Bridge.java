@@ -363,7 +363,7 @@ class Bridge extends App {
                 "protocolVersion",
                 version,
                 "serverInfo",
-                jo("name", "migration-tester", "version", "0.2.0"),
+                jo("name", "migration-tester", "version", "0.2.1"),
                 "capabilities",
                 jo("tools", jo("listChanged", false)),
                 "instructions",

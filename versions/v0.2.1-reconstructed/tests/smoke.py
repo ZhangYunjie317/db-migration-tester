@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory() as tmp:
   def rpc(method,params):
    req=urllib.request.Request(base+'/mcp',data=json.dumps({'jsonrpc':'2.0','id':1,'method':method,'params':params}).encode(),headers={'Authorization':'Bearer '+cfg['token'],'Content-Type':'application/json','Accept':'application/json, text/event-stream'})
    return json.loads(urllib.request.urlopen(req).read())['result']
-  assert rpc('initialize',{'protocolVersion':'2025-11-25'})['serverInfo']['version']=='0.2.0'
+  assert rpc('initialize',{'protocolVersion':'2025-11-25'})['serverInfo']['version']=='0.2.1'
   assert len(rpc('tools/list',{})['tools'])==13
   assert not rpc('tools/call',{'name':'run_select_tests','arguments':{'caseId':'v2'}})['isError']
   try:
