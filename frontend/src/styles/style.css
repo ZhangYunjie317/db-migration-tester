@@ -683,16 +683,31 @@ button:disabled {
 }
 .sider-footer .foot {
   margin-top: 0;
-  line-height: 1.65;
+  line-height: 1.4;
   font-size: 11px;
-  color: #88a4bc;
+  color: #7e9bb3;
   padding: 0 2px;
+}
+.foot-single {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
 }
 .foot-dir {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #9db7cc;
+  color: #93afc5;
+  min-width: 0;
+}
+.foot-sep {
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+.foot-java {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .mon-mono {
   font-family: Consolas, "SFMono-Regular", Menlo, Monaco, monospace;

@@ -213,18 +213,19 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
         onPoolChanged={() => triggerRefreshSystemInfo(true)}
       />
 
-      <div className="foot">
-        <div>离线运行 · Java 8</div>
-        <div
-          className="foot-dir mon-mono"
-          title={
-            info?.dataDirFull
-              ? `数据保存路径：${info.dataDirFull}`
-              : '数据保存路径'
-          }
-        >
-          数据目录 {info?.dataDir || './migration-data'}
-        </div>
+      <div
+        className="foot foot-single mon-mono"
+        title={
+          info?.dataDirFull
+            ? `数据目录：${info.dataDirFull} · Java ${info.javaVersion || '1.8'}`
+            : '数据目录与运行环境'
+        }
+      >
+        <span className="foot-dir">{info?.dataDir || './migration-data'}</span>
+        <span className="foot-sep">·</span>
+        <span className="foot-java">
+          Java {(info?.javaVersion || '1.8').split('.').slice(0, 2).join('.')}
+        </span>
       </div>
     </>
   );
