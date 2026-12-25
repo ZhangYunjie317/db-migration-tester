@@ -65,6 +65,7 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.ListBranchCommand;
+import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
@@ -907,12 +908,8 @@ public class GitScanEngine {
 
     try (RevWalk rw = new RevWalk(r);
         TreeWalk tw = new TreeWalk(r)) {
-      ObjectId beforeOid = r.resolve(beforeRev + "^{commit}");
-      require(beforeOid != null, "无法解析 Commit " + beforeRev);
-      ObjectId afterOid = r.resolve(afterRev + "^{commit}");
-      require(afterOid != null, "无法解析 Commit " + afterRev);
-      tw.addTree(rw.parseCommit(beforeOid).getTree());
-      tw.addTree(rw.parseCommit(afterOid).getTree());
+      tw.addTree(resolveCommit(r, rw, beforeRev).getTree());
+      tw.addTree(resolveCommit(r, rw, afterRev).getTree());
       tw.setRecursive(true);
 
       while (tw.next()) {
@@ -1030,9 +1027,7 @@ public class GitScanEngine {
 
     try (RevWalk rw = new RevWalk(r);
         TreeWalk w = new TreeWalk(r)) {
-      ObjectId oid = r.resolve(rev + "^{commit}");
-      require(oid != null, "无法解析 Commit " + rev);
-      w.addTree(rw.parseCommit(oid).getTree());
+      w.addTree(resolveCommit(r, rw, rev).getTree());
       w.setRecursive(true);
       while (w.next()) {
         if (cancelled != null && cancelled.getAsBoolean()) {
@@ -1238,18 +1233,24 @@ public class GitScanEngine {
     }
   }
 
+  private static RevCommit resolveCommit(Repository r, RevWalk rw, String rev) throws Exception {
+    try {
+      ObjectId oid = r.resolve(rev + "^{commit}");
+      require(oid != null, "无法解析 Commit " + rev);
+      return rw.parseCommit(oid);
+    } catch (MissingObjectException e) {
+      throw new IllegalArgumentException("无法解析 Commit " + rev, e);
+    }
+  }
+
   private Map<String, ObjectId[]> diffChangedBlobs(
       Repository r, String beforeRev, String afterRev, BooleanSupplier cancelled)
       throws Exception {
     Map<String, ObjectId[]> changed = new TreeMap<String, ObjectId[]>();
     try (RevWalk rw = new RevWalk(r);
         TreeWalk tw = new TreeWalk(r)) {
-      ObjectId beforeOid = r.resolve(beforeRev + "^{commit}");
-      require(beforeOid != null, "无法解析 Commit " + beforeRev);
-      ObjectId afterOid = r.resolve(afterRev + "^{commit}");
-      require(afterOid != null, "无法解析 Commit " + afterRev);
-      tw.addTree(rw.parseCommit(beforeOid).getTree());
-      tw.addTree(rw.parseCommit(afterOid).getTree());
+      tw.addTree(resolveCommit(r, rw, beforeRev).getTree());
+      tw.addTree(resolveCommit(r, rw, afterRev).getTree());
       tw.setRecursive(true);
       tw.setFilter(TreeFilter.ANY_DIFF);
       while (tw.next()) {

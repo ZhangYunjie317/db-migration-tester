@@ -203,6 +203,7 @@ public final class McpSanitizer {
     out.addProperty("gaussCommitted", b(run, "gaussCommitted"));
 
     String verifyKeys = s(run, "verificationKeys");
+    ResultComparator.CompareOptions runOpts = ResultComparator.CompareOptions.fromJson(run);
     JsonObject beforeOra = obj(run, "beforeOracle");
     JsonObject beforeGau = obj(run, "beforeGauss");
     JsonObject beforeComp = obj(run, "beforeComparison");
@@ -213,7 +214,7 @@ public final class McpSanitizer {
               ? obj(run, "beforeAlignment")
               : safeAlign(beforeOra, beforeGau, verifyKeys);
       JsonArray beforeSamples =
-          extractDiffSamples(beforeOra, beforeGau, beforeAlign, MAX_DIFF_SAMPLES);
+          extractDiffSamples(beforeOra, beforeGau, beforeAlign, MAX_DIFF_SAMPLES, runOpts);
       if (beforeSamples.size() > 0) {
         out.add("beforeDiffSamples", beforeSamples);
       }
@@ -232,7 +233,7 @@ public final class McpSanitizer {
               ? obj(run, "afterAlignment")
               : safeAlign(afterOra, afterGau, verifyKeys);
       JsonArray afterSamples =
-          extractDiffSamples(afterOra, afterGau, afterAlign, MAX_DIFF_SAMPLES);
+          extractDiffSamples(afterOra, afterGau, afterAlign, MAX_DIFF_SAMPLES, runOpts);
       if (afterSamples.size() > 0) {
         out.add("afterDiffSamples", afterSamples);
       }
@@ -269,6 +270,18 @@ public final class McpSanitizer {
 
   public static JsonArray extractDiffSamples(
       JsonObject oracle, JsonObject gauss, JsonObject alignment, int maxSamples) {
+    return extractDiffSamples(
+        oracle, gauss, alignment, maxSamples, ResultComparator.CompareOptions.defaults());
+  }
+
+  public static JsonArray extractDiffSamples(
+      JsonObject oracle,
+      JsonObject gauss,
+      JsonObject alignment,
+      int maxSamples,
+      ResultComparator.CompareOptions opts) {
+    ResultComparator.CompareOptions effectiveOpts =
+        opts != null ? opts : ResultComparator.CompareOptions.defaults();
     JsonArray samples = new JsonArray();
     if (maxSamples <= 0 || (oracle == null && gauss == null)) {
       return samples;
@@ -366,10 +379,14 @@ public final class McpSanitizer {
         int colCount = Math.max(rowA.size(), rowB.size());
         JsonArray diffs = new JsonArray();
         for (int c = 0; c < colCount && diffs.size() < MAX_DIFF_COLS_PER_ROW; c++) {
+          String colName = resolveColName(oraCols, gauCols, c);
+          if (effectiveOpts.isIgnored(colName)) {
+            continue;
+          }
           JsonElement valA = c < rowA.size() ? rowA.get(c) : JsonNull.INSTANCE;
           JsonElement valB = c < rowB.size() ? rowB.get(c) : JsonNull.INSTANCE;
-          if (!ResultComparator.valuesEqual(valA, valB, null)) {
-            diffs.add(buildColDiff(resolveColName(oraCols, gauCols, c), valA, valB));
+          if (!ResultComparator.valuesEqual(valA, valB, effectiveOpts)) {
+            diffs.add(buildColDiff(colName, valA, valB));
           }
         }
         if (diffs.size() > 0) {
@@ -509,7 +526,9 @@ public final class McpSanitizer {
               || (ora.has("count") && gau.has("count") && n(ora, "count", 0) != n(gau, "count", 0));
       if (hasDataDiff && (ora.size() > 0 || gau.size() > 0)) {
         if (!colStructureMismatch || alignment.has("pairs")) {
-          JsonArray diffSamples = extractDiffSamples(ora, gau, alignment, MAX_DIFF_SAMPLES);
+          ResultComparator.CompareOptions runOpts = ResultComparator.CompareOptions.fromJson(full);
+          JsonArray diffSamples =
+              extractDiffSamples(ora, gau, alignment, MAX_DIFF_SAMPLES, runOpts);
           if (diffSamples.size() > 0) {
             target.add("diffSamples", diffSamples);
           } else if (alignment.has("pairs")

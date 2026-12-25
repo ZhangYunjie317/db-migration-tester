@@ -818,7 +818,7 @@ public class McpMetadataInspector {
     return entry.meta;
   }
 
-  private void putCachedMeta(String key, TableMeta meta) {
+  void putCachedMeta(String key, TableMeta meta) {
     long now = System.currentTimeMillis();
     if (metaCache.size() >= maxCacheEntries && !metaCache.containsKey(key)) {
       evictCacheIfNeeded(now);
@@ -826,7 +826,19 @@ public class McpMetadataInspector {
     metaCache.put(key, new CachedMeta(meta, now, now + cacheTtlMs));
   }
 
-  private void evictCacheIfNeeded(long now) {
+  private static final class EvictionCandidate {
+    final String key;
+    final CachedMeta entry;
+    final long lastAccessAt;
+
+    EvictionCandidate(String key, CachedMeta entry, long lastAccessAt) {
+      this.key = key;
+      this.entry = entry;
+      this.lastAccessAt = lastAccessAt;
+    }
+  }
+
+  void evictCacheIfNeeded(long now) {
     if (!evicting.compareAndSet(false, true)) {
       return;
     }
@@ -839,17 +851,20 @@ public class McpMetadataInspector {
       if (metaCache.size() < maxCacheEntries) {
         return;
       }
-      List<Map.Entry<String, CachedMeta>> entries =
-          new ArrayList<Map.Entry<String, CachedMeta>>(metaCache.entrySet());
+      List<EvictionCandidate> candidates =
+          new ArrayList<EvictionCandidate>(metaCache.size());
+      for (Map.Entry<String, CachedMeta> e : metaCache.entrySet()) {
+        CachedMeta meta = e.getValue();
+        if (meta != null) {
+          candidates.add(new EvictionCandidate(e.getKey(), meta, meta.lastAccessAt));
+        }
+      }
       Collections.sort(
-          entries,
-          new Comparator<Map.Entry<String, CachedMeta>>() {
+          candidates,
+          new Comparator<EvictionCandidate>() {
             @Override
-            public int compare(
-                Map.Entry<String, CachedMeta> a, Map.Entry<String, CachedMeta> b) {
-              long la = a.getValue().lastAccessAt;
-              long lb = b.getValue().lastAccessAt;
-              return la < lb ? -1 : (la > lb ? 1 : 0);
+            public int compare(EvictionCandidate a, EvictionCandidate b) {
+              return Long.compare(a.lastAccessAt, b.lastAccessAt);
             }
           });
       int toRemove = Math.max(1, (int) Math.ceil(maxCacheEntries * 0.2));
@@ -857,9 +872,9 @@ public class McpMetadataInspector {
       if (excess > toRemove) {
         toRemove = excess;
       }
-      for (int i = 0; i < toRemove && i < entries.size(); i++) {
-        Map.Entry<String, CachedMeta> victim = entries.get(i);
-        metaCache.remove(victim.getKey(), victim.getValue());
+      for (int i = 0; i < toRemove && i < candidates.size(); i++) {
+        EvictionCandidate victim = candidates.get(i);
+        metaCache.remove(victim.key, victim.entry);
       }
     } finally {
       evicting.set(false);
@@ -1248,7 +1263,16 @@ public class McpMetadataInspector {
       if (sample == null || sample.trim().isEmpty()) {
         return "";
       }
-      String cleaned = sample.replaceAll("<[^>]+>", " ");
+      String cleaned = sample.replace("<![CDATA[", " ").replace("]]>", " ");
+      cleaned = cleaned.replaceAll("(?s)<!--.*?-->", " ");
+      cleaned = cleaned.replaceAll("</?[a-zA-Z_][\\w:.-]*(?:\\s[^>]*)?/?>", " ");
+      cleaned =
+          cleaned
+              .replace("&lt;", "<")
+              .replace("&gt;", ">")
+              .replace("&quot;", "\"")
+              .replace("&apos;", "'")
+              .replace("&amp;", "&");
       return SqlClassifier.kind(cleaned);
     } catch (Exception e) {
       return "";

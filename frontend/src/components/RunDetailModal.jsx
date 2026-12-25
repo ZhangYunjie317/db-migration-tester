@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
-import { hasColumnMetaWarning } from '../utils/uiHelpers';
+import { buildClientAlignment, hasColumnMetaWarning } from '../utils/uiHelpers';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
 
@@ -15,102 +15,6 @@ function formatAnyValue(val) {
     return JSON.stringify(val);
   }
   return String(val);
-}
-
-function buildClientAlignment(oracle, gauss, keysStr) {
-  if (!oracle?.columns?.length || !gauss?.columns?.length) {
-    return null;
-  }
-  const oCols = oracle.columns;
-  const gCols = gauss.columns;
-  if (oCols.length !== gCols.length) {
-    return { message: '两端列数不一致，无法按列对齐，以下并排展示原始结果。' };
-  }
-  const sameNames = oCols.every(
-    (c, idx) =>
-      String(c.name || '').toLowerCase() ===
-      String(gCols[idx]?.name || '').toLowerCase(),
-  );
-  if (!sameNames) {
-    return { message: '两端列名不一致，无法按列对齐，以下并排展示原始结果。' };
-  }
-
-  const oRows = oracle.rows || [];
-  const gRows = gauss.rows || [];
-  const colNamesLower = oCols.map((c) => String(c.name || '').toLowerCase());
-
-  const findDiffFields = (oIdx, gIdx) => {
-    if (oIdx < 0 || gIdx < 0) return [];
-    const diffs = [];
-    for (let i = 0; i < oCols.length; i++) {
-      if (formatCellOrNull(oRows[oIdx]?.[i]) !== formatCellOrNull(gRows[gIdx]?.[i])) {
-        diffs.push(i);
-      }
-    }
-    return diffs;
-  };
-
-  const rawKeys = String(keysStr || 'id')
-    .split(',')
-    .map((k) => k.trim())
-    .filter(Boolean);
-  const keyIndices = rawKeys.map((k) => colNamesLower.indexOf(k.toLowerCase()));
-
-  if (keyIndices.length > 0 && keyIndices.every((idx) => idx >= 0)) {
-    const buildMap = (rows) => {
-      const map = new Map();
-      for (let i = 0; i < rows.length; i++) {
-        const keyVal = keyIndices
-          .map((idx) => formatCellOrNull(rows[i]?.[idx]))
-          .join('\u0001');
-        if (map.has(keyVal)) return null;
-        map.set(keyVal, i);
-      }
-      return map;
-    };
-    const oMap = buildMap(oRows);
-    const gMap = buildMap(gRows);
-    if (oMap && gMap) {
-      const seen = new Set();
-      const allKeys = [];
-      for (const k of oMap.keys()) {
-        seen.add(k);
-        allKeys.push(k);
-      }
-      for (const k of gMap.keys()) {
-        if (!seen.has(k)) allKeys.push(k);
-      }
-      let diffs = 0;
-      const pairs = allKeys.map((k) => {
-        const a = oMap.has(k) ? oMap.get(k) : -1;
-        const b = gMap.has(k) ? gMap.get(k) : -1;
-        const fields = findDiffFields(a, b);
-        if (a < 0 || b < 0 || fields.length > 0) diffs++;
-        return { a, b, fields };
-      });
-      return {
-        keys: rawKeys.join(','),
-        pairs,
-        diffs,
-      };
-    }
-  }
-
-  const maxLen = Math.max(oRows.length, gRows.length);
-  let diffs = 0;
-  const pairs = [];
-  for (let i = 0; i < maxLen; i++) {
-    const a = i < oRows.length ? i : -1;
-    const b = i < gRows.length ? i : -1;
-    const fields = findDiffFields(a, b);
-    if (a < 0 || b < 0 || fields.length > 0) diffs++;
-    pairs.push({ a, b, fields });
-  }
-  return {
-    keys: '行序',
-    pairs,
-    diffs,
-  };
 }
 
 const PAGE_SIZE = 100;
@@ -352,13 +256,17 @@ function DmlCompareSection({
   gauss,
   verificationKeys,
   comparison,
+  emptyStringAsNull,
   defaultOpen,
 }) {
   const [onlyRows, setOnlyRows] = useState(false);
 
   const aligned = useMemo(
-    () => buildClientAlignment(oracle, gauss, verificationKeys),
-    [oracle, gauss, verificationKeys],
+    () =>
+      buildClientAlignment(oracle, gauss, verificationKeys, {
+        emptyStringAsNull: Boolean(emptyStringAsNull),
+      }),
+    [oracle, gauss, verificationKeys, emptyStringAsNull],
   );
 
   if (!oracle && !gauss) return null;
@@ -694,6 +602,9 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
             gauss={run.beforeGauss}
             verificationKeys={run.verificationKeys}
             comparison={run.beforeComparison}
+            emptyStringAsNull={Boolean(
+              run.emptyStringAsNull ?? run.beforeComparison?.emptyStringAsNull,
+            )}
             defaultOpen={beforeHasDiff}
           />
           <DmlCompareSection
@@ -702,6 +613,9 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
             gauss={run.afterGauss}
             verificationKeys={run.verificationKeys}
             comparison={run.comparison}
+            emptyStringAsNull={Boolean(
+              run.emptyStringAsNull ?? run.comparison?.emptyStringAsNull,
+            )}
             defaultOpen
           />
           {run.customAfterOracle || run.customAfterGauss ? (
@@ -711,6 +625,9 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
               gauss={run.customAfterGauss}
               verificationKeys={run.verificationKeys}
               comparison={run.customComparison}
+              emptyStringAsNull={Boolean(
+                run.emptyStringAsNull ?? run.customComparison?.emptyStringAsNull,
+              )}
               defaultOpen
             />
           ) : null}

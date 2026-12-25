@@ -26,8 +26,14 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -767,6 +773,105 @@ class McpMetadataCacheAndSanitizerTest {
     }
     JsonArray compactBenign = McpSanitizer.compactColumnMetaDiffs(benignOnly, 8);
     assertEquals(4, compactBenign.size(), "Benign-only columnMetaDiffs should be capped at 4");
+  }
+
+  @Test
+  void evictCacheIfNeededSnapshotsTimestampsUnderConcurrentMutations() throws Exception {
+    JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
+    final McpMetadataInspector inspector = new McpMetadataInspector(manager, 60_000L, 40);
+    final McpMetadataInspector.TableMeta dummyMeta = new McpMetadataInspector.TableMeta();
+    try {
+      for (int i = 0; i < 50; i++) {
+        inspector.putCachedMeta("k" + i, dummyMeta);
+      }
+      final AtomicBoolean stop = new AtomicBoolean(false);
+      final List<Throwable> errors = new CopyOnWriteArrayList<Throwable>();
+      ExecutorService pool = Executors.newFixedThreadPool(4);
+      try {
+        for (int t = 0; t < 3; t++) {
+          final int tid = t;
+          pool.submit(
+              new Runnable() {
+                @Override
+                public void run() {
+                  int i = tid;
+                  while (!stop.get()) {
+                    try {
+                      inspector.putCachedMeta("k" + (i % 80), dummyMeta);
+                      i++;
+                    } catch (Throwable ex) {
+                      errors.add(ex);
+                      stop.set(true);
+                    }
+                  }
+                }
+              });
+        }
+        for (int round = 0; round < 150 && !stop.get(); round++) {
+          inspector.evictCacheIfNeeded(System.currentTimeMillis());
+        }
+      } finally {
+        stop.set(true);
+        pool.shutdownNow();
+        pool.awaitTermination(3, TimeUnit.SECONDS);
+      }
+      assertTrue(errors.isEmpty(), "Concurrent eviction must never throw TimSort contract errors: " + errors);
+    } finally {
+      inspector.shutdown();
+    }
+  }
+
+  @Test
+  void safeSqlKindHandlesXmlEntitiesAndCdata() {
+    assertEquals(
+        "SELECT",
+        McpMetadataInspector.safeSqlKind(
+            "<select id=\"q\">SELECT * FROM t <where><if test=\"a &gt; 0\">AND x &lt;= 10 AND y &gt;= 5</if></where></select>",
+            ""));
+    assertEquals(
+        "UPDATE",
+        McpMetadataInspector.safeSqlKind(
+            "<update id=\"u\">UPDATE t SET name = &quot;ok&quot;, tag = &apos;v&apos; WHERE a &lt;= 10 AND b &amp; 1 = 1</update>",
+            ""));
+    assertEquals(
+        "DELETE",
+        McpMetadataInspector.safeSqlKind(
+            "<delete id=\"d\"><![CDATA[DELETE FROM t WHERE id <= 100 AND id >= 1]]></delete>",
+            ""));
+    assertEquals(
+        "INSERT",
+        McpMetadataInspector.safeSqlKind(
+            "",
+            "<insert id=\"i\">INSERT INTO t(id, v) SELECT id, v FROM s WHERE v &lt;&gt; 0</insert>"));
+    // Real multi-statement SQL must still be rejected
+    assertEquals(
+        "",
+        McpMetadataInspector.safeSqlKind("SELECT 1 FROM dual; DROP TABLE t", ""));
+  }
+
+  @Test
+  void extractDiffSamplesRespectsCompareOptionsInPositionalFallback() {
+    JsonObject ora =
+        jo(
+            "columns", Arrays.asList("ID", "NOTE", "UPDATE_TIME"),
+            "rows", Collections.singletonList(Arrays.asList(1, "", "2026-01-01")));
+    JsonObject gau =
+        jo(
+            "columns", Arrays.asList("ID", "NOTE", "UPDATE_TIME"),
+            "rows", Collections.singletonList(Arrays.asList(1, null, "2026-01-02")));
+
+    // Default options report both NOTE ("" vs null) and UPDATE_TIME diffs
+    JsonArray defaultSamples = McpSanitizer.extractDiffSamples(ora, gau, null, 5);
+    assertEquals(1, defaultSamples.size());
+    assertEquals(2, arr(defaultSamples.get(0).getAsJsonObject(), "diffs").size());
+
+    // With emptyStringAsNull=true and ignoreColumns=["UPDATE_TIME"], positional fallback yields 0 diffs
+    ResultComparator.CompareOptions opts =
+        new ResultComparator.CompareOptions()
+            .emptyStringAsNull(true)
+            .addIgnoreColumn("UPDATE_TIME");
+    JsonArray filteredSamples = McpSanitizer.extractDiffSamples(ora, gau, null, 5, opts);
+    assertEquals(0, filteredSamples.size(), "Positional fallback must honor CompareOptions");
   }
 
   private static Connection wrapFailingDictProxy(final Connection real, final String fakeProduct)

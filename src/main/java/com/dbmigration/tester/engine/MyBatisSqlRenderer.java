@@ -50,7 +50,8 @@ public class MyBatisSqlRenderer {
   private static final Pattern MYBATIS_DYNAMIC_TAG_PATTERN =
       Pattern.compile(
           "(?is)<(if|where|foreach|choose|when|otherwise|trim|set)\\b[^>]*>[\\s\\S]*?</\\1\\s*>"
-              + "|<bind\\b[^>]*/>");
+              + "|<bind\\b[^>]*/>"
+              + "|<!\\[CDATA\\[");
   private static final Set<String> OGNL_KEYWORDS =
       new HashSet<String>(
           Arrays.asList(

@@ -14,7 +14,7 @@ set "ERR_LOG=%~dp0app-error.log"
 
 if not exist "%JAR_FILE%" (
     echo [错误] 未找到可执行 JAR 文件: "%JAR_FILE%"
-    pause
+    if not "%NO_PAUSE%"=="1" pause
     exit /b 1
 )
 
@@ -29,7 +29,7 @@ where "%JAVA_EXE%" >nul 2>&1
 if errorlevel 1 (
     if not exist "%JAVA_EXE%" (
         echo [错误] 未检测到 Java 运行环境，请确认已安装 JDK 1.8 并配置 PATH 或 JAVA_HOME。
-        pause
+        if not "%NO_PAUSE%"=="1" pause
         exit /b 1
     )
 )

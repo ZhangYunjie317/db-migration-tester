@@ -374,6 +374,39 @@ class McpProbeTest {
     assertTrue(s(failedTgt, "error").toUpperCase().contains("NONEXISTENT_TABLE_999"));
   }
 
+  @Test
+  void shutdownCleanlyTerminatesAndLazilyRecreatesExecutorForSubsequentQueries() throws Exception {
+    JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
+    String srcUrl = "jdbc:h2:mem:probe_recreate_src_" + id() + ";DB_CLOSE_DELAY=-1";
+    String tgtUrl = "jdbc:h2:mem:probe_recreate_tgt_" + id() + ";DB_CLOSE_DELAY=-1";
+    try (Connection c1 = DriverManager.getConnection(srcUrl);
+        Statement st = c1.createStatement()) {
+      st.execute("CREATE TABLE t1(id INT)");
+      st.execute("INSERT INTO t1 VALUES (10)");
+    }
+    try (Connection c2 = DriverManager.getConnection(tgtUrl);
+        Statement st = c2.createStatement()) {
+      st.execute("CREATE TABLE t1(id INT)");
+      st.execute("INSERT INTO t1 VALUES (20)");
+    }
+    when(manager.connect("src-r")).thenAnswer(inv -> DriverManager.getConnection(srcUrl));
+    when(manager.connect("tgt-r")).thenAnswer(inv -> DriverManager.getConnection(tgtUrl));
+
+    JsonObject q =
+        jo("side", "both", "sourceId", "src-r", "targetId", "tgt-r", "sql", "SELECT id FROM t1");
+    JsonObject before = McpProbe.query(manager, (JsonObject) null, q);
+    assertEquals(1, n(obj(before, "source"), "count", 0));
+    assertEquals(1, n(obj(before, "target"), "count", 0));
+
+    // Shut down static pool (as @PreDestroy does)
+    McpProbe.shutdown();
+
+    // Subsequent query in the same JVM must lazily recreate executor without RejectedExecutionException
+    JsonObject after = McpProbe.query(manager, (JsonObject) null, q);
+    assertEquals(1, n(obj(after, "source"), "count", 0));
+    assertEquals(1, n(obj(after, "target"), "count", 0));
+  }
+
   private static String repeat(char ch, int count) {
     StringBuilder sb = new StringBuilder(count);
     for (int i = 0; i < count; i++) {

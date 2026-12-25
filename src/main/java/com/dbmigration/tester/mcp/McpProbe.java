@@ -51,9 +51,44 @@ final class McpProbe {
   private static final int QUERY_TIMEOUT_SECONDS = 15;
   private static final int MAX_LOB_CHARS = 4096;
 
-  private static final ThreadPoolExecutor PROBE_EXECUTOR = createProbeExecutor();
+  private static final Object EXECUTOR_LOCK = new Object();
+  private static volatile ThreadPoolExecutor probeExecutor;
 
   private McpProbe() {}
+
+  private static ThreadPoolExecutor getExecutor() {
+    ThreadPoolExecutor pool = probeExecutor;
+    if (pool != null && !pool.isShutdown()) {
+      return pool;
+    }
+    synchronized (EXECUTOR_LOCK) {
+      pool = probeExecutor;
+      if (pool == null || pool.isShutdown()) {
+        pool = createProbeExecutor();
+        probeExecutor = pool;
+      }
+      return pool;
+    }
+  }
+
+  public static void shutdown() {
+    ThreadPoolExecutor pool;
+    synchronized (EXECUTOR_LOCK) {
+      pool = probeExecutor;
+      probeExecutor = null;
+    }
+    if (pool != null) {
+      pool.shutdown();
+      try {
+        if (!pool.awaitTermination(2L, TimeUnit.SECONDS)) {
+          pool.shutdownNow();
+        }
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        pool.shutdownNow();
+      }
+    }
+  }
 
   private static ThreadPoolExecutor createProbeExecutor() {
     final AtomicInteger seq = new AtomicInteger(1);
@@ -157,8 +192,9 @@ final class McpProbe {
     final String finalSrcId = sourceId;
     final String finalTgtId = targetId;
 
+    ThreadPoolExecutor executor = getExecutor();
     Future<JsonObject> srcFuture =
-        PROBE_EXECUTOR.submit(
+        executor.submit(
             new Callable<JsonObject>() {
               @Override
               public JsonObject call() {
@@ -166,7 +202,7 @@ final class McpProbe {
               }
             });
     Future<JsonObject> tgtFuture =
-        PROBE_EXECUTOR.submit(
+        executor.submit(
             new Callable<JsonObject>() {
               @Override
               public JsonObject call() {

@@ -23,6 +23,8 @@ import com.google.gson.JsonPrimitive;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -219,7 +221,84 @@ public class SqlParameterSampler {
       return cur;
     }
 
+    private static final DateTimeFormatter SLASH_DATE_FMT =
+        DateTimeFormatter.ofPattern("yyyy/MM/dd");
+    private static final DateTimeFormatter ISO_DATETIME_FMT =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final DateTimeFormatter SLASH_DATETIME_FMT =
+        DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss");
+    private static final DateTimeFormatter COMPACT_DATETIME_FMT =
+        DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
+    private static final Pattern ROWNUM_ALIAS_PATTERN =
+        Pattern.compile("(?i)\\bROWNUM\\s+(?:AS\\s+)?(?:\"([a-zA-Z_][\\w$]*)\"|([a-zA-Z_][\\w$]*))");
+
+    private static String detectToDateFormat(String upperNormalizedRhs) {
+      if (upperNormalizedRhs.contains("'YYYY-MM-DD HH24:MI:SS'")) {
+        return "isoDateTime";
+      }
+      if (upperNormalizedRhs.contains("'YYYY/MM/DD HH24:MI:SS'")) {
+        return "slashDateTime";
+      }
+      if (upperNormalizedRhs.contains("'YYYYMMDDHH24MISS'")) {
+        return "compactDateTime";
+      }
+      if (upperNormalizedRhs.contains("'YYYYMMDD'")) {
+        return "compactDate";
+      }
+      if (upperNormalizedRhs.contains("'YYYY-MM-DD'")) {
+        return "isoDate";
+      }
+      if (upperNormalizedRhs.contains("'YYYY/MM/DD'")) {
+        return "slashDate";
+      }
+      return null;
+    }
+
+    private static LocalDateTime parseSampleDateTime(String str) {
+      if (str == null) {
+        return null;
+      }
+      String s = str.trim();
+      if (s.matches("\\d{14}")) {
+        return LocalDateTime.parse(s, COMPACT_DATETIME_FMT);
+      }
+      if (s.matches("\\d{8}")) {
+        return LocalDate.parse(s, DateTimeFormatter.BASIC_ISO_DATE).atStartOfDay();
+      }
+      if (s.matches("\\d{4}[-/]\\d{2}[-/]\\d{2}")) {
+        return LocalDate.parse(s.replace('/', '-')).atStartOfDay();
+      }
+      if (s.matches("\\d{4}[-/]\\d{2}[-/]\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?")) {
+        String normalized = s.substring(0, 19).replace('/', '-').replace('T', ' ');
+        return LocalDateTime.parse(normalized, ISO_DATETIME_FMT);
+      }
+      return null;
+    }
+
+    private static String formatSampleDateTime(LocalDateTime dt, String formatTag) {
+      if ("isoDateTime".equals(formatTag)) {
+        return dt.format(ISO_DATETIME_FMT);
+      }
+      if ("slashDateTime".equals(formatTag)) {
+        return dt.format(SLASH_DATETIME_FMT);
+      }
+      if ("compactDateTime".equals(formatTag)) {
+        return dt.format(COMPACT_DATETIME_FMT);
+      }
+      if ("slashDate".equals(formatTag)) {
+        return dt.toLocalDate().format(SLASH_DATE_FMT);
+      }
+      if ("isoDate".equals(formatTag)) {
+        return dt.toLocalDate().toString();
+      }
+      return dt.toLocalDate().format(DateTimeFormatter.BASIC_ISO_DATE);
+    }
+
     private static boolean isRownumCol(String col) {
+      return isRownumCol(col, null);
+    }
+
+    private static boolean isRownumCol(String col, String rownumAlias) {
       if (col == null) {
         return false;
       }
@@ -228,7 +307,105 @@ public class SqlParameterSampler {
       if (dot >= 0) {
         clean = clean.substring(dot + 1);
       }
-      return "ROWNUM".equalsIgnoreCase(clean);
+      return "ROWNUM".equalsIgnoreCase(clean)
+          || (rownumAlias != null && !rownumAlias.isEmpty() && rownumAlias.equalsIgnoreCase(clean));
+    }
+
+    private static String extractRownumAlias(String selectSql) {
+      int fromIdx = DmlVerifier.findTopLevelKeyword(selectSql, 0, "FROM");
+      if (fromIdx <= 6) {
+        return null;
+      }
+      String projection = selectSql.substring(6, fromIdx);
+      Matcher m = ROWNUM_ALIAS_PATTERN.matcher(projection);
+      if (m.find()) {
+        return m.group(1) != null ? m.group(1) : m.group(2);
+      }
+      return null;
+    }
+
+    private static String extractInlineViewSelect(String fromPart) {
+      String trimmed = fromPart.trim();
+      if (!trimmed.startsWith("(")) {
+        return null;
+      }
+      int closeIdx = DmlVerifier.findMatchingParen(trimmed, 0);
+      if (closeIdx <= 1) {
+        return null;
+      }
+      String afterParen = trimmed.substring(closeIdx + 1).trim();
+      if (!afterParen.isEmpty()
+          && !afterParen.matches("(?i)^(?:AS\\s+)?(?:" + IDENT + ")$")) {
+        return null;
+      }
+      String inner = trimmed.substring(1, closeIdx).trim();
+      if (!inner.regionMatches(true, 0, "SELECT", 0, 6)
+          || inner.length() <= 6
+          || !Character.isWhitespace(inner.charAt(6))) {
+        return null;
+      }
+      return inner;
+    }
+
+    private static boolean isRownumPaginationWhere(String where, String rownumAlias) {
+      if (where == null || where.trim().isEmpty()) {
+        return false;
+      }
+      if (DmlVerifier.findTopLevelKeyword(where, 0, "OR") >= 0) {
+        return false;
+      }
+      boolean hasRownumPredicate = false;
+      for (String rawCond : conditions(where)) {
+        String cond = unwrapParens(rawCond.trim());
+        if (cond.isEmpty()) {
+          continue;
+        }
+        Matcher m = COND_PATTERN.matcher(cond.replaceAll("\\s+", " "));
+        if (m.matches()) {
+          String col = extractColumn(m.group(1).trim());
+          if (isRownumCol(col, rownumAlias)) {
+            hasRownumPredicate = true;
+            continue;
+          }
+        }
+        if (DmlVerifier.countPlaceholders(cond) > 0) {
+          return false;
+        }
+      }
+      return hasRownumPredicate;
+    }
+
+    private void addRownumDefaults(
+        String op, String rhs, BoundSqlResult v, String cond) {
+      if ("BETWEEN".equals(op) && rhs.matches("(?i)\\?\\s+AND\\s+\\?")) {
+        addDefault(v, offset++, new JsonPrimitive(1));
+        addDefault(v, offset++, new JsonPrimitive(20));
+      } else {
+        require("?".equals(rhs), bindingHint(v, cond));
+        int defaultVal = ">".equals(op) ? 0 : (">=".equals(op) ? 1 : 20);
+        addDefault(v, offset++, new JsonPrimitive(defaultVal));
+      }
+    }
+
+    private void processRownumPaginationWhere(
+        String where, BoundSqlResult v, String rownumAlias) {
+      for (String rawCond : conditions(where)) {
+        String cond = unwrapParens(rawCond.trim());
+        if (cond.isEmpty() || DmlVerifier.countPlaceholders(cond) == 0) {
+          continue;
+        }
+        Matcher m = COND_PATTERN.matcher(cond.replaceAll("\\s+", " "));
+        if (!m.matches()) {
+          throw new IllegalArgumentException(bindingHint(v, cond));
+        }
+        String col = extractColumn(m.group(1).trim());
+        if (!isRownumCol(col, rownumAlias)) {
+          throw new IllegalArgumentException(bindingHint(v, cond));
+        }
+        String op = m.group(2).toUpperCase(Locale.ROOT);
+        String rhs = m.group(3).trim();
+        addRownumDefaults(op, rhs, v, cond);
+      }
     }
 
     private static final String SIMPLE_IDENT = "[a-zA-Z_][\\w$]*";
@@ -326,13 +503,7 @@ public class SqlParameterSampler {
         String rhs = m.group(3).trim();
 
         if (isRownumCol(col)) {
-          if ("BETWEEN".equals(op) && rhs.matches("(?i)\\?\\s+AND\\s+\\?")) {
-            addDefault(v, offset++, new JsonPrimitive(1));
-            addDefault(v, offset++, new JsonPrimitive(20));
-          } else {
-            require("?".equals(rhs), bindingHint(v, cond));
-            addDefault(v, offset++, new JsonPrimitive(20));
-          }
+          addRownumDefaults(op, rhs, v, cond);
           continue;
         }
 
@@ -352,10 +523,10 @@ public class SqlParameterSampler {
                   || rhs.matches("(?i)TO_DATE\\s*\\(\\s*\\?.+"),
               bindingHint(v, cond));
           if (rhs.toUpperCase(Locale.ROOT).startsWith("TO_DATE")) {
-            String mask = rhs.toUpperCase(Locale.ROOT);
-            require(mask.contains("'YYYYMMDD'") || mask.contains("'YYYY-MM-DD'"),
-                "TO_DATE 日期格式需明确，请按 SQL 格式提供字符串");
-            op = (mask.contains("'YYYYMMDD'") ? "compactDate:" : "isoDate:") + op;
+            String mask = rhs.toUpperCase(Locale.ROOT).replaceAll("\\s+", " ");
+            String formatTag = detectToDateFormat(mask);
+            require(formatTag != null, "TO_DATE 日期格式需明确，请按 SQL 格式提供字符串");
+            op = formatTag + ":" + op;
           }
           add(col, "LIKE".equals(op) && !"?".equals(rhs) ? "substring" : op, v, offset++);
         }
@@ -428,7 +599,6 @@ public class SqlParameterSampler {
           "写操作子查询需人工确认");
 
       String ctePrefix = "";
-      String from;
       if ("SELECT".equals(type)) {
         String mainSelect = sql;
         if (sql.regionMatches(true, 0, "WITH", 0, 4)
@@ -440,40 +610,62 @@ public class SqlParameterSampler {
           require(DmlVerifier.countPlaceholders(ctePrefix) == 0, "CTE 内部含绑定参数，需人工确认");
           mainSelect = sql.substring(mainSelectIdx).trim();
         }
-        int fromIndex = DmlVerifier.findTopLevelKeyword(mainSelect, 0, "FROM");
-        require(
-            mainSelect.regionMatches(true, 0, "SELECT", 0, 6)
-                && fromIndex > 0
-                && DmlVerifier.countPlaceholders(mainSelect.substring(0, fromIndex)) == 0,
-            "不支持的投影参数");
-        from = mainSelect.substring(fromIndex + 4).trim();
-      } else if ("UPDATE".equals(type)) {
-        Matcher m = UPDATE_SET_PATTERN.matcher(sql);
-        require(m.find(), "更新条件不明确");
-        int setStart = m.end();
-        int whereIdx = DmlVerifier.findTopLevelKeyword(sql, setStart, "WHERE");
-        require(whereIdx > setStart, "更新条件不明确");
-        String setPart = sql.substring(setStart, whereIdx).trim();
-        String wherePart = sql.substring(whereIdx + 5).trim();
-        offset = DmlVerifier.countPlaceholders(setPart);
-        String tableTarget = m.group(1) + (m.group(2) != null ? " " + m.group(2) : "");
-        from = tableTarget + " WHERE " + wherePart;
+        parseSelect(mainSelect, v, ctePrefix);
       } else {
-        Matcher dm = DELETE_PREFIX_PATTERN.matcher(sql);
-        if (dm.find()) {
-          String tableTarget = dm.group(1) + (dm.group(2) != null ? " " + dm.group(2) : "");
-          from = tableTarget + " " + sql.substring(dm.end()).trim();
+        String from;
+        if ("UPDATE".equals(type)) {
+          Matcher m = UPDATE_SET_PATTERN.matcher(sql);
+          require(m.find(), "更新条件不明确");
+          int setStart = m.end();
+          int whereIdx = DmlVerifier.findTopLevelKeyword(sql, setStart, "WHERE");
+          require(whereIdx > setStart, "更新条件不明确");
+          String setPart = sql.substring(setStart, whereIdx).trim();
+          String wherePart = sql.substring(whereIdx + 5).trim();
+          offset = DmlVerifier.countPlaceholders(setPart);
+          String tableTarget = m.group(1) + (m.group(2) != null ? " " + m.group(2) : "");
+          from = tableTarget + " WHERE " + wherePart;
         } else {
-          from = sql.replaceFirst("(?i)^DELETE\\s+(?:FROM\\s+)?", "");
+          Matcher dm = DELETE_PREFIX_PATTERN.matcher(sql);
+          if (dm.find()) {
+            String tableTarget = dm.group(1) + (dm.group(2) != null ? " " + dm.group(2) : "");
+            from = tableTarget + " " + sql.substring(dm.end()).trim();
+          } else {
+            from = sql.replaceFirst("(?i)^DELETE\\s+(?:FROM\\s+)?", "");
+          }
         }
+        buildSampleFromClause(from, type, v, ctePrefix);
       }
+      require(!cols.isEmpty() || !defaults.isEmpty(), "无可推导参数");
+      require("SELECT".equals(SqlClassifier.kind(sample.sql)), "采样仅限查询");
+    }
 
+    private void parseSelect(String mainSelect, BoundSqlResult v, String ctePrefix) {
+      int fromIndex = DmlVerifier.findTopLevelKeyword(mainSelect, 0, "FROM");
+      require(
+          mainSelect.regionMatches(true, 0, "SELECT", 0, 6)
+              && fromIndex > 0
+              && DmlVerifier.countPlaceholders(mainSelect.substring(0, fromIndex)) == 0,
+          "不支持的投影参数");
+      String from = mainSelect.substring(fromIndex + 4).trim();
       int wherePos = DmlVerifier.findTopLevelKeyword(from, 0, "WHERE");
       require(wherePos > 0, "缺少可采样的 WHERE 或关联条件带参");
       String fromPart = from.substring(0, wherePos).trim();
       String whereAll = from.substring(wherePos + 5).trim();
-      require(DmlVerifier.countPlaceholders(fromPart) == 0, "缺少可采样的 WHERE 或关联条件带参");
+      String where = trimWhereTail(whereAll);
 
+      String innerSelect = extractInlineViewSelect(fromPart);
+      if (innerSelect != null && DmlVerifier.countPlaceholders(innerSelect) > 0) {
+        String rownumAlias = extractRownumAlias(innerSelect);
+        if (isRownumPaginationWhere(where, rownumAlias)) {
+          parseSelect(innerSelect, v, ctePrefix);
+          processRownumPaginationWhere(where, v, rownumAlias);
+          return;
+        }
+      }
+      buildSampleFromClause(from, "SELECT", v, ctePrefix);
+    }
+
+    private static String trimWhereTail(String whereAll) {
       int end = whereAll.length();
       for (String word : new String[] {"ORDER", "GROUP", "HAVING", "FETCH", "LIMIT", "OFFSET"}) {
         int pos = DmlVerifier.findTopLevelKeyword(whereAll, 0, word);
@@ -481,7 +673,18 @@ public class SqlParameterSampler {
           end = Math.min(end, pos);
         }
       }
-      String where = whereAll.substring(0, end).trim();
+      return whereAll.substring(0, end).trim();
+    }
+
+    private void buildSampleFromClause(
+        String from, String type, BoundSqlResult v, String ctePrefix) {
+      int wherePos = DmlVerifier.findTopLevelKeyword(from, 0, "WHERE");
+      require(wherePos > 0, "缺少可采样的 WHERE 或关联条件带参");
+      String fromPart = from.substring(0, wherePos).trim();
+      String whereAll = from.substring(wherePos + 5).trim();
+      require(DmlVerifier.countPlaceholders(fromPart) == 0, "缺少可采样的 WHERE 或关联条件带参");
+
+      String where = trimWhereTail(whereAll);
       List<String> keep = new ArrayList<String>();
       if (DmlVerifier.findTopLevelKeyword(where, 0, "OR") >= 0) {
         processOrGroup(where, v, keep, true);
@@ -493,7 +696,6 @@ public class SqlParameterSampler {
         processPredicateList(predicates, v, keep);
       }
 
-      require(!cols.isEmpty() || !defaults.isEmpty(), "无可推导参数");
       String selectCols = cols.isEmpty() ? "1" : String.join(",", cols);
       String whereClause = keep.isEmpty() ? "" : " WHERE " + String.join(" AND ", keep);
       sample.sql =
@@ -503,7 +705,6 @@ public class SqlParameterSampler {
               + " FROM "
               + fromPart
               + whereClause;
-      require("SELECT".equals(SqlClassifier.kind(sample.sql)), "采样仅限查询");
     }
 
     private static String extractColumn(String lhs) {
@@ -541,22 +742,22 @@ public class SqlParameterSampler {
         }
         String str = v.getAsString();
         int jdbcType = i < columns.size() ? n(columns.get(i).getAsJsonObject(), "jdbcType", 0) : 0;
-        boolean compact = op.startsWith("compactDate:");
-        boolean formatted = compact || op.startsWith("isoDate:");
-        String relation = formatted ? op.substring(op.indexOf(':') + 1) : op;
+        int colonIdx = op.indexOf(':');
+        String formatTag = colonIdx > 0 ? op.substring(0, colonIdx) : null;
+        boolean formatted = formatTag != null;
+        String relation = formatted ? op.substring(colonIdx + 1) : op;
         boolean range = relation.startsWith(">") || relation.startsWith("<");
         boolean calendarKey = name.matches("(?i).*(date|day|dt)(?:_?(min|max|from|to|start|end))?$");
-        if ((formatted || (range && calendarKey && str.matches("\\d{8}")))
-            && str.matches("\\d{8}|\\d{4}-\\d{2}-\\d{2}([ T].*)?")) {
-          LocalDate day = str.matches("\\d{8}")
-              ? LocalDate.parse(str, java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
-              : LocalDate.parse(str.substring(0, 10));
+        LocalDateTime parsedDt =
+            (formatted || (range && calendarKey && str.matches("\\d{8}")))
+                ? parseSampleDateTime(str)
+                : null;
+        if (parsedDt != null) {
           // Probe a narrow window around a real matching row, retaining other filters.
           if (range) {
-            day = day.plusDays(relation.startsWith(">") ? -1 : 1);
+            parsedDt = parsedDt.plusDays(relation.startsWith(">") ? -1 : 1);
           }
-          String text = compact || !formatted
-              ? day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE) : day.toString();
+          String text = formatSampleDateTime(parsedDt, formatted ? formatTag : "compactDate");
           v = !formatted && v.getAsJsonPrimitive().isNumber()
               ? new JsonPrimitive(Integer.parseInt(text)) : new JsonPrimitive(text);
         } else if ("=".equals(op) && jdbcType == java.sql.Types.DATE && str.length() == 10) {

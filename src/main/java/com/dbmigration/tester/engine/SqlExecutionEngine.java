@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -45,7 +46,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.PreDestroy;
@@ -133,6 +136,42 @@ public class SqlExecutionEngine {
     return pool;
   }
 
+  private static void closeQuietly(Connection c) {
+    if (c != null) {
+      try {
+        c.close();
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  private static Connection connectWithGuard(
+      JdbcConnectionManager connectionManager,
+      String dsId,
+      boolean autoCommitFalse,
+      AtomicBoolean abandoned,
+      AtomicReference<Connection> opened)
+      throws Exception {
+    if (abandoned.get()) {
+      return null;
+    }
+    Connection conn = connectionManager.connect(dsId);
+    if (autoCommitFalse) {
+      try {
+        conn.setAutoCommit(false);
+      } catch (Exception e) {
+        closeQuietly(conn);
+        throw e;
+      }
+    }
+    opened.set(conn);
+    if (abandoned.get()) {
+      closeQuietly(opened.getAndSet(null));
+      return null;
+    }
+    return conn;
+  }
+
   static Connection[] connectPair(
       ExecutorService executor,
       final JdbcConnectionManager connectionManager,
@@ -140,24 +179,18 @@ public class SqlExecutionEngine {
       final String targetId,
       final boolean autoCommitFalse)
       throws Exception {
+    final AtomicBoolean abandonedA = new AtomicBoolean(false);
+    final AtomicBoolean abandonedZ = new AtomicBoolean(false);
+    final AtomicReference<Connection> openedA = new AtomicReference<Connection>();
+    final AtomicReference<Connection> openedZ = new AtomicReference<Connection>();
+
     Future<Connection> fA =
         executor.submit(
             new Callable<Connection>() {
               @Override
               public Connection call() throws Exception {
-                Connection conn = connectionManager.connect(sourceId);
-                if (autoCommitFalse) {
-                  try {
-                    conn.setAutoCommit(false);
-                  } catch (Exception e) {
-                    try {
-                      conn.close();
-                    } catch (Exception ignored) {
-                    }
-                    throw e;
-                  }
-                }
-                return conn;
+                return connectWithGuard(
+                    connectionManager, sourceId, autoCommitFalse, abandonedA, openedA);
               }
             });
     Future<Connection> fZ;
@@ -167,29 +200,14 @@ public class SqlExecutionEngine {
               new Callable<Connection>() {
                 @Override
                 public Connection call() throws Exception {
-                  Connection conn = connectionManager.connect(targetId);
-                  if (autoCommitFalse) {
-                    try {
-                      conn.setAutoCommit(false);
-                    } catch (Exception e) {
-                      try {
-                        conn.close();
-                      } catch (Exception ignored) {
-                      }
-                      throw e;
-                    }
-                  }
-                  return conn;
+                  return connectWithGuard(
+                      connectionManager, targetId, autoCommitFalse, abandonedZ, openedZ);
                 }
               });
     } catch (Throwable submitErr) {
-      try {
-        Connection c = fA.get();
-        if (c != null) {
-          c.close();
-        }
-      } catch (Throwable ignored) {
-      }
+      abandonedA.set(true);
+      fA.cancel(true);
+      closeQuietly(openedA.getAndSet(null));
       if (submitErr instanceof Exception) {
         throw (Exception) submitErr;
       }
@@ -211,30 +229,45 @@ public class SqlExecutionEngine {
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
       errA = ie;
+    } catch (CancellationException ce) {
+      errA = ce;
     }
 
-    try {
-      connZ = fZ.get();
-    } catch (ExecutionException ee) {
-      errZ = ee.getCause() != null ? ee.getCause() : ee;
-    } catch (InterruptedException ie) {
-      Thread.currentThread().interrupt();
-      errZ = ie;
+    if (errA != null) {
+      if (!(errA instanceof InterruptedException) && fZ.isDone()) {
+        try {
+          connZ = fZ.get();
+        } catch (ExecutionException ee) {
+          errZ = ee.getCause() != null ? ee.getCause() : ee;
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          errZ = ie;
+        } catch (CancellationException ce) {
+          errZ = ce;
+        }
+      }
+    } else {
+      try {
+        connZ = fZ.get();
+      } catch (ExecutionException ee) {
+        errZ = ee.getCause() != null ? ee.getCause() : ee;
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        errZ = ie;
+      } catch (CancellationException ce) {
+        errZ = ce;
+      }
     }
 
     if (errA != null || errZ != null) {
-      if (connA != null) {
-        try {
-          connA.close();
-        } catch (Exception ignored) {
-        }
-      }
-      if (connZ != null) {
-        try {
-          connZ.close();
-        } catch (Exception ignored) {
-        }
-      }
+      abandonedA.set(true);
+      abandonedZ.set(true);
+      fA.cancel(true);
+      fZ.cancel(true);
+      Connection closeA = openedA.getAndSet(null);
+      closeQuietly(closeA != null ? closeA : connA);
+      Connection closeZ = openedZ.getAndSet(null);
+      closeQuietly(closeZ != null ? closeZ : connZ);
       if (errA != null && errZ != null) {
         throw new RuntimeException(
             "Oracle: " + errA.getMessage() + " | GaussDB: " + errZ.getMessage(), errA);

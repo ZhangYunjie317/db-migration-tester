@@ -55,7 +55,9 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpHeaders;
@@ -1255,6 +1257,306 @@ class McpSanitizerAndProtocolTest {
         sampler,
         gitScanEngine,
         service);
+  }
+
+  @Test
+  void queryTestDataSupportsTargetIdOnlyAndCaseIdWithSourceIdOverride() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    try {
+      String oraUrl = "jdbc:h2:mem:qtd_ora_" + id() + ";DB_CLOSE_DELAY=-1";
+      String oraOverrideUrl = "jdbc:h2:mem:qtd_ora2_" + id() + ";DB_CLOSE_DELAY=-1";
+      String gauUrl = "jdbc:h2:mem:qtd_gau_" + id() + ";DB_CLOSE_DELAY=-1";
+      try (Connection c1 = DriverManager.getConnection(oraUrl);
+          Statement st = c1.createStatement()) {
+        st.execute("CREATE TABLE t(v VARCHAR(20))");
+        st.execute("INSERT INTO t VALUES ('ora-orig')");
+      }
+      try (Connection c2 = DriverManager.getConnection(oraOverrideUrl);
+          Statement st = c2.createStatement()) {
+        st.execute("CREATE TABLE t(v VARCHAR(20))");
+        st.execute("INSERT INTO t VALUES ('ora-override')");
+      }
+      try (Connection c3 = DriverManager.getConnection(gauUrl);
+          Statement st = c3.createStatement()) {
+        st.execute("CREATE TABLE t(v VARCHAR(20))");
+        st.execute("INSERT INTO t VALUES ('gau-target')");
+      }
+      when(fx.jdbcManager.connect("ora-1")).thenAnswer(inv -> DriverManager.getConnection(oraUrl));
+      when(fx.jdbcManager.connect("ora-2"))
+          .thenAnswer(inv -> DriverManager.getConnection(oraOverrideUrl));
+      when(fx.jdbcManager.connect("gau-1")).thenAnswer(inv -> DriverManager.getConnection(gauUrl));
+      when(fx.stateService.getItem("cases", "c-qtd"))
+          .thenReturn(jo("id", "c-qtd", "source", "ora-1", "target", "gau-1"));
+
+      // 1. side="target" with targetId only (no caseId, no sourceId)
+      JsonObject tgtOnly =
+          callToolExpectOk(
+              fx.service,
+              "query_test_data",
+              jo("side", "target", "targetId", "gau-1", "sql", "SELECT v FROM t"));
+      assertEquals("target", s(tgtOnly, "side"));
+      assertEquals("gau-target", arr(tgtOnly, "rows").get(0).getAsJsonArray().get(0).getAsString());
+
+      // 2. side="both" with caseId + sourceId override (must still load caseId to get targetId!)
+      JsonObject bothOverride =
+          callToolExpectOk(
+              fx.service,
+              "query_test_data",
+              jo(
+                  "side", "both",
+                  "caseId", "c-qtd",
+                  "sourceId", "ora-2",
+                  "sql", "SELECT v FROM t"));
+      assertEquals("both", s(bothOverride, "side"));
+      assertEquals(
+          "ora-override",
+          arr(obj(bothOverride, "source"), "rows").get(0).getAsJsonArray().get(0).getAsString());
+      assertEquals(
+          "gau-target",
+          arr(obj(bothOverride, "target"), "rows").get(0).getAsJsonArray().get(0).getAsString());
+
+      // 3. Missing caseId, sourceId, and targetId -> rejected with clear message
+      JsonObject missingErr =
+          callToolExpectError(fx.service, "query_test_data", jo("sql", "SELECT 1"));
+      assertTrue(s(missingErr, "error").contains("缺少参数 caseId"), "Got: " + missingErr);
+    } finally {
+      fx.service.shutdown();
+    }
+  }
+
+  @Test
+  void connectPairParallelClosesTargetConnectionWhenCallerInterrupted() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    try {
+      final Connection srcCon = mock(Connection.class);
+      final Connection tgtCon = mock(Connection.class);
+      final CountDownLatch targetStarted = new CountDownLatch(1);
+      final CountDownLatch releaseTarget = new CountDownLatch(1);
+      final CountDownLatch targetClosed = new CountDownLatch(1);
+
+      when(fx.jdbcManager.connect("src-int")).thenReturn(srcCon);
+      when(fx.jdbcManager.connect("tgt-int"))
+          .thenAnswer(
+              inv -> {
+                targetStarted.countDown();
+                // Wait until caller has been interrupted, ignoring interrupt so we simulate
+                // an uninterruptible JDBC socket connect completing after caller bailed out
+                while (releaseTarget.getCount() > 0) {
+                  try {
+                    releaseTarget.await(2, TimeUnit.SECONDS);
+                  } catch (InterruptedException ignored) {
+                  }
+                }
+                return tgtCon;
+              });
+      org.mockito.Mockito.doAnswer(
+              inv -> {
+                targetClosed.countDown();
+                return null;
+              })
+          .when(tgtCon)
+          .close();
+
+      final AtomicReference<Throwable> thrown = new AtomicReference<Throwable>();
+      final AtomicBoolean interruptedFlagPreserved = new AtomicBoolean(false);
+      Thread caller =
+          new Thread(
+              new Runnable() {
+                @Override
+                public void run() {
+                  try {
+                    fx.service.connectPairParallel("src-int", "tgt-int");
+                  } catch (Throwable t) {
+                    thrown.set(t);
+                    interruptedFlagPreserved.set(Thread.currentThread().isInterrupted());
+                  }
+                }
+              });
+      caller.start();
+      assertTrue(targetStarted.await(3, TimeUnit.SECONDS));
+      // Interrupt caller while waiting on targetFuture.get()
+      caller.interrupt();
+      caller.join(3000);
+      assertFalse(caller.isAlive(), "Caller thread should have exited promptly on interrupt");
+      assertTrue(thrown.get() instanceof InterruptedException, "Expected InterruptedException");
+      assertTrue(interruptedFlagPreserved.get(), "Interrupt flag must be restored");
+      verify(srcCon, times(1)).close();
+
+      // Now let the slow target connect finish; it must close tgtCon immediately without leaking
+      releaseTarget.countDown();
+      assertTrue(
+          targetClosed.await(3, TimeUnit.SECONDS),
+          "Abandoned target connection must be closed automatically");
+    } finally {
+      fx.service.shutdown();
+    }
+  }
+
+  @Test
+  void expectedVersionOptimisticLockingOnCaseDetailValidateAndUpdate() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    try {
+      JsonObject testCase =
+          jo(
+              "id", "c-ver",
+              "name", "Versioned Case",
+              "service", "svc-a",
+              "source", "ora-1",
+              "target", "gau-1",
+              "oldScript", "SELECT * FROM t WHERE id = #{id}",
+              "newScript", "SELECT * FROM t WHERE id = #{id}",
+              "updatedAt", "2026-01-01 10:00:00",
+              "params", jo("id", "1"));
+      when(fx.stateService.getItem("cases", "c-ver")).thenReturn(testCase);
+      when(fx.stateService.getItem("sources", "ora-1")).thenReturn(jo("schema", "APP"));
+      when(fx.stateService.getItem("sources", "gau-1")).thenReturn(jo("schema", "app"));
+
+      // 1. get_case_detail exposes updatedAt
+      JsonObject detail = callToolExpectOk(fx.service, "get_case_detail", jo("caseId", "c-ver"));
+      assertEquals("2026-01-01 10:00:00", s(detail, "updatedAt"));
+
+      // 2. update_test_cases with stale expectedVersion rejects without overwriting
+      JsonObject updErr =
+          callToolExpectError(
+              fx.service,
+              "update_test_cases",
+              jo(
+                  "caseId", "c-ver",
+                  "values", jo("id", "2"),
+                  "expectedVersion", "2025-12-31 00:00:00"));
+      assertEquals("用例已被其他操作修改，请刷新后重试", s(updErr, "error"));
+      verify(fx.stateService, never()).updateCaseParams(any(), any());
+
+      // 3. validate_test_parameters (single) with stale expectedVersion rejects before DB connect
+      JsonObject valErr =
+          callToolExpectError(
+              fx.service,
+              "validate_test_parameters",
+              jo(
+                  "caseId", "c-ver",
+                  "values", jo("id", "2"),
+                  "expectedVersion", "2025-12-31 00:00:00"));
+      assertEquals("用例已被其他操作修改，请刷新后重试", s(valErr, "error"));
+      verify(fx.jdbcManager, never()).connect(anyString());
+
+      // 4. validate_test_parameters (batch items[]) with stale expectedVersion returns item error
+      JsonArray items = new JsonArray();
+      items.add(
+          jo(
+              "caseId", "c-ver",
+              "values", jo("id", "2"),
+              "expectedVersion", "2025-12-31 00:00:00"));
+      JsonObject batchRes =
+          callToolExpectOk(fx.service, "validate_test_parameters", jo("items", items));
+      assertEquals(0, n(batchRes, "validCount", -1));
+      JsonObject item0 = arr(batchRes, "results").get(0).getAsJsonObject();
+      assertFalse(b(item0, "valid"));
+      assertEquals("用例已被其他操作修改，请刷新后重试", s(item0, "error"));
+      verify(fx.stateService, never()).updateCaseParams(any(), any());
+
+      // 5. Matching expectedVersion succeeds on update_test_cases
+      JsonObject okUpd =
+          callToolExpectOk(
+              fx.service,
+              "update_test_cases",
+              jo(
+                  "caseId", "c-ver",
+                  "values", jo("id", "2"),
+                  "expectedVersion", "2026-01-01 10:00:00"));
+      assertEquals("c-ver", s(okUpd, "draftId"));
+      verify(fx.stateService, times(1)).updateCaseParams(any(), any());
+    } finally {
+      fx.service.shutdown();
+    }
+  }
+
+  @Test
+  void shutdownDrainsWorkersAndFlushesAuditCleanly() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    // Trigger an RPC call that records an audit entry (debounced 500ms)
+    MockHttpServletRequest req = new MockHttpServletRequest("POST", "/mcp");
+    ResponseEntity<byte[]> resp =
+        fx.service.handleMcp(
+            req,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_services\",\"arguments\":{}}}");
+    assertEquals(HttpStatus.OK, resp.getStatusCode());
+
+    // Immediately shut down before debounce timer fires -> final flushAuditNow must persist it
+    fx.service.shutdown();
+
+    ArgumentCaptor<String> auditCaptor = ArgumentCaptor.forClass(String.class);
+    verify(fx.configMapper, atLeastOnce()).updateAudit(eq(1), auditCaptor.capture());
+    assertTrue(
+        auditCaptor.getValue().contains("list_services"),
+        "Final shutdown flush must persist pending audit entries");
+  }
+
+  @Test
+  void diffSamplesGaussKeyResolutionFailureBothSidesAndJsonRpcStrictness() throws Exception {
+    // 1. extractDiffSamplesLocal: onlyIn="gauss" must resolve key columns from gauCols
+    JsonObject ora =
+        jo(
+            "columns", Arrays.asList("ID", "NAME"),
+            "rows", Collections.singletonList(Arrays.asList(1, "alice")));
+    JsonObject gau =
+        jo(
+            "columns", Arrays.asList("NAME", "ID"),
+            "rows", Collections.singletonList(Arrays.asList("bob", 99)));
+    JsonArray pairs = new JsonArray();
+    pairs.add(jo("a", -1, "b", 0, "fields", Collections.emptyList()));
+    JsonObject align = jo("keys", "ID", "pairs", pairs);
+    JsonArray samples =
+        McpBridgeService.extractDiffSamplesLocal(
+            ora, gau, align, 5, ResultComparator.CompareOptions.defaults());
+    assertEquals(1, samples.size());
+    assertEquals("gauss", s(samples.get(0).getAsJsonObject(), "onlyIn"));
+    assertEquals("99", s(samples.get(0).getAsJsonObject(), "key"));
+
+    // 2. extractDiffSamplesLocal positional fallback respects CompareOptions
+    JsonObject oraPos =
+        jo(
+            "columns", Arrays.asList("ID", "NOTE"),
+            "rows", Collections.singletonList(Arrays.asList(1, "")));
+    JsonObject gauPos =
+        jo(
+            "columns", Arrays.asList("ID", "NOTE"),
+            "rows", Collections.singletonList(Arrays.asList(1, null)));
+    JsonArray posWithOpts =
+        McpBridgeService.extractDiffSamplesLocal(
+            oraPos,
+            gauPos,
+            null,
+            5,
+            new ResultComparator.CompareOptions().emptyStringAsNull(true));
+    assertEquals(0, posWithOpts.size(), "Positional fallback must honor emptyStringAsNull");
+
+    // 3. attachRenderedSqlForFailure includes BOTH sides when both fail
+    JsonObject failOut = new JsonObject();
+    JsonObject failRun =
+        jo(
+            "old", jo("sql", "SELECT * FROM ora_tbl", "values", Collections.singletonList("a")),
+            "new", jo("sql", "SELECT * FROM gau_tbl", "values", Collections.singletonList("b")));
+    McpBridgeService.attachRenderedSqlForFailure(failOut, failRun, "Oracle / GaussDB");
+    String rendered = s(failOut, "renderedSql");
+    assertTrue(rendered.contains("[Oracle] SELECT * FROM ora_tbl"), "Got: " + rendered);
+    assertTrue(rendered.contains("[GaussDB] SELECT * FROM gau_tbl"), "Got: " + rendered);
+
+    // 4. JSON-RPC 2.0 strictness: jsonrpc="2.0" required, and id=null preserved on success
+    ServiceFixture fx = createFixture(true);
+    try {
+      assertJsonRpcError(fx.service, "{\"id\":1,\"method\":\"ping\"}", -32600);
+      assertJsonRpcError(fx.service, "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}", -32600);
+
+      MockHttpServletRequest req = new MockHttpServletRequest("POST", "/mcp");
+      ResponseEntity<byte[]> nullIdResp =
+          fx.service.handleMcp(req, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}");
+      assertEquals(HttpStatus.OK, nullIdResp.getStatusCode());
+      String rawJson = new String(nullIdResp.getBody(), StandardCharsets.UTF_8);
+      assertTrue(rawJson.contains("\"id\":null"), "Success response must preserve id:null: " + rawJson);
+      assertTrue(rawJson.contains("\"result\":{}"), "Got: " + rawJson);
+    } finally {
+      fx.service.shutdown();
+    }
   }
 
   private static final class ServiceFixture {

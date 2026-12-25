@@ -48,6 +48,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,6 +61,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.PreDestroy;
 import javax.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -163,6 +165,7 @@ public class McpBridgeService {
 
   private final Object configLock = new Object();
   private final Object auditRingLock = new Object();
+  private final Object auditFlushLock = new Object();
   private final Object caseValidateLock = new Object();
   private final Object dmlRollbackLock = new Object();
 
@@ -259,13 +262,38 @@ public class McpBridgeService {
 
   @PreDestroy
   public void shutdown() {
+    shutdownPoolsGracefully(2L, mcpRpcBatchPool, mcpExecPool, mcpSamplePool, mcpConnPool);
+    shutdownPoolsGracefully(2L, auditExecutor);
     flushAuditNow();
-    auditExecutor.shutdownNow();
-    mcpRpcBatchPool.shutdownNow();
-    mcpExecPool.shutdownNow();
-    mcpSamplePool.shutdownNow();
-    mcpConnPool.shutdownNow();
     metadataInspector.shutdown();
+    McpProbe.shutdown();
+  }
+
+  private static void shutdownPoolsGracefully(long timeoutSeconds, ExecutorService... pools) {
+    for (ExecutorService pool : pools) {
+      if (pool != null) {
+        pool.shutdown();
+      }
+    }
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+    for (ExecutorService pool : pools) {
+      if (pool == null) {
+        continue;
+      }
+      long remaining = deadline - System.nanoTime();
+      if (remaining > 0L) {
+        try {
+          if (!pool.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
+            pool.shutdownNow();
+          }
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          pool.shutdownNow();
+        }
+      } else if (!pool.isTerminated()) {
+        pool.shutdownNow();
+      }
+    }
   }
 
   /**
@@ -549,6 +577,14 @@ public class McpBridgeService {
     if (hasId && !isValidJsonRpcId(idEl)) {
       return new SingleRpcOutcome(
           jsonRpcError(null, -32600, "Invalid Request: id must be string, number, or null"),
+          false,
+          responseProto);
+    }
+
+    if (!rpc.has("jsonrpc") || !"2.0".equals(optString(rpc, "jsonrpc"))) {
+      return new SingleRpcOutcome(
+          jsonRpcError(
+              hasId ? idEl : null, -32600, "Invalid Request: jsonrpc must be \"2.0\""),
           false,
           responseProto);
     }
@@ -854,17 +890,19 @@ public class McpBridgeService {
   }
 
   void flushAuditNow() {
-    auditFlushScheduled.set(false);
-    if (!auditDirty.compareAndSet(true, false)) {
-      return;
-    }
-    String auditJson = snapshotAuditJson();
-    try {
-      mcpConfigMapper.updateAudit(1, auditJson);
-    } catch (Throwable ignored) {
-    }
-    if (auditDirty.get()) {
-      scheduleDebouncedAuditFlush();
+    synchronized (auditFlushLock) {
+      auditFlushScheduled.set(false);
+      if (!auditDirty.compareAndSet(true, false)) {
+        return;
+      }
+      String auditJson = snapshotAuditJson();
+      try {
+        mcpConfigMapper.updateAudit(1, auditJson);
+      } catch (Throwable ignored) {
+      }
+      if (auditDirty.get()) {
+        scheduleDebouncedAuditFlush();
+      }
     }
   }
 
@@ -1329,12 +1367,14 @@ public class McpBridgeService {
   }
 
   private JsonObject handleQueryTestData(JsonObject q) throws Exception {
-    String explicitSourceId = s(q, "sourceId").trim();
+    String cid = s(q, "caseId").trim();
     JsonObject c = null;
-    if (explicitSourceId.isEmpty()) {
-      String cid = s(q, "caseId").trim();
-      require(!cid.isEmpty(), "缺少参数 caseId 或 sourceId");
-      c = stateService.getItem("cases", cid);
+    if (!cid.isEmpty()) {
+      c = stateService.getItem("cases", cid).deepCopy();
+    } else {
+      require(
+          !s(q, "sourceId").trim().isEmpty() || !s(q, "targetId").trim().isEmpty(),
+          "缺少参数 caseId，或请提供 sourceId / targetId");
     }
     return McpProbe.query(jdbcConnectionManager, c, q);
   }
@@ -1889,6 +1929,9 @@ public class McpBridgeService {
     if (!s(c, "baseCaseId").isEmpty()) {
       out.addProperty("baseCaseId", s(c, "baseCaseId"));
     }
+    if (!s(c, "updatedAt").isEmpty()) {
+      out.addProperty("updatedAt", s(c, "updatedAt"));
+    }
     out.addProperty("kind", McpMetadataInspector.safeSqlKind(oldScript, newScript));
     out.add("tables", McpBudgetGuard.G_MCP.toJsonTree(tables));
     out.add("paramNames", McpBudgetGuard.G_MCP.toJsonTree(paramNames));
@@ -1947,17 +1990,28 @@ public class McpBridgeService {
     return out;
   }
 
-  private Connection[] connectPairParallel(final String sourceId, final String targetId)
+  Connection[] connectPairParallel(final String sourceId, final String targetId)
       throws Exception {
     // Avoid thread-pool starvation deadlock when called from inside an mcpExecPool batch worker.
     ExecutorService pool =
         Thread.currentThread().getName().startsWith(EXEC_THREAD_PREFIX) ? mcpConnPool : mcpExecPool;
+    final AtomicBoolean abandoned = new AtomicBoolean(false);
+    final AtomicReference<Connection> targetConnRef = new AtomicReference<Connection>();
     Future<Connection> targetFuture =
         pool.submit(
             new Callable<Connection>() {
               @Override
               public Connection call() throws Exception {
-                return jdbcConnectionManager.connect(targetId);
+                if (abandoned.get()) {
+                  return null;
+                }
+                Connection c = jdbcConnectionManager.connect(targetId);
+                targetConnRef.set(c);
+                if (abandoned.get()) {
+                  closeQuietly(targetConnRef.getAndSet(null));
+                  return null;
+                }
+                return c;
               }
             });
 
@@ -1975,15 +2029,32 @@ public class McpBridgeService {
     try {
       tgtCon = targetFuture.get();
     } catch (ExecutionException ee) {
+      abandoned.set(true);
+      targetFuture.cancel(true);
       tgtErr = ee.getCause() != null ? ee.getCause() : ee;
     } catch (InterruptedException ie) {
+      abandoned.set(true);
+      targetFuture.cancel(true);
       Thread.currentThread().interrupt();
       tgtErr = ie;
+    } catch (CancellationException ce) {
+      abandoned.set(true);
+      tgtErr = ce;
+    } catch (Throwable t) {
+      abandoned.set(true);
+      targetFuture.cancel(true);
+      tgtErr = t;
     }
 
     if (srcErr != null || tgtErr != null) {
+      abandoned.set(true);
+      targetFuture.cancel(true);
       closeQuietly(srcCon);
       closeQuietly(tgtCon);
+      Connection leakedTarget = targetConnRef.getAndSet(null);
+      if (leakedTarget != null && leakedTarget != tgtCon) {
+        closeQuietly(leakedTarget);
+      }
       if (srcErr != null && tgtErr != null) {
         throw new RuntimeException(
             "Oracle: " + srcErr.getMessage() + " | GaussDB: " + tgtErr.getMessage(), srcErr);
@@ -2110,8 +2181,19 @@ public class McpBridgeService {
     return validateSingleCase(cid, c, q);
   }
 
+  private static void checkExpectedVersion(JsonObject c, JsonObject q) {
+    String expectedVersion = s(q, "expectedVersion").trim();
+    if (!expectedVersion.isEmpty()) {
+      String curVer = s(c, "updatedAt").trim();
+      require(
+          curVer.isEmpty() || expectedVersion.equals(curVer),
+          "用例已被其他操作修改，请刷新后重试");
+    }
+  }
+
   private JsonObject validateSingleCase(String cid, JsonObject c, JsonObject q) throws Exception {
     require(q.has("values") && q.get("values").isJsonObject(), "缺少参数对象 values");
+    checkExpectedVersion(c, q);
     require(!s(c, "source").equals(s(c, "target")), "需要不同的两端数据源");
     boolean saveDraft = !q.has("saveDraft") || b(q, "saveDraft");
     boolean runImmediately = b(q, "runImmediately");
@@ -2233,6 +2315,7 @@ public class McpBridgeService {
   private JsonObject handleUpdateTestCases(String cid, JsonObject c, JsonObject q)
       throws Exception {
     require(q.has("values") && q.get("values").isJsonObject(), "缺少参数对象 values");
+    checkExpectedVersion(c, q);
     if (b(q, "validate")) {
       JsonObject copyQ = q.deepCopy();
       copyQ.addProperty("saveDraft", true);
@@ -2673,7 +2756,7 @@ public class McpBridgeService {
     }
 
     if (!b(d, "rowsEqual") || x != y) {
-      JsonArray samples = extractDiffSamplesLocal(a, z, alignment, MAX_DIFF_SAMPLES);
+      JsonArray samples = extractDiffSamplesLocal(a, z, alignment, MAX_DIFF_SAMPLES, opts);
       if (samples.size() > 0) {
         out.add("diffSamples", samples);
       }
@@ -2865,7 +2948,7 @@ public class McpBridgeService {
         JsonObject bo = obj(run, "beforeOracle");
         JsonObject bg = obj(run, "beforeGauss");
         JsonObject align = resultComparator.align(bo, bg, keys, opts);
-        JsonArray samples = extractDiffSamplesLocal(bo, bg, align, MAX_DIFF_SAMPLES);
+        JsonArray samples = extractDiffSamplesLocal(bo, bg, align, MAX_DIFF_SAMPLES, opts);
         if (samples.size() > 0) {
           compactBefore.add("diffSamples", samples);
         }
@@ -2895,7 +2978,7 @@ public class McpBridgeService {
         JsonObject ao = obj(run, "afterOracle");
         JsonObject ag = obj(run, "afterGauss");
         JsonObject align = resultComparator.align(ao, ag, keys, opts);
-        JsonArray samples = extractDiffSamplesLocal(ao, ag, align, MAX_DIFF_SAMPLES);
+        JsonArray samples = extractDiffSamplesLocal(ao, ag, align, MAX_DIFF_SAMPLES, opts);
         if (samples.size() > 0) {
           compactAfter.add("diffSamples", samples);
         }
@@ -2950,34 +3033,57 @@ public class McpBridgeService {
     return out;
   }
 
-  private static void attachRenderedSqlForFailure(
+  static void attachRenderedSqlForFailure(
       JsonObject out, JsonObject run, String failedSide) {
-    JsonObject sideBound = null;
-    if (failedSide != null && failedSide.toLowerCase(Locale.ROOT).contains("gauss")) {
-      sideBound = obj(run, "new");
-    } else if (failedSide != null && failedSide.toLowerCase(Locale.ROOT).contains("oracle")) {
-      sideBound = obj(run, "old");
-    } else if (run.has("new") && run.get("new").isJsonObject()) {
-      sideBound = obj(run, "new");
-    } else if (run.has("old") && run.get("old").isJsonObject()) {
-      sideBound = obj(run, "old");
-    }
-    if (sideBound == null || sideBound.size() == 0) {
+    JsonObject oldBound = obj(run, "old");
+    JsonObject newBound = obj(run, "new");
+    String oldSql = s(oldBound, "sql").trim();
+    String newSql = s(newBound, "sql").trim();
+    if (oldSql.isEmpty() && newSql.isEmpty()) {
       return;
     }
-    String sql = s(sideBound, "sql");
-    if (!sql.isEmpty()) {
+
+    String side = failedSide == null ? "" : failedSide.trim().toLowerCase(Locale.ROOT);
+    boolean mentionsOra = side.contains("oracle") || "source".equals(side);
+    boolean mentionsGau = side.contains("gauss") || "target".equals(side);
+
+    String renderedSql;
+    JsonArray rawValues;
+    if (mentionsOra && mentionsGau) {
+      if (!oldSql.isEmpty() && !newSql.isEmpty() && !oldSql.equals(newSql)) {
+        int halfBudget = (MAX_RENDERED_SQL_CHARS - 26) / 2;
+        String oraPart =
+            oldSql.length() > halfBudget ? oldSql.substring(0, halfBudget) + "...(truncated)" : oldSql;
+        String gauPart =
+            newSql.length() > halfBudget ? newSql.substring(0, halfBudget) + "...(truncated)" : newSql;
+        renderedSql = "[Oracle] " + oraPart + " | [GaussDB] " + gauPart;
+      } else {
+        renderedSql = !newSql.isEmpty() ? newSql : oldSql;
+      }
+      JsonArray nv = arr(newBound, "values");
+      rawValues = nv.size() > 0 ? nv : arr(oldBound, "values");
+    } else if (mentionsOra) {
+      renderedSql = !oldSql.isEmpty() ? oldSql : newSql;
+      rawValues = !oldSql.isEmpty() ? arr(oldBound, "values") : arr(newBound, "values");
+    } else if (mentionsGau) {
+      renderedSql = !newSql.isEmpty() ? newSql : oldSql;
+      rawValues = !newSql.isEmpty() ? arr(newBound, "values") : arr(oldBound, "values");
+    } else {
+      renderedSql = !newSql.isEmpty() ? newSql : oldSql;
+      rawValues = !newSql.isEmpty() ? arr(newBound, "values") : arr(oldBound, "values");
+    }
+
+    if (!renderedSql.isEmpty()) {
       out.addProperty(
           "renderedSql",
-          sql.length() > MAX_RENDERED_SQL_CHARS
-              ? sql.substring(0, MAX_RENDERED_SQL_CHARS) + "...(truncated)"
-              : sql);
+          renderedSql.length() > MAX_RENDERED_SQL_CHARS
+              ? renderedSql.substring(0, MAX_RENDERED_SQL_CHARS) + "...(truncated)"
+              : renderedSql);
     }
-    JsonArray vals = arr(sideBound, "values");
-    if (vals.size() > 0) {
+    if (rawValues.size() > 0) {
       JsonArray capped = new JsonArray();
-      for (int i = 0; i < Math.min(vals.size(), MAX_BIND_VALUES); i++) {
-        capped.add(vals.get(i));
+      for (int i = 0; i < Math.min(rawValues.size(), MAX_BIND_VALUES); i++) {
+        capped.add(rawValues.get(i));
       }
       out.add("bindValues", capped);
     }
@@ -3037,20 +3143,28 @@ public class McpBridgeService {
     return out;
   }
 
-  private static JsonArray extractDiffSamplesLocal(
-      JsonObject oracle, JsonObject gauss, JsonObject alignment, int maxSamples) {
+  static JsonArray extractDiffSamplesLocal(
+      JsonObject oracle,
+      JsonObject gauss,
+      JsonObject alignment,
+      int maxSamples,
+      ResultComparator.CompareOptions opts) {
     JsonArray samples = new JsonArray();
     if (oracle == null || gauss == null || maxSamples <= 0) {
       return samples;
     }
+    ResultComparator.CompareOptions effectiveOpts =
+        opts != null ? opts : ResultComparator.CompareOptions.defaults();
     List<String> oraCols = extractColumnNames(arr(oracle, "columns"));
+    List<String> gauCols = extractColumnNames(arr(gauss, "columns"));
     JsonArray oraRows = arr(oracle, "rows");
     JsonArray gauRows = arr(gauss, "rows");
 
     JsonArray pairs = alignment != null ? arr(alignment, "pairs") : new JsonArray();
     if (pairs.size() > 0) {
       String keySpec = s(alignment, "keys");
-      int[] keyIdx = resolveColumnIndices(oraCols, keySpec);
+      int[] oraKeyIdx = resolveColumnIndices(oraCols, keySpec);
+      int[] gauKeyIdx = resolveColumnIndices(gauCols, keySpec);
       for (int p = 0; p < pairs.size() && samples.size() < maxSamples; p++) {
         JsonObject pair = pairs.get(p).getAsJsonObject();
         int ai = n(pair, "a", -1);
@@ -3060,11 +3174,13 @@ public class McpBridgeService {
           continue;
         }
         JsonObject sample = new JsonObject();
-        JsonArray keyRow =
-            (ai >= 0 && ai < oraRows.size())
-                ? oraRows.get(ai).getAsJsonArray()
-                : (bi >= 0 && bi < gauRows.size() ? gauRows.get(bi).getAsJsonArray() : null);
-        sample.addProperty("key", formatRowKey(keyRow, keyIdx, p));
+        if (ai >= 0 && ai < oraRows.size()) {
+          sample.addProperty("key", formatRowKey(oraRows.get(ai).getAsJsonArray(), oraKeyIdx, p));
+        } else if (bi >= 0 && bi < gauRows.size()) {
+          sample.addProperty("key", formatRowKey(gauRows.get(bi).getAsJsonArray(), gauKeyIdx, p));
+        } else {
+          sample.addProperty("key", formatRowKey(null, oraKeyIdx, p));
+        }
         if (ai >= 0 && bi < 0) {
           sample.addProperty("onlyIn", "oracle");
         } else if (ai < 0 && bi >= 0) {
@@ -3101,10 +3217,16 @@ public class McpBridgeService {
         JsonArray diffs = new JsonArray();
         int maxCols = Math.max(aRow.size(), zRow.size());
         for (int c = 0; c < maxCols && diffs.size() < 10; c++) {
+          String colName =
+              c < oraCols.size()
+                  ? oraCols.get(c)
+                  : (c < gauCols.size() ? gauCols.get(c) : ("col_" + c));
+          if (effectiveOpts.isIgnored(colName)) {
+            continue;
+          }
           JsonElement av = c < aRow.size() ? aRow.get(c) : JsonNull.INSTANCE;
           JsonElement zv = c < zRow.size() ? zRow.get(c) : JsonNull.INSTANCE;
-          if (!ResultComparator.valuesEqual(av, zv, ResultComparator.CompareOptions.defaults())) {
-            String colName = c < oraCols.size() ? oraCols.get(c) : ("col_" + c);
+          if (!ResultComparator.valuesEqual(av, zv, effectiveOpts)) {
             JsonObject dObj = new JsonObject();
             dObj.addProperty("col", colName);
             dObj.add("oracle", av);
@@ -3584,7 +3706,10 @@ public class McpBridgeService {
   }
 
   private static String serializeRpcObject(JsonObject payload) {
-    return payload.has("error") ? G_COMPACT.toJson(payload) : McpBudgetGuard.G_MCP.toJson(payload);
+    boolean hasNullId = payload.has("id") && payload.get("id").isJsonNull();
+    return (payload.has("error") || hasNullId)
+        ? G_COMPACT.toJson(payload)
+        : McpBudgetGuard.G_MCP.toJson(payload);
   }
 
   private static ResponseEntity<byte[]> jsonRpcResponse(

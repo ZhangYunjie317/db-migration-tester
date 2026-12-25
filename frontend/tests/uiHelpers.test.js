@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildClientAlignment,
   buildTasksSnapshotKey,
+  canonicalizeNumericString,
+  cellsEqualForCompare,
   getBadgeVariant,
   hasColumnMetaWarning,
   isBuiltinDriver,
   joinMetaParts,
+  normalizeCellForCompare,
   normalizeStoredHeaders,
   parseHeadersSafely,
   validateApiCaseInput,
@@ -171,4 +175,76 @@ test('buildTasksSnapshotKey 仅对核心字段生成稳定摘要', () => {
   assert.equal(buildTasksSnapshotKey(a), buildTasksSnapshotKey(b));
   assert.notEqual(buildTasksSnapshotKey(a), buildTasksSnapshotKey(c));
   assert.equal(buildTasksSnapshotKey([]), '');
+});
+
+test('canonicalizeNumericString 与 cellsEqualForCompare 规范化高精度数值且不截断', () => {
+  assert.equal(canonicalizeNumericString('150'), '150');
+  assert.equal(canonicalizeNumericString('150.00'), '150');
+  assert.equal(canonicalizeNumericString('+00150.000'), '150');
+  assert.equal(canonicalizeNumericString('-0.00'), '0');
+  assert.equal(canonicalizeNumericString('+0.0'), '0');
+  assert.equal(canonicalizeNumericString('0'), '0');
+  assert.equal(canonicalizeNumericString('.50'), '0.5');
+  assert.equal(canonicalizeNumericString('150.'), '150');
+  assert.equal(
+    canonicalizeNumericString('12345678901234567890.10'),
+    '12345678901234567890.1',
+  );
+  assert.equal(canonicalizeNumericString('abc'), 'abc');
+
+  assert.equal(cellsEqualForCompare('150', '150.00'), true);
+  assert.equal(cellsEqualForCompare(150, '150.00'), true);
+  assert.equal(cellsEqualForCompare('-0.00', '0'), true);
+  assert.equal(
+    cellsEqualForCompare(
+      '12345678901234567890.10',
+      '12345678901234567890.1',
+    ),
+    true,
+  );
+  assert.equal(
+    cellsEqualForCompare(
+      { $type: 'decimal', value: '12345678901234567890.10' },
+      { $type: 'decimal', value: '12345678901234567890.1' },
+    ),
+    true,
+  );
+  assert.equal(cellsEqualForCompare('150.01', '150.00'), false);
+  assert.equal(cellsEqualForCompare('-150.00', '150.00'), false);
+  assert.equal(cellsEqualForCompare(null, 'NULL'), false);
+  assert.equal(cellsEqualForCompare(null, '', { emptyStringAsNull: false }), false);
+  assert.equal(cellsEqualForCompare(null, '', { emptyStringAsNull: true }), true);
+  assert.equal(normalizeCellForCompare(null), '\u0000NULL');
+});
+
+test('buildClientAlignment 按规范化数值与 emptyStringAsNull 对比 DML 行避免误报差异', () => {
+  const oracle = {
+    columns: [{ name: 'ID' }, { name: 'AMOUNT' }, { name: 'BIG_VAL' }, { name: 'REMARK' }],
+    rows: [
+      [1, '150', '12345678901234567890.10', null],
+      [2, '-0.00', '150.01', 'ok'],
+    ],
+  };
+  const gauss = {
+    columns: [{ name: 'id' }, { name: 'amount' }, { name: 'big_val' }, { name: 'remark' }],
+    rows: [
+      ['1.00', '150.00', '12345678901234567890.1', ''],
+      ['2', '0', '150.00', 'ok'],
+    ],
+  };
+
+  const strictEmpty = buildClientAlignment(oracle, gauss, 'id', {
+    emptyStringAsNull: false,
+  });
+  assert.equal(strictEmpty.keys, 'id');
+  assert.equal(strictEmpty.diffs, 2);
+  assert.deepEqual(strictEmpty.pairs[0].fields, [3]);
+  assert.deepEqual(strictEmpty.pairs[1].fields, [2]);
+
+  const oracleEmptyAsNull = buildClientAlignment(oracle, gauss, 'id', {
+    emptyStringAsNull: true,
+  });
+  assert.equal(oracleEmptyAsNull.diffs, 1);
+  assert.deepEqual(oracleEmptyAsNull.pairs[0].fields, []);
+  assert.deepEqual(oracleEmptyAsNull.pairs[1].fields, [2]);
 });
