@@ -1245,14 +1245,13 @@ function AppContent() {
             <SourcesPage
               sources={state.sources}
               drivers={state.drivers}
+              repos={state.repos}
               busyKey={busyKey}
               runAction={runAction}
               setNotice={setNotice}
               onSave={saveItem}
               onDelete={handleDelete}
-              openModal={openModal}
-              closeModal={closeModal}
-              setModalError={setModalError}
+              onNavigate={navigate}
             />
           ) : null}
 

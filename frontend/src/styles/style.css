@@ -593,6 +593,20 @@ mark {
   animation: driverRowHighlight 2.6s ease-out forwards;
 }
 
+@keyframes urlFieldFlash {
+  0% {
+    box-shadow: 0 0 0 3px rgba(0, 110, 104, 0.32);
+    border-color: #006e68;
+    background-color: #eefaf8;
+  }
+  100% {
+    box-shadow: none;
+  }
+}
+.url-field-flash {
+  animation: urlFieldFlash 1.2s ease-out;
+}
+
 .issue {
   background: #fff1ed;
   color: #a12b21;

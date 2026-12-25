@@ -130,7 +130,21 @@ public class PlatformApiController {
     @PostMapping("/api/testConnection")
     public ResponseEntity<byte[]> testConnection(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
-        try (Connection c = jdbcConnectionManager.connect(s(q, "id"))) {
+        boolean isDraft =
+                (q.has("url") && !s(q, "url").trim().isEmpty())
+                        || (q.has("driver") && !s(q, "driver").trim().isEmpty());
+        long startedAt = System.currentTimeMillis();
+        try (Connection c =
+                isDraft
+                        ? jdbcConnectionManager.connectDraft(
+                                s(q, "id"),
+                                s(q, "driver"),
+                                s(q, "url"),
+                                s(q, "user"),
+                                s(q, "password"),
+                                s(q, "schema"))
+                        : jdbcConnectionManager.connect(s(q, "id"))) {
+            long latencyMs = Math.max(1L, System.currentTimeMillis() - startedAt);
             return json(
                     jo(
                             "message",
@@ -138,7 +152,9 @@ public class PlatformApiController {
                             "product",
                             c.getMetaData().getDatabaseProductName(),
                             "version",
-                            c.getMetaData().getDatabaseProductVersion()));
+                            c.getMetaData().getDatabaseProductVersion(),
+                            "latencyMs",
+                            latencyMs));
         }
     }
 

@@ -358,4 +358,85 @@ public class SystemMonitorTest {
     stateService.deleteItem("sources", s(dsOg, "id"));
     stateService.deleteItem("sources", s(dsPg, "id"));
   }
+
+  @Test
+  void testConnectionSupportsDraftModeAndPasswordFallback() throws Exception {
+    String driverId = ensureH2Driver();
+    String dbName = "draft_test_" + UUID.randomUUID().toString().replace("-", "");
+    String url = "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1";
+
+    try (Connection raw = DriverManager.getConnection(url, "sa", "secret123");
+        Statement st = raw.createStatement()) {
+      st.execute("CREATE SCHEMA IF NOT EXISTS APP_DEMO");
+    }
+
+    // 1. Unsaved draft connection test succeeds and returns latencyMs
+    JsonObject draftRes =
+        postOk(
+            "testConnection",
+            jo(
+                "driver", driverId,
+                "url", url,
+                "user", "sa",
+                "password", "secret123",
+                "schema", "APP_DEMO"));
+    assertEquals("连接成功", s(draftRes, "message"));
+    assertEquals("H2", s(draftRes, "product"));
+    assertTrue(draftRes.get("latencyMs").getAsLong() >= 1L);
+
+    // 2. Save source with encrypted password, then test draft with empty password (fallback to stored password)
+    JsonObject saved =
+        stateService.saveItem(
+            "sources",
+            jo(
+                "name", "DraftFallbackSource",
+                "driver", driverId,
+                "role", "source",
+                "url", url,
+                "schema", "APP_DEMO",
+                "user", "sa",
+                "password", "secret123"));
+    String sid = s(saved, "id");
+
+    JsonObject fallbackRes =
+        postOk(
+            "testConnection",
+            jo(
+                "id", sid,
+                "driver", driverId,
+                "url", url,
+                "user", "sa",
+                "password", "",
+                "schema", "APP_DEMO"));
+    assertEquals("连接成功", s(fallbackRes, "message"));
+    assertEquals("H2", s(fallbackRes, "product"));
+
+    // 3. Draft test should not have activated the runtime pool for sid
+    JsonObject poolsBeforeIdTest = postOk("system/pools", new JsonObject());
+    JsonObject poolBefore = findDsPool(poolsBeforeIdTest, sid);
+    assertNotNull(poolBefore);
+    assertFalse(b(poolBefore, "initialized"));
+
+    // 4. Saved-id testConnection still works and returns latencyMs
+    JsonObject byIdRes = postOk("testConnection", jo("id", sid));
+    assertEquals("连接成功", s(byIdRes, "message"));
+    assertTrue(byIdRes.get("latencyMs").getAsLong() >= 1L);
+
+    // 5. Validation errors on bad URL / schema return 400
+    ResponseEntity<String> badUrl =
+        callApi(
+            HttpMethod.POST,
+            "testConnection",
+            jo("driver", driverId, "url", "http://not-jdbc", "user", "sa", "password", "secret123"));
+    assertEquals(HttpStatus.BAD_REQUEST, badUrl.getStatusCode());
+
+    ResponseEntity<String> badSchema =
+        callApi(
+            HttpMethod.POST,
+            "testConnection",
+            jo("driver", driverId, "url", url, "user", "sa", "password", "secret123", "schema", "bad;drop"));
+    assertEquals(HttpStatus.BAD_REQUEST, badSchema.getStatusCode());
+
+    stateService.deleteItem("sources", sid);
+  }
 }

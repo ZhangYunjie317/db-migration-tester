@@ -89,7 +89,7 @@ export function ConfirmProvider({ children }) {
                   {state.title}
                 </AlertDialog.Title>
                 {state.targetText ? (
-                  <div className="mt-2 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all">
+                  <div className="mt-2 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all whitespace-pre-wrap">
                     {state.targetText}
                   </div>
                 ) : null}

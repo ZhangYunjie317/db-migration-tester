@@ -16,7 +16,7 @@ vi.mock('../src/api/client', () => ({
 import { ConfirmProvider } from '../src/components/ui';
 import ModalDialog from '../src/components/ModalDialog';
 import DriversPage from '../src/pages/DriversPage';
-import SourcesPage, { SourceEditorForm } from '../src/pages/SourcesPage';
+import SourcesPage from '../src/pages/SourcesPage';
 import ReposPage from '../src/pages/ReposPage';
 import ScanPage from '../src/pages/ScanPage';
 import CasesPage, { CaseEditor } from '../src/pages/CasesPage';
@@ -180,40 +180,152 @@ describe('全量页面交互与组件升级测试', () => {
     });
   });
 
-  it('SourceEditorForm 在 ModalDialog 中支持角色分段、内置驱动搜索下拉、Oracle 地址拼装与密码显隐', async () => {
+  it('SourcesPage 支持角色筛选搜索、智能驱动联动、多方言双向构建器、保存前测试、详情/诊断与删除依赖拦截', async () => {
     const user = userEvent.setup();
-    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onSave = vi.fn().mockResolvedValue({ sources: [] });
+    const onDelete = vi.fn();
+    const setNotice = vi.fn();
+    const onNavigate = vi.fn();
+
+    mockApi.mockImplementation(async (endpoint, payload) => {
+      if (endpoint === 'system/pools') {
+        return {
+          datasources: [
+            {
+              datasourceId: 'src-ora',
+              initialized: true,
+              activeConnections: 1,
+              idleConnections: 2,
+              totalConnections: 3,
+              maxPoolSize: 8,
+            },
+          ],
+        };
+      }
+      if (endpoint === 'system/pools/evict') {
+        return { datasources: [] };
+      }
+      if (endpoint === 'testConnection') {
+        if (payload?.id === 'src-gauss' && !payload?.url) {
+          throw new Error('ORA-12514: TNS listener error');
+        }
+        return {
+          message: '连接成功',
+          product: payload?.url?.includes('opengauss') ? 'GaussDB' : 'Oracle',
+          version: '19.24',
+          latencyMs: 28,
+        };
+      }
+      return {};
+    });
 
     renderWithConfirm(
-      <ModalDialog open error="" onClose={() => {}}>
-        <SourceEditorForm
-          source={null}
-          drivers={[
-            {
-              id: 'builtin-oracle',
-              name: 'ojdbc8-19.24.0.0.jar',
-              file: 'builtin:classpath',
-              class: 'oracle.jdbc.OracleDriver',
-            },
-          ]}
-          onSave={onSave}
-          onError={vi.fn()}
-        />
-      </ModalDialog>,
+      <SourcesPage
+        sources={[
+          {
+            id: 'src-ora',
+            name: 'Oracle-SIT-账务主库',
+            role: 'source',
+            driver: 'builtin-oracle-ojdbc8',
+            url: 'jdbc:oracle:thin:@//10.20.1.18:1521/ORCLPDB1',
+            user: 'acct_ro',
+            schema: 'ACCT_CORE',
+          },
+          {
+            id: 'src-gauss',
+            name: 'GaussDB-UAT-支付目标库',
+            role: 'target',
+            driver: 'builtin-opengauss-jdbc',
+            url: 'jdbc:opengauss://10.20.9.40:26000/pay_db',
+            user: 'pay_gauss',
+            schema: '',
+          },
+        ]}
+        drivers={[
+          {
+            id: 'builtin-oracle-ojdbc8',
+            name: 'Oracle 内置驱动 (ojdbc8 19.24)',
+            file: 'builtin:classpath',
+            class: 'oracle.jdbc.OracleDriver',
+          },
+          {
+            id: 'builtin-opengauss-jdbc',
+            name: 'openGauss / GaussDB 内置驱动 (opengauss-jdbc 5.1.0)',
+            file: 'builtin:classpath',
+            class: 'org.opengauss.Driver',
+          },
+        ]}
+        repos={[
+          {
+            id: 'repo-1',
+            name: 'acct-service',
+            project: '核心账务系统',
+            source: 'src-ora',
+            target: '',
+          },
+        ]}
+        busyKey=""
+        setNotice={setNotice}
+        onSave={onSave}
+        onDelete={onDelete}
+        onNavigate={onNavigate}
+      />,
     );
 
-    await user.type(document.getElementById('sname'), 'Oracle-SIT');
+    // 分段筛选与关键词搜索
+    await user.click(screen.getByRole('radio', { name: /GaussDB 目标/ }));
+    expect(screen.queryByText('Oracle-SIT-账务主库')).not.toBeInTheDocument();
+    expect(screen.getByText('GaussDB-UAT-支付目标库')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: /全部/ }));
+    await user.type(document.getElementById('sourceSearch'), 'ORCLPDB1');
+    expect(screen.getByText('Oracle-SIT-账务主库')).toBeInTheDocument();
+    expect(screen.queryByText('GaussDB-UAT-支付目标库')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '清空输入' }));
+
+    // 详情与引用关系弹窗
+    await user.click(screen.getByRole('button', { name: /1 个微服务/ }));
+    expect(screen.getByText('数据源详情与引用关系')).toBeInTheDocument();
+    expect(screen.getByText('acct-service')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    // 删除被微服务引用的数据源 -> 弹出依赖拦截弹窗，不调用 onDelete
+    const oraRow = screen.getByText('Oracle-SIT-账务主库').closest('tr');
+    await user.click(within(oraRow).getByRole('button', { name: /删除/ }));
+    expect(screen.getByText('无法删除：数据源正被引用')).toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '我知道了' }));
+
+    // 删除未引用数据源 -> 传递包含名称与 URL 的确认配置
+    const gaussRow = screen.getByText('GaussDB-UAT-支付目标库').closest('tr');
+    await user.click(within(gaussRow).getByRole('button', { name: /删除/ }));
+    expect(onDelete).toHaveBeenCalledWith(
+      'sources',
+      'src-gauss',
+      expect.objectContaining({
+        title: '确认删除该数据源？',
+        targetText: expect.stringContaining('GaussDB-UAT-支付目标库'),
+      }),
+    );
+
+    // 连接失败 -> 红色诊断胶囊 -> 打开连接失败诊断弹窗
+    await user.click(within(gaussRow).getByRole('button', { name: /测试/ }));
+    const diagBtn = await screen.findByRole('button', { name: /失败 · 诊断/ });
+    await user.click(diagBtn);
+    expect(screen.getByText('连接失败诊断')).toBeInTheDocument();
+    expect(screen.getByText(/ORA-12514/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    // 新增弹窗：角色联动驱动、可视化连接串生成、密码显隐、保存前测试与提交
+    await user.click(screen.getByRole('button', { name: /新增数据源/ }));
+    await user.type(document.getElementById('sname'), 'Oracle-SIT-New');
     await user.click(screen.getByRole('radio', { name: 'Oracle / 源' }));
+    expect(screen.getByText(/已根据「Oracle \/ 源」角色自动推荐驱动/)).toBeInTheDocument();
 
-    await user.click(document.getElementById('sdriver'));
-    await user.click(screen.getByRole('option', { name: /ojdbc8-19.24.0.0.jar/ }));
-
-    await user.click(
-      screen.getByRole('button', { name: /用主机、端口和服务名生成 Oracle 地址/ }),
-    );
+    await user.click(screen.getByRole('button', { name: /可视化生成 \/ 解析 JDBC 连接串/ }));
     await user.type(document.getElementById('odbhost'), '10.0.0.8');
     await user.type(document.getElementById('odbname'), 'ORCL');
-    await user.click(screen.getByRole('button', { name: /填入连接串/ }));
+    await user.click(screen.getByRole('button', { name: /生成并填入 JDBC URL/ }));
     expect(document.getElementById('surl')).toHaveValue(
       'jdbc:oracle:thin:@//10.0.0.8:1521/ORCL',
     );
@@ -224,12 +336,19 @@ describe('全量页面交互与组件升级测试', () => {
     await user.click(screen.getByRole('button', { name: '显示密码' }));
     expect(passInput).toHaveAttribute('type', 'text');
 
-    await user.click(screen.getByRole('button', { name: /保存/ }));
+    // 保存前草稿测试连接
+    await user.click(screen.getByRole('button', { name: /测试连接/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/连接测试通过 · Oracle 19.24/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /保存数据源/ }));
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith(
+        'sources',
         expect.objectContaining({
-          name: 'Oracle-SIT',
-          driver: 'builtin-oracle',
+          name: 'Oracle-SIT-New',
+          driver: 'builtin-oracle-ojdbc8',
           role: 'source',
           url: 'jdbc:oracle:thin:@//10.0.0.8:1521/ORCL',
           password: 'Secret@1',
@@ -238,25 +357,54 @@ describe('全量页面交互与组件升级测试', () => {
     });
   });
 
-  it('SourcesPage 表格工具栏触发新增弹窗', async () => {
+  it('SourcesPage 支持复制数据源预填与编辑态密码提示', async () => {
     const user = userEvent.setup();
-    const openModal = vi.fn();
+    mockApi.mockResolvedValue({ datasources: [] });
+
     renderWithConfirm(
       <SourcesPage
-        sources={[]}
-        drivers={[]}
+        sources={[
+          {
+            id: 'src-ora',
+            name: 'Oracle-SIT-账务主库',
+            role: 'source',
+            driver: 'builtin-oracle-ojdbc8',
+            url: 'jdbc:oracle:thin:@//10.20.1.18:1521/ORCLPDB1',
+            user: 'acct_ro',
+            schema: 'ACCT_CORE',
+          },
+        ]}
+        drivers={[
+          {
+            id: 'builtin-oracle-ojdbc8',
+            name: 'Oracle 内置驱动 (ojdbc8 19.24)',
+            file: 'builtin:classpath',
+            class: 'oracle.jdbc.OracleDriver',
+          },
+        ]}
+        repos={[]}
         busyKey=""
-        runAction={noopRunAction}
         setNotice={vi.fn()}
-        onSave={vi.fn()}
+        onSave={vi.fn().mockResolvedValue({})}
         onDelete={vi.fn()}
-        openModal={openModal}
-        closeModal={vi.fn()}
-        setModalError={vi.fn()}
+        onNavigate={vi.fn()}
       />,
     );
-    await user.click(screen.getByRole('button', { name: /新增数据源/ }));
-    expect(openModal).toHaveBeenCalledTimes(1);
+
+    // 点击复制按钮 -> 预填名称 - 副本，密码不带加密存储徽标
+    await user.click(screen.getByRole('button', { name: /复制数据源 Oracle-SIT-账务主库/ }));
+    expect(screen.getByText(/复制数据源 · 基于 Oracle-SIT-账务主库/)).toBeInTheDocument();
+    expect(document.getElementById('sname')).toHaveValue('Oracle-SIT-账务主库 - 副本');
+    expect(screen.queryByText('已加密存储')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '取消' }));
+
+    // 点击编辑按钮 -> 展示已加密存储徽标，展开连接串构建器自动反向解析 host/port/service
+    await user.click(screen.getByRole('button', { name: /编辑/ }));
+    expect(screen.getByText('已加密存储')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /可视化生成 \/ 解析 JDBC 连接串/ }));
+    expect(document.getElementById('odbhost')).toHaveValue('10.20.1.18');
+    expect(document.getElementById('odbport')).toHaveValue('1521');
+    expect(document.getElementById('odbname')).toHaveValue('ORCLPDB1');
   });
 
   it('ReposPage 发现仓库后支持 Radix 复选框全选与添加所选', async () => {

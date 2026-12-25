@@ -195,6 +195,60 @@ public class JdbcConnectionManager {
     }
   }
 
+  /**
+   * Opens a temporary, non-pooled connection using unsaved draft form parameters so users can
+   * verify connectivity before saving. When editing an existing source with an empty password,
+   * falls back to the stored encrypted password for {@code sourceId}.
+   */
+  public Connection connectDraft(
+      String sourceId,
+      String driverId,
+      String url,
+      String username,
+      String rawPassword,
+      String schema)
+      throws Exception {
+    JsonUtil.require(!shuttingDown, "连接池正在关闭");
+    String resolvedDriverId = driverId == null ? "" : driverId.trim();
+    String jdbcUrl = url == null ? "" : url.trim();
+    String normalizedSchema = schema == null ? "" : schema.trim();
+
+    JsonUtil.require(!resolvedDriverId.isEmpty(), "请选择已上传的驱动");
+    JsonUtil.require(jdbcUrl.startsWith("jdbc:"), "请填写以 jdbc: 开头的连接串");
+    validateSchema(normalizedSchema);
+
+    String password = rawPassword == null ? "" : rawPassword;
+    if (password.isEmpty() && sourceId != null && !sourceId.trim().isEmpty()) {
+      DataSourceEntity existing = dataSourceMapper.findById(sourceId.trim());
+      if (existing != null
+          && existing.getEncryptedPassword() != null
+          && !existing.getEncryptedPassword().isEmpty()) {
+        password = cryptoService.decrypt(existing.getEncryptedPassword());
+      }
+    }
+
+    LoadedDriver loaded = getOrLoadDriver(resolvedDriverId);
+    Properties props = new Properties();
+    props.setProperty("user", username == null ? "" : username);
+    props.setProperty("password", password);
+
+    Connection physical = loaded.driver.connect(jdbcUrl, props);
+    if (physical == null
+        && jdbcUrl.startsWith("jdbc:postgresql:")
+        && "org.opengauss.Driver".equals(loaded.driver.getClass().getName())) {
+      String ogUrl = "jdbc:opengauss:" + jdbcUrl.substring("jdbc:postgresql:".length());
+      physical = loaded.driver.connect(ogUrl, props);
+    }
+    JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
+    try {
+      applySchema(physical, normalizedSchema);
+      return physical;
+    } catch (Exception e) {
+      closeQuietly(physical);
+      throw e;
+    }
+  }
+
   public int getIdleCount(String sourceId) {
     if (sourceId == null) {
       return 0;
