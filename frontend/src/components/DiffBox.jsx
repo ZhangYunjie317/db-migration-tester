@@ -8,6 +8,7 @@ import {
   Copy,
   Rows2,
 } from 'lucide-react';
+import { copyTextSafe } from '../utils/clipboard';
 import { Button, Checkbox } from './ui';
 
 export default function DiffBox({
@@ -28,18 +29,20 @@ export default function DiffBox({
   const rightPreRef = useRef(null);
   const jumpIndexRef = useRef(-1);
   const copiedTimerRef = useRef(null);
+  const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (copiedTimerRef.current) {
         window.clearTimeout(copiedTimerRef.current);
       }
-    },
-    [],
-  );
+    };
+  }, []);
 
-  const rawLeft = left || '';
-  const rawRight = right || '';
+  const rawLeft = String(left ?? '');
+  const rawRight = String(right ?? '');
 
   const tokens = useMemo(() => {
     let a = rawLeft;
@@ -47,6 +50,10 @@ export default function DiffBox({
     if (ignoreWs) {
       a = a.replace(/\s+/g, ' ').trim();
       b = b.replace(/\s+/g, ' ').trim();
+    }
+    jumpIndexRef.current = -1;
+    if (a === b) {
+      return a ? [{ value: a }] : [];
     }
     let d =
       a.length + b.length > 100000
@@ -58,7 +65,6 @@ export default function DiffBox({
         { added: true, value: b },
       ];
     }
-    jumpIndexRef.current = -1;
     return d;
   }, [rawLeft, rawRight, ignoreWs]);
 
@@ -78,8 +84,12 @@ export default function DiffBox({
     const marks = pair.querySelectorAll('mark');
     if (!marks.length) return;
     const nextIdx =
-      (((jumpIndexRef.current + delta) % marks.length) + marks.length) %
-      marks.length;
+      jumpIndexRef.current < 0
+        ? delta < 0
+          ? marks.length - 1
+          : 0
+        : (((jumpIndexRef.current + delta) % marks.length) + marks.length) %
+          marks.length;
     jumpIndexRef.current = nextIdx;
     setJumpPos(nextIdx);
     const target = marks[nextIdx];
@@ -94,22 +104,17 @@ export default function DiffBox({
     }
   };
 
-  const handleCopy = (side) => {
+  const handleCopy = async (side) => {
     const text = side === 0 ? rawLeft : rawRight;
-    if (navigator.clipboard) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedSide(side);
-          if (copiedTimerRef.current) {
-            window.clearTimeout(copiedTimerRef.current);
-          }
-          copiedTimerRef.current = window.setTimeout(() => {
-            setCopiedSide(null);
-          }, 1500);
-        })
-        .catch(() => {});
+    const ok = await copyTextSafe(text);
+    if (!ok || !mountedRef.current) return;
+    setCopiedSide(side);
+    if (copiedTimerRef.current) {
+      window.clearTimeout(copiedTimerRef.current);
     }
+    copiedTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedSide(null);
+    }, 1500);
   };
 
   const handleSyncScroll = (sourceSide) => {

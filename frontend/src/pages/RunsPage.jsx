@@ -26,14 +26,13 @@ import {
   useConfirm,
 } from '../components/ui';
 
-function RenameBatchForm({ batch, onSave }) {
+function RenameBatchForm({ batch, onSave, onCancel }) {
   const [name, setName] = useState(batch?.name || '');
   const [note, setNote] = useState(batch?.note || '');
   const [submitting, setSubmitting] = useState(false);
 
   return (
     <div className="space-y-4">
-      <h2 className="m-0">修改批次名称和备注</h2>
       <FormField label="批次名称" htmlFor="bName">
         <Input
           id="bName"
@@ -53,7 +52,12 @@ function RenameBatchForm({ batch, onSave }) {
           onChange={(e) => setNote(e.target.value)}
         />
       </FormField>
-      <div className="pt-1">
+      <div className="pt-3 border-t border-[#e5edf3] flex items-center justify-end gap-2">
+        {onCancel ? (
+          <Button variant="outline" disabled={submitting} onClick={onCancel}>
+            取消
+          </Button>
+        ) : null}
         <Button
           variant="primary"
           loading={submitting}
@@ -74,7 +78,7 @@ function RenameBatchForm({ batch, onSave }) {
   );
 }
 
-function CleanupForm({ onConfirm }) {
+function CleanupForm({ onConfirm, onCancel }) {
   const confirm = useConfirm();
   const [days, setDays] = useState('30');
   const [keep, setKeep] = useState('100');
@@ -82,7 +86,6 @@ function CleanupForm({ onConfirm }) {
 
   return (
     <div className="space-y-4">
-      <h2 className="m-0">清理旧执行记录</h2>
       <div className="subtle m-0">
         同时满足「超过保留天数」且「不在最新保留条数内」的旧记录将被清理（天数为 0 时仅按条数清理）。
       </div>
@@ -115,18 +118,27 @@ function CleanupForm({ onConfirm }) {
           />
         </FormField>
       </div>
-      <div className="pt-1">
+      <div className="pt-3 border-t border-[#e5edf3] flex items-center justify-end gap-2">
+        {onCancel ? (
+          <Button variant="outline" disabled={submitting} onClick={onCancel}>
+            取消
+          </Button>
+        ) : null}
         <Button
           variant="danger"
           loading={submitting}
           onClick={async () => {
             const d = Math.max(0, parseInt(days, 10) || 0);
             const k = Math.max(0, parseInt(keep, 10) || 0);
+            const isWipeAll = d === 0 && k === 0;
             const ok = await confirm({
-              title: '确认清理旧执行记录？',
-              description:
-                '将永久删除同时超过保留天数且不在最新保留条数内的历史记录，此操作不可恢复。',
-              confirmText: '确认清理',
+              title: isWipeAll
+                ? '高危警告：确认清空全部执行记录？'
+                : '确认清理旧执行记录？',
+              description: isWipeAll
+                ? '当前设置为保留 0 天、保留 0 条，将永久清空所有历史执行记录且不可恢复！请再次确认。'
+                : `将按「保留最近 ${d} 天、至少保留最新 ${k} 条」规则永久删除历史执行记录，此操作不可恢复。`,
+              confirmText: isWipeAll ? '确认清空全部' : '确认清理',
               cancelText: '取消',
               variant: 'danger',
             });
@@ -257,6 +269,7 @@ export default function RunsPage({
       openModal(
         <RenameBatchForm
           batch={activeBatch}
+          onCancel={closeModal}
           onSave={(id, name, note) =>
             runAction('editBatch', async () => {
               const nextMeta = await api('batchName', {
@@ -267,30 +280,63 @@ export default function RunsPage({
               });
               onUpdateMeta(nextMeta);
               closeModal();
+              setNotice?.('批次名称和备注已更新', 'success');
             })
           }
         />,
+        {
+          title: '修改批次名称和备注',
+          size: 'sm',
+          fullscreenable: false,
+          footer: false,
+        },
       );
     });
 
   const handleCleanup = () => {
     openModal(
       <CleanupForm
+        onCancel={closeModal}
         onConfirm={(payload) =>
           runAction('cleanup', async () => {
             const res = await api('cleanup', { ...payload, compact: true });
             closeModal();
             setRunIds(new Set());
             setRunPage(0);
+            let nextFilter = runFilter;
             if (res?.meta) {
+              const nextBatches = Array.isArray(res.meta.batches)
+                ? res.meta.batches
+                : [];
+              if (
+                nextFilter &&
+                !nextBatches.some((b) => b.id === nextFilter)
+              ) {
+                nextFilter = '';
+                setRunFilter('');
+              }
               onUpdateMeta(res.meta);
               await onLoadRunsPage({
-                batchId: runFilter,
+                batchId: nextFilter,
                 keyword: runSearch,
                 page: 0,
               });
             } else {
-              await onRefresh();
+              const refreshedMeta = await onRefresh?.();
+              if (refreshedMeta && Array.isArray(refreshedMeta.batches)) {
+                if (
+                  nextFilter &&
+                  !refreshedMeta.batches.some((b) => b.id === nextFilter)
+                ) {
+                  nextFilter = '';
+                  setRunFilter('');
+                }
+              }
+              await onLoadRunsPage({
+                batchId: nextFilter,
+                keyword: runSearch,
+                page: 0,
+              });
             }
             const count = res?.removed ?? res?.deleted ?? res?.count;
             setNotice(
@@ -298,10 +344,17 @@ export default function RunsPage({
                 (count !== undefined
                   ? `清理完成，已移除 ${count} 条旧记录。`
                   : '旧执行记录清理完成。'),
+              'success',
             );
           })
         }
       />,
+      {
+        title: '清理旧执行记录',
+        size: 'sm',
+        fullscreenable: false,
+        footer: false,
+      },
     );
   };
 
@@ -439,10 +492,19 @@ export default function RunsPage({
       </div>
 
       <div className="table-wrap">
-        <table>
+        <table className="table-fixed w-full min-w-[900px]">
+          <colgroup>
+            <col style={{ width: '4%' }} />
+            <col style={{ width: '28%' }} />
+            <col style={{ width: '7%' }} />
+            <col style={{ width: '7%' }} />
+            <col style={{ width: '16%' }} />
+            <col style={{ width: '24%' }} />
+            <col style={{ width: '14%' }} />
+          </colgroup>
           <thead>
             <tr>
-              <th className="w-10">
+              <th>
                 <div className="flex items-center justify-center">
                   <Checkbox
                     aria-label="全选本页记录"
@@ -496,9 +558,11 @@ export default function RunsPage({
                       />
                     </div>
                   </td>
-                  <td>
+                  <td className="break-words">
                     <small>{joinMetaParts(x.time, x.service)}</small>
-                    {x.name}
+                    <div className="break-words font-medium text-[#132a3e]">
+                      {x.name}
+                    </div>
                     {x.variant ? <small>用例 {x.variant}</small> : null}
                   </td>
                   <td className="cell-num">
@@ -511,24 +575,30 @@ export default function RunsPage({
                     <Badge text={x.status} />
                     {x.retryId ? <small>另有复测</small> : null}
                   </td>
-                  <td>{x.brief || x.difference || '—'}</td>
+                  <td className="break-words text-xs">
+                    {x.brief || x.difference || '—'}
+                  </td>
                   <td className="cell-actions">
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      onClick={() => onOpenRun(x.id)}
-                    >
-                      详情
-                    </Button>
-                    {caseIds.has(x.caseId) ? (
+                    <div className="flex items-center flex-nowrap gap-1">
                       <Button
                         size="xs"
                         variant="outline"
-                        onClick={() => onOpenCase(x.caseId)}
+                        className="px-2 !mr-0"
+                        onClick={() => onOpenRun(x.id)}
                       >
-                        重测
+                        详情
                       </Button>
-                    ) : null}
+                      {caseIds.has(x.caseId) ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="px-2 !mr-0"
+                          onClick={() => onOpenCase(x.caseId)}
+                        >
+                          重测
+                        </Button>
+                      ) : null}
+                    </div>
                   </td>
                 </tr>
               ))

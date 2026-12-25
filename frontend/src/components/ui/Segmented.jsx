@@ -1,5 +1,43 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { cn } from '../../lib/utils';
+
+function moveRadioFocus(e, options, currentIndex, disabled, btnRefs, onChange) {
+  if (disabled || !options.length) return;
+  let nextIdx = -1;
+  const total = options.length;
+
+  const findNext = (start, step) => {
+    let idx = start;
+    for (let i = 0; i < total; i += 1) {
+      idx = (idx + step + total) % total;
+      if (!options[idx]?.disabled) return idx;
+    }
+    return -1;
+  };
+
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+    nextIdx = findNext(currentIndex, 1);
+  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+    nextIdx = findNext(currentIndex, -1);
+  } else if (e.key === 'Home') {
+    nextIdx = options.findIndex((o) => !o?.disabled);
+  } else if (e.key === 'End') {
+    for (let i = total - 1; i >= 0; i -= 1) {
+      if (!options[i]?.disabled) {
+        nextIdx = i;
+        break;
+      }
+    }
+  } else {
+    return;
+  }
+
+  if (nextIdx >= 0) {
+    e.preventDefault();
+    btnRefs.current[nextIdx]?.focus();
+    if (onChange) onChange(options[nextIdx].value);
+  }
+}
 
 export function Segmented({
   value,
@@ -9,10 +47,25 @@ export function Segmented({
   fullWidth = false,
   disabled = false,
   className,
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
 }) {
+  const btnRefs = useRef([]);
+  const normalizedValue = value ?? '';
+  const activeIndex = options.findIndex(
+    (opt) =>
+      !disabled &&
+      !opt.disabled &&
+      String(opt.value ?? '') === String(normalizedValue),
+  );
+  const firstEnabledIndex = options.findIndex((opt) => !disabled && !opt.disabled);
+  const focusableIndex = activeIndex >= 0 ? activeIndex : firstEnabledIndex;
+
   return (
     <div
       role="radiogroup"
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
       className={cn(
         'inline-flex items-center p-[3px] rounded-[7px] bg-[#e7eef4] border border-[#cad7e2] gap-0.5',
         fullWidth && 'w-full',
@@ -20,16 +73,24 @@ export function Segmented({
         className,
       )}
     >
-      {options.map((opt) => {
-        const active = String(opt.value) === String(value);
+      {options.map((opt, idx) => {
+        const active = String(opt.value ?? '') === String(normalizedValue);
+        const itemDisabled = Boolean(disabled || opt.disabled);
         return (
           <button
-            key={String(opt.value)}
+            key={String(opt.value ?? idx)}
+            ref={(el) => {
+              btnRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={active}
-            disabled={disabled || opt.disabled}
+            tabIndex={itemDisabled ? -1 : idx === focusableIndex ? 0 : -1}
+            disabled={itemDisabled}
             onClick={() => onChange && onChange(opt.value)}
+            onKeyDown={(e) =>
+              moveRadioFocus(e, options, idx, disabled, btnRefs, onChange)
+            }
             className={cn(
               'ui-btn border-0 rounded-[5px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap select-none disabled:cursor-not-allowed',
               size === 'sm' ? 'h-6 px-2.5 text-xs' : 'h-7 px-3 text-xs',
@@ -59,7 +120,20 @@ export function RadioCards({
   columns = 3,
   disabled = false,
   className,
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
 }) {
+  const btnRefs = useRef([]);
+  const normalizedValue = value ?? '';
+  const activeIndex = options.findIndex(
+    (opt) =>
+      !disabled &&
+      !opt.disabled &&
+      String(opt.value ?? '') === String(normalizedValue),
+  );
+  const firstEnabledIndex = options.findIndex((opt) => !disabled && !opt.disabled);
+  const focusableIndex = activeIndex >= 0 ? activeIndex : firstEnabledIndex;
+
   const colCls =
     columns === 2
       ? 'grid-cols-1 sm:grid-cols-2'
@@ -68,18 +142,31 @@ export function RadioCards({
         : 'grid-cols-1 sm:grid-cols-3';
 
   return (
-    <div role="radiogroup" className={cn('grid gap-2.5', colCls, className)}>
-      {options.map((opt) => {
-        const active = String(opt.value) === String(value);
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      className={cn('grid gap-2.5', colCls, className)}
+    >
+      {options.map((opt, idx) => {
+        const active = String(opt.value ?? '') === String(normalizedValue);
         const isDanger = Boolean(opt.danger);
+        const itemDisabled = Boolean(disabled || opt.disabled);
         return (
           <button
-            key={String(opt.value)}
+            key={String(opt.value ?? idx)}
+            ref={(el) => {
+              btnRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={active}
-            disabled={disabled || opt.disabled}
+            tabIndex={itemDisabled ? -1 : idx === focusableIndex ? 0 : -1}
+            disabled={itemDisabled}
             onClick={() => onChange && onChange(opt.value)}
+            onKeyDown={(e) =>
+              moveRadioFocus(e, options, idx, disabled, btnRefs, onChange)
+            }
             className={cn(
               'ui-btn flex flex-col items-start text-left p-3 rounded-[8px] border transition-all duration-150 cursor-pointer whitespace-normal disabled:opacity-55 disabled:cursor-not-allowed',
               active
@@ -120,7 +207,7 @@ export function RadioCards({
               {opt.badge ? (
                 <span
                   className={cn(
-                    'ml-auto text-[11px] px-1.5 py-0.5 rounded font-medium leading-none',
+                    'ml-auto text-[11px] px-1.5 py-0.5 rounded font-medium leading-none whitespace-nowrap shrink-0',
                     isDanger
                       ? 'bg-[#feeceb] text-[#b91c1c]'
                       : 'bg-[#e6f7f5] text-[#0f766e]',

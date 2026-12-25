@@ -14,7 +14,7 @@ import {
   GitCompareArrows,
   HardDrive,
 } from 'lucide-react';
-import { isActiveTask } from '../utils/sqlHelpers';
+import { isActiveTask, isFailOrPendingRun } from '../utils/sqlHelpers';
 import { formatCell } from '../utils/jsonExact';
 import { cn } from '../lib/utils';
 import Badge from '../components/Badge';
@@ -29,6 +29,7 @@ function formatRelativeTime(timeStr) {
   const parsed = Date.parse(normalized);
   if (Number.isNaN(parsed)) return timeStr;
   const diffSec = Math.floor((Date.now() - parsed) / 1000);
+  if (diffSec < 0 && diffSec >= -60) return '刚刚';
   if (diffSec < 0 || diffSec > 86400 * 7) return timeStr;
   if (diffSec < 45) return '刚刚';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
@@ -46,10 +47,7 @@ function getRunTypeClass(type) {
   return 'bg-[#eef4f7] text-[#3b556a]';
 }
 
-function isRunAbnormal(run) {
-  const s = String(run?.status || '');
-  return !/已确认通过|空结果一致|测试通过|执行通过|响应一致|完成/.test(s);
-}
+const isRunAbnormal = isFailOrPendingRun;
 
 function buildRunSummaryText(run) {
   if (run.brief) return run.brief;
@@ -356,7 +354,7 @@ export default function HomePage({
                 >
                   {count}
                 </span>
-                <span className="text-xs font-medium text-[#0f766e] opacity-0 group-hover:opacity-100 transition">
+                <span className="text-xs font-medium text-[#0f766e] opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition">
                   {cta}
                 </span>
               </div>
@@ -412,18 +410,27 @@ export default function HomePage({
                 ))}
               </div>
               <span className="md:hidden text-xs text-[#52687c]">
-                推荐下一步：
-                <button
-                  type="button"
-                  onClick={nextStep.onClick}
-                  className="ui-btn text-[#006e68] font-semibold hover:underline bg-transparent border-0 p-0 cursor-pointer"
-                >
-                  {nextStep.title}（{nextStep.meta}）→
-                </button>
+                {doneStepsCount === workflowSteps.length ? (
+                  <span className="text-[#0b6b5c] font-medium">
+                    全部步骤已就绪 ✓
+                  </span>
+                ) : (
+                  <>
+                    推荐下一步：
+                    <button
+                      type="button"
+                      onClick={nextStep.onClick}
+                      className="ui-btn text-[#006e68] font-semibold hover:underline bg-transparent border-0 p-0 cursor-pointer"
+                    >
+                      {nextStep.title}（{nextStep.meta}）→
+                    </button>
+                  </>
+                )}
               </span>
             </div>
             <button
               type="button"
+              aria-expanded={false}
               onClick={toggleStepperCollapsed}
               className="ui-btn inline-flex items-center gap-1 text-xs font-medium text-[#52687c] hover:text-[#132a3e] px-2 py-1 rounded bg-transparent border-0 hover:bg-[#eef4f7] transition cursor-pointer"
             >
@@ -442,6 +449,7 @@ export default function HomePage({
               </div>
               <button
                 type="button"
+                aria-expanded={true}
                 onClick={toggleStepperCollapsed}
                 className="ui-btn inline-flex items-center gap-1 text-xs font-medium text-[#52687c] hover:text-[#132a3e] px-2 py-1 rounded bg-transparent border-0 hover:bg-[#eef4f7] transition cursor-pointer"
               >
@@ -450,18 +458,15 @@ export default function HomePage({
               </button>
             </div>
 
-            <div className="flex items-stretch gap-1 overflow-x-auto pb-1">
+            <div className="flex items-stretch gap-2 overflow-x-auto pb-1 lg:grid lg:grid-cols-6 lg:gap-2.5 lg:overflow-visible lg:pb-0">
               {workflowSteps.map((s, idx) => {
                 const StepIcon = s.Icon;
                 const prev = idx > 0 ? workflowSteps[idx - 1] : null;
-                let arrowLineCls = 'bg-[#d0dde7]';
-                let arrowBadgeCls = 'bg-[#f1f5f9] text-[#9bb0c1]';
+                let arrowBadgeCls = 'bg-[#f1f5f9] text-[#9bb0c1] border-[#d0dde7]';
                 if (prev?.done && s.next) {
-                  arrowLineCls = 'bg-[#f59e0b]';
-                  arrowBadgeCls = 'bg-[#fef3c7] text-[#d97706]';
+                  arrowBadgeCls = 'bg-[#fef3c7] text-[#d97706] border-[#f59e0b]';
                 } else if (prev?.done && s.done) {
-                  arrowLineCls = 'bg-[#0f766e]/55';
-                  arrowBadgeCls = 'bg-[#e6f7f2] text-[#0f766e]';
+                  arrowBadgeCls = 'bg-[#e6f7f2] text-[#0f766e] border-[#8ec9be]';
                 }
 
                 const cardCls = s.next
@@ -471,50 +476,41 @@ export default function HomePage({
                     : 'border-[#dde7ef] bg-[#f8fafc] hover:border-[#bfd0dd] hover:bg-white';
 
                 return (
-                  <React.Fragment key={s.key}>
+                  <div
+                    key={s.key}
+                    className="relative flex-1 min-w-[138px] lg:min-w-0 flex"
+                  >
                     {idx > 0 ? (
-                      <div
-                        className="shrink-0 flex items-center justify-center px-0.5"
+                      <span
                         aria-hidden="true"
+                        className={cn(
+                          'pointer-events-none absolute -left-[14px] top-1/2 -translate-y-1/2 z-10 w-[18px] h-[18px] rounded-full border inline-flex items-center justify-center shadow-[0_1px_2px_rgba(15,23,42,0.06)]',
+                          arrowBadgeCls,
+                        )}
                       >
-                        <div className="flex items-center">
-                          <span
-                            className={cn(
-                              'w-2 h-[2px] rounded-full',
-                              arrowLineCls,
-                            )}
-                          />
-                          <span
-                            className={cn(
-                              'w-5 h-5 rounded-full inline-flex items-center justify-center -ml-0.5',
-                              arrowBadgeCls,
-                            )}
-                          >
-                            <ArrowRight className="h-3 w-3" strokeWidth={2.5} />
-                          </span>
-                        </div>
-                      </div>
+                        <ArrowRight className="h-2.5 w-2.5" strokeWidth={2.5} />
+                      </span>
                     ) : null}
 
                     <button
                       type="button"
                       onClick={s.onClick}
                       className={cn(
-                        'ui-btn flex-1 min-w-[138px] text-left p-2.5 rounded-[8px] border transition cursor-pointer flex flex-col justify-between gap-1.5',
+                        'ui-btn w-full text-left px-2.5 py-2.5 rounded-[8px] border transition cursor-pointer flex flex-col justify-between gap-1.5 min-w-0',
                         cardCls,
                       )}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
                         {s.done ? (
-                          <span className="w-5 h-5 rounded-full bg-[#0f766e] text-white inline-flex items-center justify-center shrink-0">
-                            <Check className="h-3 w-3" strokeWidth={3} />
+                          <span className="w-[18px] h-[18px] rounded-full bg-[#0f766e] text-white inline-flex items-center justify-center shrink-0">
+                            <Check className="h-2.5 w-2.5" strokeWidth={3} />
                           </span>
                         ) : s.next ? (
-                          <span className="w-5 h-5 rounded-full bg-[#d97706] text-white inline-flex items-center justify-center text-[11px] font-bold leading-none shrink-0">
+                          <span className="w-[18px] h-[18px] rounded-full bg-[#d97706] text-white inline-flex items-center justify-center text-[10px] font-bold leading-none shrink-0">
                             {idx + 1}
                           </span>
                         ) : (
-                          <span className="w-5 h-5 rounded-full bg-[#e2ebf1] text-[#52687c] inline-flex items-center justify-center text-[11px] font-semibold leading-none shrink-0">
+                          <span className="w-[18px] h-[18px] rounded-full bg-[#e2ebf1] text-[#52687c] inline-flex items-center justify-center text-[10px] font-semibold leading-none shrink-0">
                             {idx + 1}
                           </span>
                         )}
@@ -528,30 +524,34 @@ export default function HomePage({
                                 : 'text-[#647b8f]',
                           )}
                         />
-                        <span className="text-[13px] font-semibold text-[#132a3e] truncate">
+                        <span
+                          className="text-[12.5px] font-semibold text-[#132a3e] truncate"
+                          title={s.title}
+                        >
                           {s.title}
                         </span>
                       </div>
 
-                      <div className="flex items-center justify-between gap-1 pl-6 w-full">
+                      <div className="flex items-center justify-between gap-1 w-full min-w-0">
                         <span
                           className={cn(
-                            'text-xs truncate',
+                            'text-[11.5px] truncate',
                             s.next
                               ? 'text-[#0f524c] font-medium'
                               : 'text-[#647b8f]',
                           )}
+                          title={s.meta}
                         >
                           {s.meta}
                         </span>
                         {s.next ? (
-                          <span className="px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] text-[11px] font-semibold shrink-0 leading-none">
+                          <span className="px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] text-[10.5px] font-semibold shrink-0 leading-none">
                             下一步
                           </span>
                         ) : null}
                       </div>
                     </button>
-                  </React.Fragment>
+                  </div>
                 );
               })}
             </div>
@@ -609,34 +609,38 @@ export default function HomePage({
         {recentRuns.length ? (
           visibleRuns.length ? (
             <div className="table-wrap">
-              <table>
+              <table className="table-fixed w-full min-w-[820px]">
                 <thead>
                   <tr>
-                    <th>执行时间</th>
-                    <th>测试项</th>
-                    <th>状态</th>
-                    <th>摘要</th>
-                    <th className="text-right">操作</th>
+                    <th className="w-[10%]">执行时间</th>
+                    <th className="w-[30%]">测试项</th>
+                    <th className="w-[15%]">状态</th>
+                    <th className="w-[24%]">摘要</th>
+                    <th className="w-[21%] text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {visibleRuns.map((x) => {
                     const detailBusy = busyKey === `runDetail:${x.id}`;
                     const openCaseBusy = busyKey === `openCase:${x.caseId}`;
+                    const summaryText = buildRunSummaryText(x);
                     return (
                       <tr
                         key={x.id}
                         className="cursor-pointer group"
-                        onClick={() => onOpenRun(x.id)}
+                        onClick={() => {
+                          if (window.getSelection?.()?.toString().trim()) return;
+                          onOpenRun(x.id);
+                        }}
                       >
                         <td
-                          className="cell-num text-xs text-[#52687c]"
+                          className="cell-num text-xs text-[#52687c] whitespace-nowrap truncate"
                           title={x.time || ''}
                         >
                           {formatRelativeTime(x.time)}
                         </td>
-                        <td>
-                          <div className="flex items-center gap-2 flex-wrap">
+                        <td className="min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
                             {x.type ? (
                               <span
                                 className={cn(
@@ -647,12 +651,18 @@ export default function HomePage({
                                 {x.type}
                               </span>
                             ) : null}
-                            <span className="font-medium text-[#132a3e] group-hover:text-[#006e68] transition">
+                            <span
+                              className="font-medium text-[#132a3e] group-hover:text-[#006e68] transition truncate"
+                              title={x.name || ''}
+                            >
                               {x.name}
                             </span>
                           </div>
                           {x.service ? (
-                            <div className="text-xs text-[#647b8f] mt-0.5">
+                            <div
+                              className="text-xs text-[#647b8f] mt-0.5 truncate"
+                              title={x.service}
+                            >
                               {x.service}
                             </div>
                           ) : null}
@@ -660,37 +670,42 @@ export default function HomePage({
                         <td>
                           <Badge text={x.status} />
                         </td>
-                        <td className="text-xs text-[#4b6478] max-w-[300px] truncate">
-                          {buildRunSummaryText(x)}
+                        <td
+                          className="text-xs text-[#4b6478] truncate"
+                          title={summaryText}
+                        >
+                          {summaryText}
                         </td>
                         <td
-                          className="cell-actions text-right"
+                          className="cell-actions text-right whitespace-nowrap"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            loading={detailBusy}
-                            onClick={() => onOpenRun(x.id)}
-                          >
-                            {!detailBusy ? (
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            ) : null}
-                            <span>详情</span>
-                          </Button>
-                          {caseIds.has(x.caseId) ? (
+                          <div className="inline-flex items-center justify-end gap-1.5">
                             <Button
                               variant="outline"
                               size="xs"
-                              loading={openCaseBusy}
-                              onClick={() => onOpenCase(x.caseId)}
+                              loading={detailBusy}
+                              onClick={() => onOpenRun(x.id)}
                             >
-                              {!openCaseBusy ? (
-                                <FileCode2 className="h-3.5 w-3.5" />
+                              {!detailBusy ? (
+                                <ExternalLink className="h-3.5 w-3.5" />
                               ) : null}
-                              <span>打开用例</span>
+                              <span>详情</span>
                             </Button>
-                          ) : null}
+                            {caseIds.has(x.caseId) ? (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                loading={openCaseBusy}
+                                onClick={() => onOpenCase(x.caseId)}
+                              >
+                                {!openCaseBusy ? (
+                                  <FileCode2 className="h-3.5 w-3.5" />
+                                ) : null}
+                                <span>打开用例</span>
+                              </Button>
+                            ) : null}
+                          </div>
                         </td>
                       </tr>
                     );

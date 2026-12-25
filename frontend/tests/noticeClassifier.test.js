@@ -108,3 +108,118 @@ test('noticeClassifier: 队列优先级保护与按文案/key 去重刷新', () 
   assert.equal(queue[0].id, 6);
   assert.equal(queue[0].message, '无法连接服务（重试中）');
 });
+
+test('noticeClassifier: 零失败汇总文案不误判为 error，真实失败仍识别为 error', () => {
+  assert.notEqual(
+    normalizeNoticeTone(false, '批量执行完成：共 5 个接口，一致 5，差异 0，失败 0。详情见下方。'),
+    NOTICE_TONES.ERROR,
+  );
+  assert.notEqual(
+    normalizeNoticeTone(null, '批量执行完成：一致 5，失败 0'),
+    NOTICE_TONES.ERROR,
+  );
+  assert.notEqual(
+    normalizeNoticeTone(null, '共 5 条，0 条失败'),
+    NOTICE_TONES.ERROR,
+  );
+  assert.notEqual(
+    normalizeNoticeTone(null, '校验通过，失败:0'),
+    NOTICE_TONES.ERROR,
+  );
+
+  // 非零失败或含其他错误关键词仍须判为 error
+  assert.equal(
+    normalizeNoticeTone(false, '批量执行完成：共 10 个接口，10 条失败'),
+    NOTICE_TONES.ERROR,
+  );
+  assert.equal(
+    normalizeNoticeTone(false, '批量执行完成：失败 01'),
+    NOTICE_TONES.ERROR,
+  );
+  assert.equal(
+    normalizeNoticeTone(false, '批量执行完成：失败 0，部分请求超时'),
+    NOTICE_TONES.ERROR,
+  );
+});
+
+test('noticeClassifier: extractErrorCodeFromMessage 严格校验 SQLState 与规范化 HTTP 错误码', () => {
+  assert.equal(extractErrorCodeFromMessage('SQLState error occurred'), '');
+  assert.equal(extractErrorCodeFromMessage('SQLState mismatch between engines'), '');
+  assert.equal(extractErrorCodeFromMessage('SQLState=42P0100'), '');
+  assert.equal(extractErrorCodeFromMessage('数据库连接失败 SQLState=08006'), 'SQLState 08006');
+  assert.equal(extractErrorCodeFromMessage('查询异常 (SQLState: 42P01)'), 'SQLState 42P01');
+  assert.equal(extractErrorCodeFromMessage('网关返回 HTTP500 内部错误'), 'HTTP 500');
+  assert.equal(extractErrorCodeFromMessage('服务异常 HTTP   502'), 'HTTP 502');
+});
+
+test('noticeClassifier: inferNoticeMeta 拒绝空字符串/布尔/NaN 被隐式转为常驻 0ms', () => {
+  const fromEmptyStr = inferNoticeMeta('用例已保存', { durationMs: '' });
+  const fromFalse = inferNoticeMeta('用例已保存', { durationMs: false });
+  const fromNaN = inferNoticeMeta('用例已保存', { durationMs: Number.NaN });
+  const fromNeg = inferNoticeMeta('用例已保存', { durationMs: -100 });
+
+  assert.equal(fromEmptyStr.durationMs, 3200);
+  assert.equal(fromFalse.durationMs, 3200);
+  assert.equal(fromNaN.durationMs, 3200);
+  assert.equal(fromNeg.durationMs, 3200);
+
+  const explicitZero = inferNoticeMeta('常驻提示', { durationMs: 0 });
+  assert.equal(explicitZero.durationMs, 0);
+});
+
+test('noticeClassifier: enqueueNotice 保留既有 key 且禁止低优先级胶囊挤掉常驻通知', () => {
+  const keyedSticky = {
+    id: 1,
+    key: 'service-unreachable',
+    ...inferNoticeMeta('无法连接服务，请检查 JAR 是否运行。', { tone: 'error', sticky: true }),
+    createdAt: 10,
+    updatedAt: 10,
+  };
+  // 无 key 同文案重复入队不得抹除既有 key
+  const merged = enqueueNotice(
+    [keyedSticky],
+    {
+      id: 2,
+      key: '',
+      ...inferNoticeMeta('无法连接服务，请检查 JAR 是否运行。', { tone: 'error', sticky: true }),
+      createdAt: 20,
+      updatedAt: 20,
+    },
+    3,
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, 1);
+  assert.equal(merged[0].key, 'service-unreachable');
+
+  // 当已有 3 条常驻通知时，低优先级轻胶囊不得挤掉任何常驻通知
+  let stickies = [];
+  for (let i = 1; i <= 3; i += 1) {
+    stickies = enqueueNotice(
+      stickies,
+      {
+        id: i,
+        key: `sticky-${i}`,
+        ...inferNoticeMeta(`常驻告警 ${i}`, { tone: 'error', sticky: true }),
+        createdAt: i,
+        updatedAt: i,
+      },
+      3,
+    );
+  }
+  const afterLowPill = enqueueNotice(
+    stickies,
+    {
+      id: 99,
+      key: '',
+      ...inferNoticeMeta('已复制'),
+      createdAt: 100,
+      updatedAt: 100,
+    },
+    3,
+  );
+  assert.equal(afterLowPill.length, 3);
+  assert.deepEqual(
+    afterLowPill.map((item) => item.key),
+    ['sticky-3', 'sticky-2', 'sticky-1'],
+  );
+});

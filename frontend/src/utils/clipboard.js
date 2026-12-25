@@ -14,21 +14,55 @@ export async function copyTextSafe(text) {
       // 非安全上下文或失焦时降级继续尝试
     }
   }
-  if (typeof document === 'undefined') return false;
+  if (typeof document === 'undefined' || !document.body) return false;
+  const alertDialogs = document.querySelectorAll('[role="alertdialog"]');
+  const dialogs = document.querySelectorAll('[role="dialog"]');
+  const container =
+    (alertDialogs.length ? alertDialogs[alertDialogs.length - 1] : null) ||
+    (dialogs.length ? dialogs[dialogs.length - 1] : null) ||
+    document.body;
+  const prevActive = document.activeElement;
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '0';
+  textarea.style.left = '0';
+  textarea.style.width = '1px';
+  textarea.style.height = '1px';
+  textarea.style.opacity = '0';
+  textarea.style.pointerEvents = 'none';
   try {
-    const textarea = document.createElement('textarea');
-    textarea.value = value;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.top = '-9999px';
-    textarea.style.left = '-9999px';
-    document.body.appendChild(textarea);
-    textarea.focus();
+    container.appendChild(textarea);
+    try {
+      textarea.focus({ preventScroll: true });
+    } catch {
+      textarea.focus();
+    }
     textarea.select();
     const ok = document.execCommand('copy');
-    document.body.removeChild(textarea);
     return Boolean(ok);
   } catch {
     return false;
+  } finally {
+    if (textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+    if (
+      prevActive &&
+      prevActive !== textarea &&
+      typeof prevActive.focus === 'function' &&
+      document.contains(prevActive)
+    ) {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch {
+        try {
+          prevActive.focus();
+        } catch {
+          // ignore focus restore failure
+        }
+      }
+    }
   }
 }

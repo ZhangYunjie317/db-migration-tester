@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { copyTextSafe } from '../utils/clipboard';
 import { isActiveTask } from '../utils/sqlHelpers';
 import { cn } from '../lib/utils';
 import Badge from './Badge';
@@ -54,59 +55,126 @@ export default function TaskLogsModal({
   const [wrapLines, setWrapLines] = useState(true);
   const [followTail, setFollowTail] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const consoleRef = useRef(null);
   const copiedTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const activeTaskIdRef = useRef(taskId);
+  const prevTaskIdRef = useRef(taskId);
+  const reqSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const initialTaskRef = useRef(initialTask);
+  const initialLogRef = useRef(initialLog);
+  initialTaskRef.current = initialTask;
+  initialLogRef.current = initialLog;
 
   useEffect(() => {
-    setTask(initialTask);
-    setLogs(Array.isArray(initialLog) ? initialLog : []);
-  }, [taskId, initialTask, initialLog]);
+    activeTaskIdRef.current = taskId;
+    reqSeqRef.current++;
+    inFlightRef.current = false;
+    if (prevTaskIdRef.current === taskId) return;
+    prevTaskIdRef.current = taskId;
+    setTask(initialTaskRef.current);
+    setLogs(Array.isArray(initialLogRef.current) ? initialLogRef.current : []);
+    setErrorMsg('');
+    setSearch('');
+    setLevel('ALL');
+    setFollowTail(true);
+    setStopping(false);
+    setCopied(false);
+  }, [taskId]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current++;
+      inFlightRef.current = false;
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const running = Boolean(task && isActiveTask(task));
+  const isCancelling = stopping || task?.state === '取消中';
 
   const fetchLogs = useCallback(
     async (silent = false) => {
       if (!taskId) return;
+      if (silent && inFlightRef.current) return;
+      const targetId = taskId;
+      const seq = ++reqSeqRef.current;
+      inFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
-        const res = await api('logs', { id: taskId });
+        const res = await api('logs', { id: targetId });
+        if (
+          !mountedRef.current ||
+          activeTaskIdRef.current !== targetId ||
+          reqSeqRef.current !== seq
+        ) {
+          return;
+        }
         if (res?.task) setTask(res.task);
         if (Array.isArray(res?.log)) setLogs(res.log);
         setErrorMsg('');
         if (!silent && onToast) onToast('已刷新任务日志', 'success');
       } catch (e) {
+        if (
+          !mountedRef.current ||
+          activeTaskIdRef.current !== targetId ||
+          reqSeqRef.current !== seq
+        ) {
+          return;
+        }
         if (!silent) setErrorMsg(e?.message || '刷新日志失败');
       } finally {
-        if (!silent) setLoading(false);
+        if (reqSeqRef.current === seq) {
+          inFlightRef.current = false;
+        }
+        if (
+          !silent &&
+          mountedRef.current &&
+          activeTaskIdRef.current === targetId &&
+          reqSeqRef.current === seq
+        ) {
+          setLoading(false);
+        }
       }
     },
     [taskId, onToast],
   );
 
-  // Auto-refresh logs while task is running and followTail is enabled
+  // Auto-refresh logs while task is running (decoupled from auto-scroll)
   useEffect(() => {
-    if (!running || !followTail) return;
+    if (!running) return undefined;
     const timer = window.setInterval(() => {
       if (!document.hidden) fetchLogs(true);
     }, 2500);
-    return () => window.clearInterval(timer);
-  }, [running, followTail, fetchLogs]);
+    const onVisibility = () => {
+      if (!document.hidden) fetchLogs(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [running, fetchLogs]);
 
   const scrollToBottom = useCallback(() => {
     const el = consoleRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, []);
 
-  useEffect(() => {
-    if (followTail) scrollToBottom();
-  }, [logs.length, followTail, scrollToBottom]);
+  const handleConsoleScroll = useCallback(() => {
+    const el = consoleRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 24) {
+      setFollowTail((prev) => (prev ? false : prev));
+    } else if (el.scrollHeight > el.clientHeight && distanceFromBottom <= 8) {
+      setFollowTail((prev) => (prev ? prev : true));
+    }
+  }, []);
 
   const filteredLines = useMemo(() => {
     const kw = search.trim().toLowerCase();
@@ -124,18 +192,29 @@ export default function TaskLogsModal({
       });
   }, [logs, search, level]);
 
-  const handleCopy = () => {
+  const lastLogLine = logs.length > 0 ? logs[logs.length - 1] : '';
+
+  useEffect(() => {
+    if (followTail) scrollToBottom();
+  }, [logs, lastLogLine, filteredLines.length, followTail, scrollToBottom]);
+
+  const handleCopy = async () => {
     const fullText = [task?.error, ...logs].filter(Boolean).join('\n');
-    if (navigator.clipboard) {
-      navigator.clipboard
-        .writeText(fullText)
-        .then(() => {
-          setCopied(true);
-          if (onToast) onToast('任务日志已复制到剪贴板', 'success');
-          if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-          copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
-        })
-        .catch(() => {});
+    if (!fullText) {
+      if (onToast) onToast('暂无可复制的日志', 'warn');
+      return;
+    }
+    const ok = await copyTextSafe(fullText);
+    if (!mountedRef.current) return;
+    if (ok) {
+      setCopied(true);
+      if (onToast) onToast('任务日志已复制到剪贴板', 'success');
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopied(false);
+      }, 1600);
+    } else if (onToast) {
+      onToast('复制失败，请手动选中复制', 'warn');
     }
   };
 
@@ -276,7 +355,14 @@ export default function TaskLogsModal({
               checked={wrapLines}
               onCheckedChange={setWrapLines}
             />
-            <Button variant="outline" size="xs" onClick={scrollToBottom}>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setFollowTail(true);
+                scrollToBottom();
+              }}
+            >
               <ArrowDownToLine className="h-3.5 w-3.5" />
               <span>滚到底部</span>
             </Button>
@@ -298,11 +384,12 @@ export default function TaskLogsModal({
         {/* Full-height Dark Console Log Viewer */}
         <div
           ref={consoleRef}
+          onScroll={handleConsoleScroll}
           className="flex-1 min-h-[260px] overflow-auto rounded-[8px] bg-[#0f1f2e] text-[#d9e5f0] p-3 font-mono text-xs leading-6"
         >
           {filteredLines.length ? (
             filteredLines.map(({ no, text }) => {
-              const isErr = /\[ERROR\]|Exception|失败|ORA-|PSQLException/i.test(text);
+              const isErr = /\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i.test(text);
               const isWarn = !isErr && /\[WARN\s*\]|警告|WARN/i.test(text);
               return (
                 <div
@@ -346,13 +433,26 @@ export default function TaskLogsModal({
             <Button
               variant="danger"
               size="sm"
+              loading={stopping}
+              disabled={isCancelling}
               onClick={async () => {
-                await onStop(taskId);
-                await fetchLogs(true);
+                if (isCancelling) return;
+                setStopping(true);
+                try {
+                  const stopped = await onStop(taskId);
+                  if (!mountedRef.current || activeTaskIdRef.current !== taskId) {
+                    return;
+                  }
+                  if (stopped !== false) {
+                    await fetchLogs(true);
+                  }
+                } finally {
+                  if (mountedRef.current) setStopping(false);
+                }
               }}
             >
-              <Square className="h-3.5 w-3.5" />
-              <span>取消此任务</span>
+              {!stopping ? <Square className="h-3.5 w-3.5" /> : null}
+              <span>{isCancelling ? '取消中…' : '取消此任务'}</span>
             </Button>
           ) : (
             <span className="text-xs text-[#647b8f]">

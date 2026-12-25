@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FileArchive, Upload, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 
@@ -21,13 +21,11 @@ export function validateAcceptedFile(file, { accept = '', maxSizeBytes = 0 } = {
       return `文件「${file.name}」格式不受支持，仅支持 ${allowedExts.join(' / ')} 文件。`;
     }
   }
-  if (maxSizeBytes > 0) {
-    if ((Number(file.size) || 0) <= 0) {
-      return '文件内容为空，请检查后重新选择。';
-    }
-    if (file.size > maxSizeBytes) {
-      return `文件体积为 ${formatBytes(file.size)}，超出 ${formatBytes(maxSizeBytes)} 上传上限。`;
-    }
+  if ((Number(file.size) || 0) <= 0) {
+    return '文件内容为空，请检查后重新选择。';
+  }
+  if (maxSizeBytes > 0 && file.size > maxSizeBytes) {
+    return `文件体积为 ${formatBytes(file.size)}，超出 ${formatBytes(maxSizeBytes)} 上传上限。`;
   }
   return '';
 }
@@ -46,18 +44,24 @@ export function FileDropzone({
   className,
 }) {
   const inputRef = useRef(null);
+  const dragCounterRef = useRef(0);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (disabled) {
+      dragCounterRef.current = 0;
+      setDragging(false);
+    }
+  }, [disabled]);
 
   const pickFile = (nextFile) => {
     if (!nextFile || disabled) return;
-    if (onReject || maxSizeBytes > 0) {
-      const errMsg = validateAcceptedFile(nextFile, { accept, maxSizeBytes });
-      if (errMsg) {
-        if (inputRef.current) inputRef.current.value = '';
-        if (onFileChange) onFileChange(null);
-        if (onReject) onReject(errMsg);
-        return;
-      }
+    const errMsg = validateAcceptedFile(nextFile, { accept, maxSizeBytes });
+    if (errMsg) {
+      if (inputRef.current) inputRef.current.value = '';
+      if (onFileChange) onFileChange(null);
+      if (onReject) onReject(errMsg);
+      return;
     }
     if (onReject) onReject('');
     if (onFileChange) onFileChange(nextFile);
@@ -85,15 +89,30 @@ export function FileDropzone({
             inputRef.current?.click();
           }
         }}
+        onDragEnter={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (disabled) return;
+          dragCounterRef.current += 1;
+          setDragging(true);
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (!disabled) setDragging(true);
+          if (!disabled && !dragging) setDragging(true);
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+          if (dragCounterRef.current === 0) {
+            setDragging(false);
+          }
+        }}
         onDrop={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          dragCounterRef.current = 0;
           setDragging(false);
           const dropped = e.dataTransfer?.files?.[0];
           if (dropped) pickFile(dropped);
@@ -115,8 +134,10 @@ export function FileDropzone({
           accept={accept}
           disabled={disabled}
           className="hidden"
+          onClick={(e) => e.stopPropagation()}
           onChange={(e) => {
             const chosen = e.target.files?.[0] || null;
+            e.target.value = '';
             if (chosen) pickFile(chosen);
           }}
         />

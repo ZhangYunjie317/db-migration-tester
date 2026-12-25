@@ -57,6 +57,11 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
   const copiedTimerRef = useRef(null);
   const closingRef = useRef(false);
   const pausedRef = useRef(false);
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   const triggerDismiss = useCallback(() => {
     if (closingRef.current) return;
@@ -72,9 +77,11 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
     setClosing(true);
     closeAnimTimerRef.current = window.setTimeout(() => {
       closeAnimTimerRef.current = null;
-      onDismiss?.(item.id);
+      if (!unmountedRef.current) {
+        onDismissRef.current?.(item.id);
+      }
     }, 170);
-  }, [item.id, onDismiss]);
+  }, [item.id]);
 
   const scheduleTimer = useCallback(
     (delayMs) => {
@@ -92,7 +99,7 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
     [triggerDismiss],
   );
 
-  // 同条消息重复刷新（updatedAt 变化）时取消残留退场动画并重置倒计时
+  // 同条消息重复刷新（updatedAt / refreshSeq / durationMs / 内容变化）时取消残留退场动画并重置倒计时
   useEffect(() => {
     if (closeAnimTimerRef.current) {
       window.clearTimeout(closeAnimTimerRef.current);
@@ -101,28 +108,49 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
     closingRef.current = false;
     setClosing(false);
     remainingRef.current = item.durationMs || 0;
-    if (item.durationMs > 0 && !pausedRef.current) {
+
+    if (!item.durationMs || item.durationMs <= 0) {
+      if (dismissTimerRef.current) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = null;
+      }
+      if (!hoveredRef.current && !focusedRef.current) {
+        pausedRef.current = false;
+        setPaused(false);
+      }
+    } else if (!pausedRef.current && !hoveredRef.current && !focusedRef.current) {
       scheduleTimer(item.durationMs);
     }
+
     return () => {
       if (dismissTimerRef.current) {
         window.clearTimeout(dismissTimerRef.current);
         dismissTimerRef.current = null;
       }
     };
-  }, [item.id, item.updatedAt, item.durationMs, scheduleTimer]);
+  }, [
+    item.id,
+    item.updatedAt,
+    item.refreshSeq,
+    item.durationMs,
+    item.message,
+    item.tone,
+    scheduleTimer,
+  ]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
       if (dismissTimerRef.current) window.clearTimeout(dismissTimerRef.current);
       if (closeAnimTimerRef.current) window.clearTimeout(closeAnimTimerRef.current);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
-  const handleMouseEnter = () => {
+  const pauseCountdown = () => {
     if (!item.durationMs || closingRef.current) return;
+    if (pausedRef.current) return;
     pausedRef.current = true;
     setPaused(true);
     if (dismissTimerRef.current) {
@@ -133,25 +161,53 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
     }
   };
 
-  const handleMouseLeave = () => {
-    if (!item.durationMs || closingRef.current) return;
+  const resumeCountdown = () => {
+    if (hoveredRef.current || focusedRef.current) return;
     pausedRef.current = false;
     setPaused(false);
-    scheduleTimer(remainingRef.current);
+    if (!item.durationMs || closingRef.current) return;
+    scheduleTimer(remainingRef.current || item.durationMs);
+  };
+
+  const handleMouseEnter = () => {
+    hoveredRef.current = true;
+    pauseCountdown();
+  };
+
+  const handleMouseLeave = () => {
+    hoveredRef.current = false;
+    resumeCountdown();
+  };
+
+  const handleFocus = () => {
+    focusedRef.current = true;
+    pauseCountdown();
+  };
+
+  const handleBlur = (e) => {
+    if (e.currentTarget.contains(e.relatedTarget)) return;
+    focusedRef.current = false;
+    resumeCountdown();
   };
 
   const handleCopy = async () => {
     const ok = await copyTextSafe(item.message);
+    if (unmountedRef.current) return;
     if (ok) {
       setCopied(true);
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+      copiedTimerRef.current = window.setTimeout(() => {
+        if (!unmountedRef.current) {
+          setCopied(false);
+        }
+      }, 1600);
     }
   };
 
   const isError = item.tone === 'error';
   const isCard = item.variant === 'card';
   const isSticky = item.durationMs === 0;
+  const progressKey = `${item.updatedAt ?? ''}-${item.refreshSeq ?? ''}-${item.durationMs}`;
 
   return (
     <div
@@ -162,6 +218,8 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
       aria-live={isError ? 'assertive' : 'polite'}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
     >
       {isCard ? (
         <>
@@ -232,7 +290,7 @@ const NoticeToastItem = memo(function NoticeToastItem({ item, onDismiss }) {
       )}
       {item.durationMs > 0 ? (
         <div
-          key={item.updatedAt}
+          key={progressKey}
           className="notice-toast-progress"
           style={{ animationDuration: `${item.durationMs}ms` }}
           aria-hidden="true"

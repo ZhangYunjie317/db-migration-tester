@@ -19,6 +19,7 @@ import DriversPage from '../src/pages/DriversPage';
 import SourcesPage from '../src/pages/SourcesPage';
 import ReposPage from '../src/pages/ReposPage';
 import ScanPage from '../src/pages/ScanPage';
+import JobsPage from '../src/pages/JobsPage';
 import CasesPage, { CaseEditor } from '../src/pages/CasesPage';
 import PresetsPage from '../src/pages/PresetsPage';
 import ApisPage, { ApiEditorForm } from '../src/pages/ApisPage';
@@ -861,5 +862,632 @@ describe('全量页面交互与组件升级测试', () => {
     });
 
     windowConfirmSpy.mockRestore();
+  });
+
+  it('McpPage 支持内网 HTTP 剪贴板降级、NumberStepper 键盘输入 25000、恢复默认确认弹窗与保存提示', async () => {
+    const user = userEvent.setup();
+    const onEditMcp = vi.fn().mockResolvedValue(undefined);
+    const setNotice = vi.fn();
+
+    const origClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'clipboard',
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    const origExecCommand = document.execCommand;
+    document.execCommand = vi.fn().mockReturnValue(true);
+
+    try {
+      renderWithConfirm(
+        <McpPage
+          mcp={{
+            enabled: true,
+            compactCatalog: true,
+            maxResponseChars: 12000,
+            guide: 'custom guide',
+            rules: { list_services: 'custom rule' },
+            audit: [],
+          }}
+          busyKey=""
+          runAction={noopRunAction}
+          setNotice={setNotice}
+          onEditMcp={onEditMcp}
+        />,
+      );
+
+      // 内网 HTTP（navigator.clipboard === undefined）降级复制成功并提示
+      await user.click(screen.getByRole('button', { name: /复制配置 JSON/ }));
+      await waitFor(() => {
+        expect(document.execCommand).toHaveBeenCalledWith('copy');
+        expect(setNotice).toHaveBeenCalledWith(
+          expect.stringContaining('已复制 MCP 直连配置 JSON'),
+          'success',
+        );
+      });
+
+      // NumberStepper 支持直接键入 25000（不再被 min=2000 首位截断）
+      const budgetInput = document.getElementById('mcp-budget');
+      await user.clear(budgetInput);
+      await user.type(budgetInput, '25000');
+      expect(budgetInput).toHaveValue('25000');
+
+      await user.click(screen.getByRole('button', { name: /保存 MCP 配置与规则/ }));
+      await waitFor(() => {
+        expect(onEditMcp).toHaveBeenCalledWith(
+          expect.objectContaining({ maxResponseChars: 25000 }),
+        );
+        expect(setNotice).toHaveBeenCalledWith('MCP 配置与规则已保存', 'success');
+      });
+
+      // 恢复默认描述先弹出确认框，确认后才执行 reset 并发出成功提示
+      await user.click(screen.getByRole('button', { name: /恢复默认描述/ }));
+      expect(onEditMcp).not.toHaveBeenCalledWith({ reset: true });
+      expect(screen.getByText('确认恢复默认工具描述？')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '确认恢复' }));
+      await waitFor(() => {
+        expect(onEditMcp).toHaveBeenCalledWith({ reset: true });
+        expect(setNotice).toHaveBeenCalledWith(
+          expect.stringContaining('已恢复默认 MCP 工具描述'),
+          'success',
+        );
+      });
+    } finally {
+      document.execCommand = origExecCommand;
+      if (origClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDescriptor);
+      } else {
+        delete navigator.clipboard;
+      }
+    }
+  });
+
+  it('ApisPage 批量执行全通过时使用 success 语义而非误报红卡，ApiEditorForm 规范化 method 并校验 caseId 脏状态', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    mockApi.mockResolvedValueOnce({
+      total: 2,
+      passed: 2,
+      diff: 0,
+      failed: 0,
+    });
+
+    const { unmount } = renderWithConfirm(
+      <ApisPage
+        apis={[
+          { id: 'api-1', name: '查询订单', method: 'GET', path: '/api/orders/1', caseId: 'c-1' },
+          { id: 'api-2', name: '查询账单', method: 'GET', path: '/api/bills/1', caseId: '' },
+        ]}
+        caseOptions={[{ id: 'c-1', name: 'OrderMapper.selectById' }]}
+        busyKey=""
+        runAction={noopRunAction}
+        setNotice={setNotice}
+        onRefresh={onRefresh}
+        onEditApi={vi.fn()}
+        onOpenCase={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: '全选' }));
+    await user.click(screen.getByRole('button', { name: /批量执行已选接口（2）/ }));
+
+    await waitFor(() => {
+      expect(mockApi).toHaveBeenCalledWith(
+        'apiBatchRun',
+        expect.objectContaining({ ids: ['api-1', 'api-2'] }),
+      );
+      expect(setNotice).toHaveBeenCalledWith(
+        expect.stringContaining('失败 0'),
+        'success',
+      );
+    });
+    unmount();
+
+    // ApiEditorForm: 小写 method 规范化为大写 + 修改关联 SQL 触发脏检查拦截
+    const onRun = vi.fn(async (_side, execFn) => execFn());
+    renderWithConfirm(
+      <ApiEditorForm
+        apiItem={{
+          id: 'api-1',
+          name: '查询订单',
+          method: 'get',
+          path: '/api/orders/1',
+          caseId: '',
+          oracleBase: 'http://ora:8080',
+          gaussBase: 'http://gs:8080',
+          headers: {},
+        }}
+        caseOptions={[{ id: 'c-1', name: 'OrderMapper.selectById' }]}
+        onSave={vi.fn()}
+        onRun={onRun}
+      />,
+    );
+
+    expect(document.getElementById('amethod')).toHaveTextContent('GET');
+    await user.click(document.getElementById('acase'));
+    await user.click(screen.getByRole('option', { name: /OrderMapper\.selectById/ }));
+    await expect(
+      (async () => {
+        let caught = null;
+        onRun.mockImplementationOnce(async (_side, execFn) => {
+          try {
+            await execFn();
+          } catch (err) {
+            caught = err;
+          }
+        });
+        await user.click(screen.getByRole('button', { name: /执行两端/ }));
+        if (caught) throw caught;
+      })(),
+    ).rejects.toThrow(/请求已修改，请先保存再执行/);
+  });
+
+  it('CasesPage 审核操作使用可控 ModalDialog 替代 window.prompt，且新建态隐藏另存与执行按钮', async () => {
+    const user = userEvent.setup();
+    const promptSpy = vi.spyOn(window, 'prompt');
+    const onLoadCasesPage = vi.fn().mockResolvedValue(undefined);
+    const setNotice = vi.fn();
+    mockApi.mockResolvedValueOnce({ ok: true });
+
+    const { unmount } = renderWithConfirm(
+      <CasesPage
+        casesPageData={{
+          total: 1,
+          offset: 0,
+          limit: 50,
+          hasMore: false,
+          items: [
+            {
+              id: 'c-rev',
+              name: 'BillMapper.selectSummary',
+              service: 'acct-core',
+              oldScript: 'SELECT 1 FROM DUAL',
+              newScript: 'SELECT 1',
+              params: {},
+              status: '参数已就绪',
+            },
+          ],
+        }}
+        casesLoading={false}
+        pinnedCase={null}
+        services={['acct-core']}
+        sources={[]}
+        apis={[]}
+        latestRunMap={new Map()}
+        selectedId="c-rev"
+        setSelectedId={vi.fn()}
+        selectedIds={new Set(['c-rev'])}
+        setSelectedIds={vi.fn()}
+        caseSearch=""
+        setCaseSearch={vi.fn()}
+        caseService=""
+        setCaseService={vi.fn()}
+        caseFilter=""
+        setCaseFilter={vi.fn()}
+        casePage={0}
+        setCasePage={vi.fn()}
+        cap={3}
+        setCap={vi.fn()}
+        drafts={new Map()}
+        busyKey=""
+        runAction={noopRunAction}
+        setNotice={setNotice}
+        onLoadCasesPage={onLoadCasesPage}
+        onDraftChange={vi.fn()}
+        onDiscardDraft={vi.fn()}
+        onSaveCase={vi.fn()}
+        onDeleteCase={vi.fn()}
+        onOpenNewCaseModal={vi.fn()}
+        onShowSqlDiff={vi.fn()}
+        onOpenRun={vi.fn()}
+        onLinkApi={vi.fn()}
+        onEditApi={vi.fn()}
+        onAfterRun={vi.fn()}
+        onLaunch={vi.fn()}
+        openModal={vi.fn()}
+        closeModal={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('combobox', { name: '处理用例' }));
+    await user.click(screen.getByRole('option', { name: '已确认通过' }));
+    expect(promptSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('处理 1 条用例')).toBeInTheDocument();
+
+    await user.type(document.getElementById('reviewNoteInput'), '双库核对一致');
+    await user.click(screen.getByRole('button', { name: '确认处理' }));
+
+    await waitFor(() => {
+      expect(mockApi).toHaveBeenCalledWith('cases/review', {
+        ids: ['c-rev'],
+        decision: '已确认通过',
+        note: '双库核对一致',
+      });
+      expect(onLoadCasesPage).toHaveBeenCalledWith(
+        expect.objectContaining({ refreshMeta: true }),
+      );
+      expect(setNotice).toHaveBeenCalledWith(
+        expect.stringContaining('已确认通过'),
+        'success',
+      );
+    });
+    promptSpy.mockRestore();
+    unmount();
+
+    // 新建用例态（!id）不渲染「另存为独立用例」与「立即执行」
+    renderWithConfirm(
+      <CaseEditor
+        caseItem={null}
+        sources={[]}
+        apis={[]}
+        cap={3}
+        draft={null}
+        busyKey=""
+        inModal
+        onCancel={vi.fn()}
+        runAction={noopRunAction}
+        setNotice={vi.fn()}
+        onDraftChange={vi.fn()}
+        onDiscardDraft={vi.fn()}
+        onSaveCase={vi.fn()}
+        onDeleteCase={vi.fn()}
+        onShowSqlDiff={vi.fn()}
+        onOpenRun={vi.fn()}
+        onLinkApi={vi.fn()}
+        onEditApi={vi.fn()}
+        onAfterRun={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /另存为独立用例/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /立即执行/ })).not.toBeInTheDocument();
+  });
+
+  it('ReposPage 外部更新 discovered prop 时自动同步复选框，全部重复时给出提示', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const setDiscovered = vi.fn();
+
+    const baseProps = {
+      repos: [{ id: 'r-exist', name: 'acct-core', path: '/opt/repos/acct-core', project: 'bank' }],
+      sources: [],
+      projectRoot: '/opt/repos',
+      setProjectRoot: vi.fn(),
+      setDiscovered,
+      busyKey: '',
+      runAction: noopRunAction,
+      setNotice,
+      onSave,
+      onDelete: vi.fn(),
+      openModal: vi.fn(),
+      closeModal: vi.fn(),
+    };
+
+    const { rerender } = renderWithConfirm(
+      <ReposPage {...baseProps} discovered={[]} />,
+    );
+
+    rerender(
+      <ConfirmProvider>
+        <ReposPage
+          {...baseProps}
+          discovered={[
+            { name: 'acct-core', path: '/opt/repos/acct-core', project: 'bank' },
+          ]}
+        />
+      </ConfirmProvider>,
+    );
+
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes[0]).toHaveAttribute('data-state', 'checked');
+    expect(checkboxes[1]).toHaveAttribute('data-state', 'checked');
+
+    await user.click(screen.getByRole('button', { name: /添加所选/ }));
+    await waitFor(() => {
+      expect(onSave).not.toHaveBeenCalled();
+      expect(setNotice).toHaveBeenCalledWith(
+        expect.stringContaining('均已存在'),
+        'info',
+      );
+    });
+  });
+
+  it('RunsPage CleanupForm 显示精确天数/条数、0/0 清空高危警告，且 !res.meta 分支显式重载第 0 页', async () => {
+    const user = userEvent.setup();
+    const onLoadRunsPage = vi.fn().mockResolvedValue(undefined);
+    const onRefresh = vi.fn().mockResolvedValue({ batches: [] });
+    mockApi.mockResolvedValue({ removed: 10 });
+
+    function CleanupHost() {
+      const [modalNode, setModalNode] = React.useState(null);
+      const [modalOpts, setModalOpts] = React.useState({});
+      return (
+        <ConfirmProvider>
+          <RunsPage
+            runsPageData={{ total: 0, offset: 0, limit: 25, hasMore: false, items: [] }}
+            runsLoading={false}
+            batches={[{ id: 'b-1', name: '批次 1' }]}
+            caseOptions={[]}
+            runFilter="b-1"
+            setRunFilter={vi.fn()}
+            runSearch="Order"
+            setRunSearch={vi.fn()}
+            runPage={2}
+            setRunPage={vi.fn()}
+            runIds={new Set()}
+            setRunIds={vi.fn()}
+            busyKey=""
+            runAction={noopRunAction}
+            setNotice={vi.fn()}
+            onOpenRun={vi.fn()}
+            onOpenCase={vi.fn()}
+            onUpdateMeta={vi.fn()}
+            onLoadRunsPage={onLoadRunsPage}
+            onRefresh={onRefresh}
+            openModal={(n, o) => {
+              setModalNode(n);
+              setModalOpts(o || {});
+            }}
+            closeModal={() => setModalNode(null)}
+          />
+          <ModalDialog
+            open={Boolean(modalNode)}
+            error=""
+            onClose={() => setModalNode(null)}
+            title={modalOpts.title}
+            size={modalOpts.size}
+            footer={modalOpts.footer}
+            fullscreenable={modalOpts.fullscreenable}
+          >
+            {modalNode}
+          </ModalDialog>
+        </ConfirmProvider>
+      );
+    }
+
+    render(<CleanupHost />);
+    await user.click(screen.getByRole('button', { name: /清理旧记录/ }));
+
+    // 默认 30 天 / 100 条在确认弹窗文案中精确展示
+    await user.click(screen.getByRole('button', { name: /确认清理/ }));
+    expect(screen.getByText(/保留最近 30 天、至少保留最新 100 条/)).toBeInTheDocument();
+    const firstDialog = screen.getByRole('alertdialog');
+    await user.click(within(firstDialog).getByRole('button', { name: '取消' }));
+
+    // 改为 0 天 / 0 条触发清空全部高危警告并确认
+    const daysInput = document.getElementById('cleanupDays');
+    const keepInput = document.getElementById('cleanupKeep');
+    await user.clear(daysInput);
+    await user.type(daysInput, '0');
+    await user.clear(keepInput);
+    await user.type(keepInput, '0');
+
+    await user.click(screen.getByRole('button', { name: /确认清理/ }));
+    expect(screen.getByText('高危警告：确认清空全部执行记录？')).toBeInTheDocument();
+    const wipeDialog = screen.getByRole('alertdialog');
+    await user.click(within(wipeDialog).getByRole('button', { name: '确认清空全部' }));
+
+    await waitFor(() => {
+      expect(mockApi).toHaveBeenCalledWith(
+        'cleanup',
+        expect.objectContaining({ days: 0, keep: 0 }),
+      );
+      expect(onLoadRunsPage).toHaveBeenCalledWith({
+        batchId: '',
+        keyword: 'Order',
+        page: 0,
+      });
+    });
+  });
+
+  it('PresetsPage 删除当前选中预设时自动重置表单，编辑与保存均正常提示', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const initialPresets = [
+      { id: 'p-1', scope: 'global', params: { tenantId: '1001' } },
+    ];
+
+    const { rerender } = renderWithConfirm(
+      <PresetsPage
+        repos={[]}
+        presets={initialPresets}
+        busyKey=""
+        runAction={noopRunAction}
+        setNotice={setNotice}
+        onSave={onSave}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    // 点击表格行「编辑」按钮载入当前预设
+    await user.click(screen.getByRole('button', { name: /编辑/ }));
+    expect(document.getElementById('defaults')).toHaveValue(
+      JSON.stringify({ tenantId: '1001' }, null, 2),
+    );
+
+    // 保存触发成功提示
+    await user.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith('presets', {
+        id: 'p-1',
+        scope: 'global',
+        params: { tenantId: '1001' },
+      });
+      expect(setNotice).toHaveBeenCalledWith('参数配置已保存', 'success');
+    });
+
+    // 从 presets 中删除当前选中预设后，编辑器自动清空恢复默认
+    rerender(
+      <ConfirmProvider>
+        <PresetsPage
+          repos={[]}
+          presets={[]}
+          busyKey=""
+          runAction={noopRunAction}
+          setNotice={setNotice}
+          onSave={onSave}
+          onDelete={vi.fn()}
+        />
+      </ConfirmProvider>,
+    );
+    expect(document.getElementById('defaults')).toHaveValue('{}');
+  });
+
+  it('JobsPage 分段筛选标签、数量统计、空态与重置按钮交互正常', async () => {
+    const user = userEvent.setup();
+    renderWithConfirm(
+      <JobsPage
+        tasks={[
+          {
+            id: 'job-done-1',
+            type: '扫描',
+            name: '扫描 acct-core',
+            state: '完成',
+            count: 3,
+            total: 3,
+          },
+          {
+            id: 'job-done-2',
+            type: '执行',
+            name: '批量执行 5 条用例',
+            state: '完成',
+            count: 5,
+            total: 5,
+          },
+        ]}
+        busyKey=""
+        onLogs={vi.fn()}
+        onStop={vi.fn()}
+        onResume={vi.fn()}
+        onDelete={vi.fn()}
+        onResults={vi.fn()}
+        onShowBatch={vi.fn()}
+        onNavigate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('radio', { name: '全部任务 (2)' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: '运行中 (0)' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: '已结束 (2)' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('radio', { name: '运行中 (0)' }));
+    expect(screen.queryByText('扫描 acct-core')).not.toBeInTheDocument();
+    const resetBtn = screen.getByRole('button', { name: '查看全部任务' });
+    await user.click(resetBtn);
+    expect(screen.getByText('扫描 acct-core')).toBeInTheDocument();
+  });
+
+  it('DriversPage 与 SourcesPage 支持内网 HTTP 剪贴板降级、JDBC 参数保留往返与 SQL 用例引用拦截', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+    const onDelete = vi.fn();
+    mockApi.mockResolvedValue({ datasources: [] });
+
+    const origClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'clipboard',
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    const origExecCommand = document.execCommand;
+    document.execCommand = vi.fn().mockReturnValue(true);
+
+    try {
+      const { unmount: unmountDrivers } = renderWithConfirm(
+        <DriversPage
+          drivers={[
+            {
+              id: 'drv-1',
+              name: 'oracle-driver.jar',
+              file: 'drv-1.jar',
+              class: 'oracle.jdbc.OracleDriver',
+            },
+          ]}
+          sources={[]}
+          busyKey=""
+          setNotice={setNotice}
+          onRefresh={vi.fn()}
+          onDelete={vi.fn()}
+          onNavigate={vi.fn()}
+        />,
+      );
+
+      await user.click(
+        screen.getByRole('button', { name: /复制驱动类名 oracle\.jdbc\.OracleDriver/ }),
+      );
+      await waitFor(() => {
+        expect(document.execCommand).toHaveBeenCalledWith('copy');
+      });
+      unmountDrivers();
+
+      // SourcesPage: JDBC 查询参数保留往返 + SQL 用例引用块展示与删除拦截
+      renderWithConfirm(
+        <SourcesPage
+          sources={[
+            {
+              id: 'src-pg',
+              name: 'GaussDB-Param',
+              role: 'target',
+              driver: 'builtin-opengauss-jdbc',
+              url: 'jdbc:opengauss://10.20.9.40:26000/pay_db?currentSchema=public&ssl=true',
+              user: 'pay_user',
+              schema: '',
+              caseRefCount: 2,
+            },
+          ]}
+          drivers={[
+            {
+              id: 'builtin-opengauss-jdbc',
+              name: 'openGauss / GaussDB 内置驱动 (opengauss-jdbc 5.1.0)',
+              file: 'builtin:classpath',
+              class: 'org.opengauss.Driver',
+            },
+          ]}
+          repos={[]}
+          busyKey=""
+          setNotice={setNotice}
+          onSave={vi.fn().mockResolvedValue({})}
+          onDelete={onDelete}
+          onNavigate={vi.fn()}
+        />,
+      );
+
+      // 编辑弹窗展开连接串生成器 -> 修改端口后生成 -> 保留原始 ?currentSchema=public&ssl=true 后缀
+      await user.click(screen.getByRole('button', { name: /编辑/ }));
+      await user.click(screen.getByRole('button', { name: /可视化生成 \/ 解析 JDBC 连接串/ }));
+      const portInput = document.getElementById('odbport');
+      await user.clear(portInput);
+      await user.type(portInput, '26001');
+      await user.click(screen.getByRole('button', { name: /生成并填入 JDBC URL/ }));
+      expect(document.getElementById('surl')).toHaveValue(
+        'jdbc:opengauss://10.20.9.40:26001/pay_db?currentSchema=public&ssl=true',
+      );
+      await user.click(screen.getByRole('button', { name: '取消' }));
+
+      // SQL 用例引用（caseRefCount: 2）触发删除拦截并展示 SQL 用例引用信息
+      const row = screen.getByText('GaussDB-Param').closest('tr');
+      await user.click(within(row).getByRole('button', { name: /删除/ }));
+      expect(screen.getByText('无法删除：数据源正被引用')).toBeInTheDocument();
+      const blockedDialog = screen.getByRole('dialog');
+      expect(blockedDialog.textContent).toMatch(/2\s*条\s*SQL/);
+      expect(
+        within(blockedDialog).getByRole('button', { name: /前往 SQL 用例调整/ }),
+      ).toBeInTheDocument();
+      expect(onDelete).not.toHaveBeenCalled();
+    } finally {
+      document.execCommand = origExecCommand;
+      if (origClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDescriptor);
+      } else {
+        delete navigator.clipboard;
+      }
+    }
   });
 });

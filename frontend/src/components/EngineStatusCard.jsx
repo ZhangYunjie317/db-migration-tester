@@ -47,6 +47,7 @@ function useSystemSnapshot() {
   useEffect(() => {
     const onUpdate = () => setSnap(latestSnapshot);
     listeners.add(onUpdate);
+    setSnap(latestSnapshot);
     return () => {
       listeners.delete(onUpdate);
     };

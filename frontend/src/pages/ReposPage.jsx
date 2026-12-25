@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   FolderPlus,
   FolderSearch,
@@ -26,7 +26,7 @@ function getSourceRoleMeta(role) {
   return { badge: undefined, badgeTone: 'neutral' };
 }
 
-export function RepoEditorForm({ repo, sources, onSave }) {
+export function RepoEditorForm({ repo, sources, onSave, onCancel }) {
   const [name, setName] = useState(repo?.name || '');
   const [project, setProject] = useState(repo?.project || '');
   const [path, setPath] = useState(repo?.path || '');
@@ -67,8 +67,6 @@ export function RepoEditorForm({ repo, sources, onSave }) {
 
   return (
     <div className="space-y-4">
-      <h2 className="m-0 text-base font-semibold text-[#132a3e]">微服务配置</h2>
-
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
         <FormField label="名称" htmlFor="rname" required>
           <Input
@@ -131,7 +129,12 @@ export function RepoEditorForm({ repo, sources, onSave }) {
         </FormField>
       </div>
 
-      <div className="pt-1 flex items-center gap-2">
+      <div className="pt-3 border-t border-[#e5edf3] flex items-center justify-end gap-2">
+        {onCancel ? (
+          <Button variant="outline" disabled={submitting} onClick={onCancel}>
+            取消
+          </Button>
+        ) : null}
         <Button variant="primary" loading={submitting} onClick={handleSubmit}>
           {!submitting ? <Save className="h-3.5 w-3.5" /> : null}
           <span>保存</span>
@@ -161,6 +164,10 @@ export default function ReposPage({
   const [checkedIdx, setCheckedIdx] = useState(
     () => new Set(discoveredList.map((_, i) => i)),
   );
+
+  useEffect(() => {
+    setCheckedIdx(new Set((discovered || []).map((_, i) => i)));
+  }, [discovered]);
 
   const discovering = busyKey === 'discover';
   const addingRepos = busyKey === 'addRepos';
@@ -197,14 +204,29 @@ export default function ReposPage({
         throw new Error('请先勾选微服务');
       }
       const existingPaths = new Set(repoList.map((y) => y.path));
+      let addedCount = 0;
+      let skippedCount = 0;
       for (const item of chosen) {
         if (!existingPaths.has(item.path)) {
           await onSave('repos', item);
           existingPaths.add(item.path);
+          addedCount += 1;
+        } else {
+          skippedCount += 1;
         }
       }
       setDiscovered([]);
       setCheckedIdx(new Set());
+      if (addedCount > 0 && skippedCount > 0) {
+        setNotice?.(
+          `已添加 ${addedCount} 个微服务（跳过 ${skippedCount} 个已存在仓库）`,
+          'success',
+        );
+      } else if (addedCount > 0) {
+        setNotice?.(`已添加 ${addedCount} 个微服务`, 'success');
+      } else {
+        setNotice?.('所选微服务仓库均已存在，未重复添加。', 'info');
+      }
     });
 
   const toggleIndex = (i, checked) => {
@@ -230,14 +252,24 @@ export default function ReposPage({
         key={repo?.id || 'new-repo'}
         repo={repo}
         sources={sources}
-        busyKey={busyKey}
+        onCancel={closeModal}
         onSave={(item) =>
           runAction('repoSave', async () => {
             await onSave('repos', item);
             closeModal();
+            setNotice?.(
+              repo ? '微服务配置已更新' : '微服务已添加',
+              'success',
+            );
           })
         }
       />,
+      {
+        title: repo ? '编辑微服务' : '添加微服务',
+        size: 'md',
+        fullscreenable: false,
+        footer: false,
+      },
     );
   };
 
@@ -368,7 +400,15 @@ export default function ReposPage({
                           variant="danger-outline"
                           size="xs"
                           loading={deleting}
-                          onClick={() => onDelete('repos', x.id)}
+                          onClick={() =>
+                            onDelete('repos', x.id, {
+                              title: '确认删除该微服务？',
+                              targetText: x.path
+                                ? `${x.name} (${x.path})`
+                                : x.name,
+                              successMessage: `已删除微服务「${x.name}」`,
+                            })
+                          }
                         >
                           {!deleting ? <Trash2 className="h-3.5 w-3.5" /> : null}
                           <span>删除</span>

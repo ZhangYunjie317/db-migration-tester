@@ -26,6 +26,7 @@ import { isSelectSql } from '../utils/sqlHelpers';
 import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 import DiffBox from '../components/DiffBox';
+import ModalDialog from '../components/ModalDialog';
 import {
   Button,
   Checkbox,
@@ -39,6 +40,7 @@ import {
   Select,
   SwitchCard,
   TagInput,
+  Textarea,
   useConfirm,
 } from '../components/ui';
 
@@ -123,6 +125,7 @@ export function CaseEditor({
   draft,
   busyKey,
   inModal = false,
+  onCancel,
   runAction,
   setNotice,
   onDraftChange,
@@ -142,10 +145,23 @@ export function CaseEditor({
   const [commit, setCommit] = useState(false);
   const [candidatesData, setCandidatesData] = useState(null);
   const [previewData, setPreviewData] = useState(null);
+  const [localBusyOp, setLocalBusyOp] = useState('');
+  const fieldsRef = useRef(fields);
+  fieldsRef.current = fields;
   const activeCaseIdRef = useRef(id);
   const prevCaseItemRef = useRef(caseItem);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+
+  const isOpBusy = (opKey) => localBusyOp === opKey || busyKey === opKey;
+  const runCaseOp = async (opKey, fn) => {
+    setLocalBusyOp(opKey);
+    try {
+      await runAction(opKey, fn);
+    } finally {
+      setLocalBusyOp((cur) => (cur === opKey ? '' : cur));
+    }
+  };
 
   useEffect(() => {
     const idChanged = activeCaseIdRef.current !== id;
@@ -154,12 +170,16 @@ export function CaseEditor({
     prevCaseItemRef.current = caseItem;
 
     if (idChanged) {
-      setFields(buildInitialFields(caseItem, draftRef.current));
+      const nextFields = buildInitialFields(caseItem, draftRef.current);
+      fieldsRef.current = nextFields;
+      setFields(nextFields);
       setCommit(false);
       setCandidatesData(null);
       setPreviewData(null);
     } else if (itemChanged && !draftRef.current) {
-      setFields(buildInitialFields(caseItem, null));
+      const nextFields = buildInitialFields(caseItem, null);
+      fieldsRef.current = nextFields;
+      setFields(nextFields);
     }
   }, [id, caseItem]);
 
@@ -189,13 +209,12 @@ export function CaseEditor({
   );
 
   const updateField = (key, value) => {
-    setFields((prev) => {
-      const next = { ...prev, [key]: value };
-      if (id && onDraftChange) {
-        onDraftChange(id, next);
-      }
-      return next;
-    });
+    const next = { ...fieldsRef.current, [key]: value };
+    fieldsRef.current = next;
+    setFields(next);
+    if (id && onDraftChange) {
+      onDraftChange(id, next);
+    }
     setPreviewData(null);
     if (key !== 'paramsText') {
       setCandidatesData(null);
@@ -251,29 +270,33 @@ export function CaseEditor({
   };
 
   const handleInfer = () =>
-    runAction(`infer:${id}`, async () => {
+    runCaseOp(`infer:${id}`, async () => {
       const targetId = id;
       const payload = buildPayload();
       const res = await api('infer', payload);
       if (activeCaseIdRef.current !== targetId) return;
-      setFields((prev) => {
-        const next = { ...prev };
-        if (res.source?.matches?.length === 1) {
-          next.source = res.source.matches[0].id;
-        }
-        if (res.target?.matches?.length === 1) {
-          next.target = res.target.matches[0].id;
-        }
+      const prev = fieldsRef.current;
+      const nextSource =
+        res.source?.matches?.length === 1
+          ? res.source.matches[0].id
+          : prev.source;
+      const nextTarget =
+        res.target?.matches?.length === 1
+          ? res.target.matches[0].id
+          : prev.target;
+      if (nextSource !== prev.source || nextTarget !== prev.target) {
+        const next = { ...prev, source: nextSource, target: nextTarget };
+        fieldsRef.current = next;
+        setFields(next);
         if (id && onDraftChange) {
           onDraftChange(id, next);
         }
-        return next;
-      });
+      }
       setPreviewData({ type: 'infer', data: res });
     });
 
   const handleGenerate = () =>
-    runAction(`generate:${id}`, async () => {
+    runCaseOp(`generate:${id}`, async () => {
       const targetId = id;
       const payload = buildPayload();
       const res = await api('generate', { ...payload, max: cap });
@@ -282,7 +305,7 @@ export function CaseEditor({
     });
 
   const handleRender = () =>
-    runAction(`render:${id}`, async () => {
+    runCaseOp(`render:${id}`, async () => {
       const targetId = id;
       const payload = buildPayload();
       const res = await api('render', payload);
@@ -295,22 +318,23 @@ export function CaseEditor({
   };
 
   const handleSave = () =>
-    runAction(`caseSave:${id}`, async () => {
+    runCaseOp(`caseSave:${id}`, async () => {
       const payload = buildPayload();
       await onSaveCase(payload, { isCopy: false, inModal });
-      setNotice('用例已保存');
+      setNotice?.('用例已保存', 'success');
     });
 
   const handleCopy = () =>
-    runAction(`caseCopy:${id}`, async () => {
+    runCaseOp(`caseCopy:${id}`, async () => {
       const payload = buildPayload();
       payload.id = '';
       payload.name = `${payload.name} / 分支`;
       await onSaveCase(payload, { isCopy: true, inModal });
+      setNotice?.('已另存为独立用例', 'success');
     });
 
   const handleRun = () =>
-    runAction(`caseRun:${id}`, async () => {
+    runCaseOp(`caseRun:${id}`, async () => {
       const payload = buildPayload();
       if (!id) throw new Error('请先保存用例');
       if (!payload.name) throw new Error('请填写测试项名称');
@@ -342,47 +366,55 @@ export function CaseEditor({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#e5edf3]">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h2 className="m-0 text-base font-semibold text-[#132a3e]">
-            SQL 测试用例
-          </h2>
-          {id ? <Badge text={caseItem.status || '待确认'} /> : null}
-        </div>
-        {id ? (
-          <div className="flex items-center flex-wrap gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => onShowSqlDiff(caseItem)}
-            >
-              <GitCompareArrows className="h-3.5 w-3.5" />
-              <span>查看 SQL 差异</span>
-            </Button>
-            {lastRun ? (
+      {!inModal || id ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#e5edf3]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <h2 className="m-0 text-base font-semibold text-[#132a3e]">
+              SQL 测试用例
+            </h2>
+            {id ? <Badge text={caseItem.status || '待确认'} /> : null}
+          </div>
+          {id ? (
+            <div className="flex items-center flex-wrap gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => onOpenRun(lastRun.id)}
+                onClick={() => onShowSqlDiff(caseItem)}
               >
-                <History className="h-3.5 w-3.5" />
-                <span>最近结果</span>
+                <GitCompareArrows className="h-3.5 w-3.5" />
+                <span>查看 SQL 差异</span>
               </Button>
-            ) : null}
-            <Button
-              variant="danger-outline"
-              size="sm"
-              loading={busyKey === `delete:cases:${id}`}
-              onClick={() => onDeleteCase(id)}
-            >
-              {busyKey !== `delete:cases:${id}` ? (
-                <Trash2 className="h-3.5 w-3.5" />
+              {lastRun ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onOpenRun(lastRun.id)}
+                >
+                  <History className="h-3.5 w-3.5" />
+                  <span>最近结果</span>
+                </Button>
               ) : null}
-              <span>删除用例</span>
-            </Button>
-          </div>
-        ) : null}
-      </div>
+              <Button
+                variant="danger-outline"
+                size="sm"
+                loading={isOpBusy(`delete:cases:${id}`)}
+                onClick={() =>
+                  onDeleteCase(id, {
+                    title: '确认删除该测试用例？',
+                    targetText: caseItem?.name || id,
+                    successMessage: '测试用例已删除',
+                  })
+                }
+              >
+                {!isOpBusy(`delete:cases:${id}`) ? (
+                  <Trash2 className="h-3.5 w-3.5" />
+                ) : null}
+                <span>删除用例</span>
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {id && draft ? (
         <div
@@ -406,7 +438,9 @@ export function CaseEditor({
               });
               if (ok) {
                 onDiscardDraft(id);
-                setFields(buildInitialFields(caseItem, null));
+                const resetFields = buildInitialFields(caseItem, null);
+                fieldsRef.current = resetFields;
+                setFields(resetFields);
               }
             }}
           >
@@ -559,10 +593,11 @@ export function CaseEditor({
           <Button
             variant="outline"
             size="sm"
-            loading={busyKey === `infer:${id}`}
+            loading={isOpBusy(`infer:${id}`)}
+            disabled={Boolean(localBusyOp)}
             onClick={handleInfer}
           >
-            {busyKey !== `infer:${id}` ? (
+            {!isOpBusy(`infer:${id}`) ? (
               <Database className="h-3.5 w-3.5" />
             ) : null}
             <span>辅助识别数据源</span>
@@ -570,10 +605,11 @@ export function CaseEditor({
           <Button
             variant="outline"
             size="sm"
-            loading={busyKey === `generate:${id}`}
+            loading={isOpBusy(`generate:${id}`)}
+            disabled={Boolean(localBusyOp)}
             onClick={handleGenerate}
           >
-            {busyKey !== `generate:${id}` ? (
+            {!isOpBusy(`generate:${id}`) ? (
               <Sparkles className="h-3.5 w-3.5" />
             ) : null}
             <span>自动生成候选</span>
@@ -581,10 +617,11 @@ export function CaseEditor({
           <Button
             variant="outline"
             size="sm"
-            loading={busyKey === `render:${id}`}
+            loading={isOpBusy(`render:${id}`)}
+            disabled={Boolean(localBusyOp)}
             onClick={handleRender}
           >
-            {busyKey !== `render:${id}` ? (
+            {!isOpBusy(`render:${id}`) ? (
               <Eye className="h-3.5 w-3.5" />
             ) : null}
             <span>预览最终 SQL</span>
@@ -777,34 +814,74 @@ export function CaseEditor({
       </div>
 
       <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-[#e5edf3]">
-        <Button
-          variant="primary"
-          size="md"
-          loading={busyKey === `caseSave:${id}`}
-          onClick={handleSave}
-        >
-          {busyKey !== `caseSave:${id}` ? <Save className="h-4 w-4" /> : null}
-          <span>保存用例</span>
-        </Button>
-        <Button
-          variant="outline"
-          size="md"
-          loading={busyKey === `caseCopy:${id}`}
-          onClick={handleCopy}
-        >
-          {busyKey !== `caseCopy:${id}` ? <Copy className="h-4 w-4" /> : null}
-          <span>另存为独立用例</span>
-        </Button>
-        <Button
-          variant={commit ? 'danger' : 'primary'}
-          size="md"
-          className="ml-auto"
-          loading={busyKey === `caseRun:${id}`}
-          onClick={handleRun}
-        >
-          {busyKey !== `caseRun:${id}` ? <Play className="h-4 w-4" /> : null}
-          <span>立即执行</span>
-        </Button>
+        {inModal && onCancel ? (
+          <div className="flex items-center gap-2 ml-auto">
+            <Button
+              variant="outline"
+              size="md"
+              disabled={Boolean(localBusyOp)}
+              onClick={onCancel}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              loading={isOpBusy(`caseSave:${id}`)}
+              disabled={Boolean(localBusyOp)}
+              onClick={handleSave}
+            >
+              {!isOpBusy(`caseSave:${id}`) ? (
+                <Save className="h-4 w-4" />
+              ) : null}
+              <span>保存用例</span>
+            </Button>
+          </div>
+        ) : (
+          <>
+            <Button
+              variant="primary"
+              size="md"
+              loading={isOpBusy(`caseSave:${id}`)}
+              disabled={Boolean(localBusyOp)}
+              onClick={handleSave}
+            >
+              {!isOpBusy(`caseSave:${id}`) ? (
+                <Save className="h-4 w-4" />
+              ) : null}
+              <span>保存用例</span>
+            </Button>
+            {id ? (
+              <>
+                <Button
+                  variant="outline"
+                  size="md"
+                  loading={isOpBusy(`caseCopy:${id}`)}
+                  disabled={Boolean(localBusyOp)}
+                  onClick={handleCopy}
+                >
+                  {!isOpBusy(`caseCopy:${id}`) ? (
+                    <Copy className="h-4 w-4" />
+                  ) : null}
+                  <span>另存为独立用例</span>
+                </Button>
+                <Button
+                  variant={commit ? 'danger' : 'primary'}
+                  size="md"
+                  className="ml-auto"
+                  loading={isOpBusy(`caseRun:${id}`)}
+                  disabled={Boolean(localBusyOp)}
+                  onClick={handleRun}
+                >
+                  {!isOpBusy(`caseRun:${id}`) ? (
+                    <Play className="h-4 w-4" />
+                  ) : null}
+                  <span>立即执行</span>
+                </Button>
+              </>
+            ) : null}
+          </>
+        )}
       </div>
 
       <Collapsible
@@ -873,23 +950,21 @@ export function CaseEditor({
   );
 }
 
-function BatchExecuteModal({ ids, writeCount, onConfirm }) {
+function BatchExecuteModal({ ids, writeCount, onConfirm, onCancel }) {
   const confirm = useConfirm();
   const [mode, setMode] = useState('read');
   const [submitting, setSubmitting] = useState(false);
 
   return (
     <div className="space-y-4">
-      <div>
-        <h2 className="m-0 text-base font-semibold text-[#132a3e]">
-          执行 {ids.length} 个用例
-        </h2>
-        <p className="mt-1.5 mb-0 text-[13px] text-[#4f667a]">
-          其中{' '}
-          <strong className="font-semibold text-[#132a3e]">{writeCount}</strong>{' '}
-          条为写入或操作类型待确认。未就绪用例会跳过。
-        </p>
-      </div>
+      <p className="m-0 text-[13px] text-[#4f667a]">
+        <strong className="font-semibold text-[#132a3e]">
+          即将执行 {ids.length} 个用例
+        </strong>
+        ，其中{' '}
+        <strong className="font-semibold text-[#132a3e]">{writeCount}</strong>{' '}
+        条为写入或操作类型待确认。未就绪用例会跳过。
+      </p>
 
       <div className="px-3.5 py-2.5 rounded-[8px] border border-[#d6e4ee] bg-[#f4f8fb] text-xs text-[#36546a] flex items-start gap-2 leading-relaxed">
         <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#0f766e]" />
@@ -917,7 +992,17 @@ function BatchExecuteModal({ ids, writeCount, onConfirm }) {
         </div>
       ) : null}
 
-      <div className="flex items-center justify-end pt-2 border-t border-[#e5edf3]">
+      <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#e5edf3]">
+        {onCancel ? (
+          <Button
+            variant="outline"
+            size="md"
+            disabled={submitting}
+            onClick={onCancel}
+          >
+            取消
+          </Button>
+        ) : null}
         <Button
           variant={mode === 'commit' ? 'danger' : 'primary'}
           size="md"
@@ -992,8 +1077,11 @@ export default function CasesPage({
   onAfterRun,
   onLaunch,
   openModal,
+  closeModal,
 }) {
   const [searchInput, setSearchInput] = useState(caseSearch);
+  const [reviewModal, setReviewModal] = useState(null);
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
   const caseMetaCacheRef = useRef(new Map());
 
   useEffect(() => {
@@ -1127,13 +1215,34 @@ export default function CasesPage({
     return ids;
   };
 
-  const review = (ids, decision) => runAction('review', async () => {
-    if (ids.some(id => drafts.has(id))) throw new Error('请先保存或放弃编辑中的用例');
-    const note = window.prompt('处理 ' + ids.length + ' 条用例，备注（可选）', '');
-    if (note === null) return;
-    await api('cases/review', { ids, decision, note });
-    await onLoadCasesPage({});
-  });
+  const review = (ids, decision) => {
+    const cleanIds = (ids || []).filter(Boolean);
+    if (!cleanIds.length) return;
+    if (cleanIds.some((cid) => drafts.has(cid))) {
+      setNotice?.('请先保存或放弃编辑中的用例', 'warn');
+      return;
+    }
+    setReviewModal({ ids: cleanIds, decision, note: '' });
+  };
+
+  const handleConfirmReview = async () => {
+    if (!reviewModal) return;
+    const { ids, decision, note } = reviewModal;
+    setReviewSubmitting(true);
+    try {
+      await runAction('review', async () => {
+        await api('cases/review', { ids, decision, note: note.trim() });
+        setReviewModal(null);
+        await onLoadCasesPage({ refreshMeta: true, preservePinnedIds: ids });
+        setNotice?.(
+          `已将 ${ids.length} 条用例标记为「${decision}」`,
+          'success',
+        );
+      });
+    } finally {
+      setReviewSubmitting(false);
+    }
+  };
 
   const handleBatchParams = () =>
     runAction('params', async () => {
@@ -1152,6 +1261,7 @@ export default function CasesPage({
         <BatchExecuteModal
           ids={ids}
           writeCount={writeCount}
+          onCancel={closeModal}
           onConfirm={(mode) =>
             runAction('doBatch', async () => {
               const latestIds = getValidatedSelectedIds();
@@ -1164,6 +1274,12 @@ export default function CasesPage({
             })
           }
         />,
+        {
+          title: '批量执行测试用例',
+          size: 'md',
+          fullscreenable: false,
+          footer: false,
+        },
       );
     });
 
@@ -1395,71 +1511,89 @@ export default function CasesPage({
                 open
                 key={`${g[0].group || g[0].id}-${g[0].after || ''}-${gIdx}`}
               >
-                <summary>
-                  {g[0].name}{' '}
-                  <small>
-                    {g[0].service || '手动'} · {g.length} 条
-                    {g[0].after ? ` · ${g[0].after.slice(0, 7)}` : ''}
-                  </small>
+                <summary className="list-none [&::-webkit-details-marker]:hidden select-none">
+                  <div className="flex items-start gap-1.5 min-w-0">
+                    <ChevronRight className="h-3.5 w-3.5 mt-0.5 shrink-0 text-[#52687c] transition-transform duration-150 group-open:rotate-90" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-[12.5px] font-semibold text-[#1d4663] leading-snug break-all">
+                        {g[0].name}
+                      </div>
+                      <small className="mt-0.5">
+                        {g[0].service || '手动'} · {g.length} 条
+                        {g[0].after ? ` · ${g[0].after.slice(0, 7)}` : ''}
+                      </small>
+                    </div>
+                  </div>
                 </summary>
                 {g.map((x, idx) => {
                   const lr = x.lastRun || latestRunMap?.get(x.id) || null;
                   const isActive = x.id === selectedId;
                   const hasUnsaved = Boolean(drafts?.has(x.id));
+                  const hasMetaRow = Boolean(
+                    casesPageData.changed?.includes(x.id) || x.review || lr,
+                  );
                   return (
                     <div
                       key={x.id}
-                      className={`row leaf${isActive ? ' active' : ''}`}
+                      className={`leaf flex flex-col gap-1${isActive ? ' active' : ''}`}
                     >
-                      <Checkbox
-                        aria-label="选择记录"
-                        checked={selectedIds.has(x.id)}
-                        onCheckedChange={(on) => {
-                          setSelectedIds((prev) => {
-                            const next = new Set(prev);
-                            if (on) next.add(x.id);
-                            else next.delete(x.id);
-                            return next;
-                          });
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className={`ui-btn flex-1 min-w-0 text-left px-1.5 py-1 rounded-[5px] border-0 bg-transparent text-[12.5px] cursor-pointer truncate transition-colors ${
-                          isActive
-                            ? 'font-semibold text-[#0c5e58]'
-                            : 'font-medium text-[#1e3a4f] hover:text-[#0f766e]'
-                        }`}
-                        onClick={() => setSelectedId(x.id)}
-                      >
-                        用例 {idx + 1}
-                        {hasUnsaved ? (
-                          <span
-                            className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-[#d97706] align-middle"
-                            title="有未保存修改"
-                          />
-                        ) : null}
-                      </button>
-                      {casesPageData.changed?.includes(x.id) ? (
-                        <mark className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff4d8] text-[#9a5b00]">
-                          已更新{drafts.has(x.id) ? ' · 保留本地编辑' : ''}
-                        </mark>
-                      ) : null}
-                      <Badge text={x.status || '待确认'} />
-                      {x.review ? (
-                        <span title={x.reviewNote}>
-                          <Badge text={x.review} />
-                        </span>
-                      ) : null}
-                      {lr ? (
-                        <small className="m-0 shrink-0 text-[11px] text-[#52687c]">
-                          最近执行 · {lr.status}
-                        </small>
-                      ) : null}
-                      {lr?.retryId ? (
-                        <small className="m-0 shrink-0 text-[11px] text-[#52687c]">
-                          另有复测
-                        </small>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Checkbox
+                          aria-label="选择记录"
+                          checked={selectedIds.has(x.id)}
+                          onCheckedChange={(on) => {
+                            setSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              if (on) next.add(x.id);
+                              else next.delete(x.id);
+                              return next;
+                            });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className={`ui-btn shrink-0 whitespace-nowrap text-left px-1.5 py-0.5 rounded-[5px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors ${
+                            isActive
+                              ? 'font-semibold text-[#0c5e58]'
+                              : 'font-medium text-[#1e3a4f] hover:text-[#0f766e]'
+                          }`}
+                          onClick={() => setSelectedId(x.id)}
+                        >
+                          用例 {idx + 1}
+                          {hasUnsaved ? (
+                            <span
+                              className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-[#d97706] align-middle"
+                              title="有未保存修改"
+                            />
+                          ) : null}
+                        </button>
+                        <div className="ml-auto flex items-center gap-1 shrink-0">
+                          <Badge text={x.status || '待确认'} />
+                        </div>
+                      </div>
+                      {hasMetaRow ? (
+                        <div className="flex flex-wrap items-center gap-1 pl-6 min-w-0">
+                          {casesPageData.changed?.includes(x.id) ? (
+                            <mark className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff4d8] text-[#9a5b00]">
+                              已更新{drafts.has(x.id) ? ' · 保留本地编辑' : ''}
+                            </mark>
+                          ) : null}
+                          {x.review ? (
+                            <span title={x.reviewNote}>
+                              <Badge text={x.review} />
+                            </span>
+                          ) : null}
+                          {lr ? (
+                            <small className="m-0 text-[11px] text-[#52687c] whitespace-nowrap">
+                              最近执行 · {lr.status}
+                            </small>
+                          ) : null}
+                          {lr?.retryId ? (
+                            <small className="m-0 text-[11px] text-[#52687c] whitespace-nowrap">
+                              另有复测
+                            </small>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                   );
@@ -1520,6 +1654,7 @@ export default function CasesPage({
         <section id="editor" className="card">
           {activeCase ? (
             <CaseEditor
+              key={activeCase.id}
               caseItem={activeCase}
               sources={sources}
               apis={apis}
@@ -1558,6 +1693,64 @@ export default function CasesPage({
           )}
         </section>
       </div>
+
+      <ModalDialog
+        open={Boolean(reviewModal)}
+        size="sm"
+        fullscreenable={false}
+        closable={!reviewSubmitting}
+        title={
+          reviewModal
+            ? `处理 ${reviewModal.ids.length} 条用例`
+            : '处理用例'
+        }
+        onClose={() => {
+          if (!reviewSubmitting) setReviewModal(null);
+        }}
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={reviewSubmitting}
+              onClick={() => setReviewModal(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={reviewSubmitting}
+              onClick={handleConfirmReview}
+            >
+              确认处理
+            </Button>
+          </>
+        }
+      >
+        {reviewModal ? (
+          <div className="space-y-3.5">
+            <div className="flex items-center gap-2 text-xs text-[#4b6478]">
+              <span>目标处理状态：</span>
+              <Badge text={reviewModal.decision} />
+            </div>
+            <FormField label="处理备注（可选）" htmlFor="reviewNoteInput">
+              <Textarea
+                id="reviewNoteInput"
+                mono={false}
+                rows={3}
+                placeholder="可选：补充说明处理原因或核查结论…"
+                value={reviewModal.note}
+                onChange={(e) =>
+                  setReviewModal((prev) =>
+                    prev ? { ...prev, note: e.target.value } : prev,
+                  )
+                }
+              />
+            </FormField>
+          </div>
+        ) : null}
+      </ModalDialog>
     </>
   );
 }

@@ -252,194 +252,221 @@ export default function ScanPage({
         </div>
 
         <div className="space-y-3">
-          {(repos || []).map((x) => {
-            const cfg = getSetting(x.id);
-            const list = scanLists[x.id];
-            const branchItems = branchesMap[x.id] || [];
-            const loadingCommits = busyKey === `loadCommits:${x.id}`;
+          {(repos || []).length ? (
+            (repos || []).map((x) => {
+              const cfg = getSetting(x.id);
+              const list = scanLists[x.id];
+              const branchItems = branchesMap[x.id] || [];
+              const loadingCommits = busyKey === `loadCommits:${x.id}`;
 
-            const branchOptions = [
-              {
-                value: '',
-                label: '当前 HEAD（默认）',
-                searchText: 'HEAD 默认 当前',
-              },
-              ...branchItems.map((b) => {
-                const isTag =
-                  b.type === 'tag' ||
-                  (!b.type && String(b.label || '').startsWith('[Tag]'));
-                return {
-                  value: b.ref,
-                  label: b.displayName || b.ref,
-                  mono: true,
-                  group: isTag ? '标签' : '分支',
-                  badge: b.current ? '当前' : undefined,
-                  badgeTone: b.current ? 'brand' : undefined,
-                  searchText: `${b.ref} ${b.label || ''} ${isTag ? 'tag 标签' : 'branch 分支'}`,
-                };
-              }),
-            ];
+              const branchOptions = [
+                {
+                  value: '',
+                  label: '当前 HEAD（默认）',
+                  searchText: 'HEAD 默认 当前',
+                },
+                ...branchItems.map((b) => {
+                  const isTag =
+                    b.type === 'tag' ||
+                    (!b.type && String(b.label || '').startsWith('[Tag]'));
+                  return {
+                    value: b.ref,
+                    label: b.displayName || b.ref,
+                    mono: true,
+                    group: isTag ? '标签' : '分支',
+                    badge: b.current ? '当前' : undefined,
+                    badgeTone: b.current ? 'brand' : undefined,
+                    searchText: `${b.ref} ${b.label || ''} ${isTag ? 'tag 标签' : 'branch 分支'}`,
+                  };
+                }),
+              ];
 
-            const commitOptions = list
-              ? list.map((c) => ({
-                  value: c.id,
-                  label: `${c.id.slice(0, 8)} ${c.message || ''}`.trim(),
-                  mono: true,
-                  badge: c.parents > 1 ? '合并' : undefined,
-                  badgeTone: c.parents > 1 ? 'amber' : undefined,
-                  searchText: `${c.id} ${c.message || ''}`,
-                }))
-              : [];
-            if (
-              list &&
-              cfg.before &&
-              !commitOptions.some((c) => c.value === cfg.before)
-            ) {
-              commitOptions.push({
-                value: cfg.before,
-                label: `${cfg.before.slice(0, 8)} · 父提交`,
-                mono: true,
-                searchText: `${cfg.before} 父提交`,
-              });
-            }
+              const afterCommitOptions = list
+                ? list.map((c) => ({
+                    value: c.id,
+                    label: `${c.id.slice(0, 8)} ${c.message || ''}`.trim(),
+                    mono: true,
+                    badge: c.parents > 1 ? '合并' : undefined,
+                    badgeTone: c.parents > 1 ? 'amber' : undefined,
+                    searchText: `${c.id} ${c.message || ''}`,
+                  }))
+                : [];
+              const beforeCommitOptions =
+                list &&
+                cfg.before &&
+                !afterCommitOptions.some((c) => c.value === cfg.before)
+                  ? [
+                      ...afterCommitOptions,
+                      {
+                        value: cfg.before,
+                        label: `${cfg.before.slice(0, 8)} · 父提交`,
+                        mono: true,
+                        searchText: `${cfg.before} 父提交`,
+                      },
+                    ]
+                  : afterCommitOptions;
 
-            return (
-              <div className="box" key={x.id}>
-                <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
-                  <Checkbox
-                    id={`scan-check-${x.id}`}
-                    className="scan-check"
-                    label={x.name}
-                    checked={Boolean(cfg.checked)}
-                    onCheckedChange={(checked) =>
-                      updateSetting(x.id, { checked })
-                    }
-                  />
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    loading={loadingCommits}
-                    onClick={() => handleLoadCommits(x)}
-                  >
-                    {loadingCommits ? null : (
-                      <GitCommitHorizontal className="h-3.5 w-3.5" />
-                    )}
-                    读取 Commit
-                  </Button>
-                </div>
+              return (
+                <div className="box" key={x.id}>
+                  <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+                    <Checkbox
+                      id={`scan-check-${x.id}`}
+                      className="scan-check"
+                      label={x.name}
+                      checked={Boolean(cfg.checked)}
+                      onCheckedChange={(checked) =>
+                        updateSetting(x.id, { checked })
+                      }
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      loading={loadingCommits}
+                      onClick={() => handleLoadCommits(x)}
+                    >
+                      {loadingCommits ? null : (
+                        <GitCommitHorizontal className="h-3.5 w-3.5" />
+                      )}
+                      读取 Commit
+                    </Button>
+                  </div>
 
-                <div id={`commit-${x.id}`} className="space-y-3">
-                  {list ? (
-                    <>
-                      {branchItems.length > 0 ? (
-                        <FormField label="分支 / 标签" htmlFor={`branch-${x.id}`}>
-                          <Select
-                            id={`branch-${x.id}`}
-                            value={cfg.ref || ''}
-                            disabled={loadingCommits}
-                            options={branchOptions}
-                            searchable
-                            searchPlaceholder="搜索分支或标签…"
-                            placeholder="当前 HEAD（默认）"
-                            onChange={(val) => handleChangeRef(x, val)}
-                          />
-                        </FormField>
-                      ) : null}
+                  <div id={`commit-${x.id}`} className="space-y-3">
+                    {list ? (
+                      <>
+                        {branchItems.length > 0 ? (
+                          <FormField
+                            label="分支 / 标签"
+                            htmlFor={`branch-${x.id}`}
+                          >
+                            <Select
+                              id={`branch-${x.id}`}
+                              value={cfg.ref || ''}
+                              disabled={loadingCommits}
+                              options={branchOptions}
+                              searchable
+                              searchPlaceholder="搜索分支或标签…"
+                              placeholder="当前 HEAD（默认）"
+                              onChange={(val) => handleChangeRef(x, val)}
+                            />
+                          </FormField>
+                        ) : null}
 
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <FormField
+                            label="改造前 Commit"
+                            htmlFor={`before-${x.id}`}
+                          >
+                            <Select
+                              id={`before-${x.id}`}
+                              value={cfg.before}
+                              options={beforeCommitOptions}
+                              searchable
+                              searchPlaceholder="搜索 SHA 或提交摘要…"
+                              placeholder="请选择改造前 Commit"
+                              onChange={(val) =>
+                                updateSetting(x.id, { before: val })
+                              }
+                            />
+                          </FormField>
+
+                          <FormField
+                            label="改造后 Commit"
+                            htmlFor={`after-${x.id}`}
+                          >
+                            <Select
+                              id={`after-${x.id}`}
+                              value={cfg.after}
+                              options={afterCommitOptions}
+                              searchable
+                              searchPlaceholder="搜索 SHA 或提交摘要…"
+                              placeholder="请选择改造后 Commit"
+                              onChange={(nextAfter) => {
+                                const matched = list.find(
+                                  (c) => c.id === nextAfter,
+                                );
+                                updateSetting(x.id, {
+                                  after: nextAfter,
+                                  before: matched?.parent || '',
+                                });
+                              }}
+                            />
+                          </FormField>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                          <span className="muted">
+                            当前分支历史，默认与第一父提交比较，可另选起点。
+                          </span>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={() => handleManualCommit(x.id)}
+                          >
+                            <Keyboard className="h-3.5 w-3.5" />
+                            手填提交 ID
+                          </Button>
+                        </div>
+                      </>
+                    ) : (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         <FormField
                           label="改造前 Commit"
                           htmlFor={`before-${x.id}`}
                         >
-                          <Select
+                          <Input
                             id={`before-${x.id}`}
+                            mono
+                            allowClear
+                            placeholder="输入 Commit SHA 或分支名"
                             value={cfg.before}
-                            options={commitOptions}
-                            searchable
-                            searchPlaceholder="搜索 SHA 或提交摘要…"
-                            placeholder="请选择改造前 Commit"
-                            onChange={(val) =>
-                              updateSetting(x.id, { before: val })
+                            onChange={(e) =>
+                              updateSetting(x.id, { before: e.target.value })
                             }
                           />
                         </FormField>
-
                         <FormField
                           label="改造后 Commit"
                           htmlFor={`after-${x.id}`}
                         >
-                          <Select
+                          <Input
                             id={`after-${x.id}`}
+                            mono
+                            allowClear
+                            placeholder="输入 Commit SHA 或分支名"
                             value={cfg.after}
-                            options={commitOptions}
-                            searchable
-                            searchPlaceholder="搜索 SHA 或提交摘要…"
-                            placeholder="请选择改造后 Commit"
-                            onChange={(nextAfter) => {
-                              const matched = list.find(
-                                (c) => c.id === nextAfter,
-                              );
-                              updateSetting(x.id, {
-                                after: nextAfter,
-                                before: matched?.parent || '',
-                              });
-                            }}
+                            onChange={(e) =>
+                              updateSetting(x.id, { after: e.target.value })
+                            }
                           />
                         </FormField>
                       </div>
-
-                      <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                        <span className="muted">
-                          当前分支历史，默认与第一父提交比较，可另选起点。
-                        </span>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={() => handleManualCommit(x.id)}
-                        >
-                          <Keyboard className="h-3.5 w-3.5" />
-                          手填提交 ID
-                        </Button>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <FormField
-                        label="改造前 Commit"
-                        htmlFor={`before-${x.id}`}
-                      >
-                        <Input
-                          id={`before-${x.id}`}
-                          mono
-                          allowClear
-                          placeholder="输入 Commit SHA 或分支名"
-                          value={cfg.before}
-                          onChange={(e) =>
-                            updateSetting(x.id, { before: e.target.value })
-                          }
-                        />
-                      </FormField>
-                      <FormField
-                        label="改造后 Commit"
-                        htmlFor={`after-${x.id}`}
-                      >
-                        <Input
-                          id={`after-${x.id}`}
-                          mono
-                          allowClear
-                          placeholder="输入 Commit SHA 或分支名"
-                          value={cfg.after}
-                          onChange={(e) =>
-                            updateSetting(x.id, { after: e.target.value })
-                          }
-                        />
-                      </FormField>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })
+          ) : (
+            <div className="py-8 px-4 rounded-[8px] border border-dashed border-[#cfdce6] bg-[#f8fbfd] text-center space-y-2.5">
+              <p className="m-0 text-sm font-medium text-[#1e3a4f]">
+                尚未添加任何微服务仓库
+              </p>
+              <p className="m-0 text-xs text-[#647b8f]">
+                请先前往「项目与微服务」发现或手动添加本地 Git 仓库，再进行变更扫描。
+              </p>
+              {onNavigate ? (
+                <div>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => onNavigate('repos')}
+                  >
+                    前往项目与微服务
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          )}
         </div>
 
         <div className="mt-3.5 mb-3.5">

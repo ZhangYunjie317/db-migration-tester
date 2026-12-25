@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import * as AlertDialog from '@radix-ui/react-alert-dialog';
 import { AlertTriangle, HelpCircle, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -17,6 +17,17 @@ export function ConfirmProvider({ children }) {
     variant: 'danger',
   });
   const resolverRef = useRef(null);
+
+  useEffect(
+    () => () => {
+      if (resolverRef.current) {
+        const resolve = resolverRef.current;
+        resolverRef.current = null;
+        resolve(false);
+      }
+    },
+    [],
+  );
 
   const settle = useCallback((accepted) => {
     const resolve = resolverRef.current;
@@ -97,7 +108,11 @@ export function ConfirmProvider({ children }) {
                   <AlertDialog.Description className="mt-1.5 mb-0 text-[13px] text-[#4f667a] leading-relaxed whitespace-pre-wrap">
                     {state.description}
                   </AlertDialog.Description>
-                ) : null}
+                ) : (
+                  <AlertDialog.Description className="sr-only">
+                    {state.targetText || state.title || '请确认操作'}
+                  </AlertDialog.Description>
+                )}
               </div>
             </div>
 
@@ -134,11 +149,7 @@ export function useConfirm() {
   return useCallback(
     (opts) => {
       if (ctx) return ctx(opts);
-      const msg =
-        typeof opts === 'string'
-          ? opts
-          : [opts?.title, opts?.description].filter(Boolean).join('\n');
-      return Promise.resolve(Boolean(msg));
+      return Promise.resolve(false);
     },
     [ctx],
   );

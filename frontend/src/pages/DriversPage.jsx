@@ -13,6 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { uploadDriver } from '../api/client';
+import { copyTextSafe } from '../utils/clipboard';
 import { isBuiltinDriver } from '../utils/uiHelpers';
 import ModalDialog from '../components/ModalDialog';
 import {
@@ -26,6 +27,7 @@ import {
 import { formatBytes, validateAcceptedFile } from '../components/ui/FileDropzone';
 
 const MAX_DRIVER_BYTES = 80 * 1024 * 1024;
+const JAVA_FQCN_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
 
 const COMMON_DRIVER_CLASSES = [
   { label: 'Oracle', value: 'oracle.jdbc.OracleDriver' },
@@ -165,6 +167,18 @@ export default function DriversPage({
     [driverList, blockedDriverId],
   );
 
+  const blockedDriverRefs = useMemo(
+    () => (blockedDriver ? sourcesByDriver.get(blockedDriver.id) || [] : []),
+    [blockedDriver, sourcesByDriver],
+  );
+
+  // 若后台刷新后依赖已解除，自动关闭拦截弹窗
+  useEffect(() => {
+    if (blockedDriverId && (!blockedDriver || blockedDriverRefs.length === 0)) {
+      setBlockedDriverId('');
+    }
+  }, [blockedDriverId, blockedDriver, blockedDriverRefs.length]);
+
   const duplicateWarning = useMemo(() => {
     if (!selectedFile) return '';
     const lowerName = String(selectedFile.name || '').toLowerCase();
@@ -224,13 +238,29 @@ export default function DriversPage({
       return Array.from(types).includes('Files');
     };
 
+    const isDragBlocked = () =>
+      uploadOpen ||
+      Boolean(detailDriverId) ||
+      Boolean(blockedDriverId) ||
+      Boolean(document.querySelector('[role="alertdialog"]'));
+
+    const resetDragState = () => {
+      dragCounterRef.current = 0;
+      setGlobalDragging(false);
+    };
+
     const handleDragEnter = (e) => {
-      if (uploadOpen || !hasFiles(e)) return;
+      if (isDragBlocked() || !hasFiles(e)) return;
       dragCounterRef.current += 1;
       setGlobalDragging(true);
     };
 
-    const handleDragLeave = () => {
+    const handleDragLeave = (e) => {
+      if (e.relatedTarget === null) {
+        resetDragState();
+        return;
+      }
+      if (!hasFiles(e)) return;
       if (dragCounterRef.current > 0) {
         dragCounterRef.current -= 1;
       }
@@ -240,15 +270,14 @@ export default function DriversPage({
     };
 
     const handleDragOver = (e) => {
-      if (uploadOpen || !hasFiles(e)) return;
+      if (isDragBlocked() || !hasFiles(e)) return;
       e.preventDefault();
     };
 
     const handleDrop = (e) => {
-      if (uploadOpen || !hasFiles(e)) return;
+      if (isDragBlocked() || !hasFiles(e)) return;
       e.preventDefault();
-      dragCounterRef.current = 0;
-      setGlobalDragging(false);
+      resetDragState();
       const dropped = e.dataTransfer?.files?.[0];
       if (dropped) {
         openUploadModal(dropped);
@@ -259,13 +288,18 @@ export default function DriversPage({
     window.addEventListener('dragleave', handleDragLeave);
     window.addEventListener('dragover', handleDragOver);
     window.addEventListener('drop', handleDrop);
+    window.addEventListener('dragend', resetDragState);
+    window.addEventListener('blur', resetDragState);
     return () => {
+      resetDragState();
       window.removeEventListener('dragenter', handleDragEnter);
       window.removeEventListener('dragleave', handleDragLeave);
       window.removeEventListener('dragover', handleDragOver);
       window.removeEventListener('drop', handleDrop);
+      window.removeEventListener('dragend', resetDragState);
+      window.removeEventListener('blur', resetDragState);
     };
-  }, [uploadOpen]);
+  }, [uploadOpen, detailDriverId, blockedDriverId]);
 
   // 新增行高亮自动消退
   useEffect(() => {
@@ -274,16 +308,18 @@ export default function DriversPage({
     return () => window.clearTimeout(timer);
   }, [justAddedId]);
 
-  const handleCopyClass = (driver) => {
+  const handleCopyClass = async (driver) => {
     const text = driver?.class || '';
     if (!text) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch(() => {});
+    const copied = await copyTextSafe(text);
+    if (copied) {
+      setCopiedId(driver.id);
+      window.setTimeout(() => {
+        setCopiedId((cur) => (cur === driver.id ? '' : cur));
+      }, 1600);
+    } else if (setNotice) {
+      setNotice('复制失败，请手动选中复制。', 'warn');
     }
-    setCopiedId(driver.id);
-    window.setTimeout(() => {
-      setCopiedId((cur) => (cur === driver.id ? '' : cur));
-    }, 1600);
   };
 
   const handleUploadSubmit = async () => {
@@ -297,15 +333,26 @@ export default function DriversPage({
       return;
     }
 
+    const manualCls = driverClass.trim();
+    if (manualCls && !JAVA_FQCN_PATTERN.test(manualCls)) {
+      setManualOpen(true);
+      setClassError(
+        '驱动类名须为合法的 Java 全限定类名（仅支持 ASCII 字母、数字、下划线和点，例如 oracle.jdbc.OracleDriver）',
+      );
+      window.setTimeout(() => {
+        classInputRef.current?.focus();
+      }, 40);
+      return;
+    }
+
     setUploadError('');
     setClassError('');
     setUploading(true);
-    setUploadProgress(12);
+    setUploadProgress(0);
 
     try {
-      const manualCls = driverClass.trim();
       const uploaded = await uploadDriver(selectedFile, manualCls, {
-        onProgress: (pct) => setUploadProgress(pct),
+        onProgress: (pct) => setUploadProgress((prev) => Math.max(prev, pct)),
       });
       setUploadProgress(100);
       setUploadOpen(false);
@@ -316,18 +363,34 @@ export default function DriversPage({
       if (uploaded?.id) {
         setJustAddedId(uploaded.id);
       }
-      if (onRefresh) {
-        await onRefresh();
-      }
+
       const resolvedCls = uploaded?.class || manualCls;
       const modeHint = manualCls ? '手动指定驱动类' : '已自动识别 SPI 驱动类';
+      const displayName = uploaded?.name || selectedFile.name;
+
+      let refreshFailed = false;
+      if (onRefresh) {
+        try {
+          await onRefresh();
+        } catch {
+          refreshFailed = true;
+        }
+      }
+
       if (setNotice) {
-        setNotice(
-          resolvedCls
-            ? `安装成功：${uploaded?.name || selectedFile.name}（${modeHint}：${resolvedCls}）`
-            : `安装成功：${uploaded?.name || selectedFile.name}`,
-          'success',
-        );
+        if (refreshFailed) {
+          setNotice(
+            `安装成功：${displayName}，但刷新列表失败，请点击「刷新数据」重新加载。`,
+            'warn',
+          );
+        } else {
+          setNotice(
+            resolvedCls
+              ? `安装成功：${displayName}（${modeHint}：${resolvedCls}）`
+              : `安装成功：${displayName}`,
+            'success',
+          );
+        }
       }
     } catch (e) {
       const msg = e?.message || String(e);
@@ -428,6 +491,7 @@ export default function DriversPage({
         <div className="flex flex-wrap items-center justify-between gap-3 py-3.5">
           <Segmented
             size="sm"
+            aria-label="按驱动来源筛选"
             value={filterType}
             onChange={setFilterType}
             options={[
@@ -450,14 +514,14 @@ export default function DriversPage({
 
         {/* 驱动列表表格 */}
         <div className="table-wrap">
-          <table>
+          <table className="w-full min-w-[820px]">
             <thead>
               <tr>
-                <th>驱动文件 / 来源</th>
-                <th>驱动类名</th>
-                <th>关联数据源</th>
-                <th>体积 / 安装时间</th>
-                <th className="text-right">操作</th>
+                <th className="min-w-[210px]">驱动文件 / 来源</th>
+                <th className="min-w-[230px]">驱动类名</th>
+                <th className="whitespace-nowrap">关联数据源</th>
+                <th className="whitespace-nowrap">体积 / 安装时间</th>
+                <th className="whitespace-nowrap text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -491,14 +555,14 @@ export default function DriversPage({
                           </span>
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-[#132a3e] break-all">
+                              <span className="font-medium text-[#132a3e] break-words">
                                 {x.name}
                               </span>
                               <span
                                 className={
                                   builtin
-                                    ? 'inline-flex items-center rounded-full border border-[#bce8e2] bg-[#e6f7f5] px-2 py-0.5 text-[11px] font-medium text-[#0b6b5c] leading-none'
-                                    : 'inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f0f5f9] px-2 py-0.5 text-[11px] font-medium text-[#365773] leading-none'
+                                    ? 'inline-flex items-center rounded-full border border-[#bce8e2] bg-[#e6f7f5] px-2 py-0.5 text-[11px] font-medium text-[#0b6b5c] leading-none shrink-0'
+                                    : 'inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f0f5f9] px-2 py-0.5 text-[11px] font-medium text-[#365773] leading-none shrink-0'
                                 }
                               >
                                 {builtin ? '内置' : '自定义'}
@@ -508,9 +572,12 @@ export default function DriversPage({
                         </div>
                       </td>
 
-                      <td>
+                      <td className="min-w-[230px]">
                         <div className="inline-flex items-center gap-1.5 max-w-full">
-                          <code className="mon-mono text-[12.5px] text-[#1e3a4f] break-all">
+                          <code
+                            className="mon-mono text-[12.5px] text-[#1e3a4f] whitespace-nowrap"
+                            title={x.class || ''}
+                          >
                             {x.class}
                           </code>
                           {x.class ? (
@@ -785,7 +852,7 @@ export default function DriversPage({
             <div className="space-y-1.5 rounded-[7px] border border-[#cde0db] bg-[#f4fbfa] px-3 py-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-[#0f5c57]">
-                  {uploadProgress < 80
+                  {uploadProgress < 90
                     ? '正在上传 JAR 文件…'
                     : '正在校验 JAR 并识别 SPI 驱动类…'}
                 </span>
@@ -939,7 +1006,7 @@ export default function DriversPage({
 
       {/* 弹窗 3：删除依赖拦截引导弹窗（480px 警告态） */}
       <ModalDialog
-        open={Boolean(blockedDriver)}
+        open={Boolean(blockedDriver && blockedDriverRefs.length > 0)}
         onClose={() => setBlockedDriverId('')}
         title="无法删除：该驱动仍被数据源引用"
         titleIcon={

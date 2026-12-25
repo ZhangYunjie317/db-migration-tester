@@ -23,7 +23,7 @@ export function FormField({
       ) : null}
       {children}
       {error ? (
-        <p className="m-0 text-xs text-[#dc2626] leading-snug">{error}</p>
+        <p role="alert" className="m-0 text-xs text-[#dc2626] leading-snug">{error}</p>
       ) : hint ? (
         <p className="m-0 text-xs text-[#647b8f] leading-snug">{hint}</p>
       ) : null}

@@ -35,21 +35,45 @@ export async function uploadDriver(file, driverClass, options = {}) {
     'X-Name-Encoding': 'uri',
     'X-Driver-Class': driverClass || '',
   };
+  const signal = options?.signal;
 
   if (typeof options?.onProgress === 'function' && typeof XMLHttpRequest !== 'undefined') {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('驱动上传已取消'));
+        return;
+      }
+
       const xhr = new XMLHttpRequest();
+      const handleAbortSignal = () => {
+        xhr.abort();
+      };
+      const cleanup = () => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', handleAbortSignal);
+        }
+      };
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', handleAbortSignal, { once: true });
+      }
+
       xhr.open('POST', '/api/upload', true);
       Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && evt.total > 0) {
-          const pct = Math.min(95, Math.round((evt.loaded / evt.total) * 90));
+          const pct = Math.min(90, Math.round((evt.loaded / evt.total) * 90));
           options.onProgress(pct);
         }
       };
 
+      xhr.upload.onload = () => {
+        options.onProgress(90);
+      };
+
       xhr.onload = () => {
+        cleanup();
         const text = xhr.responseText || '';
         let result = {};
         if (text) {
@@ -67,8 +91,14 @@ export async function uploadDriver(file, driverClass, options = {}) {
         }
       };
 
-      xhr.onerror = () => reject(new Error('网络异常，驱动上传失败'));
-      xhr.onabort = () => reject(new Error('驱动上传已取消'));
+      xhr.onerror = () => {
+        cleanup();
+        reject(new Error('网络异常，驱动上传失败'));
+      };
+      xhr.onabort = () => {
+        cleanup();
+        reject(new Error('驱动上传已取消'));
+      };
       xhr.send(file);
     });
   }
@@ -77,6 +107,7 @@ export async function uploadDriver(file, driverClass, options = {}) {
     method: 'POST',
     headers,
     body: file,
+    signal,
   });
   const text = await r.text();
   let result = {};

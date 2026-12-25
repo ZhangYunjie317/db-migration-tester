@@ -202,14 +202,29 @@ public class StateService {
     out.addProperty("version", properties.getVersion());
     out.add("drivers", toArray(listItems("drivers")));
 
+    List<JsonObject> cases = listItems("cases");
+    Map<String, Integer> caseRefCounts = new HashMap<String, Integer>();
+    for (JsonObject c : cases) {
+      String srcId = s(c, "source");
+      String tgtId = s(c, "target");
+      if (!srcId.isEmpty()) {
+        caseRefCounts.put(srcId, caseRefCounts.getOrDefault(srcId, 0) + 1);
+      }
+      if (!tgtId.isEmpty() && !tgtId.equals(srcId)) {
+        caseRefCounts.put(tgtId, caseRefCounts.getOrDefault(tgtId, 0) + 1);
+      }
+    }
+
     JsonArray sourcesArr = new JsonArray();
     for (DataSourceEntity entity : dataSourceMapper.findAll()) {
-      sourcesArr.add(toSourceJson(entity, false));
+      JsonObject srcJson = toSourceJson(entity, false);
+      srcJson.addProperty("caseRefCount", caseRefCounts.getOrDefault(entity.getId(), 0));
+      sourcesArr.add(srcJson);
     }
     out.add("sources", sourcesArr);
 
     out.add("repos", toArray(listItems("repos")));
-    out.add("cases", toArray(listItems("cases")));
+    out.add("cases", toArray(cases));
     out.add("runs", toArray(listItems("runs")));
     out.add("apis", toArray(listItems("apis")));
     out.add("batches", toArray(listItems("batches")));
@@ -222,9 +237,31 @@ public class StateService {
     out.addProperty("version", properties.getVersion());
     out.add("drivers", toArray(listItems("drivers")));
 
+    Map<String, Integer> caseRefCounts = new HashMap<String, Integer>();
+    JsonArray caseOptions = new JsonArray();
+    for (TestCaseEntity row : testCaseMapper.findAllIdAndPayload()) {
+      JsonObject parsed = parse(row.getPayloadJson());
+      String srcId = s(parsed, "source");
+      String tgtId = s(parsed, "target");
+      if (!srcId.isEmpty()) {
+        caseRefCounts.put(srcId, caseRefCounts.getOrDefault(srcId, 0) + 1);
+      }
+      if (!tgtId.isEmpty() && !tgtId.equals(srcId)) {
+        caseRefCounts.put(tgtId, caseRefCounts.getOrDefault(tgtId, 0) + 1);
+      }
+      String serviceName =
+          row.getService() != null && !row.getService().isEmpty()
+              ? row.getService()
+              : s(parsed, "service");
+      caseOptions.add(
+          jo("id", row.getId(), "name", s(parsed, "name"), "service", serviceName));
+    }
+
     JsonArray sourcesArr = new JsonArray();
     for (DataSourceEntity entity : dataSourceMapper.findAll()) {
-      sourcesArr.add(toSourceJson(entity, false));
+      JsonObject srcJson = toSourceJson(entity, false);
+      srcJson.addProperty("caseRefCount", caseRefCounts.getOrDefault(entity.getId(), 0));
+      sourcesArr.add(srcJson);
     }
     out.add("sources", sourcesArr);
 
@@ -257,16 +294,6 @@ public class StateService {
             "runCount",
             testRunMapper.countAll()));
 
-    JsonArray caseOptions = new JsonArray();
-    for (TestCaseEntity row : testCaseMapper.findAllIdAndPayload()) {
-      JsonObject parsed = parse(row.getPayloadJson());
-      String serviceName =
-          row.getService() != null && !row.getService().isEmpty()
-              ? row.getService()
-              : s(parsed, "service");
-      caseOptions.add(
-          jo("id", row.getId(), "name", s(parsed, "name"), "service", serviceName));
-    }
     out.add("caseOptions", caseOptions);
     return out;
   }
@@ -459,12 +486,16 @@ public class StateService {
     }
 
     if ("sources".equals(type)) {
-      require(!s(o, "name").trim().isEmpty(), "请填写数据源名称");
-      require(s(o, "url").startsWith("jdbc:"), "请填写以 jdbc: 开头的连接串");
-      require(!s(o, "driver").isEmpty(), "请选择已上传的驱动");
-      require(driverMapper.findById(s(o, "driver")) != null, "记录不存在: drivers");
+      String name = s(o, "name").trim();
+      String url = s(o, "url").trim();
+      String driver = s(o, "driver").trim();
+      String role = s(o, "role").trim();
+      require(!name.isEmpty(), "请填写数据源名称");
+      require(url.startsWith("jdbc:"), "请填写以 jdbc: 开头的连接串");
+      require(!driver.isEmpty(), "请选择已上传的驱动");
+      require(driverMapper.findById(driver) != null, "记录不存在: drivers");
 
-      String existingId = s(o, "id");
+      String existingId = s(o, "id").trim();
       String pass = s(o, "password");
       String encrypted;
       if (!pass.isEmpty()) {
@@ -484,10 +515,10 @@ public class StateService {
       DataSourceEntity entity =
           new DataSourceEntity(
               itemId,
-              s(o, "name"),
-              s(o, "driver"),
-              s(o, "role"),
-              s(o, "url"),
+              name,
+              driver,
+              role,
+              url,
               s(o, "user"),
               encrypted,
               now());
@@ -627,9 +658,14 @@ public class StateService {
           JarEntry spi = jf.getJarEntry("META-INF/services/java.sql.Driver");
           if (spi != null) {
             String spiContent = readBoundedString(jf.getInputStream(spi), 4096);
+            if (spiContent.startsWith("\uFEFF")) {
+              spiContent = spiContent.substring(1);
+            }
             for (String line : spiContent.split("\\r?\\n")) {
-              String trimmed = line.trim();
-              if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+              int commentIdx = line.indexOf('#');
+              String candidate = commentIdx >= 0 ? line.substring(0, commentIdx) : line;
+              String trimmed = candidate.trim();
+              if (!trimmed.isEmpty()) {
                 resolvedClass = trimmed;
                 break;
               }

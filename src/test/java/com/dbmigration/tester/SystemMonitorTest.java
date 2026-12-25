@@ -21,11 +21,15 @@ import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.UUID;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -437,6 +441,164 @@ public class SystemMonitorTest {
             jo("driver", driverId, "url", url, "user", "sa", "password", "secret123", "schema", "bad;drop"));
     assertEquals(HttpStatus.BAD_REQUEST, badSchema.getStatusCode());
 
+    // 6. Invalid/non-existent sourceId with empty password returns 400
+    ResponseEntity<String> invalidSourceId =
+        callApi(
+            HttpMethod.POST,
+            "testConnection",
+            jo(
+                "id", "nonexistent-source-id-404",
+                "driver", driverId,
+                "url", url,
+                "user", "sa",
+                "password", ""));
+    assertEquals(HttpStatus.BAD_REQUEST, invalidSourceId.getStatusCode());
+    assertTrue(
+        s(parse(invalidSourceId.getBody()), "error").contains("记录不存在: sources"),
+        "Expected missing source error, got: " + invalidSourceId.getBody());
+
+    // 7. Whitespace-padded URL works in both connectDraft and saveItem
+    String paddedUrl = "  " + url + "  ";
+    JsonObject paddedDraftRes =
+        postOk(
+            "testConnection",
+            jo(
+                "driver", "  " + driverId + "  ",
+                "url", paddedUrl,
+                "user", "sa",
+                "password", "secret123"));
+    assertEquals("连接成功", s(paddedDraftRes, "message"));
+
+    JsonObject paddedSaved =
+        stateService.saveItem(
+            "sources",
+            jo(
+                "name", "  TrimmedSource  ",
+                "driver", "  " + driverId + "  ",
+                "role", "source",
+                "url", paddedUrl,
+                "user", "sa",
+                "password", "secret123"));
+    String paddedId = s(paddedSaved, "id");
+    assertEquals("TrimmedSource", s(paddedSaved, "name"));
+    assertEquals(url, s(paddedSaved, "url"));
+    assertEquals(driverId, s(paddedSaved, "driver"));
+
+    stateService.deleteItem("sources", paddedId);
     stateService.deleteItem("sources", sid);
+  }
+
+  @Test
+  void publicMetaIncludesCaseRefCountAndSavedTestConnectionValidatesLiveConnectivity()
+      throws Exception {
+    String driverId = ensureH2Driver();
+    String dbName = "live_probe_" + UUID.randomUUID().toString().replace("-", "");
+    String createUrl = "jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1";
+    String ifExistsUrl = "jdbc:h2:mem:" + dbName + ";IFEXISTS=TRUE";
+
+    // Create in-memory H2 instance before registering IFEXISTS datasource
+    try (Connection bootstrap = DriverManager.getConnection(createUrl, "sa", "")) {
+      assertFalse(bootstrap.isClosed());
+    }
+
+    JsonObject saved =
+        stateService.saveItem(
+            "sources",
+            jo(
+                "name", "LiveProbeSource",
+                "driver", driverId,
+                "role", "source",
+                "url", ifExistsUrl,
+                "user", "sa",
+                "password", ""));
+    String sid = s(saved, "id");
+
+    // Create a SQL test case referencing sid and verify publicMeta() returns caseRefCount=1
+    JsonObject savedCase =
+        stateService.saveItem(
+            "cases",
+            jo(
+                "name", "LiveProbeCase",
+                "service", "probe-svc",
+                "source", sid,
+                "target", "",
+                "oldScript", "SELECT 1",
+                "newScript", "SELECT 1"));
+    String cid = s(savedCase, "id");
+
+    JsonObject meta = postOk("meta", new JsonObject());
+    JsonArray metaSources = arr(meta, "sources");
+    JsonObject foundSource = null;
+    for (int i = 0; i < metaSources.size(); i++) {
+      JsonObject item = metaSources.get(i).getAsJsonObject();
+      if (sid.equals(s(item, "id"))) {
+        foundSource = item;
+        break;
+      }
+    }
+    assertNotNull(foundSource);
+    assertEquals(1, n(foundSource, "caseRefCount", -1));
+
+    // Step 1: Saved-id testConnection succeeds and puts a pooled connection inside grace window
+    JsonObject okRes = postOk("testConnection", jo("id", sid));
+    assertEquals("连接成功", s(okRes, "message"));
+    assertEquals(1, jdbcConnectionManager.getIdleCount(sid));
+
+    // Step 2: Shut down the H2 database immediately (well within VERIFY_GRACE_MS=30s)
+    try (Connection admin = DriverManager.getConnection(ifExistsUrl, "sa", "");
+        Statement st = admin.createStatement()) {
+      st.execute("SHUTDOWN");
+    }
+
+    // Step 3: Saved-id testConnection must detect dead connection & fail with 400 (no false OK)
+    ResponseEntity<String> deadResp = callApi(HttpMethod.POST, "testConnection", jo("id", sid));
+    assertEquals(
+        HttpStatus.BAD_REQUEST,
+        deadResp.getStatusCode(),
+        "Saved-id testConnection must not return false-positive 200 after DB shutdown: "
+            + deadResp.getBody());
+
+    // Cleanup case first (since source deletion is blocked while referenced by case)
+    stateService.deleteItem("cases", cid);
+    stateService.deleteItem("sources", sid);
+  }
+
+  @Test
+  void uploadDriverStripsBomAndInlineCommentsAndHandlesIncompatibleClassVersionCleanly()
+      throws Exception {
+    // 1. SPI file with UTF-8 BOM and inline # comment
+    ByteArrayOutputStream validJarOut = new ByteArrayOutputStream();
+    try (JarOutputStream jos = new JarOutputStream(validJarOut)) {
+      jos.putNextEntry(new JarEntry("META-INF/services/java.sql.Driver"));
+      jos.write("\uFEFFcom.example.FakeFutureDriver  # inline SPI comment\n".getBytes(StandardCharsets.UTF_8));
+      jos.closeEntry();
+      jos.putNextEntry(new JarEntry("com/example/FakeFutureDriver.class"));
+      // Write a minimal class file header with major version 65 (JDK 21) -> triggers UnsupportedClassVersionError on JDK 8
+      byte[] badClassBytes =
+          new byte[] {
+            (byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE, 0x00, 0x00, 0x00, 65
+          };
+      jos.write(badClassBytes);
+      jos.closeEntry();
+    }
+
+    JsonObject uploaded =
+        stateService.uploadDriver("bom-future-driver.jar", "", "", true, validJarOut.toByteArray());
+    String drvId = s(uploaded, "id");
+    assertEquals("com.example.FakeFutureDriver", s(uploaded, "class"));
+
+    // 2. Attempting to connect with JDK 21 class on JDK 8 returns 400 with clean message and releases JAR lock
+    ResponseEntity<String> incompatResp =
+        callApi(
+            HttpMethod.POST,
+            "testConnection",
+            jo("driver", drvId, "url", "jdbc:fake://localhost:1234/db", "user", "u", "password", "p"));
+    assertEquals(HttpStatus.BAD_REQUEST, incompatResp.getStatusCode());
+    assertTrue(
+        s(parse(incompatResp.getBody()), "error").contains("不兼容"),
+        "Expected JDK incompatibility error, got: " + incompatResp.getBody());
+
+    // 3. Delete driver succeeds cleanly (no Windows URLClassLoader file lock leak)
+    stateService.deleteItem("drivers", drvId);
   }
 }

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   Check,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { copyTextSafe } from '../utils/clipboard';
 import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
 import { buildClientAlignment, hasColumnMetaWarning } from '../utils/uiHelpers';
 import { cn } from '../lib/utils';
@@ -167,19 +169,27 @@ function RawSideTable({ data, sideLabel, sideTone = 'oracle', onInspectCell }) {
                 <tr key={start + rIdx}>
                   {r.map((val, cIdx) => {
                     const text = formatCellOrNull(val);
-                    const colName = columns[cIdx]?.name || `列${cIdx + 1}`;
+                    const colName = String(columns[cIdx]?.name || `列${cIdx + 1}`);
+                    const openInspect = () =>
+                      onInspectCell?.({
+                        column: colName,
+                        side: sideTone === 'gauss' ? 'GaussDB' : 'Oracle',
+                        value: text,
+                      });
                     return (
                       <td
                         key={cIdx}
+                        role="button"
+                        tabIndex={0}
                         title={`${text}（点击查看完整值）`}
                         className="cursor-pointer hover:underline"
-                        onClick={() =>
-                          onInspectCell?.({
-                            column: colName,
-                            side: sideTone === 'gauss' ? 'GaussDB' : 'Oracle',
-                            value: text,
-                          })
-                        }
+                        onClick={openInspect}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            openInspect();
+                          }
+                        }}
                       >
                         {text}
                       </td>
@@ -270,7 +280,7 @@ function CompareTable({
     );
   }
 
-  const columns = oracle.columns || [];
+  const columns = oracle?.columns || [];
   const total = filteredPairs.length;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
@@ -290,7 +300,7 @@ function CompareTable({
           {aligned.diffs} 行差异
         </strong>
         ，点击任意单元格可展开完整值并复制
-        {(oracle.truncated || gauss.truncated) ? (
+        {(oracle?.truncated || gauss?.truncated) ? (
           <strong className="text-[#92400e]">
             {' '}
             · 结果已截断，单侧缺失仅限当前样本，请加稳定排序或缩小范围
@@ -306,7 +316,7 @@ function CompareTable({
         <table>
           <thead>
             <tr>
-              <th>业务键</th>
+              <th className="sticky-key-col">业务键</th>
               <th>字段</th>
               <th>Oracle（源库）</th>
               <th>GaussDB（目标库）</th>
@@ -315,37 +325,46 @@ function CompareTable({
           </thead>
           <tbody>
             {visiblePairs.map((p, index) => {
-              const left = oracle.rows[p.a];
-              const right = gauss.rows[p.b];
+              const left = oracle?.rows?.[p.a];
+              const right = gauss?.rows?.[p.b];
               const row = left || right;
-              const key = String(aligned.keys)
+              const key = String(aligned.keys || '')
                 .split(',')
                 .map((name) => {
+                  const target = name.trim().toLowerCase();
                   const pos = columns.findIndex(
-                    (c) => c.name.toLowerCase() === name.trim().toLowerCase(),
+                    (c) => String(c?.name || '').toLowerCase() === target,
                   );
-                  return pos < 0 ? '' : formatCellOrNull(row[pos]);
+                  return pos < 0 || !row ? '' : formatCellOrNull(row[pos]);
                 })
                 .join(' / ');
               const missing = !left || !right;
               const indexes = onlyRows
                 ? missing
                   ? [-1]
-                  : p.fields
+                  : p.fields || []
                 : columns.map((_, i) => i);
 
               return indexes.map((i, j) => {
                 const diff = missing || p.fields?.includes(i);
-                const colLabel = columns[i]?.name || '整行记录';
+                const colLabel = String(columns[i]?.name || '整行记录');
 
                 const renderCell = (data, sideName, style) => {
                   if (!data) {
                     return <span className="text-[#94a3b8] italic">缺失</span>;
                   }
                   if (i < 0) {
-                    const rowObj = Object.fromEntries(
-                      columns.map((c, k) => [c.name, formatCellOrNull(data[k])]),
-                    );
+                    const rowObj = {};
+                    columns.forEach((c, k) => {
+                      const base = String(c?.name || `列${k + 1}`);
+                      const fieldKey = Object.prototype.hasOwnProperty.call(
+                        rowObj,
+                        base,
+                      )
+                        ? `${base}#${k + 1}`
+                        : base;
+                      rowObj[fieldKey] = formatCellOrNull(data[k]);
+                    });
                     const fullRowText = JSON.stringify(rowObj, null, 2);
                     return (
                       <button
@@ -364,17 +383,25 @@ function CompareTable({
                     );
                   }
                   const text = formatCellOrNull(data[i]);
+                  const openInspect = () =>
+                    onInspectCell?.({
+                      column: colLabel,
+                      side: sideName,
+                      value: text,
+                    });
                   return (
                     <span
+                      role="button"
+                      tabIndex={0}
                       title={`${text}（点击查看完整值）`}
                       className="cursor-pointer hover:underline"
-                      onClick={() =>
-                        onInspectCell?.({
-                          column: colLabel,
-                          side: sideName,
-                          value: text,
-                        })
-                      }
+                      onClick={openInspect}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openInspect();
+                        }
+                      }}
                     >
                       {diff ? <mark className={style}>{text}</mark> : text}
                     </span>
@@ -401,8 +428,8 @@ function CompareTable({
 
                 return (
                   <tr key={`${index}-${i}`}>
-                    {!j ? (
-                      <td rowSpan={indexes.length}>
+                    {j === 0 ? (
+                      <td rowSpan={indexes.length} className="sticky-key-col">
                         {key || `#${start + index + 1}`}
                       </td>
                     ) : null}
@@ -701,6 +728,7 @@ export default function RunDetailModal({
 }) {
   const chrome = useModalChrome();
   const wrapId = useId();
+  const headingId = useId();
   const [aligned, setAligned] = useState(run?.alignment || null);
   const [keys, setKeys] = useState(run?.alignment?.keys || '');
   const [onlyRows, setOnlyRows] = useState(true);
@@ -711,18 +739,115 @@ export default function RunDetailModal({
   const [jsonCopied, setJsonCopied] = useState(false);
   const [inspectedCell, setInspectedCell] = useState(null);
   const [cellCopied, setCellCopied] = useState(false);
+  const [switchingRun, setSwitchingRun] = useState(false);
   const activeRunIdRef = useRef(run?.id);
+  const alignSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const jsonCopiedTimerRef = useRef(null);
+  const cellCopiedTimerRef = useRef(null);
+  const containerRef = useRef(null);
+  const inspectOverlayRef = useRef(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      alignSeqRef.current++;
+      if (jsonCopiedTimerRef.current) {
+        window.clearTimeout(jsonCopiedTimerRef.current);
+      }
+      if (cellCopiedTimerRef.current) {
+        window.clearTimeout(cellCopiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     activeRunIdRef.current = run?.id;
+    alignSeqRef.current++;
+    if (jsonCopiedTimerRef.current) {
+      window.clearTimeout(jsonCopiedTimerRef.current);
+      jsonCopiedTimerRef.current = null;
+    }
+    if (cellCopiedTimerRef.current) {
+      window.clearTimeout(cellCopiedTimerRef.current);
+      cellCopiedTimerRef.current = null;
+    }
     setAligned(run?.alignment || null);
     setKeys(run?.alignment?.keys || '');
     setOnlyRows(true);
     setCellWrap(false);
+    setAligning(false);
     setAlignHint('');
     setShowRawJson(false);
+    setJsonCopied(false);
     setInspectedCell(null);
+    setCellCopied(false);
+    setSwitchingRun(false);
   }, [run]);
+
+  useEffect(() => {
+    if (cellCopiedTimerRef.current) {
+      window.clearTimeout(cellCopiedTimerRef.current);
+      cellCopiedTimerRef.current = null;
+    }
+    setCellCopied(false);
+  }, [inspectedCell]);
+
+  // Capture-phase Escape handler so Esc closes ONLY the cell inspect popover
+  useEffect(() => {
+    if (!inspectedCell) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        e.preventDefault();
+        setInspectedCell(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [inspectedCell]);
+
+  // Prevent native pointerdown inside the portaled cell inspect overlay from
+  // bubbling to document and triggering parent Radix Dialog's outside-click close.
+  useEffect(() => {
+    const el = inspectOverlayRef.current;
+    if (!el || !inspectedCell) return undefined;
+    const stopPointerDown = (e) => {
+      e.stopPropagation();
+    };
+    el.addEventListener('pointerdown', stopPointerDown);
+    return () => el.removeEventListener('pointerdown', stopPointerDown);
+  }, [inspectedCell]);
+
+  // Ensure enclosing ModalDialog exposes the run's name as its accessible title
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !run?.name) return undefined;
+    const dialog = el.closest('[role="dialog"]');
+    if (!dialog) return undefined;
+    const targetTitle = `执行详情：${run.name}`;
+    const labelledBy = dialog.getAttribute('aria-labelledby');
+    const srTitleEl =
+      (labelledBy ? document.getElementById(labelledBy) : null) ||
+      dialog.querySelector('.sr-only');
+    if (srTitleEl && srTitleEl.textContent?.trim() === '操作对话框') {
+      const prevText = srTitleEl.textContent;
+      srTitleEl.textContent = targetTitle;
+      return () => {
+        if (srTitleEl.textContent === targetTitle) {
+          srTitleEl.textContent = prevText;
+        }
+      };
+    }
+    if (!srTitleEl && !dialog.getAttribute('aria-label')) {
+      dialog.setAttribute('aria-label', targetTitle);
+      return () => {
+        dialog.removeAttribute('aria-label');
+      };
+    }
+    return undefined;
+  }, [run?.name]);
 
   const rawJsonText = useMemo(
     () => (showRawJson && run ? prettyJson(run) : ''),
@@ -733,24 +858,71 @@ export default function RunDetailModal({
     async (overrideKeys) => {
       if (!run?.id) return;
       const targetId = run.id;
+      const seq = ++alignSeqRef.current;
       const nextKeys = overrideKeys !== undefined ? overrideKeys : keys;
       setAligning(true);
+      setAlignHint('');
       try {
         const next = await api('align', { id: targetId, keys: nextKeys });
-        if (activeRunIdRef.current !== targetId) return;
+        if (
+          !mountedRef.current ||
+          activeRunIdRef.current !== targetId ||
+          alignSeqRef.current !== seq
+        ) {
+          return;
+        }
         setAligned(next);
-        setAlignHint(
-          next?.keys
-            ? `已按「${next.keys}」重新对齐（${next.diffs ?? 0} 行差异）`
-            : '已更新对齐方式',
-        );
+        if (onError) onError('');
+        if (next?.keys !== undefined && next?.keys !== null) {
+          setKeys(String(next.keys));
+        }
+        if (Array.isArray(next?.pairs)) {
+          setAlignHint(
+            next?.keys
+              ? `已按「${next.keys}」重新对齐（${next.diffs ?? 0} 行差异）`
+              : '已更新对齐方式',
+          );
+        } else {
+          setAlignHint('');
+        }
       } catch (e) {
-        if (onError) onError(e.message);
+        if (
+          !mountedRef.current ||
+          activeRunIdRef.current !== targetId ||
+          alignSeqRef.current !== seq
+        ) {
+          return;
+        }
+        if (onError) onError(e?.message || '重新对齐失败');
       } finally {
-        setAligning(false);
+        if (
+          mountedRef.current &&
+          activeRunIdRef.current === targetId &&
+          alignSeqRef.current === seq
+        ) {
+          setAligning(false);
+        }
       }
     },
     [run?.id, keys, onError],
+  );
+
+  const handleSwitchRun = useCallback(
+    async (targetRunId) => {
+      if (!onOpenRun || !targetRunId || targetRunId === run?.id || switchingRun) {
+        return;
+      }
+      const fromRunId = run?.id;
+      setSwitchingRun(true);
+      try {
+        await onOpenRun(targetRunId);
+      } finally {
+        if (mountedRef.current && activeRunIdRef.current === fromRunId) {
+          setSwitchingRun(false);
+        }
+      }
+    },
+    [onOpenRun, run?.id, switchingRun],
   );
 
   if (!run) return null;
@@ -790,17 +962,21 @@ export default function RunDetailModal({
     handleAlign(nextKeys);
   };
 
-  const handleCopyJson = () => {
+  const handleCopyJson = async () => {
     const text = rawJsonText || prettyJson(run);
-    if (navigator.clipboard) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setJsonCopied(true);
-          if (onToast) onToast('完整技术记录 JSON 已复制', 'success');
-          window.setTimeout(() => setJsonCopied(false), 1500);
-        })
-        .catch(() => {});
+    const ok = await copyTextSafe(text);
+    if (!mountedRef.current) return;
+    if (ok) {
+      setJsonCopied(true);
+      if (onToast) onToast('完整技术记录 JSON 已复制', 'success');
+      if (jsonCopiedTimerRef.current) {
+        window.clearTimeout(jsonCopiedTimerRef.current);
+      }
+      jsonCopiedTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setJsonCopied(false);
+      }, 1500);
+    } else if (onToast) {
+      onToast('复制失败，请手动选中复制', 'warn');
     }
   };
 
@@ -818,18 +994,22 @@ export default function RunDetailModal({
     if (onToast) onToast('已导出执行记录 JSON', 'success');
   };
 
-  const handleCopyInspectedCell = () => {
+  const handleCopyInspectedCell = async () => {
     if (!inspectedCell) return;
     const text = tryPrettyValue(inspectedCell.value);
-    if (navigator.clipboard) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCellCopied(true);
-          if (onToast) onToast('单元格完整值已复制', 'success');
-          window.setTimeout(() => setCellCopied(false), 1400);
-        })
-        .catch(() => {});
+    const ok = await copyTextSafe(text);
+    if (!mountedRef.current) return;
+    if (ok) {
+      setCellCopied(true);
+      if (onToast) onToast('单元格完整值已复制', 'success');
+      if (cellCopiedTimerRef.current) {
+        window.clearTimeout(cellCopiedTimerRef.current);
+      }
+      cellCopiedTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCellCopied(false);
+      }, 1400);
+    } else if (onToast) {
+      onToast('复制失败，请手动选中复制', 'warn');
     }
   };
 
@@ -837,11 +1017,18 @@ export default function RunDetailModal({
   const origRunId = run.retryOf || run.id;
   const retryRunId = run.retryId || (run.retryOf ? run.id : null);
 
+  const showDmlSection =
+    run.oracleAffected !== undefined ||
+    run.gaussAffected !== undefined ||
+    Boolean(run.commitBlocked) ||
+    Boolean(run.oracleRollbackError) ||
+    Boolean(run.gaussRollbackError);
+
   const showSelectSummary =
     run.type !== 'HTTP' &&
     run.oracle?.columns &&
     run.gauss?.columns &&
-    run.oracleAffected === undefined;
+    !showDmlSection;
 
   const latencyRatio =
     showSelectSummary && run.oracle?.ms > 0 && typeof run.gauss?.ms === 'number'
@@ -849,7 +1036,11 @@ export default function RunDetailModal({
       : null;
 
   const bodyContent = (
-    <div className="space-y-4">
+    <div
+      className="space-y-4"
+      ref={!chrome ? containerRef : undefined}
+      aria-label={!chrome ? `执行详情：${run.name || '未命名'}` : undefined}
+    >
       {/* Standalone header fallback when rendered outside ModalDialog */}
       {!chrome ? (
         <div className="space-y-2">
@@ -864,7 +1055,9 @@ export default function RunDetailModal({
                 {run.type}
               </span>
             ) : null}
-            <h2 className="m-0">{run.name}</h2>
+            <h2 id={headingId} className="m-0">
+              {run.name}
+            </h2>
             <Badge text={run.status} />
           </div>
           {run.difference ? (
@@ -891,18 +1084,18 @@ export default function RunDetailModal({
               返回行数（Oracle / GaussDB）
             </div>
             <div className="mt-1 text-base font-bold font-mono text-[#132a3e] tabular-nums">
-              {run.oracle.count} 行{' '}
+              {run.oracle?.count ?? '—'} 行{' '}
               <span className="text-[#94a3b8] font-normal">/</span>{' '}
-              {run.gauss.count} 行
+              {run.gauss?.count ?? '—'} 行
             </div>
           </div>
           <div className="p-3 rounded-[8px] border border-[#e2ebf1] bg-[#fbfdfe]">
             <div className="text-xs text-[#647b8f]">双库耗时对比</div>
             <div className="mt-1 flex items-center gap-2 flex-wrap">
               <span className="text-base font-bold font-mono text-[#132a3e] tabular-nums">
-                {run.oracle.ms} ms{' '}
+                {run.oracle?.ms ?? '—'} ms{' '}
                 <span className="text-[#94a3b8] font-normal">→</span>{' '}
-                {run.gauss.ms} ms
+                {run.gauss?.ms ?? '—'} ms
               </span>
               {latencyRatio ? (
                 <span
@@ -936,7 +1129,8 @@ export default function RunDetailModal({
             <Button
               variant="outline"
               size="xs"
-              onClick={() => onOpenRun(run.retryId)}
+              disabled={switchingRun}
+              onClick={() => handleSwitchRun(run.retryId)}
             >
               查看替代参数复测
             </Button>
@@ -950,7 +1144,8 @@ export default function RunDetailModal({
             <Button
               variant="outline"
               size="xs"
-              onClick={() => onOpenRun(run.retryId)}
+              disabled={switchingRun}
+              onClick={() => handleSwitchRun(run.retryId)}
             >
               切换到替代参数复测
             </Button>
@@ -962,7 +1157,8 @@ export default function RunDetailModal({
           <Button
             variant="outline"
             size="xs"
-            onClick={() => onOpenRun(run.retryOf)}
+            disabled={switchingRun}
+            onClick={() => handleSwitchRun(run.retryOf)}
           >
             原始差异
           </Button>
@@ -975,12 +1171,37 @@ export default function RunDetailModal({
 
       {run.type === 'HTTP' ? <HttpRunSection run={run} /> : null}
 
-      {/* DML Section with Structured Commit Blocked Alert */}
-      {run.oracleAffected !== undefined ? (
+      {/* DML Section with Structured Commit Blocked & Rollback Error Alerts */}
+      {showDmlSection ? (
         <div className="space-y-3">
           {run.verificationHint ? (
             <p className="text-xs text-[#3b556a] m-0">{run.verificationHint}</p>
           ) : null}
+
+          {run.oracleRollbackError || run.gaussRollbackError ? (
+            <div
+              role="alert"
+              className="rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] p-3 text-xs text-[#991b1b] space-y-1.5 break-words"
+            >
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertCircle className="h-4 w-4 shrink-0 text-[#dc2626]" />
+                <span>事务回滚异常，请立即核查数据库状态</span>
+              </div>
+              {run.oracleRollbackError ? (
+                <div>
+                  <strong>Oracle 回滚异常：</strong>
+                  <span className="font-mono">{run.oracleRollbackError}</span>
+                </div>
+              ) : null}
+              {run.gaussRollbackError ? (
+                <div>
+                  <strong>GaussDB 回滚异常：</strong>
+                  <span className="font-mono">{run.gaussRollbackError}</span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {run.commitBlocked ? (
             <div className="rounded-[9px] border border-[#f5c6c4] bg-[#fef2f2] p-4 space-y-2.5">
               <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1005,13 +1226,17 @@ export default function RunDetailModal({
                 <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
                   <div className="text-[#647b8f]">Oracle 影响行数</div>
                   <div className="font-bold font-mono text-[#991b1b] text-sm mt-0.5">
-                    {formatCell(run.oracleAffected)} 行
+                    {run.oracleAffected !== undefined
+                      ? `${formatCell(run.oracleAffected)} 行`
+                      : '—'}
                   </div>
                 </div>
                 <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
                   <div className="text-[#647b8f]">GaussDB 影响行数</div>
                   <div className="font-bold font-mono text-[#991b1b] text-sm mt-0.5">
-                    {formatCell(run.gaussAffected)} 行
+                    {run.gaussAffected !== undefined
+                      ? `${formatCell(run.gaussAffected)} 行`
+                      : '—'}
                   </div>
                 </div>
                 <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
@@ -1056,8 +1281,16 @@ export default function RunDetailModal({
                   <tbody>
                     <tr>
                       <td>影响行数</td>
-                      <td className="cell-num">{formatCell(run.oracleAffected)}</td>
-                      <td className="cell-num">{formatCell(run.gaussAffected)}</td>
+                      <td className="cell-num">
+                        {run.oracleAffected !== undefined
+                          ? formatCell(run.oracleAffected)
+                          : '—'}
+                      </td>
+                      <td className="cell-num">
+                        {run.gaussAffected !== undefined
+                          ? formatCell(run.gaussAffected)
+                          : '—'}
+                      </td>
                     </tr>
                     <tr>
                       <td>事务提交</td>
@@ -1259,66 +1492,75 @@ export default function RunDetailModal({
         </div>
       </Collapsible>
 
-      {/* Cell Value Inspect Popover Overlay */}
-      {inspectedCell ? (
-        <div
-          className="fixed inset-0 z-[80] bg-[#0a1c34]/35 flex items-center justify-center p-4"
-          role="presentation"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setInspectedCell(null);
-          }}
-        >
-          <div
-            role="dialog"
-            aria-label="单元格完整值详情"
-            className="confirm-content-anim w-[min(640px,92vw)] rounded-[10px] bg-white border border-[#cbd7e2] shadow-2xl overflow-hidden"
-          >
-            <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-[#f7fafc] border-b border-[#e2ebf1]">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-mono text-xs font-semibold text-[#132a3e] truncate">
-                  {inspectedCell.column}
-                </span>
-                <span
-                  className={cn(
-                    'px-2 py-0.5 rounded-full text-xs font-semibold shrink-0',
-                    inspectedCell.side === 'GaussDB'
-                      ? 'bg-[#d1fae5] text-[#065f46]'
-                      : 'bg-[#fef3c7] text-[#92400e]',
-                  )}
-                >
-                  {inspectedCell.side}
-                </span>
+      {/* Cell Value Inspect Popover Overlay (Portaled to body to avoid clipping) */}
+      {inspectedCell
+        ? createPortal(
+            <div
+              ref={inspectOverlayRef}
+              style={{ pointerEvents: 'auto' }}
+              className="fixed inset-0 z-[80] bg-[#0a1c34]/35 flex items-center justify-center p-4 pointer-events-auto"
+              role="presentation"
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (e.target === e.currentTarget) setInspectedCell(null);
+              }}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="单元格完整值详情"
+                className="cell-inspect-anim w-[min(640px,92vw)] rounded-[10px] bg-white border border-[#cbd7e2] shadow-2xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-[#f7fafc] border-b border-[#e2ebf1]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-mono text-xs font-semibold text-[#132a3e] truncate">
+                      {inspectedCell.column}
+                    </span>
+                    <span
+                      className={cn(
+                        'px-2 py-0.5 rounded-full text-xs font-semibold shrink-0',
+                        inspectedCell.side === 'GaussDB'
+                          ? 'bg-[#d1fae5] text-[#065f46]'
+                          : 'bg-[#fef3c7] text-[#92400e]',
+                      )}
+                    >
+                      {inspectedCell.side}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={handleCopyInspectedCell}
+                    >
+                      {cellCopied ? (
+                        <Check className="h-3.5 w-3.5 text-[#0f766e]" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{cellCopied ? '已复制' : '复制完整值'}</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 text-[#5b7184] hover:text-[#132a3e]"
+                      aria-label="关闭值详情"
+                      onClick={() => setInspectedCell(null)}
+                    >
+                      <X className="h-4 w-4" />
+                    </Button>
+                  </div>
+                </div>
+                <pre className="m-0 p-4 max-h-[55vh] overflow-auto bg-[#f8fafc] text-xs font-mono whitespace-pre-wrap break-all text-[#132a3e]">
+                  {tryPrettyValue(inspectedCell.value)}
+                </pre>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <Button
-                  variant="outline"
-                  size="xs"
-                  onClick={handleCopyInspectedCell}
-                >
-                  {cellCopied ? (
-                    <Check className="h-3.5 w-3.5 text-[#0f766e]" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>{cellCopied ? '已复制' : '复制完整值'}</span>
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 text-[#5b7184] hover:text-[#132a3e]"
-                  aria-label="关闭值详情"
-                  onClick={() => setInspectedCell(null)}
-                >
-                  <X className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-            <pre className="m-0 p-4 max-h-[55vh] overflow-auto bg-[#f8fafc] text-xs font-mono whitespace-pre-wrap break-all text-[#132a3e]">
-              {tryPrettyValue(inspectedCell.value)}
-            </pre>
-          </div>
-        </div>
-      ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 
@@ -1328,7 +1570,11 @@ export default function RunDetailModal({
   }
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div
+      ref={containerRef}
+      aria-label={`执行详情：${run.name || '未命名'}`}
+      className="flex flex-col h-full min-h-0"
+    >
       {/* Sticky Modal Header */}
       <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-[#f7fafc] border-b border-[#dde7ef]">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -1342,7 +1588,10 @@ export default function RunDetailModal({
               {run.type}
             </span>
           ) : null}
-          <h2 className="m-0 text-[15px] font-semibold text-[#132a3e] truncate max-w-[440px]">
+          <h2
+            id={headingId}
+            className="m-0 text-[15px] font-semibold text-[#132a3e] truncate max-w-[440px]"
+          >
             {run.name}
           </h2>
           <Badge text={run.status} />
@@ -1358,11 +1607,10 @@ export default function RunDetailModal({
             <div className="inline-flex rounded-[6px] bg-[#e8f0f6] p-0.5 text-xs mr-1">
               <button
                 type="button"
-                onClick={() => {
-                  if (run.id !== origRunId) onOpenRun(origRunId);
-                }}
+                disabled={switchingRun}
+                onClick={() => handleSwitchRun(origRunId)}
                 className={cn(
-                  'ui-btn px-2.5 py-1 rounded-[5px] border-0 font-medium transition cursor-pointer',
+                  'ui-btn px-2.5 py-1 rounded-[5px] border-0 font-medium transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
                   run.id === origRunId
                     ? 'bg-white text-[#132a3e] shadow-ui-xs'
                     : 'bg-transparent text-[#52687c] hover:text-[#132a3e]',
@@ -1372,11 +1620,10 @@ export default function RunDetailModal({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  if (retryRunId && run.id !== retryRunId) onOpenRun(retryRunId);
-                }}
+                disabled={switchingRun}
+                onClick={() => handleSwitchRun(retryRunId)}
                 className={cn(
-                  'ui-btn px-2.5 py-1 rounded-[5px] border-0 font-medium transition cursor-pointer',
+                  'ui-btn px-2.5 py-1 rounded-[5px] border-0 font-medium transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
                   run.id === retryRunId
                     ? 'bg-white text-[#0b6b5c] shadow-ui-xs'
                     : 'bg-transparent text-[#52687c] hover:text-[#132a3e]',

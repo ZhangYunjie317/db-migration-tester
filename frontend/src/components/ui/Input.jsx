@@ -24,6 +24,15 @@ export const Input = React.forwardRef(function Input(
   },
   ref,
 ) {
+  const internalRef = useRef(null);
+  const setInputRef = (node) => {
+    internalRef.current = node;
+    if (typeof ref === 'function') {
+      ref(node);
+    } else if (ref) {
+      ref.current = node;
+    }
+  };
   const heightCls = size === 'sm' ? 'h-8 text-xs' : 'h-9 text-[13px]';
   const hasValue = value !== undefined && value !== null && String(value).length > 0;
 
@@ -50,13 +59,14 @@ export const Input = React.forwardRef(function Input(
         </span>
       ) : null}
       <input
-        ref={ref}
+        ref={setInputRef}
         id={id}
         type={type}
         value={value}
         onChange={onChange}
         placeholder={placeholder}
         disabled={disabled}
+        aria-invalid={error ? 'true' : undefined}
         className={cn(
           'ui-native-reset w-full h-full bg-transparent border-0 outline-none px-2.5 text-[#132a3e] placeholder:text-[#748b9e] disabled:cursor-not-allowed',
           leftIcon && 'pl-2',
@@ -74,8 +84,9 @@ export const Input = React.forwardRef(function Input(
             if (onClear) {
               onClear();
             } else if (onChange) {
-              onChange({ target: { value: '' } });
+              onChange({ target: { value: '' }, currentTarget: { value: '' } });
             }
+            internalRef.current?.focus();
           }}
           className="ui-btn mr-1.5 p-1 rounded text-[#718799] hover:text-[#132a3e] hover:bg-[#edf3f7] transition-colors border-0 bg-transparent cursor-pointer flex items-center justify-center shrink-0"
         >
@@ -117,6 +128,7 @@ export const PasswordInput = React.forwardRef(function PasswordInput(
         onChange={onChange}
         placeholder={placeholder}
         disabled={disabled}
+        aria-invalid={error ? 'true' : undefined}
         className="ui-native-reset w-full h-full bg-transparent border-0 outline-none px-2.5 font-mono text-[12.5px] text-[#132a3e] placeholder:text-[#748b9e]"
         {...rest}
       />
@@ -140,6 +152,7 @@ export function SearchInput({
   value = '',
   onChange,
   onSearch,
+  onKeyDown,
   placeholder = '搜索…',
   size = 'md',
   className,
@@ -155,12 +168,19 @@ export function SearchInput({
       size={size}
       allowClear
       onClear={() => {
-        if (onChange) onChange({ target: { value: '' } });
+        if (onChange) onChange({ target: { value: '' }, currentTarget: { value: '' } });
         if (onSearch) onSearch('');
       }}
       leftIcon={<Search className="h-3.5 w-3.5" />}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' && onSearch) {
+        if (onKeyDown) onKeyDown(e);
+        if (
+          !e.defaultPrevented &&
+          e.key === 'Enter' &&
+          !e.nativeEvent?.isComposing &&
+          e.keyCode !== 229 &&
+          onSearch
+        ) {
           onSearch(value);
         }
       }}
@@ -183,21 +203,46 @@ export function NumberStepper({
   className,
   'aria-label': ariaLabel,
 }) {
-  const [draftText, setDraftText] = useState(
-    value === undefined || value === null ? '' : String(value),
-  );
+  const isEmptyValue = value === '' || value === undefined || value === null;
+  const [draftText, setDraftText] = useState(isEmptyValue ? '' : String(value));
 
   useEffect(() => {
-    setDraftText(value === undefined || value === null ? '' : String(value));
+    const empty = value === '' || value === undefined || value === null;
+    setDraftText(empty ? '' : String(value));
   }, [value]);
 
-  const numericValue = Number(value);
-  const currentNum = Number.isFinite(numericValue) ? numericValue : min;
+  const numericValue = isEmptyValue ? NaN : Number(value);
+  const currentNum = Number.isFinite(numericValue)
+    ? Math.max(min, Math.min(max, numericValue))
+    : min;
 
   const commit = (next) => {
     const clamped = Math.max(min, Math.min(max, next));
     setDraftText(String(clamped));
     if (onChange) onChange(clamped);
+  };
+
+  const commitDraft = () => {
+    const trimmed = draftText.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      commit(Number(trimmed));
+    } else if (trimmed === '') {
+      commit(min);
+    } else {
+      const fallback = Math.max(min, Math.min(max, currentNum));
+      setDraftText(String(fallback));
+      if (fallback !== numericValue && onChange) {
+        onChange(fallback);
+      }
+    }
+  };
+
+  const getStepBase = () => {
+    const trimmed = draftText.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      return Number(trimmed);
+    }
+    return currentNum;
   };
 
   const heightCls = size === 'sm' ? 'h-8' : 'h-9';
@@ -227,22 +272,38 @@ export function NumberStepper({
       <input
         id={id}
         type="text"
+        role="spinbutton"
         inputMode="numeric"
         aria-label={ariaLabel}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={currentNum}
         value={draftText}
         disabled={disabled}
         onChange={(e) => {
           const raw = e.target.value;
           setDraftText(raw);
-          const parsed = parseInt(raw, 10);
-          if (Number.isFinite(parsed) && onChange) {
-            onChange(Math.max(min, Math.min(max, parsed)));
+          const trimmed = raw.trim();
+          if (/^-?\d+$/.test(trimmed)) {
+            const parsed = Number(trimmed);
+            if (parsed >= min && parsed <= max && onChange) {
+              onChange(parsed);
+            }
           }
         }}
-        onBlur={() => {
-          const parsed = parseInt(draftText, 10);
-          commit(Number.isFinite(parsed) ? parsed : min);
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            commit(getStepBase() + step);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            commit(getStepBase() - step);
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            commitDraft();
+          }
         }}
+        onBlur={commitDraft}
         className="ui-native-reset w-full min-w-[40px] h-full bg-transparent border-0 outline-none text-center font-mono text-[13px] font-medium text-[#132a3e] px-1.5"
       />
       {suffix ? (
@@ -279,6 +340,7 @@ export const Textarea = React.forwardRef(function Textarea(
       onChange={onChange}
       placeholder={placeholder}
       disabled={disabled}
+      aria-invalid={error ? 'true' : undefined}
       className={cn(
         'ui-native-reset w-full rounded-[7px] border px-3 py-2 text-[13px] leading-relaxed text-[#132a3e] placeholder:text-[#748b9e] transition-all duration-150 outline-none resize-y',
         mono && 'font-mono text-[12.5px]',
@@ -311,6 +373,7 @@ export function CodeTextarea({
     <div
       className={cn(
         'rounded-[8px] border border-[#c2d1de] bg-[#f7f9fb] shadow-[inset_0_1px_2px_rgba(15,34,52,0.04)] overflow-hidden transition-all duration-150 hover:border-[#8ea7bc] focus-within:bg-white focus-within:border-[#006e68] focus-within:shadow-none focus-within:ring-[3px] focus-within:ring-[#006e68]/20',
+        disabled && 'opacity-60 bg-[#edf2f6] cursor-not-allowed',
         className,
       )}
     >
@@ -436,8 +499,33 @@ export function TagInput({
         value={draft}
         disabled={disabled}
         placeholder={tags.length ? '继续添加…' : placeholder}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          const nextVal = e.target.value;
+          if (!e.nativeEvent?.isComposing && /[,，\n]/.test(nextVal)) {
+            if (/[,，\n]\s*$/.test(nextVal)) {
+              addDraft(nextVal);
+            } else {
+              const segments = nextVal.split(/[,，\n]/);
+              const trailing = segments.pop() ?? '';
+              const completed = segments.map((s) => s.trim()).filter(Boolean);
+              if (completed.length) {
+                emitTags([...tags, ...completed]);
+              }
+              setDraft(trailing.trimStart());
+            }
+            return;
+          }
+          setDraft(nextVal);
+        }}
+        onPaste={(e) => {
+          const pasted = e.clipboardData?.getData('text') || '';
+          if (/[,，\n]/.test(pasted)) {
+            e.preventDefault();
+            addDraft(draft ? `${draft},${pasted}` : pasted);
+          }
+        }}
         onKeyDown={(e) => {
+          if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
           if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
             e.preventDefault();
             addDraft(draft);

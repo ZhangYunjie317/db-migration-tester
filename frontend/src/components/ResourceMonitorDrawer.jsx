@@ -128,12 +128,25 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const [evictingAll, setEvictingAll] = useState(false);
   const inFlightRef = useRef(false);
   const openRef = useRef(open);
+  const mountedRef = useRef(true);
+  const dataRef = useRef(data);
   const reqSeqRef = useRef(0);
   const confirmingRef = useRef(false);
   openRef.current = open;
+  dataRef.current = data;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      openRef.current = false;
+      reqSeqRef.current++;
+      inFlightRef.current = false;
+    };
+  }, []);
 
   const fetchPools = useCallback(async (silent = false) => {
-    if (!openRef.current) return;
+    if (!openRef.current || !mountedRef.current) return;
     if (silent && inFlightRef.current) return;
     inFlightRef.current = true;
     const seq = ++reqSeqRef.current;
@@ -143,13 +156,13 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         api('system/pools'),
         api('system/info').catch(() => null),
       ]);
-      if (!openRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) return;
       setData(snap);
       if (info) setSysInfo(info);
       setLastUpdated(formatClockTime(new Date()));
       setError('');
     } catch (e) {
-      if (!openRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) return;
       if (!silent) {
         setError(e?.message || '加载资源与连接池状态失败');
       }
@@ -157,7 +170,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       if (seq === reqSeqRef.current) {
         inFlightRef.current = false;
       }
-      if (!silent && openRef.current && seq === reqSeqRef.current) {
+      if (!silent && mountedRef.current && openRef.current && seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
@@ -171,11 +184,12 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       return undefined;
     }
     fetchPools(false);
-    // Lock background page scroll while drawer is open
+    // Lock background page scroll while drawer is open (never restore 'hidden')
     const prevOverflow = document.body.style.overflow;
+    const restoreOverflow = prevOverflow === 'hidden' ? '' : prevOverflow;
     document.body.style.overflow = 'hidden';
     return () => {
-      document.body.style.overflow = prevOverflow;
+      document.body.style.overflow = restoreOverflow;
     };
   }, [open, fetchPools]);
 
@@ -192,14 +206,20 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !confirmingRef.current) onClose();
+      if (
+        e.key === 'Escape' &&
+        !confirmingRef.current &&
+        !document.querySelector('[role="alertdialog"]')
+      ) {
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
   const handleEvict = async (item) => {
-    if (!item.datasourceId) return;
+    if (!item.datasourceId || evictingAll || evictingId) return;
     confirmingRef.current = true;
     let ok = false;
     try {
@@ -215,17 +235,20 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     } finally {
       confirmingRef.current = false;
     }
-    if (!ok) return;
+    if (!ok || !mountedRef.current || !openRef.current) return;
     setEvictingId(item.datasourceId);
+    reqSeqRef.current++;
+    inFlightRef.current = false;
     try {
       const next = await api('system/pools/evict', { id: item.datasourceId });
-      if (openRef.current) {
+      reqSeqRef.current++;
+      if (mountedRef.current && openRef.current) {
         setData(next);
         setLastUpdated(formatClockTime(new Date()));
         setError('');
         api('system/info')
           .then((info) => {
-            if (openRef.current && info) setSysInfo(info);
+            if (mountedRef.current && openRef.current && info) setSysInfo(info);
           })
           .catch(() => {});
       }
@@ -235,16 +258,16 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
       }
     } catch (e) {
-      if (openRef.current) {
+      if (mountedRef.current && openRef.current) {
         setError(e?.message || '释放连接池失败');
       }
     } finally {
-      setEvictingId('');
+      if (mountedRef.current) setEvictingId('');
     }
   };
 
   const handleEvictAllIdle = async (idleActivePools) => {
-    if (!idleActivePools.length) return;
+    if (!idleActivePools.length || evictingAll || evictingId) return;
     confirmingRef.current = true;
     let ok = false;
     try {
@@ -260,35 +283,63 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     } finally {
       confirmingRef.current = false;
     }
-    if (!ok) return;
+    if (!ok || !mountedRef.current || !openRef.current) return;
+    const latestList = dataRef.current?.datasources || [];
+    const currentIdleTargets = latestList.filter(
+      (d) => d.initialized && (d.activeConnections || 0) === 0 && d.datasourceId,
+    );
+    if (!currentIdleTargets.length) return;
     setEvictingAll(true);
+    reqSeqRef.current++;
+    inFlightRef.current = false;
     try {
       let latestSnap = null;
-      for (const item of idleActivePools) {
+      let succeededCount = 0;
+      const failedNames = [];
+      for (const item of currentIdleTargets) {
         if (!item.datasourceId) continue;
-        latestSnap = await api('system/pools/evict', { id: item.datasourceId });
+        try {
+          reqSeqRef.current++;
+          latestSnap = await api('system/pools/evict', { id: item.datasourceId });
+          succeededCount++;
+        } catch (err) {
+          failedNames.push(
+            err?.message ? `${item.name}（${err.message}）` : item.name,
+          );
+        }
       }
-      if (openRef.current && latestSnap) {
-        setData(latestSnap);
-        setLastUpdated(formatClockTime(new Date()));
-        setError('');
-        api('system/info')
-          .then((info) => {
-            if (openRef.current && info) setSysInfo(info);
-          })
-          .catch(() => {});
+      reqSeqRef.current++;
+      if (mountedRef.current && openRef.current) {
+        if (latestSnap) {
+          setData(latestSnap);
+          setLastUpdated(formatClockTime(new Date()));
+        }
+        if (failedNames.length > 0) {
+          setError(
+            succeededCount > 0
+              ? `已释放 ${succeededCount} 个空闲池，以下释放失败：${failedNames.join('；')}`
+              : `批量释放失败：${failedNames.join('；')}`,
+          );
+        } else {
+          setError('');
+        }
+        if (succeededCount > 0) {
+          api('system/info')
+            .then((info) => {
+              if (mountedRef.current && openRef.current && info) setSysInfo(info);
+            })
+            .catch(() => {});
+        }
       }
-      if (onPoolChanged) {
-        onPoolChanged();
-      } else {
-        window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
-      }
-    } catch (e) {
-      if (openRef.current) {
-        setError(e?.message || '批量释放连接池失败');
+      if (succeededCount > 0) {
+        if (onPoolChanged) {
+          onPoolChanged();
+        } else {
+          window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
+        }
       }
     } finally {
-      setEvictingAll(false);
+      if (mountedRef.current) setEvictingAll(false);
     }
   };
 
@@ -345,7 +396,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 variant="danger-outline"
                 size="xs"
                 loading={evictingId === item.datasourceId}
-                disabled={evictingAll}
+                disabled={evictingAll || Boolean(evictingId)}
                 onClick={() => handleEvict(item)}
               >
                 {evictingId !== item.datasourceId ? (
@@ -396,7 +447,6 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   return createPortal(
     <div
       className="monitor-drawer-backdrop"
-      style={{ zIndex: 55 }}
       role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -644,6 +694,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                       variant="danger-outline"
                       size="xs"
                       loading={evictingAll}
+                      disabled={evictingAll || Boolean(evictingId)}
                       onClick={() => handleEvictAllIdle(evictableIdlePools)}
                     >
                       {!evictingAll ? <Unplug className="h-3 w-3" /> : null}

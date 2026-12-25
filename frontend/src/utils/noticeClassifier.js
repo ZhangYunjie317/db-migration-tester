@@ -28,7 +28,13 @@ const EXPLICIT_SUCCESS_COMPLETION_PATTERN =
   /已保存|已设置|已开启|已关闭|已启用|已禁用|已停用|已创建|已更新|已删除|已提交|已发送|已复制|已恢复|已切换|已绑定|已清空|已重置|已生成|已触发|已撤销|已确认|已导入|已导出|已清理|已刷新|已安装|已加载|已勾选|已开始下载|通过|成功|已完成/;
 
 const DB_OR_HTTP_CODE_PATTERN =
-  /\b(ORA-\d{4,5}|GAUSS-\d{4,5}|HTTP\s*[45]\d\d)\b|SQLState\s*[:=]?\s*([0-9A-Z]{5})/i;
+  /\b(ORA-\d{4,5}|GAUSS-\d{4,5}|HTTP\s*[45]\d\d)\b|\bSQLState\s*[:=]?\s*(?=[0-9A-Z]*\d)([0-9A-Z]{5})\b/i;
+
+function stripZeroFailureCounts(text) {
+  return text
+    .replace(/(^|[^\d])0\s*[条个项]?\s*失败/g, '$1')
+    .replace(/失败\s*[:：]?\s*0\b/g, '');
+}
 
 const PILL_MAX_LENGTH = 44;
 
@@ -53,7 +59,8 @@ export function normalizeNoticeTone(rawTone, message = '') {
   }
 
   const text = String(message ?? '').trim();
-  if (ERROR_PATTERN.test(text)) return NOTICE_TONES.ERROR;
+  const errorCheckText = stripZeroFailureCounts(text);
+  if (ERROR_PATTERN.test(errorCheckText)) return NOTICE_TONES.ERROR;
   if (WARN_PATTERN.test(text)) return NOTICE_TONES.WARN;
   if (EXPLICIT_SUCCESS_COMPLETION_PATTERN.test(text)) return NOTICE_TONES.SUCCESS;
   return NOTICE_TONES.INFO;
@@ -62,7 +69,12 @@ export function normalizeNoticeTone(rawTone, message = '') {
 export function extractErrorCodeFromMessage(message = '') {
   const match = String(message ?? '').match(DB_OR_HTTP_CODE_PATTERN);
   if (!match) return '';
-  if (match[1]) return match[1].toUpperCase().replace(/\s+/g, ' ');
+  if (match[1]) {
+    return match[1]
+      .toUpperCase()
+      .replace(/^HTTP\s*/i, 'HTTP ')
+      .replace(/\s+/g, ' ');
+  }
   if (match[2]) return `SQLState ${match[2].toUpperCase()}`;
   return '';
 }
@@ -105,12 +117,11 @@ export function inferNoticeMeta(rawMessage, options = {}) {
   if (options?.sticky === true) {
     durationMs = 0;
   } else if (
-    options?.durationMs !== undefined &&
-    options?.durationMs !== null &&
-    Number.isFinite(Number(options.durationMs)) &&
-    Number(options.durationMs) >= 0
+    typeof options?.durationMs === 'number' &&
+    Number.isFinite(options.durationMs) &&
+    options.durationMs >= 0
   ) {
-    durationMs = Number(options.durationMs);
+    durationMs = options.durationMs;
   } else if (variant === NOTICE_VARIANTS.PILL) {
     durationMs = tone === NOTICE_TONES.SUCCESS ? 3200 : 3800;
   } else if (tone === NOTICE_TONES.ERROR) {
@@ -148,7 +159,7 @@ function noticeRetentionPriority(item) {
 export function enqueueNotice(prevList, nextItem, maxVisible = 3) {
   const list = Array.isArray(prevList) ? prevList : [];
   const existingIndex = list.findIndex((item) => {
-    if (nextItem.key && item.key) {
+    if (nextItem.key) {
       return item.key === nextItem.key;
     }
     return item.message === nextItem.message && item.tone === nextItem.tone;
@@ -156,11 +167,13 @@ export function enqueueNotice(prevList, nextItem, maxVisible = 3) {
 
   let merged;
   if (existingIndex >= 0) {
+    const existing = list[existingIndex];
     const refreshed = {
-      ...list[existingIndex],
+      ...existing,
       ...nextItem,
-      id: list[existingIndex].id,
-      createdAt: list[existingIndex].createdAt,
+      id: existing.id,
+      key: nextItem.key || existing.key || '',
+      createdAt: existing.createdAt,
       updatedAt: nextItem.updatedAt,
     };
     merged = [refreshed, ...list.filter((_, idx) => idx !== existingIndex)];
@@ -174,7 +187,7 @@ export function enqueueNotice(prevList, nextItem, maxVisible = 3) {
 
   const result = [...merged];
   while (result.length > maxVisible) {
-    // 索引 0 为刚进入的新通知，始终保留；从尾部（最旧）起找最低优先级项淘汰
+    // 从尾部（最旧）起找最低优先级项淘汰；同时保护常驻（sticky）通知不被非常驻低优先级通知挤掉
     let evictIdx = result.length - 1;
     let lowestPriority = noticeRetentionPriority(result[evictIdx]);
     for (let i = result.length - 2; i >= 1; i -= 1) {
@@ -183,6 +196,12 @@ export function enqueueNotice(prevList, nextItem, maxVisible = 3) {
         lowestPriority = p;
         evictIdx = i;
       }
+    }
+    if (
+      result[evictIdx]?.durationMs === 0 &&
+      result[0]?.durationMs !== 0
+    ) {
+      evictIdx = 0;
     }
     result.splice(evictIdx, 1);
   }

@@ -161,37 +161,64 @@ public class JdbcConnectionManager {
         }
         return wrapConnection(
             sourceId, pooled.physical, deque, capturedEpoch, verifiedAt, appliedSchema);
-      } catch (Exception e) {
+      } catch (Throwable t) {
         closeQuietly(pooled.physical);
+        if (t instanceof VirtualMachineError) {
+          throw (VirtualMachineError) t;
+        }
       }
     }
 
     LoadedDriver loaded = getOrLoadDriver(ds.getDriverId());
+    String jdbcUrl = ds.getUrl() == null ? "" : ds.getUrl().trim();
     Properties props = new Properties();
     props.setProperty("user", ds.getUsername() == null ? "" : ds.getUsername());
     String encrypted = ds.getEncryptedPassword();
     String password =
         (encrypted == null || encrypted.isEmpty()) ? "" : cryptoService.decrypt(encrypted);
     props.setProperty("password", password);
+    applyDefaultConnectTimeouts(props, jdbcUrl);
 
-    String jdbcUrl = ds.getUrl();
-    Connection physical = loaded.driver.connect(jdbcUrl, props);
-    if (physical == null
-        && jdbcUrl != null
-        && jdbcUrl.startsWith("jdbc:postgresql:")
-        && "org.opengauss.Driver".equals(loaded.driver.getClass().getName())) {
-      String ogUrl = "jdbc:opengauss:" + jdbcUrl.substring("jdbc:postgresql:".length());
-      physical = loaded.driver.connect(ogUrl, props);
-    }
+    Connection physical = openPhysicalConnection(loaded.driver, jdbcUrl, props);
     JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
     try {
       applySchema(physical, normalizedSchema);
       long verifiedAt = System.currentTimeMillis();
       return wrapConnection(
           sourceId, physical, deque, capturedEpoch, verifiedAt, normalizedSchema);
-    } catch (Exception e) {
+    } catch (Throwable t) {
       closeQuietly(physical);
-      throw e;
+      rethrowDriverThrowable(t);
+      throw new IllegalStateException(t);
+    }
+  }
+
+  /**
+   * Explicitly verifies live database connectivity for a saved data source. Unlike {@link
+   * #connect(String)}, this probes {@code isValid} to bypass the zero-RTT grace window; if a
+   * pooled connection fails validity, the source pool is evicted and a fresh connection is
+   * established so explicit connectivity checks never return stale false-positive results.
+   */
+  public Connection verifyConnection(String sourceId) throws Exception {
+    Connection c = connect(sourceId);
+    if (isHealthy(c)) {
+      return c;
+    }
+    evictSource(sourceId);
+    closeQuietly(c);
+    Connection fresh = connect(sourceId);
+    try {
+      if (!isHealthy(fresh)) {
+        evictSource(sourceId);
+        closeQuietly(fresh);
+        throw new SQLException("数据库连接活性校验失败");
+      }
+      return fresh;
+    } catch (Throwable t) {
+      evictSource(sourceId);
+      closeQuietly(fresh);
+      rethrowDriverThrowable(t);
+      throw new IllegalStateException(t);
     }
   }
 
@@ -220,9 +247,8 @@ public class JdbcConnectionManager {
     String password = rawPassword == null ? "" : rawPassword;
     if (password.isEmpty() && sourceId != null && !sourceId.trim().isEmpty()) {
       DataSourceEntity existing = dataSourceMapper.findById(sourceId.trim());
-      if (existing != null
-          && existing.getEncryptedPassword() != null
-          && !existing.getEncryptedPassword().isEmpty()) {
+      JsonUtil.require(existing != null, "记录不存在: sources");
+      if (existing.getEncryptedPassword() != null && !existing.getEncryptedPassword().isEmpty()) {
         password = cryptoService.decrypt(existing.getEncryptedPassword());
       }
     }
@@ -231,21 +257,17 @@ public class JdbcConnectionManager {
     Properties props = new Properties();
     props.setProperty("user", username == null ? "" : username);
     props.setProperty("password", password);
+    applyDefaultConnectTimeouts(props, jdbcUrl);
 
-    Connection physical = loaded.driver.connect(jdbcUrl, props);
-    if (physical == null
-        && jdbcUrl.startsWith("jdbc:postgresql:")
-        && "org.opengauss.Driver".equals(loaded.driver.getClass().getName())) {
-      String ogUrl = "jdbc:opengauss:" + jdbcUrl.substring("jdbc:postgresql:".length());
-      physical = loaded.driver.connect(ogUrl, props);
-    }
+    Connection physical = openPhysicalConnection(loaded.driver, jdbcUrl, props);
     JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
     try {
       applySchema(physical, normalizedSchema);
       return physical;
-    } catch (Exception e) {
+    } catch (Throwable t) {
       closeQuietly(physical);
-      throw e;
+      rethrowDriverThrowable(t);
+      throw new IllegalStateException(t);
     }
   }
 
@@ -350,6 +372,20 @@ public class JdbcConnectionManager {
     String product = c.getMetaData().getDatabaseProductName().toLowerCase(java.util.Locale.ROOT);
     boolean oracle = product.contains("oracle");
     boolean h2 = product.equals("h2");
+    boolean mysql = product.contains("mysql") || product.contains("mariadb");
+    if (mysql) {
+      try (java.sql.Statement st = c.createStatement()) {
+        st.execute("USE `" + schema + "`");
+        try (java.sql.ResultSet rs = st.executeQuery("SELECT DATABASE()")) {
+          if (!rs.next()
+              || rs.getString(1) == null
+              || !schema.equalsIgnoreCase(rs.getString(1))) {
+            throw new SQLException("Schema 不存在或当前用户无权访问");
+          }
+        }
+      }
+      return;
+    }
     String name = oracle || h2 ? schema.toUpperCase(java.util.Locale.ROOT)
         : schema.toLowerCase(java.util.Locale.ROOT);
     try (java.sql.Statement st = c.createStatement()) {
@@ -365,6 +401,65 @@ public class JdbcConnectionManager {
         }
       }
     }
+  }
+
+  private static void applyDefaultConnectTimeouts(Properties props, String jdbcUrl) {
+    if (jdbcUrl == null || jdbcUrl.isEmpty()) {
+      return;
+    }
+    String lowerUrl = jdbcUrl.toLowerCase(java.util.Locale.ROOT);
+    if (lowerUrl.startsWith("jdbc:oracle:")) {
+      if (!lowerUrl.contains("oracle.net.connect_timeout")) {
+        props.setProperty("oracle.net.CONNECT_TIMEOUT", "10000");
+      }
+    } else if (lowerUrl.startsWith("jdbc:opengauss:") || lowerUrl.startsWith("jdbc:postgresql:")) {
+      if (!lowerUrl.contains("connecttimeout")) {
+        props.setProperty("connectTimeout", "10");
+      }
+      if (!lowerUrl.contains("logintimeout")) {
+        props.setProperty("loginTimeout", "10");
+      }
+    } else if (lowerUrl.startsWith("jdbc:mysql:") || lowerUrl.startsWith("jdbc:mariadb:")) {
+      if (!lowerUrl.contains("connecttimeout")) {
+        props.setProperty("connectTimeout", "10000");
+      }
+    } else if (lowerUrl.startsWith("jdbc:sqlserver:") || lowerUrl.startsWith("jdbc:dm:")) {
+      if (!lowerUrl.contains("logintimeout")) {
+        props.setProperty("loginTimeout", "10");
+      }
+    }
+  }
+
+  private static Connection openPhysicalConnection(
+      Driver driver, String jdbcUrl, Properties props) throws Exception {
+    try {
+      Connection physical = driver.connect(jdbcUrl, props);
+      if (physical == null
+          && jdbcUrl != null
+          && jdbcUrl.startsWith("jdbc:postgresql:")
+          && "org.opengauss.Driver".equals(driver.getClass().getName())) {
+        String ogUrl = "jdbc:opengauss:" + jdbcUrl.substring("jdbc:postgresql:".length());
+        physical = driver.connect(ogUrl, props);
+      }
+      return physical;
+    } catch (Throwable t) {
+      rethrowDriverThrowable(t);
+      throw new IllegalStateException(t);
+    }
+  }
+
+  private static void rethrowDriverThrowable(Throwable t) throws Exception {
+    if (t instanceof LinkageError) {
+      throw new IllegalArgumentException(
+          "驱动 JAR 与当前运行环境 JDK 版本不兼容: " + t.getMessage(), t);
+    }
+    if (t instanceof Exception) {
+      throw (Exception) t;
+    }
+    if (t instanceof Error) {
+      throw (Error) t;
+    }
+    throw new IllegalArgumentException("加载或连接驱动失败: " + t.getMessage(), t);
   }
 
   public void evictSource(String sourceId) {
@@ -478,9 +573,10 @@ public class JdbcConnectionManager {
         LoadedDriver loaded = new LoadedDriver((Driver) instance, cl);
         driverCache.put(driverId, loaded);
         return loaded;
-      } catch (Exception e) {
+      } catch (Throwable t) {
         closeClassLoaderQuietly(cl, driverId);
-        throw e;
+        rethrowDriverThrowable(t);
+        throw new IllegalStateException(t);
       }
     }
   }

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Save, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Pencil, Save, Trash2 } from 'lucide-react';
 import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
 import { Button, CodeTextarea, FormField, Select } from '../components/ui';
 
@@ -8,11 +8,26 @@ export default function PresetsPage({
   presets,
   busyKey,
   runAction,
+  setNotice,
   onSave,
   onDelete,
 }) {
   const [scope, setScope] = useState('');
   const [defaultsText, setDefaultsText] = useState('{}');
+  const prevPresetsRef = useRef(presets || []);
+
+  useEffect(() => {
+    const prevList = prevPresetsRef.current || [];
+    const currList = presets || [];
+    prevPresetsRef.current = currList;
+    if (!scope) return;
+    const existedBefore = prevList.some((p) => p.scope === scope);
+    const existsNow = currList.some((p) => p.scope === scope);
+    if (existedBefore && !existsNow) {
+      setScope('');
+      setDefaultsText('{}');
+    }
+  }, [presets, scope]);
 
   const choices = useMemo(() => {
     const projectNames = [
@@ -40,10 +55,27 @@ export default function PresetsPage({
     ];
   }, [repos]);
 
+  const selectOptions = useMemo(() => {
+    if (!scope || choices.some((c) => c.value === scope)) return choices;
+    return [
+      ...choices,
+      {
+        value: scope,
+        label: scope,
+        group: '已配置范围',
+      },
+    ];
+  }, [choices, scope]);
+
   const handleScopeChange = (nextScope) => {
     setScope(nextScope);
     const existing = (presets || []).find((x) => x.scope === nextScope);
     setDefaultsText(prettyJson(existing?.params || {}));
+  };
+
+  const handleEditPreset = (preset) => {
+    setScope(preset.scope);
+    setDefaultsText(prettyJson(preset.params || {}));
   };
 
   const handleSave = () =>
@@ -66,6 +98,7 @@ export default function PresetsPage({
         scope,
         params,
       });
+      setNotice?.('参数配置已保存', 'success');
     });
 
   return (
@@ -82,7 +115,7 @@ export default function PresetsPage({
               id="scope"
               value={scope}
               onChange={handleScopeChange}
-              options={choices}
+              options={selectOptions}
               searchable
               searchPlaceholder="搜索全局、项目或微服务…"
               placeholder="请选择配置范围"
@@ -129,19 +162,32 @@ export default function PresetsPage({
               {(presets || []).length ? (
                 presets.map((o) => {
                   const deleting = busyKey === `delete:presets:${o.id}`;
+                  const scopeLabel =
+                    choices.find((c) => c.value === o.scope)?.label || o.scope;
                   return (
                     <tr key={o.id}>
-                      <td>
-                        {choices.find((c) => c.value === o.scope)?.label ||
-                          o.scope}
-                      </td>
+                      <td>{scopeLabel}</td>
                       <td>{Object.keys(o.params || {}).join('、')}</td>
                       <td className="cell-actions">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => handleEditPreset(o)}
+                        >
+                          <Pencil className="h-3 w-3" />
+                          编辑
+                        </Button>
                         <Button
                           variant="danger-outline"
                           size="xs"
                           loading={deleting}
-                          onClick={() => onDelete('presets', o.id)}
+                          onClick={() =>
+                            onDelete('presets', o.id, {
+                              title: '确认删除该参数配置？',
+                              targetText: scopeLabel,
+                              successMessage: '参数配置已删除',
+                            })
+                          }
                         >
                           {deleting ? null : <Trash2 className="h-3 w-3" />}
                           删除

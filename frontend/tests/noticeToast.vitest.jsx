@@ -2,6 +2,7 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import NoticeToastStack from '../src/components/NoticeToastStack';
+import ModalDialog from '../src/components/ModalDialog';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -99,5 +100,247 @@ describe('NoticeToastStack 轻重分层全局通知组件', () => {
       vi.advanceTimersByTime(1300);
     });
     expect(onDismiss).toHaveBeenCalledWith(10);
+  });
+
+  it('timed -> hover -> sticky -> mouseLeave -> timed 恢复自动消失且不锁死 pausedRef', () => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+
+    const base = {
+      id: 20,
+      tone: 'warn',
+      variant: 'card',
+      title: '状态提醒',
+      message: '任务重连中',
+      durationMs: 2000,
+      updatedAt: 100,
+    };
+
+    const { rerender } = render(
+      <NoticeToastStack notices={[base]} onDismiss={onDismiss} />,
+    );
+    const statusNode = screen.getByRole('status');
+
+    act(() => {
+      fireEvent.mouseEnter(statusNode);
+    });
+
+    // 悬停期间更新为 sticky (durationMs: 0)
+    rerender(
+      <NoticeToastStack
+        notices={[{ ...base, durationMs: 0, updatedAt: 101 }]}
+        onDismiss={onDismiss}
+      />,
+    );
+
+    // 鼠标在 sticky 状态下离开
+    act(() => {
+      fireEvent.mouseLeave(statusNode);
+    });
+
+    // 随后恢复为 timed
+    rerender(
+      <NoticeToastStack
+        notices={[{ ...base, durationMs: 1500, updatedAt: 102 }]}
+        onDismiss={onDismiss}
+      />,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(1700);
+    });
+    expect(onDismiss).toHaveBeenCalledWith(20);
+  });
+
+  it('同毫秒刷新（refreshSeq 变化）重置倒计时，且 onDismiss 引用变化不重置计时', () => {
+    vi.useFakeTimers();
+    const onDismiss1 = vi.fn();
+    const onDismiss2 = vi.fn();
+
+    const item = {
+      id: 30,
+      tone: 'info',
+      variant: 'pill',
+      title: '',
+      message: '刷新测试',
+      durationMs: 2000,
+      updatedAt: 500,
+      refreshSeq: 1,
+    };
+
+    const { rerender } = render(
+      <NoticeToastStack notices={[item]} onDismiss={onDismiss1} />,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    // 仅更换 onDismiss 回调，不应重置倒计时
+    rerender(<NoticeToastStack notices={[item]} onDismiss={onDismiss2} />);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onDismiss2).toHaveBeenCalledWith(30);
+    expect(onDismiss1).not.toHaveBeenCalled();
+
+    // 同毫秒 refreshSeq 更新重置计时
+    const onDismiss3 = vi.fn();
+    const { rerender: rerender2 } = render(
+      <NoticeToastStack
+        notices={[{ ...item, id: 31, updatedAt: 500, refreshSeq: 1 }]}
+        onDismiss={onDismiss3}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(1500);
+    });
+    rerender2(
+      <NoticeToastStack
+        notices={[{ ...item, id: 31, updatedAt: 500, refreshSeq: 2 }]}
+        onDismiss={onDismiss3}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onDismiss3).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1300);
+    });
+    expect(onDismiss3).toHaveBeenCalledWith(31);
+  });
+
+  it('键盘 focus 暂停自动消失，blur 离开后恢复倒计时', () => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+
+    render(
+      <NoticeToastStack
+        notices={[
+          {
+            id: 40,
+            tone: 'info',
+            variant: 'pill',
+            title: '',
+            message: '键盘焦点测试',
+            durationMs: 2000,
+            updatedAt: 600,
+          },
+        ]}
+        onDismiss={onDismiss}
+      />,
+    );
+
+    const closeBtn = screen.getByRole('button', { name: '关闭通知' });
+    act(() => {
+      vi.advanceTimersByTime(1000);
+      fireEvent.focus(closeBtn);
+      vi.advanceTimersByTime(5000);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    act(() => {
+      fireEvent.blur(closeBtn, { relatedTarget: null });
+      vi.advanceTimersByTime(1300);
+    });
+    expect(onDismiss).toHaveBeenCalledWith(40);
+  });
+
+  it('异步复制未完成前卸载组件不会泄漏计时器或抛出警告', async () => {
+    let resolveCopy;
+    const writeText = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.useFakeTimers();
+    const { unmount } = render(
+      <NoticeToastStack
+        notices={[
+          {
+            id: 50,
+            tone: 'error',
+            variant: 'card',
+            title: '操作失败',
+            message: '待复制内容',
+            durationMs: 0,
+            updatedAt: 700,
+          },
+        ]}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '复制' }));
+    unmount();
+
+    await act(async () => {
+      resolveCopy();
+      await Promise.resolve();
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ModalDialog 打开且无 navigator.clipboard 时点击通知复制走弹窗内 execCommand 降级且不关闭弹窗', async () => {
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    const execCommand = vi.fn(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      const ta = dialog?.querySelector('textarea');
+      return Boolean(ta && ta.value === 'ORA-00942 详情');
+    });
+    document.execCommand = execCommand;
+
+    const onModalClose = vi.fn();
+    const onDismiss = vi.fn();
+    try {
+      render(
+        <>
+          <ModalDialog open title="测试弹窗" onClose={onModalClose}>
+            <div>弹窗正文</div>
+          </ModalDialog>
+          <NoticeToastStack
+            notices={[
+              {
+                id: 60,
+                tone: 'error',
+                variant: 'card',
+                title: '操作失败',
+                message: 'ORA-00942 详情',
+                durationMs: 0,
+                updatedAt: 800,
+              },
+            ]}
+            onDismiss={onDismiss}
+          />
+        </>,
+      );
+
+      const copyBtn = screen.getByRole('button', { name: '复制' });
+      await act(async () => {
+        fireEvent.pointerDown(copyBtn);
+        fireEvent.click(copyBtn);
+        await Promise.resolve();
+      });
+
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(screen.getByText('已复制')).toBeInTheDocument();
+      expect(onModalClose).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="dialog"] textarea')).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
   });
 });

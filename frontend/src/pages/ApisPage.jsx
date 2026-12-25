@@ -54,17 +54,22 @@ export function ApiEditorForm({
   cases,
   onSave,
   onRun,
+  onCancel,
 }) {
   const stored = apiItem || {};
   const id = stored.id || '';
   const sqlCaseOptions = caseOptions || cases || [];
+  const normalizedStoredMethod =
+    String(stored.method || 'GET')
+      .trim()
+      .toUpperCase() || 'GET';
   const normalizedStoredHeaders = useMemo(
     () => normalizeStoredHeaders(stored.headers),
     [stored.headers],
   );
 
   const [name, setName] = useState(stored.name || '');
-  const [method, setMethod] = useState(stored.method || 'GET');
+  const [method, setMethod] = useState(normalizedStoredMethod);
   const [path, setPath] = useState(stored.path || '');
   const [caseId, setCaseId] = useState(stored.caseId || '');
   const [oracleBase, setOracleBase] = useState(stored.oracleBase || '');
@@ -122,10 +127,15 @@ export function ApiEditorForm({
     try {
       await onRun(side, async () => {
         const parsedHeaders = parseHeadersSafely(headersText);
+        const normalizedMethod =
+          String(method || 'GET')
+            .trim()
+            .toUpperCase() || 'GET';
         const changed =
           name.trim() !== (stored.name || '').trim() ||
-          method !== (stored.method || '') ||
+          normalizedMethod !== normalizedStoredMethod ||
           path.trim() !== (stored.path || '').trim() ||
+          (caseId || '') !== (stored.caseId || '') ||
           oracleBase.trim() !== (stored.oracleBase || '').trim() ||
           gaussBase.trim() !== (stored.gaussBase || '').trim() ||
           body !== (stored.body || '') ||
@@ -145,7 +155,6 @@ export function ApiEditorForm({
 
   return (
     <div className="space-y-4">
-      <h2 className="m-0">HTTP 接口用例</h2>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
         <FormField label="接口名称（可选）" htmlFor="aname">
@@ -252,22 +261,20 @@ export function ApiEditorForm({
         />
       </FormField>
 
-      <div className="flex items-center flex-wrap gap-2 pt-1">
-        <Button
-          variant="primary"
-          loading={busyOp === 'save'}
-          onClick={handleSaveClick}
-        >
-          {busyOp === 'save' ? null : <Save className="h-3.5 w-3.5" />}
-          保存
-        </Button>
+      <pre className="m-0">
+        {prettyJson({
+          oracle: stored.oracleResponse,
+          gauss: stored.gaussResponse,
+        })}
+      </pre>
 
+      <div className="flex items-center flex-wrap gap-2 pt-3 border-t border-[#e5edf3]">
         {id ? (
-          <>
-            <span className="h-5 w-px bg-[#dce5ed] mx-1 hidden sm:inline-block" />
+          <div className="flex items-center flex-wrap gap-2">
             <Button
               variant="outline"
               loading={busyOp === 'run:'}
+              disabled={Boolean(busyOp)}
               onClick={() => handleRunClick('')}
             >
               {busyOp === 'run:' ? null : <Play className="h-3.5 w-3.5" />}
@@ -276,6 +283,7 @@ export function ApiEditorForm({
             <Button
               variant="outline"
               loading={busyOp === 'run:oracle'}
+              disabled={Boolean(busyOp)}
               onClick={() => handleRunClick('oracle')}
             >
               只执行 Oracle
@@ -283,20 +291,35 @@ export function ApiEditorForm({
             <Button
               variant="outline"
               loading={busyOp === 'run:gauss'}
+              disabled={Boolean(busyOp)}
               onClick={() => handleRunClick('gauss')}
             >
               只执行 GaussDB
             </Button>
-          </>
+          </div>
         ) : null}
-      </div>
 
-      <pre className="m-0">
-        {prettyJson({
-          oracle: stored.oracleResponse,
-          gauss: stored.gaussResponse,
-        })}
-      </pre>
+        <div className="flex items-center gap-2 ml-auto">
+          {onCancel ? (
+            <Button
+              variant="outline"
+              disabled={Boolean(busyOp)}
+              onClick={onCancel}
+            >
+              取消
+            </Button>
+          ) : null}
+          <Button
+            variant="primary"
+            loading={busyOp === 'save'}
+            disabled={Boolean(busyOp)}
+            onClick={handleSaveClick}
+          >
+            {busyOp === 'save' ? null : <Save className="h-3.5 w-3.5" />}
+            保存
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -399,7 +422,9 @@ export default function ApisPage({
         summary = `${parts.join('，')}。可前往「结果与报告」查看详情。`;
       }
       if (setNotice) {
-        setNotice(summary, false);
+        const tone =
+          (failed || 0) > 0 ? 'error' : (diff || 0) > 0 ? 'warn' : 'success';
+        setNotice(summary, tone);
       }
     };
     if (runAction) {
@@ -490,10 +515,18 @@ export default function ApisPage({
       </Collapsible>
 
       <div className="table-wrap">
-        <table>
+        <table className="table-fixed w-full min-w-[900px]">
+          <colgroup>
+            <col style={{ width: '4%' }} />
+            <col style={{ width: '19%' }} />
+            <col style={{ width: '7%' }} />
+            <col style={{ width: '21%' }} />
+            <col style={{ width: '20%' }} />
+            <col style={{ width: '29%' }} />
+          </colgroup>
           <thead>
             <tr>
-              <th className="w-10">
+              <th>
                 <Checkbox
                   aria-label="全选接口"
                   checked={
@@ -518,6 +551,7 @@ export default function ApisPage({
             {(apis || []).length ? (
               apis.map((x) => {
                 const deleting = busyKey === `delete:apis:${x.id}`;
+                const linkedCaseName = caseNameById(x.caseId);
                 return (
                   <tr key={x.id}>
                     <td>
@@ -534,40 +568,65 @@ export default function ApisPage({
                         }}
                       />
                     </td>
-                    <td>{x.name || '—'}</td>
+                    <td className="break-words" title={x.name || undefined}>
+                      {x.name || '—'}
+                    </td>
                     <td>
                       <Badge text={x.method || '—'} />
                     </td>
-                    <td className="mon-mono">{x.path || '—'}</td>
-                    <td>{caseNameById(x.caseId) || '—'}</td>
+                    <td
+                      className="mon-mono break-all text-xs"
+                      title={x.path || undefined}
+                    >
+                      {x.path || '—'}
+                    </td>
+                    <td
+                      className="break-words text-xs"
+                      title={linkedCaseName || undefined}
+                    >
+                      {linkedCaseName || '—'}
+                    </td>
                     <td className="cell-actions">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onClick={() => onEditApi(x.id)}
-                      >
-                        <Pencil className="h-3 w-3" />
-                        编辑 / 执行
-                      </Button>
-                      {x.caseId ? (
+                      <div className="flex items-center flex-nowrap gap-1">
                         <Button
                           size="xs"
                           variant="outline"
-                          onClick={() => onOpenCase(x.caseId)}
+                          className="px-2 !mr-0"
+                          onClick={() => onEditApi(x.id)}
                         >
-                          <Link2 className="h-3 w-3" />
-                          关联 SQL
+                          <Pencil className="h-3 w-3" />
+                          编辑 / 执行
                         </Button>
-                      ) : null}
-                      <Button
-                        size="xs"
-                        variant="danger-outline"
-                        loading={deleting}
-                        onClick={() => onDelete('apis', x.id)}
-                      >
-                        {deleting ? null : <Trash2 className="h-3 w-3" />}
-                        删除
-                      </Button>
+                        {x.caseId ? (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="px-2 !mr-0"
+                            onClick={() => onOpenCase(x.caseId)}
+                          >
+                            <Link2 className="h-3 w-3" />
+                            关联 SQL
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="xs"
+                          variant="danger-outline"
+                          className="px-2 !mr-0"
+                          loading={deleting}
+                          onClick={() =>
+                            onDelete('apis', x.id, {
+                              title: '确认删除该接口用例？',
+                              targetText: [x.method, x.name || x.path]
+                                .filter(Boolean)
+                                .join(' · '),
+                              successMessage: '接口用例已删除',
+                            })
+                          }
+                        >
+                          {deleting ? null : <Trash2 className="h-3 w-3" />}
+                          删除
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 );

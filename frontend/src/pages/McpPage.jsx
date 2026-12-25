@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Power, RotateCcw, Save } from 'lucide-react';
+import { copyTextSafe } from '../utils/clipboard';
 import { prettyJson } from '../utils/jsonExact';
 import Badge from '../components/Badge';
 import {
@@ -10,6 +11,7 @@ import {
   NumberStepper,
   SwitchCard,
   Textarea,
+  useConfirm,
 } from '../components/ui';
 
 function formatHitRate(rate) {
@@ -28,6 +30,7 @@ export default function McpPage({
   setNotice,
   onEditMcp,
 }) {
+  const confirm = useConfirm();
   const [guide, setGuide] = useState('');
   const [rules, setRules] = useState({});
   const [maxResponseChars, setMaxResponseChars] = useState(12000);
@@ -81,7 +84,7 @@ export default function McpPage({
 
   const handleCopyConfig = () =>
     runAction('mcpCopy', async () => {
-      await navigator.clipboard.writeText(
+      const ok = await copyTextSafe(
         prettyJson({
           mcpServers: {
             'migration-tester': {
@@ -92,17 +95,44 @@ export default function McpPage({
           },
         }),
       );
-      setNotice('已复制 MCP 直连配置 JSON，可直接粘贴至客户端配置文件。');
+      if (ok) {
+        setNotice?.(
+          '已复制 MCP 直连配置 JSON，可直接粘贴至客户端配置文件。',
+          'success',
+        );
+      } else {
+        setNotice?.('复制失败，请手动复制配置 JSON。', 'warn');
+      }
     });
 
   const handleToggle = () =>
-    runAction('mcpToggle', () => onEditMcp({ enabled: !mcp.enabled }));
+    runAction('mcpToggle', async () => {
+      const nextEnabled = !mcp.enabled;
+      await onEditMcp({ enabled: nextEnabled });
+      setNotice?.(
+        nextEnabled ? '已启用 MCP 服务' : '已关闭 MCP 服务',
+        'success',
+      );
+    });
 
-  const handleReset = () =>
-    runAction('resetRules', () => onEditMcp({ reset: true }));
+  const handleReset = async () => {
+    const ok = await confirm({
+      title: '确认恢复默认工具描述？',
+      description:
+        '将重置自定义的 AI 分析指引与各 MCP 工具调用说明为系统默认值，此操作不可撤销。',
+      confirmText: '确认恢复',
+      cancelText: '取消',
+      variant: 'warning',
+    });
+    if (!ok) return;
+    await runAction('resetRules', async () => {
+      await onEditMcp({ reset: true });
+      setNotice?.('已恢复默认 MCP 工具描述与分析指引', 'success');
+    });
+  };
 
   const handleSave = () =>
-    runAction('mcpSave', () => {
+    runAction('mcpSave', async () => {
       const parsed = Number(maxResponseChars);
       const budget = Number.isFinite(parsed)
         ? Math.max(2000, Math.min(60000, Math.round(parsed)))
@@ -111,12 +141,13 @@ export default function McpPage({
       ruleKeys.forEach((k) => {
         cleanRules[k] = rules[k] || '';
       });
-      return onEditMcp({
+      await onEditMcp({
         guide,
         rules: cleanRules,
         maxResponseChars: budget,
         compactCatalog,
       });
+      setNotice?.('MCP 配置与规则已保存', 'success');
     });
 
   const metadataCacheTitle = hasMetadataCache

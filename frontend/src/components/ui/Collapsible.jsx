@@ -9,6 +9,7 @@ export function Collapsible({
   defaultOpen = false,
   open,
   onOpenChange,
+  disabled = false,
   children,
   className,
   bodyClassName,
@@ -18,6 +19,7 @@ export function Collapsible({
   const currentOpen = isControlled ? Boolean(open) : internalOpen;
 
   const handleOpenChange = (next) => {
+    if (disabled) return;
     if (!isControlled) setInternalOpen(next);
     if (onOpenChange) onOpenChange(next);
   };
@@ -25,16 +27,19 @@ export function Collapsible({
   return (
     <RadixCollapsible.Root
       open={currentOpen}
+      disabled={disabled}
       onOpenChange={handleOpenChange}
       className={cn(
         'rounded-[8px] border border-[#cfdce6] bg-white overflow-hidden',
+        disabled && 'opacity-60',
         className,
       )}
     >
       <RadixCollapsible.Trigger asChild>
         <button
           type="button"
-          className="ui-btn w-full px-3.5 py-2.5 flex items-center justify-between gap-2 border-0 bg-[#eef3f7] hover:bg-[#e5edf4] text-left text-[13px] font-semibold text-[#1d3f57] cursor-pointer transition-colors"
+          disabled={disabled}
+          className="ui-btn w-full px-3.5 py-2.5 flex items-center justify-between gap-2 border-0 bg-[#eef3f7] hover:bg-[#e5edf4] text-left text-[13px] font-semibold text-[#1d3f57] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/30 focus-visible:ring-inset disabled:cursor-not-allowed"
         >
           <span className="flex items-center gap-2 min-w-0 flex-wrap">
             <span className="truncate">{title}</span>

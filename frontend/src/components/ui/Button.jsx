@@ -44,7 +44,6 @@ export const Button = React.forwardRef(function Button(
       ref={ref}
       type={type}
       disabled={disabled || loading}
-      aria-busy={isBusy ? 'true' : undefined}
       className={cn(
         'ui-btn inline-flex items-center justify-center font-medium leading-none whitespace-nowrap select-none cursor-pointer transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/30 focus-visible:ring-offset-1 disabled:opacity-55 disabled:cursor-not-allowed',
         isBusy && 'disabled:cursor-wait',
@@ -53,6 +52,7 @@ export const Button = React.forwardRef(function Button(
         className,
       )}
       {...rest}
+      aria-busy={isBusy ? 'true' : undefined}
     >
       {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" /> : null}
       {children}

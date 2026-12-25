@@ -143,7 +143,7 @@ public class PlatformApiController {
                                 s(q, "user"),
                                 s(q, "password"),
                                 s(q, "schema"))
-                        : jdbcConnectionManager.connect(s(q, "id"))) {
+                        : jdbcConnectionManager.verifyConnection(s(q, "id"))) {
             long latencyMs = Math.max(1L, System.currentTimeMillis() - startedAt);
             return json(
                     jo(

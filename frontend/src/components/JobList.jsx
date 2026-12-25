@@ -23,7 +23,9 @@ function resolveProgressMeta(task, running) {
           100,
           Math.max(0, Math.round(((task.count || 0) / task.total) * 100)),
         )
-      : 100;
+      : task.state === '完成'
+        ? 100
+        : 0;
 
   let barColor = '#0f766e';
   if (/失败/.test(task.state || '')) {
@@ -74,9 +76,16 @@ export default function JobList({
     if (!hasRunning) return undefined;
     setNowMs(Date.now());
     const timer = window.setInterval(() => {
-      setNowMs(Date.now());
+      if (!document.hidden) setNowMs(Date.now());
     }, 1000);
-    return () => window.clearInterval(timer);
+    const onVisibility = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [hasRunning]);
 
   if (!filtered.length) {
@@ -180,9 +189,9 @@ export default function JobList({
 
         <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-[#3b556a]">
           <span className="font-mono tabular-nums">
-            {x.count} / {x.total || '—'}{' '}
+            {x.count ?? 0} / {x.total || '—'}{' '}
             {x.type === '扫描' ? '个文件' : '条用例'} ·{' '}
-            {x.type === '扫描' ? '识别' : '处理'} {x.found} 项
+            {x.type === '扫描' ? '识别' : '处理'} {x.found ?? 0} 项
           </span>
           {x.type === '执行' && x.passed !== undefined ? (
             <span className="flex items-center gap-1.5 flex-wrap font-mono tabular-nums">
@@ -215,7 +224,13 @@ export default function JobList({
             aria-valuemin={0}
             aria-valuemax={x.total || 1}
             aria-valuenow={
-              isIndeterminate ? undefined : x.total ? x.count || 0 : 1
+              isIndeterminate
+                ? undefined
+                : x.total
+                  ? (x.count ?? 0)
+                  : x.state === '完成'
+                    ? 1
+                    : 0
             }
             className="flex-1 h-2 rounded-full bg-[#e4edf3] overflow-hidden"
           >
@@ -281,10 +296,11 @@ export default function JobList({
                 variant="danger-outline"
                 size="xs"
                 loading={stopBusy}
+                disabled={x.state === '取消中' || stopBusy}
                 onClick={() => onStop(x.id)}
               >
                 {!stopBusy ? <Square className="h-3.5 w-3.5" /> : null}
-                <span>取消任务</span>
+                <span>{x.state === '取消中' ? '取消中…' : '取消任务'}</span>
               </Button>
             ) : onDelete ? (
               <Button
@@ -314,7 +330,9 @@ export default function JobList({
           <div className="flex items-center gap-2">
             <h2 className="m-0">{sectionTitle}</h2>
             <span className="px-2 py-0.5 rounded-full bg-[#eef4f7] text-[#4b6478] text-xs font-mono tabular-nums">
-              显示前 {filtered.length} / 共 {allCount} 条
+              {filtered.length < allCount
+                ? `显示前 ${filtered.length} / 共 ${allCount} 条`
+                : `共 ${allCount} 条`}
             </span>
           </div>
           {onViewAll ? (

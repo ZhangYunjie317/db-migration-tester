@@ -12,7 +12,7 @@ export { Select } from './Select';
 export { Checkbox } from './Checkbox';
 export { Switch, SwitchCard } from './Switch';
 export { Segmented, RadioCards } from './Segmented';
-export { FileDropzone } from './FileDropzone';
+export { FileDropzone, formatBytes, validateAcceptedFile } from './FileDropzone';
 export { Collapsible } from './Collapsible';
 export { ConfirmProvider, useConfirm } from './ConfirmDialog';
 export { FormField } from './Field';

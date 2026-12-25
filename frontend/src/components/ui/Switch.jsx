@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import * as RadixSwitch from '@radix-ui/react-switch';
 import { AlertTriangle } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -54,6 +54,8 @@ export function SwitchCard({
   disabled = false,
   className,
 }) {
+  const autoId = useId();
+  const switchId = id || autoId;
   const isDanger = variant === 'danger';
   const activeDanger = isDanger && Boolean(checked);
 
@@ -70,7 +72,7 @@ export function SwitchCard({
     >
       <div className="flex items-center justify-between gap-3">
         <label
-          htmlFor={id}
+          htmlFor={switchId}
           className={cn(
             'm-0 min-w-0 flex-1 cursor-pointer select-none',
             disabled && 'cursor-not-allowed',
@@ -100,7 +102,7 @@ export function SwitchCard({
           ) : null}
         </label>
         <Switch
-          id={id}
+          id={switchId}
           checked={checked}
           onCheckedChange={onCheckedChange}
           disabled={disabled}

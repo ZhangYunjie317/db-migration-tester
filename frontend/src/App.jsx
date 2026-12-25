@@ -149,6 +149,7 @@ function AppContent() {
   const casesReqSeqRef = useRef(0);
   const runsReqSeqRef = useRef(0);
   const draftsRef = useRef(drafts);
+  const pinnedCaseRef = useRef(pinnedCase);
   const runningActionsRef = useRef(new Set());
   const scanResultsRef = useRef(null);
   const pendingScrollScanRef = useRef(false);
@@ -159,6 +160,7 @@ function AppContent() {
   tasksRef.current = tasks;
   modalOpenRef.current = modal.open;
   draftsRef.current = drafts;
+  pinnedCaseRef.current = pinnedCase;
   caseIdsRef.current = useMemo(() => {
     const list = Array.isArray(state.caseOptions)
       ? state.caseOptions
@@ -203,16 +205,18 @@ function AppContent() {
             ? options
             : {};
     const meta = inferNoticeMeta(cleanText, normalizedOptions);
+    const seq = ++noticeSeqRef.current;
     const now = Date.now();
     setNotices((prev) =>
       enqueueNotice(
         prev,
         {
-          id: ++noticeSeqRef.current,
+          id: seq,
           key: normalizedOptions.key || '',
           ...meta,
           createdAt: now,
           updatedAt: now,
+          refreshSeq: seq,
         },
         3,
       ),
@@ -391,7 +395,8 @@ function AppContent() {
       tasksList.push(loadRunsPage());
     }
     const [nextMeta, nextJobs] = await Promise.all(tasksList);
-    if (num !== refreshNumRef.current || where !== pageRef.current) return;
+    if (num !== refreshNumRef.current || where !== pageRef.current) return null;
+    dismissNoticeByKey('service-unreachable');
     const normalized = normalizeMeta(nextMeta);
     setState(normalized);
     setTasks(sortJobsDesc(nextJobs));
@@ -408,7 +413,8 @@ function AppContent() {
       }
       return changed ? next : prev;
     });
-  }, [loadMcp, loadCasesPage, loadRunsPage]);
+    return normalized;
+  }, [loadMcp, loadCasesPage, loadRunsPage, dismissNoticeByKey]);
 
   const runAction = useCallback(
     async (key, fn) => {
@@ -479,10 +485,32 @@ function AppContent() {
   }, [page, busyKey, casesLoading, loadCasesPage, setNotice]);
 
   const handleLoadCasesPage = useCallback(
-    (opts) =>
+    (opts = {}) =>
       runAction('', async () => {
-        setPinnedCase(null);
-        await loadCasesPage(opts);
+        const currentPinned = pinnedCaseRef.current;
+        const preserveIds = Array.isArray(opts?.preservePinnedIds)
+          ? opts.preservePinnedIds
+          : null;
+        if (!preserveIds || !currentPinned || !preserveIds.includes(currentPinned.id)) {
+          setPinnedCase(null);
+        }
+        const [updatedPage, nextMeta] = await Promise.all([
+          loadCasesPage(opts),
+          opts?.refreshMeta ? api('meta') : Promise.resolve(null),
+        ]);
+        if (nextMeta) {
+          setState(normalizeMeta(nextMeta));
+        }
+        if (preserveIds && currentPinned && preserveIds.includes(currentPinned.id)) {
+          const fresh = updatedPage?.items?.find((c) => c.id === currentPinned.id);
+          if (fresh) {
+            setPinnedCase(fresh);
+          } else {
+            const full = await api('state');
+            const found = (full?.cases || []).find((c) => c.id === currentPinned.id);
+            setPinnedCase(found || null);
+          }
+        }
       }),
     [runAction, loadCasesPage],
   );
@@ -520,13 +548,16 @@ function AppContent() {
       const normalized = normalizeMeta(nextMeta);
       setState(normalized);
       if (type === 'cases') {
-        if (item.id && draftsRef.current.get(item.id) === draftSnapshot) {
-          setDrafts((prev) => {
-            const next = new Map(prev);
-            next.delete(item.id);
-            return next;
-          });
-        }
+        const clearCaseDraftIfUnchanged = () => {
+          if (item.id && draftsRef.current.get(item.id) === draftSnapshot) {
+            setDrafts((prev) => {
+              if (prev.get(item.id) !== draftSnapshot) return prev;
+              const next = new Map(prev);
+              next.delete(item.id);
+              return next;
+            });
+          }
+        };
         if (!item.id && pageRef.current === 'cases') {
           setCaseSearch('');
           setCaseFilter('');
@@ -581,12 +612,23 @@ function AppContent() {
           }
         } else if (pageRef.current === 'cases') {
           const updatedPage = await loadCasesPage();
-          if (item.id && updatedPage?.items) {
-            const fresh = updatedPage.items.find((c) => c.id === item.id);
+          if (item.id) {
+            const fresh = updatedPage?.items?.find((c) => c.id === item.id);
             if (fresh) {
               setPinnedCase((prev) => (prev?.id === item.id ? fresh : prev));
+            } else if (pinnedCaseRef.current?.id === item.id) {
+              const full = await api('state');
+              const refreshedPinned = (full?.cases || []).find(
+                (c) => c.id === item.id,
+              );
+              if (refreshedPinned) {
+                setPinnedCase(refreshedPinned);
+              }
             }
           }
+          clearCaseDraftIfUnchanged();
+        } else {
+          clearCaseDraftIfUnchanged();
         }
       }
       return normalized;
@@ -635,6 +677,9 @@ function AppContent() {
             await loadCasesPage();
           }
         }
+        if (type === 'sources' || type === 'drivers') {
+          window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
+        }
         deleted = true;
         if (confirmOpts.successMessage) {
           pushToast(confirmOpts.successMessage, 'success');
@@ -678,7 +723,6 @@ function AppContent() {
       if (!item) return;
       openModal(
         <div className="space-y-4">
-          <h2 className="text-base font-semibold m-0">{item.name}</h2>
           <DiffBox
             left={item.oldRaw || item.oldScript}
             right={item.newRaw || item.newScript}
@@ -688,8 +732,15 @@ function AppContent() {
               <DiffBox left={item.oldScript} right={item.newScript} />
             </Collapsible>
           ) : null}
-          {item.warning ? <p className="text-xs text-[#647b8f] m-0">{item.warning}</p> : null}
+          {item.warning ? (
+            <p className="text-xs text-[#647b8f] m-0">{item.warning}</p>
+          ) : null}
         </div>,
+        {
+          title: item.name ? `SQL 差异 · ${item.name}` : 'SQL 差异对比',
+          size: 'xl',
+          fullscreenable: true,
+        },
       );
     },
     [openModal],
@@ -804,12 +855,13 @@ function AppContent() {
           key={id || `new-api-${Date.now()}`}
           apiItem={initialItem}
           caseOptions={state.caseOptions}
-          busyKey={busyKey}
+          onCancel={closeModal}
           onSave={(buildItemFn) =>
             runAction('apiSave', async () => {
               const item = await buildItemFn();
               await saveItem('apis', item);
               closeModal();
+              pushToast(id ? '接口用例已保存' : '接口用例已创建', 'success');
             })
           }
           onRun={(side, execFn) =>
@@ -821,16 +873,22 @@ function AppContent() {
             })
           }
         />,
+        {
+          title: id ? '编辑 HTTP 接口用例' : '新增 HTTP 接口用例',
+          size: 'lg',
+          fullscreenable: true,
+          footer: false,
+        },
       );
     },
     [
       state.apis,
       state.caseOptions,
-      busyKey,
       openModal,
       runAction,
       saveItem,
       closeModal,
+      pushToast,
       refresh,
       openRunDetail,
     ],
@@ -839,16 +897,20 @@ function AppContent() {
   const handleLinkApi = useCallback(
     (caseItem, ep) => {
       closeModal();
+      const normalizedMethod =
+        String(ep.method || 'GET')
+          .trim()
+          .toUpperCase() || 'GET';
       const paramsObj = ep.params || {};
       const qs =
-        ep.method === 'GET' && Object.keys(paramsObj).length
+        normalizedMethod === 'GET' && Object.keys(paramsObj).length
           ? '?' + new URLSearchParams(paramsObj).toString()
           : '';
       openApiEditorModal('', {
         caseId: caseItem.id,
         path: `${ep.path}${qs}`,
-        method: ep.method,
-        body: ep.method === 'GET' ? '' : prettyJson(paramsObj),
+        method: normalizedMethod,
+        body: normalizedMethod === 'GET' ? '' : prettyJson(paramsObj),
       });
     },
     [closeModal, openApiEditorModal],
@@ -859,11 +921,28 @@ function AppContent() {
       const created = await api('start', payload);
       closeModal();
       setTasks((prev) => sortJobsDesc([created, ...prev]));
+      pageRef.current = 'jobs';
       setPage('jobs');
       setNotice('任务已提交，可以切换页面。', false);
       window.scrollTo(0, 0);
     },
     [closeModal, setNotice],
+  );
+
+  const handleHomeNavigate = useCallback(
+    (nextPage) => {
+      if (nextPage === 'cases' && caseQueryRef.current.filter) {
+        setCaseFilter('');
+        setCasePage(0);
+        caseQueryRef.current = {
+          ...caseQueryRef.current,
+          filter: '',
+          page: 0,
+        };
+      }
+      navigate(nextPage);
+    },
+    [navigate],
   );
 
   const handleOpenPendingCases = useCallback(() => {
@@ -961,6 +1040,7 @@ function AppContent() {
         setScanResult(res.cases || []);
         setScanChanges(res.changes || []);
         pendingScrollScanRef.current = true;
+        pageRef.current = 'scan';
         setPage('scan');
       }),
     [runAction],
@@ -1066,27 +1146,33 @@ function AppContent() {
         lastRun={null}
         cap={cap}
         draft={null}
-        busyKey={busyKey}
         inModal
+        onCancel={closeModal}
         runAction={runAction}
         setNotice={setNotice}
         onDraftChange={handleDraftChange}
         onDiscardDraft={handleDiscardDraft}
         onSaveCase={handleSaveCase}
-        onDeleteCase={(cid) => handleDelete('cases', cid)}
+        onDeleteCase={(cid, opts) => handleDelete('cases', cid, opts)}
         onShowSqlDiff={openSqlDiffModal}
         onOpenRun={openRunDetail}
         onLinkApi={handleLinkApi}
         onEditApi={(aid) => openApiEditorModal(aid)}
         onAfterRun={handleAfterCaseRun}
       />,
+      {
+        title: '新增手工 SQL 用例',
+        size: 'xl',
+        fullscreenable: true,
+        footer: false,
+      },
     );
   }, [
     openModal,
+    closeModal,
     state.sources,
     state.apis,
     cap,
-    busyKey,
     runAction,
     setNotice,
     handleDraftChange,
@@ -1215,7 +1301,7 @@ function AppContent() {
               state={state}
               tasks={tasks}
               busyKey={busyKey}
-              onNavigate={navigate}
+              onNavigate={handleHomeNavigate}
               onOpenPendingCases={handleOpenPendingCases}
               onOpenRun={openRunDetail}
               onOpenCase={handleOpenCase}
@@ -1350,7 +1436,7 @@ function AppContent() {
               onDraftChange={handleDraftChange}
               onDiscardDraft={handleDiscardDraft}
               onSaveCase={handleSaveCase}
-              onDeleteCase={(cid) => handleDelete('cases', cid)}
+              onDeleteCase={(cid, opts) => handleDelete('cases', cid, opts)}
               onOpenNewCaseModal={openNewCaseModal}
               onShowSqlDiff={openSqlDiffModal}
               onOpenRun={openRunDetail}
@@ -1359,6 +1445,7 @@ function AppContent() {
               onAfterRun={handleAfterCaseRun}
               onLaunch={handleLaunchTask}
               openModal={openModal}
+              closeModal={closeModal}
             />
           ) : null}
 
@@ -1368,6 +1455,7 @@ function AppContent() {
               presets={state.presets}
               busyKey={busyKey}
               runAction={runAction}
+              setNotice={setNotice}
               onSave={saveItem}
               onDelete={handleDelete}
             />

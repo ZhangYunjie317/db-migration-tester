@@ -292,8 +292,7 @@ button.metric:hover:not(:disabled) {
     color: #3b556a;
     margin: 10px 0 5px;
   }
-  .toolbar label,
-  .row label {
+  :where(.toolbar label, .row label) {
     margin: 0;
     display: inline-flex;
     align-items: center;
@@ -313,13 +312,13 @@ button.metric:hover:not(:disabled) {
     box-shadow: inset 0 1px 2px rgba(15, 34, 52, 0.045);
     transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
   }
-  :where(input:not(.ui-native-reset)):hover,
+  :where(input:not(.ui-native-reset):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"])):hover,
   :where(select:not(.ui-native-reset)):hover,
   :where(textarea:not(.ui-native-reset)):hover {
     background: #ebf0f5;
     border-color: #8ea7bc;
   }
-  :where(input:not(.ui-native-reset)):focus,
+  :where(input:not(.ui-native-reset):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"])):focus,
   :where(select:not(.ui-native-reset)):focus,
   :where(textarea:not(.ui-native-reset)):focus {
     outline: none;
@@ -443,10 +442,11 @@ td button:not(.ui-btn) {
   font-size: 12px;
   white-space: nowrap;
 }
-.cell-actions .ui-btn {
+.cell-actions > .ui-btn {
   margin-right: 6px;
 }
-.cell-actions button:last-child {
+.cell-actions > button:last-child,
+.cell-actions > .ui-btn:last-child {
   margin-right: 0;
 }
 
@@ -479,16 +479,16 @@ td button:not(.ui-btn) {
   overflow-wrap: anywhere !important;
   max-width: 380px;
 }
-#comparison table th:first-child,
-.compare-table-wrap.has-sticky-side th:first-child {
+#comparison table th.sticky-key-col,
+.compare-table-wrap.has-sticky-side th.sticky-key-col {
   position: sticky;
   left: 0;
   z-index: 3;
   background: #f7f9fc;
   border-right: 1px solid #e2e8f0;
 }
-#comparison table td:first-child,
-.compare-table-wrap.has-sticky-side td:first-child {
+#comparison table td.sticky-key-col,
+.compare-table-wrap.has-sticky-side td.sticky-key-col {
   position: sticky;
   left: 0;
   z-index: 2;
@@ -496,8 +496,8 @@ td button:not(.ui-btn) {
   font-weight: 600;
   border-right: 1px solid #e9edf3;
 }
-#comparison table tr:hover td:first-child,
-.compare-table-wrap.has-sticky-side tr:hover td:first-child {
+#comparison table tr:hover td.sticky-key-col,
+.compare-table-wrap.has-sticky-side tr:hover td.sticky-key-col {
   background: #f6fafb;
 }
 
@@ -650,70 +650,6 @@ progress {
   accent-color: #00867e;
 }
 
-/* Modal Dialog (BUG-11 3-part flex layout) */
-dialog {
-  border: 1px solid #b9c9da;
-  border-radius: 12px;
-  width: min(1200px, 94vw);
-  max-height: 90vh;
-  padding: 0;
-  overflow: hidden;
-  color: var(--ink);
-  box-shadow: 0 18px 48px rgba(10, 28, 52, 0.24);
-}
-dialog[open] {
-  display: flex;
-  flex-direction: column;
-}
-dialog:focus {
-  outline: none;
-}
-dialog::backdrop {
-  background: rgba(10, 28, 52, 0.45);
-}
-.dialog-header {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 8px 14px;
-  background: #fafcfd;
-  border-bottom: 1px solid var(--line);
-}
-button.quiet.dialog-close-x {
-  font-size: 18px;
-  line-height: 1;
-  padding: 4px 10px;
-}
-#modal-notice:empty {
-  display: none;
-}
-#modal-notice:not(:empty) {
-  flex-shrink: 0;
-  margin: 12px 24px 0;
-  background: #fff1ed;
-  color: #a12b21;
-  border-radius: 6px;
-  padding: 12px 15px;
-  overflow-wrap: anywhere;
-}
-#dialog-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 20px 24px;
-}
-.dialog-footer {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 24px;
-  background: #ffffff;
-  border-top: 1px solid var(--line);
-}
-
 /* Details & Summary */
 details {
   padding: 10px 0;
@@ -833,7 +769,7 @@ summary:focus-visible {
   margin: 10px 0;
   color: #73410a;
 }
-#draftNotice button {
+#draftNotice button:not(.ui-btn) {
   margin-left: 6px;
   padding: 5px 10px;
 }
@@ -994,7 +930,7 @@ summary:focus-visible {
 .monitor-drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 2000;
+  z-index: 60;
   background: rgba(10, 28, 52, 0.42);
   display: flex;
   justify-content: flex-end;
@@ -1047,6 +983,7 @@ summary:focus-visible {
 .monitor-drawer-tools {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .monitor-auto-toggle {
@@ -1314,7 +1251,7 @@ button.quiet.pool-evict-btn:hover:not(:disabled) {
   .brand {
     margin-bottom: 8px;
   }
-  nav button {
+  aside nav button {
     padding: 6px 12px;
     margin: 1px 0;
     font-size: 13px;
@@ -1370,11 +1307,11 @@ button.quiet.pool-evict-btn:hover:not(:disabled) {
   .sider-footer {
     display: none;
   }
-  nav {
+  aside nav {
     display: flex;
     overflow: auto;
   }
-  nav button {
+  aside nav button {
     width: auto;
     white-space: nowrap;
   }
@@ -1491,14 +1428,28 @@ button.quiet.pool-evict-btn:hover:not(:disabled) {
   from { opacity: 0; transform: translate(-50%, -48%) scale(0.97); }
   to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 }
+@keyframes confirmOverlayFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes cellInspectFadeScale {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
 .kpi-pulse-green {
   animation: kpiPulseGreen 2s ease-out infinite;
 }
 .kpi-pulse-amber {
   animation: kpiPulseAmber 2s ease-out infinite;
 }
+.confirm-overlay-anim {
+  animation: confirmOverlayFadeIn 0.14s ease-out forwards;
+}
 .confirm-content-anim {
   animation: confirmFadeScale 0.15s ease-out forwards;
+}
+.cell-inspect-anim {
+  animation: cellInspectFadeScale 0.15s ease-out forwards;
 }
 .mobile-monitor-btn {
   display: none !important;

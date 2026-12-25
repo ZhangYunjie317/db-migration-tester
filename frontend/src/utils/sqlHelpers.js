@@ -103,12 +103,25 @@ export function isSelectSql(sql) {
   return false;
 }
 
+const PASS_RUN_STATUS_RE =
+  /^(?:已确认通过|空结果一致|测试通过|执行通过|响应一致|复测通过|完成)$/;
+
 export function isFailOrPendingRun(run) {
   if (!run) return false;
-  return (
-    /失败|待确认|差异|跳过|需确认|部分验证|单边/.test(run.status || '') ||
+  const status = String(run.status || '').trim();
+  if (PASS_RUN_STATUS_RE.test(status)) {
+    return false;
+  }
+  if (
+    /失败|待确认|差异|跳过|需确认|部分验证|单边|等待另一环境|未完成/.test(
+      status,
+    ) ||
     /差异/.test(run.difference || '')
-  );
+  ) {
+    return true;
+  }
+  if (!status) return true;
+  return true;
 }
 
 export function isActiveTask(task) {

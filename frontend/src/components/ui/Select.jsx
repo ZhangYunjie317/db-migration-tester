@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import * as Popover from '@radix-ui/react-popover';
 import { Check, ChevronsUpDown, Search, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -29,29 +29,40 @@ export function Select({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(-1);
   const searchRef = useRef(null);
+  const optionRefs = useRef([]);
   const portalContainer = useModalPortalContainer();
+  const baseId = useId();
+  const listboxId = `${baseId}-listbox`;
 
-  const normalizedOptions = useMemo(
-    () =>
-      (options || []).map((opt) =>
-        typeof opt === 'string'
-          ? { value: opt, label: opt }
-          : {
-              ...opt,
-              value: opt.value ?? '',
-              label: opt.label ?? String(opt.value ?? ''),
-            },
-      ),
-    [options],
-  );
+  const normalizedValue = value ?? '';
+  const effectiveOpen = disabled ? false : open;
+
+  const normalizedOptions = useMemo(() => {
+    const list = [];
+    for (const opt of options || []) {
+      if (opt === null || opt === undefined) continue;
+      if (typeof opt === 'string' || typeof opt === 'number') {
+        list.push({ value: opt, label: String(opt) });
+      } else if (typeof opt === 'object') {
+        list.push({
+          ...opt,
+          value: opt.value ?? '',
+          label: opt.label ?? String(opt.value ?? ''),
+        });
+      }
+    }
+    return list;
+  }, [options]);
 
   const showSearch =
     searchable !== undefined ? Boolean(searchable) : normalizedOptions.length >= 8;
 
   const selectedOption = useMemo(
-    () => normalizedOptions.find((o) => String(o.value) === String(value)),
-    [normalizedOptions, value],
+    () =>
+      normalizedOptions.find((o) => String(o.value) === String(normalizedValue)),
+    [normalizedOptions, normalizedValue],
   );
 
   const filteredOptions = useMemo(() => {
@@ -66,27 +77,51 @@ export function Select({
         opt.group,
         opt.searchText,
       ]
-        .filter(Boolean)
+        .filter((part) => part !== null && part !== undefined && part !== '')
+        .map((part) => String(part))
         .join(' ')
         .toLowerCase();
       return hay.includes(q);
     });
   }, [normalizedOptions, query]);
 
-  const groupedSections = useMemo(() => {
+  const { groupedSections, flatItems } = useMemo(() => {
     const hasGroups = filteredOptions.some((o) => Boolean(o.group));
-    if (!hasGroups) return [{ group: '', items: filteredOptions }];
-    const map = new Map();
-    for (const item of filteredOptions) {
-      const g = item.group || '';
-      if (!map.has(g)) map.set(g, []);
-      map.get(g).push(item);
+    let sections;
+    if (!hasGroups) {
+      sections = [{ group: '', items: filteredOptions }];
+    } else {
+      const map = new Map();
+      for (const item of filteredOptions) {
+        const g = item.group || '';
+        if (!map.has(g)) map.set(g, []);
+        map.get(g).push(item);
+      }
+      sections = Array.from(map.entries()).map(([group, items]) => ({
+        group,
+        items,
+      }));
     }
-    return Array.from(map.entries()).map(([group, items]) => ({ group, items }));
+    const flat = [];
+    const indexedSections = sections.map((sec) => ({
+      group: sec.group,
+      items: sec.items.map((opt) => {
+        const flatIdx = flat.length;
+        flat.push(opt);
+        return { opt, flatIdx };
+      }),
+    }));
+    return { groupedSections: indexedSections, flatItems: flat };
   }, [filteredOptions]);
 
   useEffect(() => {
-    if (open) {
+    if (disabled) {
+      setOpen(false);
+    }
+  }, [disabled]);
+
+  useEffect(() => {
+    if (effectiveOpen) {
       setQuery('');
       if (showSearch) {
         const timer = window.setTimeout(() => searchRef.current?.focus(), 20);
@@ -94,82 +129,204 @@ export function Select({
       }
     }
     return undefined;
-  }, [open, showSearch]);
+  }, [effectiveOpen, showSearch]);
+
+  useEffect(() => {
+    if (!effectiveOpen) {
+      setActiveIndex(-1);
+      return;
+    }
+    const selectedIdx = flatItems.findIndex(
+      (opt) => !opt.disabled && String(opt.value) === String(normalizedValue),
+    );
+    if (selectedIdx >= 0) {
+      setActiveIndex(selectedIdx);
+    } else {
+      const firstEnabled = flatItems.findIndex((opt) => !opt.disabled);
+      setActiveIndex(firstEnabled);
+    }
+  }, [effectiveOpen, flatItems, normalizedValue]);
+
+  useEffect(() => {
+    if (effectiveOpen && activeIndex >= 0) {
+      optionRefs.current[activeIndex]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [effectiveOpen, activeIndex]);
+
+  const moveActive = (delta) => {
+    if (!flatItems.length) return;
+    const total = flatItems.length;
+    let idx = activeIndex;
+    for (let step = 0; step < total; step += 1) {
+      if (idx < 0) {
+        idx = delta > 0 ? 0 : total - 1;
+      } else {
+        idx = (idx + delta + total) % total;
+      }
+      if (!flatItems[idx]?.disabled) {
+        setActiveIndex(idx);
+        return;
+      }
+    }
+  };
+
+  const moveToEdge = (fromEnd) => {
+    if (!flatItems.length) return;
+    if (fromEnd) {
+      for (let i = flatItems.length - 1; i >= 0; i -= 1) {
+        if (!flatItems[i]?.disabled) {
+          setActiveIndex(i);
+          return;
+        }
+      }
+    } else {
+      for (let i = 0; i < flatItems.length; i += 1) {
+        if (!flatItems[i]?.disabled) {
+          setActiveIndex(i);
+          return;
+        }
+      }
+    }
+  };
+
+  const selectOption = (opt) => {
+    if (!opt || opt.disabled) return;
+    if (onChange) onChange(opt.value);
+    setOpen(false);
+  };
+
+  const handleListKeyDown = (e) => {
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+    const inSearch = e.target === searchRef.current;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      moveActive(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveActive(-1);
+    } else if (e.key === 'Home' && (!inSearch || !query)) {
+      e.preventDefault();
+      moveToEdge(false);
+    } else if (e.key === 'End' && (!inSearch || !query)) {
+      e.preventDefault();
+      moveToEdge(true);
+    } else if (e.key === 'Enter') {
+      if (activeIndex >= 0 && flatItems[activeIndex]) {
+        e.preventDefault();
+        selectOption(flatItems[activeIndex]);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+    }
+  };
+
+  const handleTriggerKeyDown = (e) => {
+    if (disabled) return;
+    if (!effectiveOpen) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    handleListKeyDown(e);
+  };
 
   const heightCls = size === 'sm' ? 'h-8 text-xs' : 'h-9 text-[13px]';
   const hasSelectedValue =
     selectedOption && String(selectedOption.value) !== '';
+  const showClearBtn = Boolean(allowClear && hasSelectedValue && !disabled);
+  const activeOptionId =
+    effectiveOpen && activeIndex >= 0
+      ? `${baseId}-opt-${activeIndex}`
+      : undefined;
 
   return (
-    <Popover.Root open={open} onOpenChange={(next) => !disabled && setOpen(next)}>
-      <Popover.Trigger asChild>
-        <button
-          id={id}
-          type="button"
-          role="combobox"
-          aria-expanded={open}
-          aria-label={ariaLabel}
-          disabled={disabled}
-          className={cn(
-            'ui-btn flex items-center justify-between gap-2 w-full px-2.5 rounded-[7px] border border-[#c2d1de] bg-[#f3f6f9] text-left text-[#132a3e] shadow-[inset_0_1px_2px_rgba(15,34,52,0.045)] transition-all duration-150 cursor-pointer hover:bg-[#ebf0f5] hover:border-[#8ea7bc] focus:outline-none focus:bg-white focus:border-[#006e68] focus:shadow-none focus:ring-[3px] focus:ring-[#006e68]/20 disabled:opacity-55 disabled:cursor-not-allowed',
-            open && 'bg-white border-[#006e68] shadow-none ring-[3px] ring-[#006e68]/20',
-            heightCls,
-            className,
-          )}
-        >
-          <span className="flex items-center gap-2 min-w-0 flex-1">
-            {selectedOption?.dotColor ? (
-              <span
-                className="w-2 h-2 rounded-full shrink-0"
-                style={{ backgroundColor: selectedOption.dotColor }}
-              />
-            ) : null}
-            <span
-              className={cn(
-                'truncate',
-                !selectedOption && 'text-[#748b9e]',
-                selectedOption?.mono && 'font-mono text-xs',
-              )}
-            >
-              {selectedOption ? selectedOption.label : placeholder}
-            </span>
-            {selectedOption?.badge ? (
+    <Popover.Root
+      open={effectiveOpen}
+      onOpenChange={(next) => {
+        if (disabled) {
+          setOpen(false);
+          return;
+        }
+        setOpen(next);
+      }}
+    >
+      <div className={cn('relative flex items-center w-full', className)}>
+        <Popover.Trigger asChild>
+          <button
+            id={id}
+            type="button"
+            role="combobox"
+            aria-expanded={effectiveOpen}
+            aria-controls={effectiveOpen ? listboxId : undefined}
+            aria-activedescendant={activeOptionId}
+            aria-label={ariaLabel}
+            disabled={disabled}
+            onKeyDown={handleTriggerKeyDown}
+            className={cn(
+              'ui-btn flex items-center justify-between gap-2 w-full px-2.5 rounded-[7px] border border-[#c2d1de] bg-[#f3f6f9] text-left text-[#132a3e] shadow-[inset_0_1px_2px_rgba(15,34,52,0.045)] transition-all duration-150 cursor-pointer hover:bg-[#ebf0f5] hover:border-[#8ea7bc] focus:outline-none focus:bg-white focus:border-[#006e68] focus:shadow-none focus:ring-[3px] focus:ring-[#006e68]/20 disabled:opacity-55 disabled:cursor-not-allowed',
+              effectiveOpen &&
+                'bg-white border-[#006e68] shadow-none ring-[3px] ring-[#006e68]/20',
+              showClearBtn && 'pr-12',
+              heightCls,
+            )}
+          >
+            <span className="flex items-center gap-2 min-w-0 flex-1">
+              {selectedOption?.dotColor ? (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: selectedOption.dotColor }}
+                />
+              ) : null}
               <span
                 className={cn(
-                  'text-[11px] px-1.5 py-0.5 rounded border leading-none shrink-0 font-medium',
-                  BADGE_TONES[selectedOption.badgeTone] || BADGE_TONES.neutral,
+                  'truncate',
+                  !selectedOption && 'text-[#748b9e]',
+                  selectedOption?.mono && 'font-mono text-xs',
                 )}
               >
-                {selectedOption.badge}
+                {selectedOption ? selectedOption.label : placeholder}
               </span>
-            ) : null}
-          </span>
-          <span className="flex items-center gap-1 shrink-0 text-[#6c8295]">
-            {allowClear && hasSelectedValue && !disabled ? (
-              <span
-                role="button"
-                tabIndex={-1}
-                aria-label="清空选择"
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (onChange) onChange('');
-                }}
-                className="p-0.5 rounded hover:bg-[#e8f0f5] hover:text-[#132a3e]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </span>
-            ) : null}
-            <ChevronsUpDown className="h-3.5 w-3.5 opacity-75" />
-          </span>
-        </button>
-      </Popover.Trigger>
+              {selectedOption?.badge ? (
+                <span
+                  className={cn(
+                    'text-[11px] px-1.5 py-0.5 rounded border leading-none shrink-0 font-medium',
+                    BADGE_TONES[selectedOption.badgeTone] || BADGE_TONES.neutral,
+                  )}
+                >
+                  {selectedOption.badge}
+                </span>
+              ) : null}
+            </span>
+            <span className="flex items-center shrink-0 text-[#6c8295]">
+              <ChevronsUpDown className="h-3.5 w-3.5 opacity-75" />
+            </span>
+          </button>
+        </Popover.Trigger>
+        {showClearBtn ? (
+          <button
+            type="button"
+            aria-label="清空选择"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (onChange) onChange('');
+            }}
+            className="ui-btn absolute right-7 top-1/2 -translate-y-1/2 p-0.5 rounded border-0 bg-transparent text-[#6c8295] hover:bg-[#e8f0f5] hover:text-[#132a3e] cursor-pointer flex items-center justify-center"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        ) : null}
+      </div>
 
       <Popover.Portal container={portalContainer || undefined}>
         <Popover.Content
           align="start"
           sideOffset={5}
           collisionPadding={12}
+          onKeyDown={handleListKeyDown}
           className={cn(
             'z-[80] w-[var(--radix-popover-trigger-width)] min-w-[210px] max-w-[min(520px,92vw)] rounded-[8px] border border-[#cfdbe5] bg-white text-[#132a3e] shadow-ui-popover outline-none overflow-hidden',
             popoverClassName,
@@ -182,6 +339,8 @@ export function Select({
                 ref={searchRef}
                 type="text"
                 value={query}
+                aria-controls={listboxId}
+                aria-activedescendant={activeOptionId}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={searchPlaceholder}
                 className="ui-native-reset w-full bg-transparent border-0 outline-none text-xs text-[#132a3e] placeholder:text-[#8297a8]"
@@ -200,6 +359,7 @@ export function Select({
           ) : null}
 
           <div
+            id={listboxId}
             role="listbox"
             className="max-h-64 overflow-y-auto p-1.5 space-y-0.5"
           >
@@ -220,24 +380,33 @@ export function Select({
                       {sec.group}
                     </div>
                   ) : null}
-                  {sec.items.map((opt) => {
-                    const isSelected = String(opt.value) === String(value);
+                  {sec.items.map(({ opt, flatIdx }, itemIdx) => {
+                    const isSelected =
+                      String(opt.value) === String(normalizedValue);
+                    const isActive = flatIdx === activeIndex;
                     return (
                       <button
-                        key={`${sec.group}::${opt.value}`}
+                        key={`${sec.group}::${String(opt.value)}::${itemIdx}`}
+                        ref={(el) => {
+                          optionRefs.current[flatIdx] = el;
+                        }}
+                        id={`${baseId}-opt-${flatIdx}`}
                         type="button"
                         role="option"
                         aria-selected={isSelected}
+                        data-active={isActive ? 'true' : undefined}
                         disabled={opt.disabled}
-                        onClick={() => {
-                          if (onChange) onChange(opt.value);
-                          setOpen(false);
+                        onMouseEnter={() => {
+                          if (!opt.disabled) setActiveIndex(flatIdx);
                         }}
+                        onClick={() => selectOption(opt)}
                         className={cn(
                           'ui-btn flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-[5px] border-0 text-left text-[13px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
                           isSelected
                             ? 'bg-[#e6f5f3] text-[#005853] font-medium'
-                            : 'bg-transparent text-[#132a3e] hover:bg-[#eef4f8]',
+                            : isActive
+                              ? 'bg-[#eef4f8] text-[#132a3e]'
+                              : 'bg-transparent text-[#132a3e] hover:bg-[#eef4f8]',
                         )}
                       >
                         <div className="min-w-0 flex-1">
