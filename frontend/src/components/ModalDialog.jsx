@@ -10,15 +10,26 @@ export function useModalChrome() {
   return useContext(ModalChromeContext);
 }
 
+const SIZE_CLASSES = {
+  sm: 'w-[min(480px,92vw)]',
+  md: 'w-[min(560px,94vw)]',
+  lg: 'w-[min(860px,94vw)]',
+  xl: 'w-[min(1180px,94vw)]',
+};
+
 export default function ModalDialog({
   open,
   error,
   onClose,
   title = '',
+  titleIcon = null,
+  ariaTitle = '',
+  size = 'xl',
   headerExtra = null,
   footer = null,
   customChrome = false,
   fullscreenable = true,
+  closable = true,
   className = '',
   bodyClassName = '',
   children,
@@ -40,17 +51,22 @@ export default function ModalDialog({
       onClose,
       fullscreen,
       fullscreenable,
+      closable,
       toggleFullscreen: () => setFullscreen((prev) => !prev),
       error,
     }),
-    [onClose, fullscreen, fullscreenable, error],
+    [onClose, fullscreen, fullscreenable, closable, error],
   );
+
+  const widthClass = SIZE_CLASSES[size] || SIZE_CLASSES.xl;
+  const resolvedAriaTitle =
+    ariaTitle || (typeof title === 'string' && title ? title : '操作对话框');
 
   return (
     <Dialog.Root
       open={Boolean(open)}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && onClose) onClose();
+        if (!nextOpen && closable && onClose) onClose();
       }}
     >
       <Dialog.Portal>
@@ -59,27 +75,35 @@ export default function ModalDialog({
           id="dialog"
           ref={setPortalEl}
           aria-describedby={undefined}
+          onInteractOutside={closable ? undefined : (e) => e.preventDefault()}
+          onEscapeKeyDown={closable ? undefined : (e) => e.preventDefault()}
           className={cn(
             'fixed z-[55] flex flex-col border border-[#cbd7e2] bg-white text-[#132a3e] shadow-ui-modal overflow-hidden outline-none transition-[width,height,border-radius] duration-150',
             fullscreen
               ? 'inset-2 w-auto max-h-none rounded-[10px]'
-              : 'left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(1180px,94vw)] max-h-[90vh] rounded-[12px]',
+              : cn(
+                  'left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 max-h-[90vh] rounded-[12px]',
+                  widthClass,
+                ),
             customChrome && !fullscreen && 'h-[min(88vh,860px)]',
             className,
           )}
         >
-          <Dialog.Title className="sr-only">
-            {typeof title === 'string' && title ? title : '操作对话框'}
-          </Dialog.Title>
+          {customChrome || !title ? (
+            <Dialog.Title className="sr-only">{resolvedAriaTitle}</Dialog.Title>
+          ) : null}
 
           {!customChrome ? (
             <>
-              <div className="dialog-header flex-shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 bg-[#f6f9fb] border-b border-[#dde7ef]">
+              <div className="dialog-header flex-shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-[#f6f9fb] border-b border-[#dde7ef]">
                 <div className="flex items-center gap-2 min-w-0 flex-1">
+                  {titleIcon ? (
+                    <span className="shrink-0 flex items-center">{titleIcon}</span>
+                  ) : null}
                   {title ? (
-                    <span className="text-[15px] font-semibold text-[#132a3e] truncate">
+                    <Dialog.Title className="m-0 text-[15px] font-semibold text-[#132a3e] truncate">
                       {title}
-                    </span>
+                    </Dialog.Title>
                   ) : null}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -103,9 +127,12 @@ export default function ModalDialog({
                   <Button
                     variant="ghost"
                     size="icon"
+                    disabled={!closable}
                     className="h-7 w-7 text-[#5b7184] hover:text-[#132a3e]"
                     aria-label="关闭弹窗"
-                    onClick={onClose}
+                    onClick={() => {
+                      if (closable && onClose) onClose();
+                    }}
                   >
                     <X className="h-4 w-4" />
                   </Button>
@@ -116,7 +143,7 @@ export default function ModalDialog({
                 <div
                   id="modal-notice"
                   role="alert"
-                  className="flex-shrink-0 mx-6 mt-3 px-3.5 py-2.5 rounded-[7px] border border-[#f5c2bf] bg-[#fef2f2] text-[#b91c1c] text-[13px] flex items-start gap-2 break-words"
+                  className="flex-shrink-0 mx-5 mt-3.5 px-3.5 py-2.5 rounded-[7px] border border-[#f5c2bf] bg-[#fef2f2] text-[#b91c1c] text-[13px] flex items-start gap-2 break-words"
                 >
                   <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
                   <span className="min-w-0 flex-1">{error}</span>
@@ -128,7 +155,7 @@ export default function ModalDialog({
               <div
                 id="dialog-body"
                 ref={bodyRef}
-                className={cn('flex-1 min-h-0 overflow-auto px-6 py-5', bodyClassName)}
+                className={cn('flex-1 min-h-0 overflow-auto px-5 py-4', bodyClassName)}
               >
                 <ModalPortalContext.Provider value={portalEl}>
                   <ModalChromeContext.Provider value={chromeValue}>
@@ -137,13 +164,23 @@ export default function ModalDialog({
                 </ModalPortalContext.Provider>
               </div>
 
-              <div className="dialog-footer flex-shrink-0 flex items-center justify-end gap-2 px-6 py-3 bg-[#f6f9fb] border-t border-[#dde7ef]">
-                {footer || (
-                  <Button id="close-dialog" variant="outline" size="sm" onClick={onClose}>
-                    关闭
-                  </Button>
-                )}
-              </div>
+              {footer !== false ? (
+                <div className="dialog-footer flex-shrink-0 flex items-center justify-end gap-2 px-5 py-3 bg-[#f6f9fb] border-t border-[#dde7ef]">
+                  {footer || (
+                    <Button
+                      id="close-dialog"
+                      variant="outline"
+                      size="sm"
+                      disabled={!closable}
+                      onClick={() => {
+                        if (closable && onClose) onClose();
+                      }}
+                    >
+                      关闭
+                    </Button>
+                  )}
+                </div>
+              ) : null}
             </>
           ) : (
             <ModalPortalContext.Provider value={portalEl}>

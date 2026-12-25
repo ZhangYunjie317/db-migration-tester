@@ -2,11 +2,34 @@ import React, { useRef, useState } from 'react';
 import { FileArchive, Upload, X } from 'lucide-react';
 import { cn } from '../../lib/utils';
 
-function formatBytes(size) {
+export function formatBytes(size) {
   const n = Number(size) || 0;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function validateAcceptedFile(file, { accept = '', maxSizeBytes = 0 } = {}) {
+  if (!file) return '请选择文件';
+  const allowedExts = String(accept || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.startsWith('.'));
+  if (allowedExts.length > 0) {
+    const lowerName = String(file.name || '').toLowerCase();
+    if (!allowedExts.some((ext) => lowerName.endsWith(ext))) {
+      return `文件「${file.name}」格式不受支持，仅支持 ${allowedExts.join(' / ')} 文件。`;
+    }
+  }
+  if (maxSizeBytes > 0) {
+    if ((Number(file.size) || 0) <= 0) {
+      return '文件内容为空，请检查后重新选择。';
+    }
+    if (file.size > maxSizeBytes) {
+      return `文件体积为 ${formatBytes(file.size)}，超出 ${formatBytes(maxSizeBytes)} 上传上限。`;
+    }
+  }
+  return '';
 }
 
 export function FileDropzone({
@@ -14,8 +37,11 @@ export function FileDropzone({
   accept = '.jar',
   file = null,
   onFileChange,
+  onReject,
+  maxSizeBytes = 0,
+  error = '',
   title = '点击选择或拖拽文件到此处上传',
-  hint = '支持 .jar 驱动文件，自动识别 SPI 驱动类',
+  hint = '支持 .jar 驱动文件，单文件最大 80 MB，默认自动识别 SPI 驱动类',
   disabled = false,
   className,
 }) {
@@ -24,14 +50,27 @@ export function FileDropzone({
 
   const pickFile = (nextFile) => {
     if (!nextFile || disabled) return;
+    if (onReject || maxSizeBytes > 0) {
+      const errMsg = validateAcceptedFile(nextFile, { accept, maxSizeBytes });
+      if (errMsg) {
+        if (inputRef.current) inputRef.current.value = '';
+        if (onFileChange) onFileChange(null);
+        if (onReject) onReject(errMsg);
+        return;
+      }
+    }
+    if (onReject) onReject('');
     if (onFileChange) onFileChange(nextFile);
   };
 
   const handleClear = (e) => {
     e.stopPropagation();
     if (inputRef.current) inputRef.current.value = '';
+    if (onReject) onReject('');
     if (onFileChange) onFileChange(null);
   };
+
+  const hasError = Boolean(error);
 
   return (
     <div className={cn('space-y-2', className)}>
@@ -48,11 +87,13 @@ export function FileDropzone({
         }}
         onDragOver={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           if (!disabled) setDragging(true);
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           setDragging(false);
           const dropped = e.dataTransfer?.files?.[0];
           if (dropped) pickFile(dropped);
@@ -61,7 +102,9 @@ export function FileDropzone({
           'rounded-[8px] border border-dashed px-4 py-5 text-center transition-all duration-150 cursor-pointer select-none focus:outline-none focus:ring-2 focus:ring-[#006e68]/25',
           dragging
             ? 'border-[#006e68] bg-[#e6f5f3]'
-            : 'border-[#a9bfd0] bg-[#f3f6f9] hover:border-[#006e68] hover:bg-[#edf7f6]',
+            : hasError
+              ? 'border-[#dc2626] bg-[#fef2f2] hover:border-[#b91c1c]'
+              : 'border-[#a9bfd0] bg-[#f3f6f9] hover:border-[#006e68] hover:bg-[#edf7f6]',
           disabled && 'opacity-55 cursor-not-allowed pointer-events-none',
         )}
       >
@@ -86,6 +129,12 @@ export function FileDropzone({
         </div>
       </div>
 
+      {typeof error === 'string' && error ? (
+        <p role="alert" className="m-0 text-xs text-[#dc2626] leading-snug">
+          {error}
+        </p>
+      ) : null}
+
       {file ? (
         <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-[6px] border border-[#cde0db] bg-[#f4fbfa] text-xs">
           <div className="flex items-center gap-2 min-w-0">
@@ -100,8 +149,9 @@ export function FileDropzone({
           <button
             type="button"
             aria-label="移除已选文件"
+            disabled={disabled}
             onClick={handleClear}
-            className="ui-btn p-1 rounded border-0 bg-transparent text-[#5d7487] hover:text-[#dc2626] hover:bg-[#feeceb] cursor-pointer flex items-center"
+            className="ui-btn p-1 rounded border-0 bg-transparent text-[#5d7487] hover:text-[#dc2626] hover:bg-[#feeceb] cursor-pointer flex items-center disabled:opacity-40"
           >
             <X className="h-3.5 w-3.5" />
           </button>

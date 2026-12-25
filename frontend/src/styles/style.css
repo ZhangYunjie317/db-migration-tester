@@ -596,6 +596,12 @@ mark {
   font-size: 13px;
   white-space: pre-wrap;
 }
+#notice.success {
+  background: #eefaf7;
+  border-color: #b7e6da;
+  border-left-color: #0f766e;
+  color: #0c4f45;
+}
 #notice.error {
   background: #fef2f2;
   border-color: #f5c2bf;
@@ -605,6 +611,21 @@ mark {
   top: 8px;
   z-index: 4;
   box-shadow: 0 4px 12px rgba(220, 38, 38, 0.1);
+}
+
+@keyframes driverRowHighlight {
+  0% {
+    background-color: #d1fae5;
+  }
+  70% {
+    background-color: #ecfdf5;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+.row-just-added {
+  animation: driverRowHighlight 2.6s ease-out forwards;
 }
 
 .issue {

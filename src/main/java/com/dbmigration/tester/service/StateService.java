@@ -1309,7 +1309,25 @@ public class StateService {
   }
 
   private JsonObject toDriverJson(DriverEntity e) {
-    return jo("id", e.getId(), "name", e.getName(), "class", e.getDriverClass(), "file", e.getFileName());
+    JsonObject o =
+        jo("id", e.getId(), "name", e.getName(), "class", e.getDriverClass(), "file", e.getFileName());
+    if (e.getCreatedAt() != null && !e.getCreatedAt().isEmpty()) {
+      o.addProperty("createdAt", e.getCreatedAt());
+    }
+    if (e.getFileName() != null
+        && !e.getFileName().isEmpty()
+        && !JdbcConnectionManager.BUILTIN_CLASSPATH_FILE.equals(e.getFileName())) {
+      try {
+        Path driversDir = properties.getRootPath().resolve("drivers").normalize();
+        Path jarPath = driversDir.resolve(e.getFileName()).normalize();
+        if (jarPath.startsWith(driversDir) && Files.isRegularFile(jarPath)) {
+          o.addProperty("size", Files.size(jarPath));
+        }
+      } catch (Exception ignored) {
+        // Ignore JAR size stat errors
+      }
+    }
+    return o;
   }
 
   private JsonObject toSourceJson(DataSourceEntity e, boolean includeSecret) {

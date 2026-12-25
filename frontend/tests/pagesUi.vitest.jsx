@@ -39,56 +39,145 @@ beforeEach(() => {
 });
 
 describe('全量页面交互与组件升级测试', () => {
-  it('DriversPage 支持 FileDropzone 上传驱动并禁用内置驱动删除按钮', async () => {
+  it('DriversPage 支持弹窗上传、前端校验、无 SPI 错误恢复、筛选搜索与依赖删除分流', async () => {
     const user = userEvent.setup();
     const onRefresh = vi.fn().mockResolvedValue(undefined);
-    mockUploadDriver.mockResolvedValue({ ok: true });
+    const onDelete = vi.fn();
+    const setNotice = vi.fn();
+    const onNavigate = vi.fn();
+
+    mockUploadDriver
+      .mockRejectedValueOnce(new Error('请输入 JDBC Driver 类名'))
+      .mockResolvedValueOnce({
+        id: 'drv-new',
+        name: 'mysql-connector.jar',
+        class: 'com.mysql.cj.jdbc.Driver',
+      });
 
     renderWithConfirm(
       <DriversPage
         drivers={[
           {
             id: 'builtin-oracle-ojdbc8',
-            name: 'ojdbc8-19.24.0.0.jar',
+            name: 'Oracle 内置驱动 (ojdbc8 19.24)',
             file: 'builtin:classpath',
             class: 'oracle.jdbc.OracleDriver',
           },
           {
-            id: 'drv-custom',
-            name: 'custom.jar',
-            file: 'custom.jar',
-            class: 'com.example.Driver',
+            id: 'drv-used',
+            name: 'custom-used.jar',
+            file: 'drv-used.jar',
+            class: 'com.example.UsedDriver',
+            size: 2048000,
+            createdAt: '2026-12-20T14:22:00Z',
+          },
+          {
+            id: 'drv-free',
+            name: 'custom-free.jar',
+            file: 'drv-free.jar',
+            class: 'com.example.FreeDriver',
+            size: 1024000,
+            createdAt: '2026-12-24T18:10:00Z',
+          },
+        ]}
+        sources={[
+          {
+            id: 'src-1',
+            name: 'Oracle-SIT-账务主库',
+            role: 'source',
+            driver: 'drv-used',
+            url: 'jdbc:oracle:thin:@//10.0.0.1:1521/ORCL',
           },
         ]}
         busyKey=""
-        runAction={noopRunAction}
+        setNotice={setNotice}
         onRefresh={onRefresh}
-        onDelete={vi.fn()}
+        onDelete={onDelete}
+        onNavigate={onNavigate}
       />,
     );
 
+    // 内置驱动展示只读标识而非删除按钮
+    expect(screen.getByText('不可删')).toBeInTheDocument();
+
+    // 分段筛选与关键词搜索
+    await user.click(screen.getByRole('radio', { name: /自定义/ }));
+    expect(screen.queryByText(/Oracle 内置驱动/)).not.toBeInTheDocument();
+    expect(screen.getByText('custom-used.jar')).toBeInTheDocument();
+
+    await user.type(document.getElementById('driverSearch'), 'FreeDriver');
+    expect(screen.queryByText('custom-used.jar')).not.toBeInTheDocument();
+    expect(screen.getByText('custom-free.jar')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '清空输入' }));
+    await user.click(screen.getByRole('radio', { name: /全部/ }));
+
+    // 关联数据源详情弹窗
+    await user.click(screen.getByRole('button', { name: /1 个数据源/ }));
+    expect(screen.getByText('驱动详情与引用关系')).toBeInTheDocument();
+    expect(screen.getByText('Oracle-SIT-账务主库')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    // 删除被引用驱动 -> 弹出依赖拦截弹窗，不触发 onDelete
+    const usedRow = screen.getByText('custom-used.jar').closest('tr');
+    await user.click(within(usedRow).getByRole('button', { name: /删除/ }));
+    expect(screen.getByText('无法删除：该驱动仍被数据源引用')).toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '我知道了' }));
+
+    // 删除未引用驱动 -> 传递专属确认配置给 onDelete
+    const freeRow = screen.getByText('custom-free.jar').closest('tr');
+    await user.click(within(freeRow).getByRole('button', { name: /删除/ }));
+    expect(onDelete).toHaveBeenCalledWith(
+      'drivers',
+      'drv-free',
+      expect.objectContaining({
+        title: '确认删除该自定义驱动？',
+        targetText: expect.stringContaining('custom-free.jar'),
+      }),
+    );
+
+    // 打开上传弹窗，测试非法文件客户端拦截
+    await user.click(screen.getByRole('button', { name: /上传 JDBC 驱动/ }));
+    const uploadBtn = screen.getByRole('button', { name: /上传并安装/ });
+    expect(uploadBtn).toBeDisabled();
+
     const fileInput = document.getElementById('driverFile');
+    const badFile = new File(['bad'], 'not-driver.zip', { type: 'application/zip' });
+    fireEvent.change(fileInput, { target: { files: [badFile] } });
+    expect(screen.getByText(/仅支持 \.jar 文件/)).toBeInTheDocument();
+    expect(uploadBtn).toBeDisabled();
+
+    // 选择合法 JAR -> 首次无 SPI 失败自动展开手动驱动类面板 -> 一键填入 MySQL 8 -> 上传成功
     const jarFile = new File(['jar-bytes'], 'mysql-connector.jar', {
       type: 'application/java-archive',
     });
     fireEvent.change(fileInput, { target: { files: [jarFile] } });
     expect(screen.getByText('mysql-connector.jar')).toBeInTheDocument();
+    expect(uploadBtn).not.toBeDisabled();
 
-    const classInput = document.getElementById('driverClass');
-    await user.type(classInput, 'com.mysql.cj.jdbc.Driver');
-    await user.click(screen.getByRole('button', { name: '上传' }));
-
+    await user.click(uploadBtn);
     await waitFor(() => {
-      expect(mockUploadDriver).toHaveBeenCalledWith(
+      expect(screen.getByText('请输入 JDBC Driver 类名')).toBeInTheDocument();
+    });
+    expect(document.getElementById('driverClass')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'MySQL 8' }));
+    expect(document.getElementById('driverClass')).toHaveValue('com.mysql.cj.jdbc.Driver');
+
+    await user.click(uploadBtn);
+    await waitFor(() => {
+      expect(mockUploadDriver).toHaveBeenLastCalledWith(
         jarFile,
         'com.mysql.cj.jdbc.Driver',
+        expect.objectContaining({ onProgress: expect.any(Function) }),
       );
       expect(onRefresh).toHaveBeenCalledTimes(1);
+      expect(setNotice).toHaveBeenCalledWith(
+        expect.stringContaining('mysql-connector.jar'),
+        'success',
+      );
     });
-
-    const deleteButtons = screen.getAllByRole('button', { name: /删除/ });
-    expect(deleteButtons[0]).toBeDisabled();
-    expect(deleteButtons[1]).not.toBeDisabled();
   });
 
   it('SourceEditorForm 在 ModalDialog 中支持角色分段、内置驱动搜索下拉、Oracle 地址拼装与密码显隐', async () => {

@@ -219,17 +219,17 @@ function AppContent() {
   );
 
   const setNotice = useCallback(
-    (msg, bad = false) => {
+    (msg, badOrTone = false) => {
       if (!msg) {
         setNoticeState({ msg: '', bad: false });
         return;
       }
-      if (bad) {
+      if (badOrTone === true || badOrTone === 'error') {
         setNoticeState({ msg, bad: true });
       } else {
         setNoticeState({ msg: '', bad: false });
         if (msg !== '处理中，请稍候…') {
-          pushToast(msg, 'info');
+          pushToast(msg, badOrTone === 'success' ? 'success' : 'info');
         }
       }
     },
@@ -592,20 +592,26 @@ function AppContent() {
   );
 
   const handleDelete = useCallback(
-    (type, id) =>
-      runAction(`delete:${type}:${id}`, async () => {
-        const many = Array.isArray(id);
-        const removed = new Set(many ? id : [id]);
-        const ok = await confirm({
-          title: many ? `确认永久删除 ${removed.size} 条用例？` : '确认删除此记录？',
-          description: many
+    async (type, id, confirmOpts = {}) => {
+      const many = Array.isArray(id);
+      const removed = new Set(many ? id : [id]);
+      const ok = await confirm({
+        title:
+          confirmOpts.title ||
+          (many ? `确认永久删除 ${removed.size} 条用例？` : '确认删除此记录？'),
+        targetText: confirmOpts.targetText || '',
+        description:
+          confirmOpts.description ||
+          (many
             ? `将永久删除选中的 ${removed.size} 条用例（包含其他分页已勾选条目），历史执行记录将保留。`
-            : '删除后不可恢复，关联的历史执行记录将保留。',
-          confirmText: '确认删除',
-          cancelText: '取消',
-          variant: 'danger',
-        });
-        if (!ok) return;
+            : '删除后不可恢复，关联的历史执行记录将保留。'),
+        confirmText: confirmOpts.confirmText || '确认删除',
+        cancelText: confirmOpts.cancelText || '取消',
+        variant: confirmOpts.variant || 'danger',
+      });
+      if (!ok) return false;
+      let deleted = false;
+      await runAction(`delete:${type}:${id}`, async () => {
         const nextMeta = many
           ? await api('cases/delete', { ids: id })
           : await api('delete', { type, id, compact: true });
@@ -626,8 +632,14 @@ function AppContent() {
             await loadCasesPage();
           }
         }
-      }),
-    [confirm, runAction, loadCasesPage],
+        deleted = true;
+        if (confirmOpts.successMessage) {
+          pushToast(confirmOpts.successMessage, 'success');
+        }
+      });
+      return deleted;
+    },
+    [confirm, runAction, loadCasesPage, pushToast],
   );
 
   const openRunDetail = useCallback(
@@ -1274,10 +1286,13 @@ function AppContent() {
           {page === 'drivers' ? (
             <DriversPage
               drivers={state.drivers}
+              sources={state.sources}
               busyKey={busyKey}
               runAction={runAction}
+              setNotice={setNotice}
               onRefresh={refresh}
               onDelete={handleDelete}
+              onNavigate={navigate}
             />
           ) : null}
 
@@ -1472,10 +1487,13 @@ function AppContent() {
         error={modal.error}
         onClose={closeModal}
         title={modal.options?.title}
+        titleIcon={modal.options?.titleIcon}
+        size={modal.options?.size || 'xl'}
         headerExtra={modal.options?.headerExtra}
         footer={modal.options?.footer}
         customChrome={Boolean(modal.options?.customChrome)}
         fullscreenable={modal.options?.fullscreenable ?? true}
+        closable={modal.options?.closable ?? true}
         bodyClassName={modal.options?.bodyClassName}
         className={modal.options?.className}
       >
