@@ -13,7 +13,7 @@
 
     <groupId>com.dbmigration</groupId>
     <artifactId>db-migration-tester</artifactId>
-    <version>0.6.0</version>
+    <version>0.7.0</version>
     <name>DB Migration Tester</name>
     <description>Oracle to GaussDB SQL and HTTP regression testing platform</description>
 

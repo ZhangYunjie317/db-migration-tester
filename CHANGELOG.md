@@ -1,31 +1,34 @@
 # Changelog
 
-## 0.6.0
+## 0.7.0
 
-- **MCP 128k 极致体验与高并发性能全面升级**：
+- **MCP 128k 极致体验、21 项工具与高并发架构全面升级**：
   - **新增 3 大高阶核心工具（工具总数增至 21 项）**：
     - `compare_ad_hoc_sql`：AI 改写 SQL 实时双库比对沙箱（纯内存运行不污染 `runs` 历史，支持复用 `caseId` 仅传改写 `newScript`，可选 `saveNewScript=true` 写回用例）；
     - `run_dml_rollback`：强制 `commit=false` 双库并发纯回滚实测 DML（返回影响行数、变更前后差异摘要且绝不提交写库）；
     - `list_git_commits`：查询服务分支/Tag 与提交历史，打通按提交自动扫描测试闭环。
   - **128k 精简工具目录（`compactCatalog`）与 Token 极限压缩**：
-    - 新增 `compactCatalog` 精简目录模式（默认开启，MCP 页面提供勾选开关并实时展示当前暴露工具数/估算 Token 与表元数据缓存指标）：默认向 AI 隐藏重叠旧入口节省约 **55%~60%** 每轮 System Prompt 目录 Token，老工具名 `tools/call` 仍 100% 向下兼容；
+    - 新增 `compactCatalog` 精简目录模式（默认开启，MCP 页面提供勾选开关并实时展示当前暴露工具数/估算 Token 与表元数据缓存指标）：默认向 AI 隐藏重叠旧入口节省约 **55%~60%** 每轮 System Prompt 目录 Token，老工具名 `tools/call` 仍 100% 向下兼容，且目录直接显式提示 `compareOptions` 4 个合法键名；
     - `McpBudgetGuard` 全面启用 **`G_MCP` 禁用 HTML 转义**（消除 `\u003c`/`\u003d` 节省约 25%~40% SQL Token）并重构大响应预算裁剪为估算收敛算法，消除 $O(N^2)$ 反复整树序列化；
-    - `query_test_data` 默认返回紧凑二维数组（`format="compact"`，省 45%~60% Token，`format="objects"` 兼容）并新增 `side="both"` 双端并发探查；
-    - 数据差异自动直出前 5 条 `diffSamples` 差异列摘要并修复列结构差异提示（正确读取 `columns`），执行失败直出渲染后 `renderedSql` 与 `bindValues`。
-  - **多轮合一参数、并发批量与表元数据 5 分钟 TTL 缓存**：
-    - 多轮合一升级：`get_case_detail(includeMeta=true)`（3 轮合 1 轮）、`scan_sql_changes(waitSeconds, autoImport=true)`（5 轮合 1 轮）、`validate_test_parameters(items, runImmediately=true)`（批量验证通过直接执行，2 轮合 1 轮）；
-    - MCP 专用并发池与协议加速：`run_select_tests` 升级 **8 路并发**（支持 `compareOptions` 覆盖）、`generate_test_parameters` 升级 **6 路并发**、单批上限扩至 **20 条**；`validate_test_parameters` 双库并行建连且消除只读多余 RTT；支持 **JSON-RPC 2.0 Batch Array** 并发数组请求；`get_pending_cases` 先切片分页再解析正则；配置改用无锁 `volatile` 快照，审计改用异步防抖落盘；
-    - 表元数据新增 **5 分钟 TTL 进程级缓存**（按数据源 epoch 自动失效，支持 `refresh=true` 穿透）、双库并行建连与 Oracle/openGauss 批量字典 SQL 加速，完整保留数值精度与小数位；系统资源监控抽屉同步新增 MCP 表元数据缓存条目与命中次数展示。
+    - `query_test_data` 默认返回紧凑二维数组（`format="compact"`，省 45%~60% Token，`format="objects"` 兼容），支持 `side="source"|"target"|"both"` 双端并发探查及单传 `targetId` 直连目标库；
+    - 数据差异自动直出前 5 条 `diffSamples` 差异列摘要（支持透传 `CompareOptions` 并修复 `onlyIn="gauss"` 主键列索引）、列元数据差异精简为 4 键 `{column, oracle, gauss, reason}` 且优先输出「需复核/不兼容」高风险项；执行失败直出双端完整渲染 `renderedSql` 与 `bindValues`。
+  - **多轮合一参数、并发批量、表元数据 5 分钟 TTL 缓存与协议加固**：
+    - 多轮合一升级：`get_case_detail(includeMeta=true)`（3 轮合 1 轮，同时透出 `updatedAt`）、`scan_sql_changes(waitSeconds, autoImport=true)`（5 轮合 1 轮）、`validate_test_parameters(items, runImmediately=true)`（批量验证通过直接执行，2 轮合 1 轮，并支持 `expectedVersion` 乐观锁防并发覆盖）；
+    - MCP 专用并发池与协议加速：`run_select_tests` 升级 **8 路并发**（支持 `compareOptions` 覆盖）、`generate_test_parameters` 升级 **6 路并发**、单批上限扩至 **20 条**；`validate_test_parameters` 双库并行建连且消除只读多余 RTT；支持 **JSON-RPC 2.0 Batch Array** 并发数组请求，严格校验 `"jsonrpc":"2.0"` 并保留成功响应 `"id":null`；`get_pending_cases` 先切片分页再解析正则；配置改用无锁 `volatile` 快照，审计改用防抖异步落盘与有序 `@PreDestroy` 停池刷盘；
+    - 表元数据新增 **5 分钟 TTL 进程级缓存**（按数据源 epoch 自动失效，排序淘汰采用不可变时间戳快照杜绝并发 TimSort 异常，支持 `refresh=true` 穿透）、双库并行建连与 Oracle/openGauss 批量字典 SQL 加速，修复含 `&lt;=`/`&gt;=` XML 实体的 MyBatis SQL 丢失 `kind` 问题；系统资源监控抽屉同步新增 MCP 表元数据缓存条目与命中次数展示。
 - **纯内网零鉴权与去脱敏精简**：
-  - 彻底移除 `McpReadAccess`（`DBMT_READ_TOKEN` / `DBMT_READ_POLICY` 白名单）与 `McpSanitizer` 数据掩码，MCP 错误与诊断直出原始完整信息；`get_case_detail`、`sample_test_data`、`list_services` 直接返回真实参数、样本与仓库路径；`query_test_data` 放开任意只读 `SELECT` / `WITH` 查询（支持 `SELECT *`、函数、子查询及 `side="source"|"target"`，默认 20 行、上限 200 行）。
+  - 彻底移除 `McpReadAccess`（`DBMT_READ_TOKEN` / `DBMT_READ_POLICY` 白名单）与 `McpSanitizer` 数据掩码，MCP 错误与诊断直出原始完整信息；`get_case_detail`、`sample_test_data`、`list_services` 直接返回真实参数、样本与仓库路径；`query_test_data` 放开任意只读 `SELECT` / `WITH` 查询（支持 `SELECT *`、函数、子查询，默认 20 行、上限 200 行）。
   - 移除 MCP 废弃 `token`、JDBC URL 脱敏、驱动上传「确认可信」与 HTTP 接口「确认写入」勾选；数据源密码改为明文落库并自动无感兼容读取历史 `local.key` AES-GCM 密文；DML 保留默认回滚优先并精简冗余二次确认。
-- **核心引擎性能优化（SQL 回放 / Git 分析 / 参数采样 / 报告导出）**：
-  - SQL 只读 SELECT 保持默认 `autoCommit=true` 消除每次 4 次多余网络 RTT（实库云端 openGauss 热池 P50 由 825ms 降至 192ms，提速 4.3x）；增加 `setFetchSize(200)` 加速 Oracle 大结果集拉取；SELECT/DML/采样全部改为双库并发建连且 DML 前后查与更新全阶段并发；批量并发扩至 8 路执行 / 6 路采样 / 24 线程查询池 / 16 线程采样池 / 单源 16 连接池；消除 `execute()` 双重 MyBatis 渲染。
-  - Git 深度扫描改为双版本单次 `TreeWalk` 合并遍历与同 SHA-1 `<sql>` DOM 共享、多核并行 JavaParser AST/XML 解析与 POJO 轻量预筛、多变更文件并行 `analyze()` 及 `Transformer` 复用。
+- **核心引擎性能优化与深度功能加固（SQL 回放 / 采样器 / Git 分析 / 报告导出 / 脚本）**：
+  - SQL 只读 SELECT 保持默认 `autoCommit=true` 消除每次 4 次多余网络 RTT（实库云端 openGauss 热池 P50 由 825ms 降至 192ms，提速 4.3x）；增加 `setFetchSize(200)` 加速 Oracle 大结果集拉取；SELECT/DML/采样全部改为双库并发建连并增加中断/异常连接守卫杜绝连接泄漏；批量并发扩至 8 路执行 / 6 路采样 / 24 线程查询池 / 16 线程采样池 / 单源 16 连接池；消除 `execute()` 双重 MyBatis 渲染；`MyBatisSqlRenderer` 支持独立 `<![CDATA[ ... ]]>` 片段。
+  - `SqlParameterSampler` 支持 `TO_DATE` 日期时间格式掩码（`YYYY-MM-DD HH24:MI:SS`、`YYYY/MM/DD`、`YYYYMMDDHH24MISS` 等）与 Oracle 2/3 层内联视图 `ROWNUM` 分页嵌套参数采样；修复 `COND_PATTERN` 词边界（`KIND`/`LOGIN`/`MIN_AMT`）及双 `<foreach>` 同 `item` 问题。
+  - Git 深度扫描改为双版本单次 `TreeWalk` 合并遍历与同 SHA-1 `<sql>` DOM 共享、多核并行 JavaParser AST/XML 解析与 POJO 轻量预筛、多变更文件并行 `analyze()` 及 `Transformer` 复用，并本地化缺失 Commit 的 `MissingObjectException` 提示。
   - 报告导出一次性加载批次映射消除 N+1 并进程级缓存 PDF 字体；静态 `/assets/**` 配置 `immutable` 强缓存；前端轮询按摘要去重且空闲自动降频。
-- **全量功能与前端样式缺陷修复**：
-  - 修复 `--data=` 启动参数失效及 `start.bat` 空格路径、`stop.bat` 按端口精准停服问题；引入 `orai18n` 彻底解决真实 Oracle `ZHS16GBK` 字符集下 `get_table_metadata` 与 `/api/infer` 失败问题；修复 `SqlParameterSampler.COND_PATTERN` 缺少词边界导致 `KIND`/`LOGIN`/`MIN_AMT` 等列名采样失败及双 `<foreach>` 同 `item` 崩溃、`extractParamNames` 误含循环别名问题；禁用 Gson HTML 转义修复搜索含 `=`/`<`/`>` 返回 0 条；修复 `analyze_failed_cases` 误报、预算硬截断超限、跨 Schema 元数据错配、`create_dml_task` 原位更新及报告遗漏 HTTP `"响应一致"` 统计。
-  - 前端修复 30 列宽表横滚与首列粘性固定、三段式防遮挡 `ModalDialog`（支持点击遮罩关闭）、1024×768 与 1280×620 侧栏/Logo 适配、WCAG AA 对比度恢复、`ReposPage` `#root` ID 冲突及缺失 `favicon.svg` 404 问题。
+- **全量功能、前端样式与部署脚本完善**：
+  - 修复 `--data=` 启动参数失效、`start.bat` 空格路径与 `NO_PAUSE=1` 阻塞问题、`stop.bat` 与 `stop.sh` 按 `PORT` 精准停服（保持 `.sh` 纯 LF 换行）；引入 `orai18n` 彻底解决真实 Oracle `ZHS16GBK` 字符集下 `get_table_metadata` 与 `/api/infer` 失败问题；禁用 Gson HTML 转义修复搜索含 `=`/`<`/`>` 返回 0 条；修复 `analyze_failed_cases` 误报、预算硬截断超限、跨 Schema 元数据错配、`create_dml_task` 原位更新及报告遗漏 HTTP `"响应一致"` 统计。
+  - 前端修复 30 列宽表横滚与首列粘性固定、三段式防遮挡 `ModalDialog`（支持点击遮罩关闭）、DML 变更前后比对表高精度数值规范化（消除 `150` 与 `150.00` 误标差异）、1024×768 与 1280×620 侧栏/Logo 适配、WCAG AA 对比度恢复、`ReposPage` `#root` ID 冲突及缺失 `favicon.svg` 404 问题。
+
+## 0.6.0
 
 - 采样失败提示区分集合运算、带引号标识符和无法反推的条件，展示绑定名及去除字面值的表达式。请按提示提供 values，避免相同请求反复重试。
 

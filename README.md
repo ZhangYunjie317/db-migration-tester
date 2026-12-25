@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.6.0）
+## 核心特性与功能模块（V0.7.0）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -98,7 +98,7 @@ mvn clean package
   - 双击 `start.bat`：后台启动服务、等待端口就绪并自动打开浏览器访问 `http://127.0.0.1:8080`；
   - 双击 `stop.bat`：优雅停止服务并清理残留进程。
 - **Linux / macOS 服务器使用**：
-  - 执行 `chmod +x start.sh stop.sh` 后，运行 `./start.sh` 启动、`./stop.sh` 停止。
+  - 执行 `chmod +x start.sh stop.sh` 后，运行 `./start.sh` 启动、`./stop.sh` 停止（支持按 `PORT` 精准关闭指定端口实例）。
 
 脚本支持通过环境变量自定义运行参数：
 
@@ -137,14 +137,14 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ---
 
-## V0.6.0 核心能力详解
+## V0.7.0 核心能力详解
 
-### 1. 高规模深度性能架构（V0.5.0 重点升级）
+### 1. 高规模深度性能架构（V0.5.0 ~ V0.7.0 持续演进）
 
-针对大规模用例库、高频批量回归与大型 Git 仓库场景，V0.5.0 对前后端全链路实施了六项深度性能优化：
+针对大规模用例库、高频批量回归、大型 Git 仓库与真实跨机房高延迟数据库场景，平台对前后端全链路实施了深度性能优化：
 
 - **轻量 `/api/meta` 与服务端分页**：首屏加载改用轻量 `/api/meta` 元数据接口，用例列表与执行记录页全面切换为后端 SQL 下推分页（`/api/cases/query`、`/api/runs/query`），结果详情弹窗支持**按需懒加载 JSON 明细与 100 行分页渲染**，在海量用例与大结果集下保持流畅交互。
-- **高并发批量回归与采样流水线**：批量 SELECT 回归提升至 **6 路并发**、批量参数采样提升至 **4 路并发**，配合**索引去重**与**节流任务落盘**显著降低锁竞争与写放大。
+- **高并发批量回归与采样流水线（V0.7.0 升级）**：批量 SELECT 回归升级至 **8 路并发**、批量参数采样升级至 **6 路并发**（单源连接池扩至 16、查询池 24 线程、采样池 16 线程），只读 SELECT 保持默认 `autoCommit=true` 消除每次 4 次多余网络 RTT 并开启 `setFetchSize(200)`；全链路并发建连内置中断/异常连接守卫杜绝泄漏。
 - **零 RTT JDBC 连接池复用**：连接池引入 **30 秒健康宽限期**内免探活零 RTT 复用、**默认 Schema 缓存**与**空闲连接自动回收**，大幅削减短查询与批量任务的建连与网络往返开销。
 - **H2 紧凑 JSON 存储**：H2 数据库持久化层切换为紧凑 JSON 序列化存储，减少磁盘占用与读写反序列化耗时。
 - **零缩进 `ResultComparator` 比对热路径**：移除 `ResultComparator` 热循环中的冗余格式化（pretty-print）开销，显著加速大结果集逐行比对并降低 GC 压力。
@@ -169,7 +169,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ### 2. 并发执行与批量提速
 
-- **双库并发 SELECT**：源库（Oracle）与目标库（GaussDB/openGauss）并行拉取查询结果，结合 6 路批量并发显著缩短单条与批量回归耗时。
+- **双库并发 SELECT**：源库（Oracle）与目标库（GaussDB/openGauss）并行建连并拉取查询结果，结合 **8 路批量并发**显著缩短单条与批量回归耗时。
 - **并发参数预验证与采样**：批量执行与参数校验阶段并发探活双端命中情况，快速标记就绪用例与跳过原因。
 - **批量并发 HTTP 回归**：支持通过 `/api/apiBatchRun` 接口与前端批量勾选执行，对多个微服务接口并行发起双端比对。
 
@@ -188,9 +188,9 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 仅连接获授权的测试库，**默认回滚**。用例中的业务键填写两端对应的唯一非空列名（复合键使用英文逗号；留空时按 `id` 检查，仅在校验结果集内检查唯一性，不推断数据库主键）。
 
 - **完整 DML 校验规则**：`INSERT` 比对写入前后完整结果并核对新增键与既有记录不变；`UPDATE` 支持带表别名的语句，要求目标键集合稳定、赋值可验证且发生变化；`DELETE` 支持带表别名的语句，先比对删除前记录并确认删除后目标集合为空。自定义校验必须成对提供且不能替代自动核对；影响行数必须相同且大于零，任何未命中、截断、差异或缺少业务键均禁止提交。
-- **可视化执行详情对比表**：前端结果详情页直接展示 DML **变更前 / 变更后 / 自定义校验**双端结构化对比表，差异字段高亮一目了然。
+- **可视化执行详情对比表**：前端结果详情页直接展示 DML **变更前 / 变更后 / 自定义校验**双端结构化对比表，差异字段高亮一目了然，并对高精度数值格式（如 `150` 与 `150.00`）自动规范化比对避免误报。
 - **真实提交双端保护**：即使校验通过仍需明确授权；两端按顺序提交，无法保证跨库原子性，若出现单边提交警告或待确认状态，请停止重试并按运行记录逐库人工核对。
-- **智能参数采样扩展**：引入 **JSqlParser 4.6**，扩展 `SqlParameterSampler` 对 `WITH` CTE、`ROWNUM <= ?`、引号标识符、`JOIN`、`OR` 条件以及无参子查询/简单关联 `EXISTS` 的解析与采样能力；编辑器与表单完整保留高精度小数与科学计数法数值文本（拒绝指数绝对值大于 `10000` 的数字）。
+- **智能参数采样与 MyBatis 渲染扩展**：引入 **JSqlParser 4.6**，扩展 `SqlParameterSampler` 对 `WITH` CTE、Oracle 2/3 层内联视图 `ROWNUM <= ?` 分页、`TO_DATE` 日期时间掩码（`YYYY-MM-DD HH24:MI:SS`、`YYYY/MM/DD`、`YYYYMMDDHH24MISS` 等）、引号标识符、`JOIN`、`OR` 条件、双 `<foreach>` 及无参子查询/简单关联 `EXISTS` 的解析与采样能力；`MyBatisSqlRenderer` 支持独立 `<![CDATA[ ... ]]>` 片段；编辑器与表单完整保留高精度小数与科学计数法数值文本（拒绝指数绝对值大于 `10000` 的数字）。
 
 ### 5. 接口回归增强、Git 扫描提速与分页/导出优化
 
@@ -216,7 +216,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 - **`G_MCP` 禁用 HTML 转义 + 紧凑序列化 + 智能预算裁剪**：消除 SQL 中的 `\u003c`/`\u003d`/`\u003e` 转义膨胀（立省 **25%~40%** SQL Token），配合可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）与估算收敛裁剪算法避免超大响应撑爆上下文。
 - **并发编排与无锁架构**：内置 8 路并发执行池与 6 路并发采样池（批量上限提至 **20 条**）；`validate_test_parameters` 改为双库并行建连且零多余 RTT；`get_pending_cases` 先分页切片再解析正则；配置采用无锁 `volatile` 快照读取，审计采用异步防抖落盘 H2。
 - **表元数据 5 分钟 TTL 缓存与批量字典 SQL**：双库并行建连 + Oracle/openGauss 批量字典 SQL（支持 `refresh=true` 穿透缓存，按数据源 epoch 自动失效，精准保留 `NUMBER(p,s)`/`numeric(p,s)` 精度与小数位），并在 MCP 页面与左下角系统资源监控抽屉实时展示缓存条目与命中次数。
-- **差异与报错诊断直出**：数据差异自动直出前 5 条 `diffSamples` 核心差异列与修复后的列结构提示，执行失败直出 MyBatis 渲染后 `renderedSql` 与 `bindValues`，让 AI 一步定位根因。
+- **差异与报错诊断直出 & 协议/并发加固**：数据差异自动直出前 5 条 `diffSamples` 核心差异列（支持透传 `compareOptions`）与 4 键高风险优先精简 `columnMetaDiffs`；执行失败直出双端完整渲染 `renderedSql` 与 `bindValues`；`get_case_detail` 透出 `updatedAt`，`validate_test_parameters`/`update_test_cases` 强制支持 `expectedVersion` 乐观锁；严格遵循 JSON-RPC 2.0 规范（校验 `"jsonrpc":"2.0"` 并保留成功响应 `"id":null`），MyBatis XML 含 `&lt;=`/`&gt;=` 实体亦可准确识别 `kind`。
 
 ### 内网直连客户端配置示例
 
@@ -272,8 +272,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.6.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.6.0 React 18 + Vite 5 前端源码（11 个业务模块）
+- `pom.xml`、`src/` — V0.7.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.7.0 React 18 + Vite 5 前端源码（11 个业务模块）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录
@@ -291,9 +291,9 @@ cd frontend && npm run dev
 
 本仓库为公开仓库，严格遵守 **[SECURITY.md](SECURITY.md)**。禁止提交真实数据库账号密码、内部 JDBC 地址、银行或客户数据、私有密钥、未经授权再分发的驱动，以及机密业务源码。提交前请务必检查源代码、配置、测试数据和 `git diff`。
 
-## DevAgent 取参与用例管理
+## DevAgent / 内网 AI 取参与用例管理
 
-推荐指令：请通过 migration-tester 批量调用 `generate_test_parameters`，对未命中的用例查看失败提示，获授权后用 `query_test_data` 查询关联表并用原 caseId 调用 `validate_test_parameters`。仅汇总成功数和未解决原因，不输出真实数据，不通过网页接口绕过限制。
+推荐指令：请通过 migration-tester 批量调用 `generate_test_parameters`（上限 20 条，6 路并发），对未命中的用例查看失败提示并直接用 `query_test_data`（支持 `side="source"|"target"|"both"` 或直传 `targetId`）探查真实数据，再用原 `caseId` 调用 `validate_test_parameters`（支持批量 `items`、`expectedVersion` 乐观锁与 `runImmediately=true` 一步回放）。改写验证请用 `compare_ad_hoc_sql`，DML 安全实测请用 `run_dml_rollback`，均无需绕过 MCP 直调 REST 接口。
 
 历史派生草稿由操作人复核后在网页勾选删除，MCP 不提供自动合并或删除。
 

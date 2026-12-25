@@ -14,7 +14,7 @@
 ## 1. 项目概览与架构定位
 
 - **项目名称**：Database Migration Tester（`db-migration-tester`）
-- **当前版本**：`0.6.0`
+- **当前版本**：`0.7.0`
 - **远程仓库**：`https://github.com/ZhangYunjie317/db-migration-tester.git`（主分支 `main`）
 - **核心定位**：面向 **Oracle → GaussDB / openGauss** 数据库迁移场景的一站式 SQL 与 HTTP 接口回归测试辅助平台（**纯内网离线自用，免登录直连**）。
 - **核心交付形态**：**单一可执行 Fat JAR**（`target/db-migration-tester.jar`）+ 跨平台一键启停脚本（`start.bat`/`stop.bat`/`start.sh`/`stop.sh`），支持**完全离线运行**与**内网开箱即用**：
@@ -43,10 +43,10 @@ db-migration-tester/
 │   │   ├── controller/               # PlatformApiController (/api/**)、McpController (/mcp)、GlobalExceptionHandler
 │   │   ├── service/                  # StateService、JdbcConnectionManager、TaskService、HttpTestService、LegacyStateMigrator
 │   │   ├── engine/                   # GitScanEngine、CallIndex、MyBatisSqlRenderer、SqlClassifier、SqlParameterSampler、SqlExecutionEngine、DmlVerifier、ResultComparator
-│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector（18 项只读/草稿工具）
+│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector / McpProbe（21 项工具，默认 128k 精简目录）
 │   │   ├── report/                   # ReportService（HTML / XLSX / PDF / JSON 报告导出）
 │   │   ├── mapper/ & model/          # MyBatis Mapper 接口与实体类
-│   │   └── util/                     # CryptoService (AES-GCM)、JsonUtil
+│   │   └── util/                     # CryptoService（纯内网明文存储并兼容历史 AES-GCM 密文）、JsonUtil
 │   ├── main/resources/
 │   │   ├── application.yml           # 应用默认配置（默认 0.0.0.0:8080、开启 gzip 压缩、H2/MyBatis 配置）
 │   │   ├── schema.sql                # H2 数据库表结构与索引定义

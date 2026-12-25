@@ -9,7 +9,7 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "migration")
 public class MigrationProperties {
 
-  private String version = "0.6.0";
+  private String version = "0.7.0";
   private String dataDir = "migration-data";
   private int maxRows = 500;
   private int maxCellChars = 4096;
