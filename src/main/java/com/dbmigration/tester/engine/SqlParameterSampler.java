@@ -124,6 +124,21 @@ public class SqlParameterSampler {
     public List<String> cols = new ArrayList<String>();
     public Map<String, JsonElement> defaults = new LinkedHashMap<String, JsonElement>();
 
+    private final Map<String, String> arrayNames = new LinkedHashMap<String, String>();
+
+    void mapCollections(Map<String, String> aliases) {
+      for (String name : names) {
+        if (!name.startsWith("__frch_")) {
+          continue;
+        }
+        String alias = name.substring(7).replaceFirst("_\\d+$", "");
+        String collection = aliases.get(alias);
+        require(collection != null && !collection.isEmpty(),
+            "无法识别 foreach 元素 " + alias + "，请为每个集合使用独立 item 名并传入数组");
+        arrayNames.put(name, collection);
+      }
+    }
+
     private int offset = 0;
 
     private void add(String col, String op, BoundSqlResult src, int ix) {
@@ -488,8 +503,9 @@ public class SqlParameterSampler {
         }
       }
       for (int i = 0; i < names.size(); i++) {
-        String name = names.get(i);
-        if (has(fixed, name)) {
+        String bound = names.get(i);
+        String name = arrayNames.getOrDefault(bound, bound);
+        if (has(fixed, name) && !arrayNames.containsKey(bound)) {
           continue;
         }
         JsonElement v = row.get(i);
@@ -520,6 +536,11 @@ public class SqlParameterSampler {
           v =
               new JsonPrimitive(
                   v.getAsBigDecimal().add(BigDecimal.valueOf(">".equals(op) ? -1 : 1)));
+        }
+        if (arrayNames.containsKey(bound)) {
+          JsonArray one = new JsonArray();
+          one.add(v);
+          v = one;
         }
         put(p, name, v);
       }
@@ -658,6 +679,22 @@ public class SqlParameterSampler {
       pool.put(copy, "历史复用");
     }
 
+    // Render one placeholder per foreach. MyBatis calls these __frch_<item>_<index>.
+    Map<String, String> collections = new LinkedHashMap<String, String>();
+    Matcher tags = Pattern.compile("(?is)<foreach\\b[^>]*>").matcher(s(c, "oldScript"));
+    while (tags.find()) {
+      Matcher attrs = Pattern.compile("\\b(collection|item)\\s*=\\s*['\"]([\\w.]+)['\"]")
+          .matcher(tags.group());
+      Map<String, String> attributes = new LinkedHashMap<String, String>();
+      while (attrs.find()) {
+        attributes.put(attrs.group(1), attrs.group(2));
+      }
+      String key = attributes.get("collection");
+      String alias = attributes.get("item");
+      if (key != null && alias != null) {
+        collections.merge(alias, key, (aName, bName) -> aName.equals(bName) ? aName : "");
+      }
+    }
     JsonObject seed = base.deepCopy();
     for (String name : names) {
       if (!has(seed, name) || (seed.has(name) && seed.get(name).isJsonNull())) {
@@ -665,6 +702,13 @@ public class SqlParameterSampler {
       }
     }
 
+    for (String key : collections.values()) {
+      if (!key.isEmpty()) {
+        JsonArray probe = new JsonArray();
+        probe.add("候选");
+        put(seed, key, probe);
+      }
+    }
     String reason = "";
     require(!s(c, "source").equals(s(c, "target")), "需要不同的两端数据源");
     try (Connection a = connectionManager.connect(s(c, "source"));
@@ -676,6 +720,7 @@ public class SqlParameterSampler {
 
       try {
         Plan plan = new Plan(renderer.render(s(c, "oldScript"), seed));
+        plan.mapCollections(collections);
         SqlExecutionEngine.QUERY_LIMIT.set(36);
         JsonObject sampled = SqlExecutionEngine.executeQuery(a, plan.sample, props);
         a.rollback();

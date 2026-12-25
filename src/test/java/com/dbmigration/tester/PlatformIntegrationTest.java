@@ -128,6 +128,18 @@ class PlatformIntegrationTest {
         assertEquals(7, n(obj(stateService.getItem("cases", draftId), "params"), "id", -1));
         assertEquals("执行通过", s(callMcpTool(headers, "run_select_tests", jo("caseId", draftId)), "status"));
         assertFalse(b(stateService.getItem("cases", cid), "pending"));
+        String listSql = "<script>SELECT id FROM sample_row WHERE label='A AND B' "
+                + "<if test='accList != null and accList.size() > 0'> AND id IN "
+                + "<foreach collection='accList' item='acc' open='(' separator=',' close=')'>"
+                + "#{acc}</foreach></if></script>";
+        JsonObject listCase = original.deepCopy();
+        listCase.remove("id");
+        listCase.addProperty("oldScript", listSql);
+        listCase.addProperty("newScript", listSql);
+        String listId = s(stateService.saveItem("cases", listCase), "id");
+        JsonObject sampled = callMcpTool(headers, "generate_test_parameters", jo("caseId", listId));
+        assertTrue(b(sampled, "readyToRun"), sampled.toString());
+        assertEquals("[7]", arr(obj(stateService.getItem("cases", listId), "params"), "accList").toString());
         String nested = "SELECT a.id FROM sample_row a WHERE /* keep filters */ a.label='A AND B' "
                 + "AND EXISTS (SELECT 1 FROM events e WHERE e.row_id=a.id AND e.event_day=#{day})";
         JsonObject dated = original.deepCopy();
