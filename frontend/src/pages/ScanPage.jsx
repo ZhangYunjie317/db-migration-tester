@@ -1,9 +1,25 @@
 import React, { useEffect, useState } from 'react';
+import {
+  Download,
+  Eye,
+  GitCommitHorizontal,
+  Keyboard,
+  ScanSearch,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { prettyJson } from '../utils/jsonExact';
 import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 import JobList from '../components/JobList';
+import {
+  Button,
+  Checkbox,
+  Collapsible,
+  FormField,
+  Input,
+  Select,
+  SwitchCard,
+} from '../components/ui';
 
 function normalizeBranches(res) {
   if (!res) return [];
@@ -13,24 +29,37 @@ function normalizeBranches(res) {
     if (typeof entry === 'string') {
       const ref = entry.trim();
       if (!ref) return;
-      const prefix = fallbackType === 'tag' ? '[Tag] ' : '';
-      const suffix = currentName && ref === currentName ? '（当前）' : '';
+      const type =
+        fallbackType || (ref.startsWith('refs/tags/') ? 'tag' : 'branch');
+      const isCurrent = Boolean(currentName && ref === currentName);
+      const prefix = type === 'tag' ? '[Tag] ' : '';
+      const suffix = isCurrent ? '（当前）' : '';
       items.push({
         ref,
+        type,
+        displayName: ref,
         label: `${prefix}${ref}${suffix}`,
-        current: Boolean(currentName && ref === currentName),
+        current: isCurrent,
       });
       return;
     }
     if (typeof entry === 'object') {
       const ref = String(entry.name || entry.ref || entry.id || '').trim();
       if (!ref) return;
-      const type = entry.type || fallbackType;
-      const isCurrent = Boolean(entry.current || (currentName && ref === currentName));
+      const rawType = entry.type || fallbackType;
+      const type =
+        rawType === 'tag' || (!rawType && ref.startsWith('refs/tags/'))
+          ? 'tag'
+          : 'branch';
+      const isCurrent = Boolean(
+        entry.current || (currentName && ref === currentName),
+      );
       const prefix = type === 'tag' ? '[Tag] ' : '';
       const suffix = isCurrent ? '（当前）' : '';
       items.push({
         ref,
+        type,
+        displayName: ref,
         label: entry.label || `${prefix}${ref}${suffix}`,
         current: isCurrent,
       });
@@ -40,7 +69,8 @@ function normalizeBranches(res) {
   if (Array.isArray(res)) {
     for (const entry of res) pushEntry(entry);
   } else if (typeof res === 'object') {
-    const currentName = typeof res.current === 'string' ? res.current.trim() : '';
+    const currentName =
+      typeof res.current === 'string' ? res.current.trim() : '';
     if (Array.isArray(res.branches)) {
       for (const b of res.branches) pushEntry(b, 'branch', currentName);
     }
@@ -206,6 +236,13 @@ export default function ScanPage({
       await onImportCases(list);
     });
 
+  const allChecked =
+    scanResult.length > 0 && scanResult.every((_, i) => checkedCases.has(i));
+  const someChecked =
+    scanResult.length > 0 &&
+    !allChecked &&
+    scanResult.some((_, i) => checkedCases.has(i));
+
   return (
     <>
       <div className="card">
@@ -214,166 +251,215 @@ export default function ScanPage({
           每个微服务可选择不同分支/标签与 Commit。扫描仅读取版本快照，不切换本地分支。
         </div>
 
-        {(repos || []).map((x) => {
-          const cfg = getSetting(x.id);
-          const list = scanLists[x.id];
-          const branchItems = branchesMap[x.id] || [];
-          const choices = list
-            ? list.map((c) => ({
-                id: c.id,
-                name: `${c.id.slice(0, 8)} ${c.message}${c.parents > 1 ? '（合并）' : ''}`,
-              }))
-            : [];
-          if (
-            list &&
-            cfg.before &&
-            !choices.some((c) => c.id === cfg.before)
-          ) {
-            choices.push({
-              id: cfg.before,
-              name: `${cfg.before.slice(0, 8)} · 父提交`,
-            });
-          }
+        <div className="space-y-3">
+          {(repos || []).map((x) => {
+            const cfg = getSetting(x.id);
+            const list = scanLists[x.id];
+            const branchItems = branchesMap[x.id] || [];
+            const loadingCommits = busyKey === `loadCommits:${x.id}`;
 
-          return (
-            <div className="box" key={x.id} style={{ marginBottom: 10 }}>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  className="scan-check"
-                  checked={Boolean(cfg.checked)}
-                  onChange={(e) =>
-                    updateSetting(x.id, { checked: e.target.checked })
-                  }
-                />
-                {x.name}
-              </label>
-              <button
-                type="button"
-                className="quiet"
-                disabled={busyKey === `loadCommits:${x.id}`}
-                aria-busy={busyKey === `loadCommits:${x.id}` ? 'true' : undefined}
-                onClick={() => handleLoadCommits(x)}
-              >
-                读取 Commit
-              </button>
-              <div id={`commit-${x.id}`}>
-                {list ? (
-                  <>
-                    {branchItems.length > 0 ? (
-                      <>
-                        <label htmlFor={`branch-${x.id}`}>分支 / 标签</label>
-                        <select
-                          id={`branch-${x.id}`}
-                          value={cfg.ref || ''}
-                          disabled={busyKey === `loadCommits:${x.id}`}
-                          onChange={(e) => handleChangeRef(x, e.target.value)}
+            const branchOptions = [
+              {
+                value: '',
+                label: '当前 HEAD（默认）',
+                searchText: 'HEAD 默认 当前',
+              },
+              ...branchItems.map((b) => {
+                const isTag =
+                  b.type === 'tag' ||
+                  (!b.type && String(b.label || '').startsWith('[Tag]'));
+                return {
+                  value: b.ref,
+                  label: b.displayName || b.ref,
+                  mono: true,
+                  group: isTag ? '标签' : '分支',
+                  badge: b.current ? '当前' : undefined,
+                  badgeTone: b.current ? 'brand' : undefined,
+                  searchText: `${b.ref} ${b.label || ''} ${isTag ? 'tag 标签' : 'branch 分支'}`,
+                };
+              }),
+            ];
+
+            const commitOptions = list
+              ? list.map((c) => ({
+                  value: c.id,
+                  label: `${c.id.slice(0, 8)} ${c.message || ''}`.trim(),
+                  mono: true,
+                  badge: c.parents > 1 ? '合并' : undefined,
+                  badgeTone: c.parents > 1 ? 'amber' : undefined,
+                  searchText: `${c.id} ${c.message || ''}`,
+                }))
+              : [];
+            if (
+              list &&
+              cfg.before &&
+              !commitOptions.some((c) => c.value === cfg.before)
+            ) {
+              commitOptions.push({
+                value: cfg.before,
+                label: `${cfg.before.slice(0, 8)} · 父提交`,
+                mono: true,
+                searchText: `${cfg.before} 父提交`,
+              });
+            }
+
+            return (
+              <div className="box" key={x.id}>
+                <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+                  <Checkbox
+                    id={`scan-check-${x.id}`}
+                    className="scan-check"
+                    label={x.name}
+                    checked={Boolean(cfg.checked)}
+                    onCheckedChange={(checked) =>
+                      updateSetting(x.id, { checked })
+                    }
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={loadingCommits}
+                    onClick={() => handleLoadCommits(x)}
+                  >
+                    {loadingCommits ? null : (
+                      <GitCommitHorizontal className="h-3.5 w-3.5" />
+                    )}
+                    读取 Commit
+                  </Button>
+                </div>
+
+                <div id={`commit-${x.id}`} className="space-y-3">
+                  {list ? (
+                    <>
+                      {branchItems.length > 0 ? (
+                        <FormField label="分支 / 标签" htmlFor={`branch-${x.id}`}>
+                          <Select
+                            id={`branch-${x.id}`}
+                            value={cfg.ref || ''}
+                            disabled={loadingCommits}
+                            options={branchOptions}
+                            searchable
+                            searchPlaceholder="搜索分支或标签…"
+                            placeholder="当前 HEAD（默认）"
+                            onChange={(val) => handleChangeRef(x, val)}
+                          />
+                        </FormField>
+                      ) : null}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <FormField
+                          label="改造前 Commit"
+                          htmlFor={`before-${x.id}`}
                         >
-                          <option value="">当前 HEAD（默认）</option>
-                          {branchItems.map((b) => (
-                            <option key={b.ref} value={b.ref}>
-                              {b.label}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    ) : null}
+                          <Select
+                            id={`before-${x.id}`}
+                            value={cfg.before}
+                            options={commitOptions}
+                            searchable
+                            searchPlaceholder="搜索 SHA 或提交摘要…"
+                            placeholder="请选择改造前 Commit"
+                            onChange={(val) =>
+                              updateSetting(x.id, { before: val })
+                            }
+                          />
+                        </FormField>
 
-                    <label htmlFor={`before-${x.id}`}>改造前 Commit</label>
-                    <select
-                      id={`before-${x.id}`}
-                      value={cfg.before}
-                      onChange={(e) =>
-                        updateSetting(x.id, { before: e.target.value })
-                      }
-                    >
-                      <option value="">请选择</option>
-                      {choices.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+                        <FormField
+                          label="改造后 Commit"
+                          htmlFor={`after-${x.id}`}
+                        >
+                          <Select
+                            id={`after-${x.id}`}
+                            value={cfg.after}
+                            options={commitOptions}
+                            searchable
+                            searchPlaceholder="搜索 SHA 或提交摘要…"
+                            placeholder="请选择改造后 Commit"
+                            onChange={(nextAfter) => {
+                              const matched = list.find(
+                                (c) => c.id === nextAfter,
+                              );
+                              updateSetting(x.id, {
+                                after: nextAfter,
+                                before: matched?.parent || '',
+                              });
+                            }}
+                          />
+                        </FormField>
+                      </div>
 
-                    <label htmlFor={`after-${x.id}`}>改造后 Commit</label>
-                    <select
-                      id={`after-${x.id}`}
-                      value={cfg.after}
-                      onChange={(e) => {
-                        const nextAfter = e.target.value;
-                        const matched = list.find((c) => c.id === nextAfter);
-                        updateSetting(x.id, {
-                          after: nextAfter,
-                          before: matched?.parent || '',
-                        });
-                      }}
-                    >
-                      <option value="">请选择</option>
-                      {choices.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-
-                    <div className="row" style={{ marginTop: 8 }}>
-                      <span className="muted">
-                        当前分支历史，默认与第一父提交比较，可另选起点。
-                      </span>
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => handleManualCommit(x.id)}
+                      <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                        <span className="muted">
+                          当前分支历史，默认与第一父提交比较，可另选起点。
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => handleManualCommit(x.id)}
+                        >
+                          <Keyboard className="h-3.5 w-3.5" />
+                          手填提交 ID
+                        </Button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <FormField
+                        label="改造前 Commit"
+                        htmlFor={`before-${x.id}`}
                       >
-                        手填提交 ID
-                      </button>
+                        <Input
+                          id={`before-${x.id}`}
+                          mono
+                          allowClear
+                          placeholder="输入 Commit SHA 或分支名"
+                          value={cfg.before}
+                          onChange={(e) =>
+                            updateSetting(x.id, { before: e.target.value })
+                          }
+                        />
+                      </FormField>
+                      <FormField
+                        label="改造后 Commit"
+                        htmlFor={`after-${x.id}`}
+                      >
+                        <Input
+                          id={`after-${x.id}`}
+                          mono
+                          allowClear
+                          placeholder="输入 Commit SHA 或分支名"
+                          value={cfg.after}
+                          onChange={(e) =>
+                            updateSetting(x.id, { after: e.target.value })
+                          }
+                        />
+                      </FormField>
                     </div>
-                  </>
-                ) : (
-                  <>
-                    <label htmlFor={`before-${x.id}`}>改造前 Commit</label>
-                    <input
-                      id={`before-${x.id}`}
-                      type="text"
-                      value={cfg.before}
-                      onChange={(e) =>
-                        updateSetting(x.id, { before: e.target.value })
-                      }
-                    />
-                    <label htmlFor={`after-${x.id}`}>改造后 Commit</label>
-                    <input
-                      id={`after-${x.id}`}
-                      type="text"
-                      value={cfg.after}
-                      onChange={(e) =>
-                        updateSetting(x.id, { after: e.target.value })
-                      }
-                    />
-                  </>
-                )}
+                  )}
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
 
-        <label className="check">
-          <input
-            type="checkbox"
+        <div className="mt-3.5 mb-3.5">
+          <SwitchCard
             id="deep"
+            title="深度分析接口调用"
+            description="追踪 JavaParser Controller → Service → Mapper 调用链（较慢，默认仅扫描 SQL）"
             checked={scanDeep}
-            onChange={(e) => setScanDeep(e.target.checked)}
+            onCheckedChange={setScanDeep}
           />
-          深度分析接口调用（较慢，默认仅扫描 SQL）
-        </label>
-        <button
-          type="button"
-          className="primary"
-          disabled={busyKey === 'scan'}
-          aria-busy={busyKey === 'scan' ? 'true' : undefined}
+        </div>
+
+        <Button
+          variant="primary"
+          loading={busyKey === 'scan'}
           onClick={handleScan}
         >
+          {busyKey === 'scan' ? null : <ScanSearch className="h-4 w-4" />}
           扫描所选微服务
-        </button>
+        </Button>
       </div>
 
       <JobList
@@ -393,22 +479,25 @@ export default function ScanPage({
       <div className="card" ref={resultsCardRef}>
         <h2>变更结果</h2>
         <div className="toolbar">
-          <button
-            type="button"
-            className="quiet"
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!scanResult.length}
             onClick={handleToggleScanAll}
           >
             全选 / 取消
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={busyKey === 'importCases'}
-            aria-busy={busyKey === 'importCases' ? 'true' : undefined}
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={busyKey === 'importCases'}
             onClick={handleImport}
           >
+            {busyKey === 'importCases' ? null : (
+              <Download className="h-3.5 w-3.5" />
+            )}
             将勾选变更加入测试用例
-          </button>
+          </Button>
           <span className="muted">
             {scanResult.length} 个待测试项 / {scanChanges.length} 个修改文件
           </span>
@@ -418,7 +507,16 @@ export default function ScanPage({
           <table>
             <thead>
               <tr>
-                <th>选择</th>
+                <th className="w-10">
+                  <Checkbox
+                    aria-label="全选变更"
+                    checked={
+                      allChecked ? true : someChecked ? 'indeterminate' : false
+                    }
+                    disabled={!scanResult.length}
+                    onCheckedChange={handleToggleScanAll}
+                  />
+                </th>
                 <th>SQL / 文件</th>
                 <th>状态</th>
                 <th>操作</th>
@@ -429,12 +527,11 @@ export default function ScanPage({
                 scanResult.map((x, i) => (
                   <tr key={x.id || i}>
                     <td>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         className="case-check"
+                        aria-label={`选择 ${x.name || i + 1}`}
                         checked={checkedCases.has(i)}
-                        onChange={(e) => {
-                          const on = e.target.checked;
+                        onCheckedChange={(on) => {
                           setCheckedCases((prev) => {
                             const next = new Set(prev);
                             if (on) next.add(i);
@@ -455,13 +552,14 @@ export default function ScanPage({
                       <Badge text={x.status} />
                     </td>
                     <td className="cell-actions">
-                      <button
-                        type="button"
-                        className="quiet"
+                      <Button
+                        variant="outline"
+                        size="xs"
                         onClick={() => onPreviewScan(x)}
                       >
+                        <Eye className="h-3.5 w-3.5" />
                         查看差异
-                      </button>
+                      </Button>
                     </td>
                   </tr>
                 ))
@@ -476,10 +574,9 @@ export default function ScanPage({
           </table>
         </div>
 
-        <details>
-          <summary>全部文件变化</summary>
-          <pre>{prettyJson(scanChanges)}</pre>
-        </details>
+        <Collapsible title="全部文件变化" className="mt-3">
+          <pre className="m-0">{prettyJson(scanChanges)}</pre>
+        </Collapsible>
       </div>
     </>
   );

@@ -1,6 +1,16 @@
 import React, { useEffect, useState } from 'react';
+import { Copy, Power, RotateCcw, Save } from 'lucide-react';
 import { prettyJson } from '../utils/jsonExact';
 import Badge from '../components/Badge';
+import {
+  Button,
+  CodeTextarea,
+  Collapsible,
+  FormField,
+  NumberStepper,
+  SwitchCard,
+  Textarea,
+} from '../components/ui';
 
 function formatHitRate(rate) {
   if (typeof rate === 'string') return rate;
@@ -64,6 +74,10 @@ export default function McpPage({
     metadataCache &&
     (typeof metadataCache.size === 'number' ||
       typeof metadataCache.hits === 'number');
+
+  const safeBudget = Number.isFinite(Number(maxResponseChars))
+    ? Math.max(2000, Math.min(60000, Number(maxResponseChars)))
+    : 12000;
 
   const handleCopyConfig = () =>
     runAction('mcpCopy', async () => {
@@ -173,134 +187,169 @@ export default function McpPage({
       </div>
 
       <div className="toolbar">
-        <button
-          type="button"
-          className={mcp.enabled ? 'quiet' : 'primary'}
-          disabled={busyKey === 'mcpToggle'}
-          aria-busy={busyKey === 'mcpToggle' ? 'true' : undefined}
+        <Button
+          variant={mcp.enabled ? 'outline' : 'primary'}
+          size="sm"
+          loading={busyKey === 'mcpToggle'}
           onClick={handleToggle}
         >
+          {busyKey === 'mcpToggle' ? null : <Power className="h-3.5 w-3.5" />}
           {mcp.enabled ? '关闭服务' : '启用服务'}
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === 'mcpCopy'}
-          aria-busy={busyKey === 'mcpCopy' ? 'true' : undefined}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          loading={busyKey === 'mcpCopy'}
           onClick={handleCopyConfig}
         >
+          {busyKey === 'mcpCopy' ? null : <Copy className="h-3.5 w-3.5" />}
           复制配置 JSON
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === 'resetRules'}
-          aria-busy={busyKey === 'resetRules' ? 'true' : undefined}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          loading={busyKey === 'resetRules'}
           onClick={handleReset}
         >
+          {busyKey === 'resetRules' ? null : (
+            <RotateCcw className="h-3.5 w-3.5" />
+          )}
           恢复默认描述
-        </button>
+        </Button>
       </div>
 
-      <div className="mcp-toggle-box">
-        <label htmlFor="mcp-compact-catalog" className="mcp-toggle-label">
-          <input
-            id="mcp-compact-catalog"
-            type="checkbox"
-            checked={compactCatalog}
-            onChange={(e) => setCompactCatalog(e.target.checked)}
-          />
-          <span>128k 精简工具目录</span>
-        </label>
-        <p className="mcp-toggle-desc">
-          默认向 AI 隐藏重叠旧入口，节省约 55%~60% 每轮 System Prompt 工具目录 Token；老工具名{' '}
-          <code>tools/call</code> 仍 100% 兼容
-        </p>
-      </div>
+      <div className="space-y-4 mt-3">
+        <SwitchCard
+          id="mcp-compact-catalog"
+          title="128k 精简工具目录"
+          badge="省 55%~60% Token"
+          description="默认向 AI 隐藏重叠旧入口，节省约 55%~60% 每轮 System Prompt 工具目录 Token；老工具名 tools/call 仍 100% 兼容。"
+          checked={compactCatalog}
+          onCheckedChange={setCompactCatalog}
+        />
 
-      <label htmlFor="mcp-budget">
-        单次响应最大字符预算（面向 128k 上下文防撑爆，范围 2000–60000，默认 12000）
-      </label>
-      <input
-        id="mcp-budget"
-        type="number"
-        min={2000}
-        max={60000}
-        step={1000}
-        value={maxResponseChars}
-        onChange={(e) => setMaxResponseChars(e.target.value)}
-      />
-
-      <label htmlFor="guide">AI 分析指引</label>
-      <textarea
-        id="guide"
-        value={guide}
-        onChange={(e) => setGuide(e.target.value)}
-      />
-
-      {ruleKeys.map((k) => (
-        <details key={k}>
-          <summary>{k}</summary>
-          <label htmlFor={`tool-${k}`}>调用说明</label>
-          <textarea
-            id={`tool-${k}`}
-            value={rules[k] || ''}
-            onChange={(e) =>
-              setRules((prev) => ({ ...prev, [k]: e.target.value }))
-            }
-          />
-        </details>
-      ))}
-
-      <div style={{ marginTop: 10 }}>
-        <button
-          type="button"
-          className="primary"
-          disabled={busyKey === 'mcpSave'}
-          aria-busy={busyKey === 'mcpSave' ? 'true' : undefined}
-          onClick={handleSave}
+        <FormField
+          label="单次响应最大字符预算"
+          htmlFor="mcp-budget"
+          hint="面向 128k 上下文防撑爆，范围 2,000–60,000 字符，默认 12,000 字符。"
         >
-          保存 MCP 配置与规则
-        </button>
-      </div>
+          <div className="flex items-center gap-3.5 flex-wrap">
+            <div className="flex-1 min-w-[200px] flex flex-col gap-1">
+              <input
+                type="range"
+                min={2000}
+                max={60000}
+                step={1000}
+                aria-label="单次响应最大字符预算滑块"
+                value={safeBudget}
+                onChange={(e) => setMaxResponseChars(Number(e.target.value))}
+                className="ui-native-reset w-full h-1.5 rounded-full bg-[#dce5ed] accent-[#0f766e] cursor-pointer"
+              />
+              <div className="flex justify-between text-[11px] font-mono text-[#647b8f]">
+                <span>2,000</span>
+                <span>12,000（默认）</span>
+                <span>60,000</span>
+              </div>
+            </div>
+            <NumberStepper
+              id="mcp-budget"
+              min={2000}
+              max={60000}
+              step={1000}
+              suffix="字符"
+              value={maxResponseChars}
+              onChange={setMaxResponseChars}
+              className="w-[175px]"
+            />
+          </div>
+        </FormField>
 
-      <details>
-        <summary>最近调用审计（{auditRows.length} 条）</summary>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>工具</th>
-                <th>状态</th>
-                <th>耗时</th>
-                <th>预算截断</th>
-              </tr>
-            </thead>
-            <tbody>
-              {auditRows.length ? (
-                auditRows.map((x, idx) => (
-                  <tr key={`${x.time}-${x.tool}-${idx}`}>
-                    <td className="cell-num">{x.time}</td>
-                    <td className="mon-mono">{x.tool}</td>
-                    <td>{x.ok ? '成功' : '失败'}</td>
-                    <td className="cell-num">
-                      {typeof x.ms === 'number' ? `${x.ms} ms` : '-'}
-                    </td>
-                    <td>{x.truncated ? '已裁剪' : '-'}</td>
-                  </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={5} className="muted">
-                    暂无记录
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+        <CodeTextarea
+          id="guide"
+          label="AI 分析指引"
+          badge="Prompt"
+          minHeight={110}
+          value={guide}
+          onChange={(e) => setGuide(e.target.value)}
+        />
+
+        {ruleKeys.length > 0 ? (
+          <div className="space-y-2">
+            {ruleKeys.map((k) => (
+              <Collapsible key={k} title={k}>
+                <FormField label="调用说明" htmlFor={`tool-${k}`}>
+                  <Textarea
+                    id={`tool-${k}`}
+                    rows={3}
+                    value={rules[k] || ''}
+                    onChange={(e) =>
+                      setRules((prev) => ({ ...prev, [k]: e.target.value }))
+                    }
+                  />
+                </FormField>
+              </Collapsible>
+            ))}
+          </div>
+        ) : null}
+
+        <div>
+          <Button
+            variant="primary"
+            loading={busyKey === 'mcpSave'}
+            onClick={handleSave}
+          >
+            {busyKey === 'mcpSave' ? null : <Save className="h-3.5 w-3.5" />}
+            保存 MCP 配置与规则
+          </Button>
         </div>
-      </details>
+
+        <Collapsible title={`最近调用审计（${auditRows.length} 条）`}>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>工具</th>
+                  <th>状态</th>
+                  <th>耗时</th>
+                  <th>预算截断</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditRows.length ? (
+                  auditRows.map((x, idx) => (
+                    <tr key={`${x.time}-${x.tool}-${idx}`}>
+                      <td className="cell-num">{x.time}</td>
+                      <td className="mon-mono">{x.tool}</td>
+                      <td>
+                        <span
+                          className={
+                            x.ok
+                              ? 'text-[#0b6b5c] font-medium'
+                              : 'text-[#b91c1c] font-medium'
+                          }
+                        >
+                          {x.ok ? '成功' : '失败'}
+                        </span>
+                      </td>
+                      <td className="cell-num">
+                        {typeof x.ms === 'number' ? `${x.ms} ms` : '-'}
+                      </td>
+                      <td>{x.truncated ? '已裁剪' : '-'}</td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={5} className="muted">
+                      暂无记录
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Collapsible>
+      </div>
     </div>
   );
 }

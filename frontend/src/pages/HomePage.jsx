@@ -1,15 +1,29 @@
 import React, { useMemo } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ChevronRight,
+  ClipboardCheck,
+  Database,
+  ExternalLink,
+  FileCode2,
+  FolderGit2,
+  GitCompareArrows,
+  HardDrive,
+  RotateCcw,
+} from 'lucide-react';
 import { isActiveTask } from '../utils/sqlHelpers';
 import Badge from '../components/Badge';
 import JobList from '../components/JobList';
+import { Button } from '../components/ui';
 
 const WORKFLOW_STEPS = [
-  ['drivers', '上传驱动'],
-  ['sources', '连接数据源'],
-  ['repos', '添加微服务'],
-  ['scan', '扫描变更'],
-  ['cases', '生成用例并测试'],
-  ['runs', '查看结果'],
+  ['drivers', '上传驱动', HardDrive],
+  ['sources', '连接数据源', Database],
+  ['repos', '添加微服务', FolderGit2],
+  ['scan', '扫描变更', GitCompareArrows],
+  ['cases', '生成用例并测试', FileCode2],
+  ['runs', '查看结果', ClipboardCheck],
 ];
 
 export default function HomePage({
@@ -50,42 +64,93 @@ export default function HomePage({
     state.stats?.pendingCaseCount ??
     (state.cases || []).filter((x) => x.pending).length;
 
+  const activeTaskCount = (tasks || []).filter(isActiveTask).length;
+
   const metrics = [
-    ['已接入微服务', (state.repos || []).length, 'repos'],
-    ['SQL 用例', caseCount, 'cases'],
-    ['待补充参数', pendingCaseCount, 'cases'],
-    ['运行中的任务', (tasks || []).filter(isActiveTask).length, 'jobs'],
+    {
+      label: '已接入微服务',
+      count: (state.repos || []).length,
+      target: 'repos',
+      Icon: FolderGit2,
+      tone: 'brand',
+    },
+    {
+      label: 'SQL 用例',
+      count: caseCount,
+      target: 'cases',
+      Icon: FileCode2,
+      tone: 'brand',
+    },
+    {
+      label: '待补充参数',
+      count: pendingCaseCount,
+      target: 'cases',
+      Icon: AlertTriangle,
+      tone: pendingCaseCount > 0 ? 'amber' : 'neutral',
+    },
+    {
+      label: '运行中的任务',
+      count: activeTaskCount,
+      target: 'jobs',
+      Icon: Activity,
+      tone: activeTaskCount > 0 ? 'brand' : 'neutral',
+    },
   ];
 
   return (
     <>
       <div className="grid">
-        {metrics.map(([label, count, target]) => (
-          <button
-            key={label}
-            type="button"
-            className="card metric"
-            onClick={() => onNavigate(target)}
-          >
-            <span>{label}</span>
-            <div className="stat">{count}</div>
-          </button>
-        ))}
+        {metrics.map(({ label, count, target, Icon, tone }) => {
+          const iconBg =
+            tone === 'amber'
+              ? 'bg-[#fff6e0] text-[#b45309]'
+              : tone === 'brand'
+                ? 'bg-[#e9f7f5] text-[#0f766e]'
+                : 'bg-[#eef4f7] text-[#52687c]';
+
+          return (
+            <button
+              key={label}
+              type="button"
+              className="card metric"
+              onClick={() => onNavigate(target)}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span>{label}</span>
+                <span
+                  className={`w-7 h-7 rounded-md flex items-center justify-center shrink-0 ${iconBg}`}
+                >
+                  <Icon className="h-4 w-4" />
+                </span>
+              </div>
+              <div className="stat">{count}</div>
+            </button>
+          );
+        })}
       </div>
 
       <div className="card">
         <h2>迁移测试流程</h2>
         <div className="row steps">
-          {WORKFLOW_STEPS.map(([target, label], idx) => (
+          {WORKFLOW_STEPS.map(([target, label, StepIcon], idx) => (
             <React.Fragment key={target}>
-              {idx > 0 ? <i>›</i> : null}
-              <button
-                type="button"
-                className="quiet"
+              {idx > 0 ? (
+                <ChevronRight
+                  className="h-4 w-4 text-[#8ca2b3] shrink-0"
+                  aria-hidden="true"
+                />
+              ) : null}
+              <Button
+                variant="outline"
+                size="md"
                 onClick={() => onNavigate(target)}
               >
-                {label}
-              </button>
+                <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#e6f7f5] text-[#0f766e] text-[11px] font-semibold leading-none shrink-0">
+                  {idx + 1}
+                </span>
+                <StepIcon className="h-3.5 w-3.5 text-[#4b6478] shrink-0" />
+                <span>{label}</span>
+              </Button>
             </React.Fragment>
           ))}
         </div>
@@ -128,21 +193,23 @@ export default function HomePage({
                       <Badge text={x.status} />
                     </td>
                     <td className="cell-actions">
-                      <button
-                        type="button"
-                        className="quiet"
+                      <Button
+                        variant="outline"
+                        size="xs"
                         onClick={() => onOpenRun(x.id)}
                       >
-                        详情
-                      </button>
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>详情</span>
+                      </Button>
                       {caseIds.has(x.caseId) ? (
-                        <button
-                          type="button"
-                          className="quiet"
+                        <Button
+                          variant="outline"
+                          size="xs"
                           onClick={() => onOpenCase(x.caseId)}
                         >
-                          重新测试
-                        </button>
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span>重新测试</span>
+                        </Button>
                       ) : null}
                     </td>
                   </tr>

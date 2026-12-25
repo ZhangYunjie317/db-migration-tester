@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
 import { buildClientAlignment, hasColumnMetaWarning } from '../utils/uiHelpers';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
+import { Button, Checkbox, Collapsible, Input } from './ui';
 
 function formatAnyValue(val) {
   if (val === null || val === undefined) return 'NULL';
@@ -31,31 +33,29 @@ function TablePager({ total, start, end, page, totalPages, showAll, onPageChange
       <div className="row" style={{ gap: 6 }}>
         {!showAll ? (
           <>
-            <button
-              type="button"
-              className="quiet"
+            <Button
+              variant="outline"
+              size="xs"
               disabled={page <= 0}
               onClick={() => onPageChange(Math.max(0, page - 1))}
             >
-              上一页
-            </button>
-            <button
-              type="button"
-              className="quiet"
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一页</span>
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
               disabled={page >= totalPages - 1}
               onClick={() => onPageChange(Math.min(totalPages - 1, page + 1))}
             >
-              下一页
-            </button>
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </Button>
           </>
         ) : null}
-        <button
-          type="button"
-          className="quiet"
-          onClick={onToggleAll}
-        >
+        <Button variant="outline" size="xs" onClick={onToggleAll}>
           {showAll ? '分页显示' : '展开全部'}
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -248,6 +248,7 @@ function DmlCompareSection({
   emptyStringAsNull,
   defaultOpen,
 }) {
+  const onlyRowsId = useId();
   const [onlyRows, setOnlyRows] = useState(true);
 
   const aligned = useMemo(
@@ -267,21 +268,25 @@ function DmlCompareSection({
     aligned?.pairs && aligned.diffs > 0 ? ` · ${aligned.diffs} 行差异` : '';
 
   return (
-    <details open={defaultOpen}>
-      <summary>
-        {title}（Oracle {oCount} 行 / GaussDB {gCount} 行{statusSuffix}
-        {diffSuffix}）
-      </summary>
+    <Collapsible
+      title={title}
+      badge={
+        <span className="text-xs font-normal text-[#52687c]">
+          Oracle {oCount} 行 / GaussDB {gCount} 行{statusSuffix}
+          {diffSuffix}
+        </span>
+      }
+      defaultOpen={Boolean(defaultOpen)}
+      className="mt-3"
+    >
       {aligned?.pairs ? (
-        <div className="row" style={{ marginBottom: 6 }}>
-          <label className="check" style={{ margin: 0 }}>
-            <input
-              type="checkbox"
-              checked={onlyRows}
-              onChange={(e) => setOnlyRows(e.target.checked)}
-            />
-            仅显示差异字段
-          </label>
+        <div className="row mb-2">
+          <Checkbox
+            id={onlyRowsId}
+            label="仅显示差异字段"
+            checked={onlyRows}
+            onCheckedChange={setOnlyRows}
+          />
         </div>
       ) : null}
       <CompareTable
@@ -290,7 +295,7 @@ function DmlCompareSection({
         aligned={aligned}
         onlyRows={onlyRows}
       />
-    </details>
+    </Collapsible>
   );
 }
 
@@ -304,19 +309,17 @@ function ColumnMetaDiffsSection({ diffs }) {
 
   if (!Array.isArray(diffs) || diffs.length === 0) return null;
   return (
-    <details
+    <Collapsible
+      title={`列类型元数据差异（${diffs.length} 项）`}
+      badge={
+        hasWarning ? (
+          <span className="badge warning">含需复核 / 不兼容项</span>
+        ) : null
+      }
       open={open}
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onOpenChange={setOpen}
+      className="mt-3 mb-3"
     >
-      <summary>
-        列类型元数据差异（{diffs.length} 项）
-        {hasWarning ? (
-          <>
-            {' '}
-            <span className="badge warning">含需复核 / 不兼容项</span>
-          </>
-        ) : null}
-      </summary>
       <div className="table-wrap">
         <table>
           <thead>
@@ -365,7 +368,7 @@ function ColumnMetaDiffsSection({ diffs }) {
           </tbody>
         </table>
       </div>
-    </details>
+    </Collapsible>
   );
 }
 
@@ -447,10 +450,9 @@ function HttpRunSection({ run }) {
       ) : null}
 
       {hasBody ? (
-        <details>
-          <summary>响应正文对比</summary>
+        <Collapsible title="响应正文对比" className="mt-3">
           <DiffBox left={oracle.body || ''} right={gauss.body || ''} />
-        </details>
+        </Collapsible>
       ) : null}
     </>
   );
@@ -513,40 +515,40 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
       </div>
       {err ? <p className="issue">{err}</p> : null}
       {run.retryStatus ? (
-        <p>
-          原记录保留 · {run.retryStatus}{' '}
+        <div className="row my-2">
+          <span>原记录保留 · {run.retryStatus}</span>
           {run.retryId ? (
-            <button
-              type="button"
-              className="quiet"
+            <Button
+              variant="outline"
+              size="xs"
               onClick={() => onOpenRun(run.retryId)}
             >
               查看替代参数复测
-            </button>
+            </Button>
           ) : null}
-        </p>
+        </div>
       ) : null}
       {run.retryOf ? (
-        <button
-          type="button"
-          className="quiet"
-          onClick={() => onOpenRun(run.retryOf)}
-        >
-          原始差异
-        </button>
+        <div className="my-2">
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => onOpenRun(run.retryOf)}
+          >
+            原始差异
+          </Button>
+        </div>
       ) : null}
       {run.params ? (
-        <details>
-          <summary>本次绑定参数</summary>
-          <pre>{prettyJson(run.params)}</pre>
-        </details>
+        <Collapsible title="本次绑定参数" className="mt-3">
+          <pre className="m-0">{prettyJson(run.params)}</pre>
+        </Collapsible>
       ) : null}
       {run.mode && run.type !== 'SELECT' ? <p>{run.mode}</p> : null}
       {run.old ? (
-        <details>
-          <summary>查看执行 SQL 差异</summary>
+        <Collapsible title="查看执行 SQL 差异" className="mt-3">
           <DiffBox left={run.old.sql} right={run.new?.sql} />
-        </details>
+        </Collapsible>
       ) : null}
 
       {run.type === 'HTTP' ? <HttpRunSection run={run} /> : null}
@@ -638,36 +640,42 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
             </p>
           ) : null}
           <ColumnMetaDiffsSection diffs={run.comparison?.columnMetaDiffs} />
-          <div className="row">
-            <h3>
+          <div className="row mt-3 mb-2">
+            <h3 className="m-0">
               {run.oracle.count} / {run.gauss.count} 行 · {run.oracle.ms} /{' '}
               {run.gauss.ms} ms
             </h3>
-            <input
+            <Input
               id="keys"
+              size="sm"
+              mono
+              allowClear
               placeholder="指定键，逗号分隔"
               value={keys}
               onChange={(e) => setKeys(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !aligning) {
+                  handleAlign();
+                }
+              }}
+              className="w-[210px]"
             />
-            <button
-              type="button"
-              className="quiet"
-              disabled={aligning}
-              aria-busy={aligning ? 'true' : undefined}
+            <Button
+              variant="outline"
+              size="sm"
+              loading={aligning}
               onClick={handleAlign}
             >
-              重新对齐
-            </button>
-            <label>
-              <input
-                type="checkbox"
-                id="onlyRows"
-                checked={onlyRows}
-                disabled={!aligned?.pairs}
-                onChange={(e) => setOnlyRows(e.target.checked)}
-              />{' '}
-              仅显示差异字段
-            </label>
+              {!aligning ? <RefreshCw className="h-3.5 w-3.5" /> : null}
+              <span>重新对齐</span>
+            </Button>
+            <Checkbox
+              id="onlyRows"
+              label="仅显示差异字段"
+              checked={onlyRows}
+              disabled={!aligned?.pairs}
+              onCheckedChange={setOnlyRows}
+            />
           </div>
           <div id="comparison">
             <CompareTable
@@ -680,13 +688,14 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
         </>
       ) : null}
 
-      <details
+      <Collapsible
+        title="完整技术记录"
         open={showRawJson}
-        onToggle={(e) => setShowRawJson(e.currentTarget.open)}
+        onOpenChange={setShowRawJson}
+        className="mt-3"
       >
-        <summary>完整技术记录</summary>
-        <pre>{showRawJson ? rawJsonText : ''}</pre>
-      </details>
+        <pre className="m-0">{showRawJson ? rawJsonText : ''}</pre>
+      </Collapsible>
     </div>
   );
 }

@@ -1,10 +1,93 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Database,
+  ExternalLink,
+  Eye,
+  Filter,
+  GitCompareArrows,
+  History,
+  Info,
+  Link2,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
 import { isSelectSql } from '../utils/sqlHelpers';
 import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 import DiffBox from '../components/DiffBox';
+import {
+  Button,
+  Checkbox,
+  CodeTextarea,
+  Collapsible,
+  FormField,
+  Input,
+  NumberStepper,
+  RadioCards,
+  SearchInput,
+  Select,
+  SwitchCard,
+  TagInput,
+  useConfirm,
+} from '../components/ui';
+
+const CASE_FILTER_OPTIONS = [
+  { value: '', label: '全部状态' },
+  { value: 'ready', label: '参数已就绪', dotColor: '#059669' },
+  { value: 'fail', label: '失败或待确认', dotColor: '#dc2626' },
+  { value: 'pending', label: '参数待验证', dotColor: '#2563eb' },
+  { value: 'ai', label: '待 DevAgent 处理', dotColor: '#7c3aed' },
+  ...['已确认通过', '已忽略', '原 SQL 异常', '业务未使用'].map((v) => ({
+    value: `review-${v}`,
+    label: v,
+    group: '人工处理状态',
+  })),
+  { value: 'read', label: '仅查询', dotColor: '#0f766e' },
+  { value: 'delta', label: '有数据差异', dotColor: '#d97706' },
+];
+
+const REVIEW_ACTION_OPTIONS = [
+  '待 DevAgent 检查',
+  '已确认通过',
+  '已忽略',
+  '原 SQL 异常',
+  '业务未使用',
+  '恢复',
+].map((v) => ({ value: v, label: v }));
+
+const BATCH_MODE_OPTIONS = [
+  {
+    value: 'read',
+    title: '仅查询',
+    badge: '安全',
+    description: '仅执行 SELECT 查询用例，自动跳过写入或操作类型待确认的用例。',
+  },
+  {
+    value: 'rollback',
+    title: '查询 + 写入后回滚',
+    badge: '推荐',
+    description: '写入类 SQL 在双库事务内执行并自动回滚验证，不会改动库内数据。',
+  },
+  {
+    value: 'commit',
+    title: '查询 + 真实提交',
+    badge: '高危',
+    danger: true,
+    description:
+      '依次向 Oracle 与 GaussDB 测试库执行真实 COMMIT，无法跨库原子回滚。',
+  },
+];
 
 function buildInitialFields(caseItem, draft) {
   if (draft) return { ...draft };
@@ -52,6 +135,7 @@ export function CaseEditor({
   onEditApi,
   onAfterRun,
 }) {
+  const confirm = useConfirm();
   const id = caseItem?.id || '';
   const [fields, setFields] = useState(() => buildInitialFields(caseItem, draft));
   // Rollback-first safety: commit defaults to UNCHECKED (false)
@@ -78,6 +162,31 @@ export function CaseEditor({
       setFields(buildInitialFields(caseItem, null));
     }
   }, [id, caseItem]);
+
+  const sourceOptions = useMemo(
+    () =>
+      (sources || []).map((s) => ({
+        value: s.id,
+        label: s.name || s.id,
+        badge:
+          s.role === 'source'
+            ? '源库'
+            : s.role === 'target'
+              ? '目标库'
+              : undefined,
+        badgeTone:
+          s.role === 'source'
+            ? 'amber'
+            : s.role === 'target'
+              ? 'brand'
+              : 'neutral',
+        description: s.url || undefined,
+        searchText: [s.name, s.url, s.schema, s.user, s.role]
+          .filter(Boolean)
+          .join(' '),
+      })),
+    [sources],
+  );
 
   const updateField = (key, value) => {
     setFields((prev) => {
@@ -215,419 +324,615 @@ export function CaseEditor({
     });
 
   const linkedApis = id ? (apis || []).filter((a) => a.caseId === id) : [];
+  const hasCustomVerify = Boolean(
+    (fields.oldVerify || '').trim() || (fields.newVerify || '').trim(),
+  );
+  const hasAdvancedCompare = Boolean(
+    fields.ignoreMidnightTime ||
+      (fields.ignoreColumns || '').trim() ||
+      (fields.numericTolerance || '').trim(),
+  );
+  const metaText = id
+    ? joinMetaParts(
+        caseItem.path || caseItem.name,
+        caseItem.origin || caseItem.warning,
+      )
+    : '';
+  const endpointsCount = (caseItem?.endpoints || []).length;
 
   return (
-    <div>
-      <h2>SQL 测试用例</h2>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#e5edf3]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h2 className="m-0 text-base font-semibold text-[#132a3e]">
+            SQL 测试用例
+          </h2>
+          {id ? <Badge text={caseItem.status || '待确认'} /> : null}
+        </div>
+        {id ? (
+          <div className="flex items-center flex-wrap gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onShowSqlDiff(caseItem)}
+            >
+              <GitCompareArrows className="h-3.5 w-3.5" />
+              <span>查看 SQL 差异</span>
+            </Button>
+            {lastRun ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onOpenRun(lastRun.id)}
+              >
+                <History className="h-3.5 w-3.5" />
+                <span>最近结果</span>
+              </Button>
+            ) : null}
+            <Button
+              variant="danger-outline"
+              size="sm"
+              loading={busyKey === `delete:cases:${id}`}
+              onClick={() => onDeleteCase(id)}
+            >
+              {busyKey !== `delete:cases:${id}` ? (
+                <Trash2 className="h-3.5 w-3.5" />
+              ) : null}
+              <span>删除用例</span>
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
       {id && draft ? (
-        <div id="draftNotice">
-          当前用例有未保存的修改，关闭网页后将丢失。{' '}
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => {
-              if (window.confirm('确定放弃当前用例未保存的修改？')) {
+        <div
+          id="draftNotice"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[#f4d58d] text-[13px]"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[#b45309]" />
+            <span>当前用例有未保存的修改，关闭网页后将丢失。</span>
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={async () => {
+              const ok = await confirm({
+                title: '确认放弃未保存的修改？',
+                description: '当前用例的本地草稿修改将被还原为已保存版本。',
+                confirmText: '放弃修改',
+                cancelText: '继续编辑',
+                variant: 'warning',
+              });
+              if (ok) {
                 onDiscardDraft(id);
                 setFields(buildInitialFields(caseItem, null));
               }
             }}
           >
-            放弃修改
-          </button>
+            <RotateCcw className="h-3 w-3" />
+            <span>放弃修改</span>
+          </Button>
         </div>
       ) : null}
 
-      {id ? (
-        <>
-          <div className="row">
-            <Badge text={caseItem.status || '待确认'} />
-            {caseItem.review && <span>{caseItem.review} {caseItem.reviewNote}</span>}
-            {caseItem.reviewHistory?.length > 0 && <details><summary>处理记录</summary>
-              {caseItem.reviewHistory.map((h,i) => <div key={i}>{h.time} · {h.by} · {h.decision} {h.note}</div>)}
-            </details>}
-            <button
-              type="button"
-              className="quiet"
-              onClick={() => onShowSqlDiff(caseItem)}
-            >
-              查看 SQL 差异
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              disabled={busyKey === `delete:cases:${id}`}
-              aria-busy={busyKey === `delete:cases:${id}` ? 'true' : undefined}
-              onClick={() => onDeleteCase(id)}
-            >
-              删除用例
-            </button>
-            {lastRun ? (
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => onOpenRun(lastRun.id)}
-              >
-                最近结果
-              </button>
-            ) : null}
-          </div>
-          <p className="muted">
-            {joinMetaParts(
-              caseItem.path || caseItem.name,
-              caseItem.origin || caseItem.warning,
-            )}
-          </p>
-          {caseItem.trials ? (
-            <details>
-              <summary>参数验证记录</summary>
-              <pre>{prettyJson(caseItem.trials)}</pre>
-            </details>
+      {id && (metaText || caseItem.trials || caseItem.review || caseItem.reviewHistory?.length > 0) ? (
+        <div className="space-y-2.5">
+          {caseItem.review ? (
+            <div className="flex items-center gap-2 flex-wrap text-xs text-[#3b556a]">
+              <Badge text={caseItem.review} />
+              {caseItem.reviewNote ? <span>{caseItem.reviewNote}</span> : null}
+            </div>
           ) : null}
-        </>
+          {metaText ? (
+            <p className="muted m-0 font-mono text-xs break-all">{metaText}</p>
+          ) : null}
+          {caseItem.reviewHistory?.length > 0 ? (
+            <Collapsible title={`处理记录（${caseItem.reviewHistory.length}）`}>
+              <div className="space-y-1 text-xs font-mono text-[#3b556a]">
+                {caseItem.reviewHistory.map((h, i) => (
+                  <div key={i}>
+                    {h.time} · {h.by} · {h.decision} {h.note}
+                  </div>
+                ))}
+              </div>
+            </Collapsible>
+          ) : null}
+          {caseItem.trials ? (
+            <Collapsible title="参数验证记录">
+              <pre className="m-0">{prettyJson(caseItem.trials)}</pre>
+            </Collapsible>
+          ) : null}
+        </div>
       ) : null}
 
-      <label htmlFor="cname">测试项名称</label>
-      <input
-        id="cname"
-        type="text"
-        value={fields.name}
-        onChange={(e) => updateField('name', e.target.value)}
-      />
+      <FormField label="测试项名称" htmlFor="cname">
+        <Input
+          id="cname"
+          allowClear
+          placeholder="例如 OrderMapper.selectById"
+          value={fields.name}
+          onChange={(e) => updateField('name', e.target.value)}
+        />
+      </FormField>
 
-      <label htmlFor="csource">Oracle 数据源</label>
-      <select
-        id="csource"
-        value={fields.source}
-        onChange={(e) => updateField('source', e.target.value)}
-      >
-        <option value="">请选择</option>
-        {(sources || []).map((s) => (
-          <option key={s.id} value={s.id}>
-            {s.name}
-          </option>
-        ))}
-      </select>
-
-      <label htmlFor="ctarget">GaussDB 数据源</label>
-      <select
-        id="ctarget"
-        value={fields.target}
-        onChange={(e) => updateField('target', e.target.value)}
-      >
-        <option value="">请选择</option>
-        {(sources || []).map((s) => (
-          <option key={s.id} value={s.id}>
-            {s.name}
-          </option>
-        ))}
-      </select>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <FormField label="Oracle 数据源" htmlFor="csource">
+          <Select
+            id="csource"
+            value={fields.source}
+            onChange={(val) => updateField('source', val)}
+            options={sourceOptions}
+            searchable
+            allowClear
+            placeholder="请选择 Oracle 数据源"
+            searchPlaceholder="搜索数据源名称或 JDBC URL…"
+            emptyText="暂无匹配数据源"
+          />
+        </FormField>
+        <FormField label="GaussDB 数据源" htmlFor="ctarget">
+          <Select
+            id="ctarget"
+            value={fields.target}
+            onChange={(val) => updateField('target', val)}
+            options={sourceOptions}
+            searchable
+            allowClear
+            placeholder="请选择 GaussDB 数据源"
+            searchPlaceholder="搜索数据源名称或 JDBC URL…"
+            emptyText="暂无匹配数据源"
+          />
+        </FormField>
+      </div>
 
       <div className="split">
-        <div>
-          <label htmlFor="cold">Oracle SQL / MyBatis script</label>
-          <textarea
-            id="cold"
-            value={fields.oldScript}
-            onChange={(e) => updateField('oldScript', e.target.value)}
-          />
+        <CodeTextarea
+          id="cold"
+          label="Oracle SQL / MyBatis script"
+          badge="Oracle"
+          minHeight={185}
+          placeholder="粘贴 Oracle SQL 或 MyBatis 片段…"
+          value={fields.oldScript}
+          onChange={(e) => updateField('oldScript', e.target.value)}
+        />
+        <CodeTextarea
+          id="cnew"
+          label="GaussDB SQL / MyBatis script"
+          badge="GaussDB"
+          minHeight={185}
+          placeholder="粘贴 GaussDB SQL 或 MyBatis 片段…"
+          value={fields.newScript}
+          onChange={(e) => updateField('newScript', e.target.value)}
+        />
+      </div>
+
+      <Collapsible
+        title="Git 原始 Mapper 与识别说明"
+        badge={
+          caseItem?.warning ? (
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff6e0] text-[#a16207] font-medium">
+              含识别说明
+            </span>
+          ) : null
+        }
+      >
+        <div className="space-y-3">
+          {caseItem?.oldRaw ? (
+            <div>
+              <div className="text-xs font-medium text-[#52687c] mb-1">
+                Oracle 原始片段
+              </div>
+              <pre className="m-0">{caseItem.oldRaw}</pre>
+            </div>
+          ) : null}
+          {caseItem?.newRaw ? (
+            <div>
+              <div className="text-xs font-medium text-[#52687c] mb-1">
+                GaussDB 原始片段
+              </div>
+              <pre className="m-0">{caseItem.newRaw}</pre>
+            </div>
+          ) : null}
+          {!caseItem?.oldRaw && !caseItem?.newRaw ? (
+            <p className="m-0 text-xs text-[#647b8f]">
+              当前用例无 Git 原始 Mapper 记录。
+            </p>
+          ) : null}
+          {caseItem?.warning ? (
+            <div className="px-3 py-2 rounded-[6px] border border-[#f4d58d] bg-[#fffbeb] text-xs text-[#92400e]">
+              {caseItem.warning}
+            </div>
+          ) : null}
         </div>
-        <div>
-          <label htmlFor="cnew">GaussDB SQL / MyBatis script</label>
-          <textarea
-            id="cnew"
-            value={fields.newScript}
-            onChange={(e) => updateField('newScript', e.target.value)}
-          />
+      </Collapsible>
+
+      <div className="space-y-2.5">
+        <CodeTextarea
+          id="cparams"
+          label='绑定参数 JSON（直接 JDBC ? 使用 {"_args":[...]}）'
+          badge="JSON"
+          minHeight={96}
+          value={fields.paramsText}
+          onChange={(e) => updateField('paramsText', e.target.value)}
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyKey === `infer:${id}`}
+            onClick={handleInfer}
+          >
+            {busyKey !== `infer:${id}` ? (
+              <Database className="h-3.5 w-3.5" />
+            ) : null}
+            <span>辅助识别数据源</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyKey === `generate:${id}`}
+            onClick={handleGenerate}
+          >
+            {busyKey !== `generate:${id}` ? (
+              <Sparkles className="h-3.5 w-3.5" />
+            ) : null}
+            <span>自动生成候选</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyKey === `render:${id}`}
+            onClick={handleRender}
+          >
+            {busyKey !== `render:${id}` ? (
+              <Eye className="h-3.5 w-3.5" />
+            ) : null}
+            <span>预览最终 SQL</span>
+          </Button>
         </div>
       </div>
 
-      <details>
-        <summary>Git 原始 Mapper 与识别说明</summary>
-        <pre>{caseItem?.oldRaw || ''}</pre>
-        <pre>{caseItem?.newRaw || ''}</pre>
-        <div>{caseItem?.warning || ''}</div>
-      </details>
-
-      <label htmlFor="cparams">
-        {'绑定参数 JSON；直接 JDBC ? 使用 {"_args":[...]}'}
-      </label>
-      <textarea
-        id="cparams"
-        value={fields.paramsText}
-        onChange={(e) => updateField('paramsText', e.target.value)}
-      />
-
-      <div className="toolbar">
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === `infer:${id}`}
-          aria-busy={busyKey === `infer:${id}` ? 'true' : undefined}
-          onClick={handleInfer}
-        >
-          辅助识别数据源
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === `generate:${id}`}
-          aria-busy={busyKey === `generate:${id}` ? 'true' : undefined}
-          onClick={handleGenerate}
-        >
-          自动生成候选
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === `render:${id}`}
-          aria-busy={busyKey === `render:${id}` ? 'true' : undefined}
-          onClick={handleRender}
-        >
-          预览最终 SQL
-        </button>
-      </div>
-
-      <div id="candidates">
+      <div
+        id="candidates"
+        className={candidatesData ? 'space-y-2.5' : undefined}
+      >
         {candidatesData ? (
           <>
             {(candidatesData.candidates || []).map((cand, idx) => (
-              <div className="box" key={idx} style={{ marginBottom: 8 }}>
-                {cand.note}
-                <pre>{prettyJson(cand.params)}</pre>
-                <button
-                  type="button"
-                  className="quiet"
-                  onClick={() => handleApplyCandidate(cand.params)}
-                >
-                  采用参数
-                </button>
+              <div
+                className="rounded-[8px] border border-[#dce5ed] bg-[#fafcfd] p-3 space-y-2"
+                key={idx}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-medium text-[#2a4559]">
+                    {cand.note || `候选参数 #${idx + 1}`}
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => handleApplyCandidate(cand.params)}
+                  >
+                    <Check className="h-3 w-3" />
+                    <span>采用参数</span>
+                  </Button>
+                </div>
+                <pre className="m-0">{prettyJson(cand.params)}</pre>
               </div>
             ))}
-            <details>
-              <summary>验证记录</summary>
-              <pre>{prettyJson(candidatesData.trials)}</pre>
-            </details>
+            <Collapsible title="验证记录">
+              <pre className="m-0">{prettyJson(candidatesData.trials)}</pre>
+            </Collapsible>
           </>
         ) : null}
       </div>
 
-      <div id="preview">
+      <div id="preview" className={previewData ? 'space-y-2.5' : undefined}>
         {previewData?.type === 'render' ? (
           <>
             <DiffBox
               left={previewData.data.oracle?.sql}
               right={previewData.data.gauss?.sql}
             />
-            <details>
-              <summary>绑定参数</summary>
-              <pre>{prettyJson(previewData.data)}</pre>
-            </details>
+            <Collapsible title="绑定参数">
+              <pre className="m-0">{prettyJson(previewData.data)}</pre>
+            </Collapsible>
           </>
         ) : null}
         {previewData?.type === 'infer' ? (
-          <pre>{prettyJson(previewData.data)}</pre>
+          <div className="rounded-[8px] border border-[#dce5ed] bg-[#fafcfd] p-3">
+            <div className="text-xs font-semibold text-[#2a4559] mb-2">
+              数据源识别结果
+            </div>
+            <pre className="m-0">{prettyJson(previewData.data)}</pre>
+          </div>
         ) : null}
       </div>
 
-      <label htmlFor="caseKeys">业务键（多列用英文逗号分隔）</label>
-      <input
-        id="caseKeys"
-        value={fields.keys || ''}
-        placeholder="例如 tenant_id,order_no"
-        onChange={(e) => updateField('keys', e.target.value)}
-      />
-      <p className="muted">增删改留空按 id 校验。业务键缺失、重复、为空，或双库结果不一致时禁止提交。</p>
-      <details>
-        <summary>自定义验证查询</summary>
-        <div className="split">
-          <div>
-            <label htmlFor="cverify1">Oracle 自定义验证 SELECT（可选）</label>
-            <textarea
-              id="cverify1"
-              value={fields.oldVerify}
-              onChange={(e) => updateField('oldVerify', e.target.value)}
-            />
-          </div>
-          <div>
-            <label htmlFor="cverify2">
-              GaussDB 自定义验证 SELECT（可选）
-            </label>
-            <textarea
-              id="cverify2"
-              value={fields.newVerify}
-              onChange={(e) => updateField('newVerify', e.target.value)}
-            />
-          </div>
-        </div>
-      </details>
+      <FormField
+        label="业务键（多列用英文逗号分隔）"
+        htmlFor="caseKeys"
+        hint="增删改留空按 id 校验。业务键缺失、重复、为空，或双库结果不一致时禁止提交。"
+      >
+        <Input
+          id="caseKeys"
+          mono
+          allowClear
+          placeholder="例如 tenant_id,order_no"
+          value={fields.keys || ''}
+          onChange={(e) => updateField('keys', e.target.value)}
+        />
+      </FormField>
 
-      <div className="subtle">
-        增删改默认仅在事务内执行并自动回滚验证，不会改动库内数据；如需真实落库请勾选下方「真实写入」。仅连接测试库。
+      <Collapsible
+        title="自定义验证查询"
+        badge={
+          hasCustomVerify ? (
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#e6f7f5] text-[#0f766e] font-medium">
+              已配置
+            </span>
+          ) : null
+        }
+      >
+        <div className="split">
+          <CodeTextarea
+            id="cverify1"
+            label="Oracle 自定义验证 SELECT（可选）"
+            badge="Oracle"
+            minHeight={92}
+            placeholder="留空则按默认规则查询验证…"
+            value={fields.oldVerify}
+            onChange={(e) => updateField('oldVerify', e.target.value)}
+          />
+          <CodeTextarea
+            id="cverify2"
+            label="GaussDB 自定义验证 SELECT（可选）"
+            badge="GaussDB"
+            minHeight={92}
+            placeholder="留空则按默认规则查询验证…"
+            value={fields.newVerify}
+            onChange={(e) => updateField('newVerify', e.target.value)}
+          />
+        </div>
+      </Collapsible>
+
+      <div className="space-y-3">
+        <SwitchCard
+          id="emptyStringAsNull"
+          title="Oracle 空串按 NULL 对比"
+          description="主结果集与行级对齐统一将 Oracle '' 等价为 GaussDB NULL"
+          checked={Boolean(fields.emptyStringAsNull)}
+          onCheckedChange={(checked) =>
+            updateField('emptyStringAsNull', Boolean(checked))
+          }
+        />
+
+        <Collapsible
+          title="高级比对选项"
+          badge={
+            hasAdvancedCompare ? (
+              <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#e6f7f5] text-[#0f766e] font-medium">
+                已配置
+              </span>
+            ) : null
+          }
+        >
+          <div className="space-y-3.5">
+            <SwitchCard
+              id="strictColumnNames"
+              title="严格核对无别名单列表达式的列名"
+              description="开启后单列无别名聚合或计算表达式不再按位置宽松比对，要求双库列名完全一致"
+              checked={Boolean(fields.strictColumnNames)}
+              onCheckedChange={(checked) =>
+                updateField('strictColumnNames', Boolean(checked))
+              }
+            />
+            <SwitchCard
+              id="ignoreMidnightTime"
+              title="忽略零点时分秒"
+              description="Oracle DATE 与 GaussDB DATE/TIMESTAMP 零点 00:00:00 兼容"
+              checked={Boolean(fields.ignoreMidnightTime)}
+              onCheckedChange={(checked) =>
+                updateField('ignoreMidnightTime', Boolean(checked))
+              }
+            />
+            <FormField
+              label="忽略比对列（输入列名后回车或逗号添加）"
+              htmlFor="ignoreColumns"
+            >
+              <TagInput
+                id="ignoreColumns"
+                value={fields.ignoreColumns || ''}
+                onChange={(val) => updateField('ignoreColumns', val)}
+                placeholder="例如 ROWNUM, UPDATE_TIME"
+              />
+            </FormField>
+            <FormField
+              label="数值误差容忍度（可选）"
+              htmlFor="numericTolerance"
+            >
+              <Input
+                id="numericTolerance"
+                mono
+                allowClear
+                placeholder="例如 0.0001"
+                value={fields.numericTolerance || ''}
+                onChange={(e) =>
+                  updateField('numericTolerance', e.target.value)
+                }
+              />
+            </FormField>
+          </div>
+        </Collapsible>
+
+        <SwitchCard
+          id="commit"
+          variant="danger"
+          badge="高危操作"
+          title="真实写入（默认关闭，仅事务回滚验证）"
+          description="增删改默认仅在事务内执行并自动回滚验证，不会改动库内数据。"
+          warningBanner="已开启真实写入：执行且通过双库一致性核验后将向测试库提交变更。请确认仅连接获授权的测试库！"
+          checked={commit}
+          onCheckedChange={(checked) => setCommit(Boolean(checked))}
+        />
       </div>
 
-      <label className="check">
-        <input
-          id="emptyStringAsNull"
-          type="checkbox"
-          checked={Boolean(fields.emptyStringAsNull)}
-          onChange={(e) => updateField('emptyStringAsNull', e.target.checked)}
-        />
-        Oracle 空串按 NULL 对比
-      </label>
-
-      <details>
-        <summary>高级比对选项</summary>
-        <label className="check">
-          <input type="checkbox" checked={fields.strictColumnNames}
-            onChange={e => updateField('strictColumnNames', e.target.checked)} />
-          严格核对无别名单列表达式的列名
-        </label>
-        <label className="check">
-          <input
-            id="ignoreMidnightTime"
-            type="checkbox"
-            checked={Boolean(fields.ignoreMidnightTime)}
-            onChange={(e) =>
-              updateField('ignoreMidnightTime', e.target.checked)
-            }
-          />
-          忽略零点时分秒（Oracle DATE 与 GaussDB DATE/TIMESTAMP 兼容）
-        </label>
-        <label htmlFor="ignoreColumns">
-          忽略比对列（英文逗号分隔，如 ROWNUM,UPDATE_TIME）
-        </label>
-        <input
-          id="ignoreColumns"
-          type="text"
-          value={fields.ignoreColumns || ''}
-          placeholder="例如 ROWNUM,UPDATE_TIME"
-          onChange={(e) => updateField('ignoreColumns', e.target.value)}
-        />
-        <label htmlFor="numericTolerance">
-          数值误差容忍度（可选，如 0.0001）
-        </label>
-        <input
-          id="numericTolerance"
-          type="text"
-          value={fields.numericTolerance || ''}
-          placeholder="例如 0.0001"
-          onChange={(e) => updateField('numericTolerance', e.target.value)}
-        />
-      </details>
-
-      <label className="check">
-        <input
-          id="commit"
-          type="checkbox"
-          checked={commit}
-          onChange={(e) => setCommit(e.target.checked)}
-        />
-        真实写入（默认不勾选，仅事务回滚验证）
-      </label>
-
-      <div className="toolbar">
-        <button
-          type="button"
-          className="primary"
-          disabled={busyKey === `caseSave:${id}`}
-          aria-busy={busyKey === `caseSave:${id}` ? 'true' : undefined}
+      <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-[#e5edf3]">
+        <Button
+          variant="primary"
+          size="md"
+          loading={busyKey === `caseSave:${id}`}
           onClick={handleSave}
         >
-          保存用例
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === `caseCopy:${id}`}
-          aria-busy={busyKey === `caseCopy:${id}` ? 'true' : undefined}
+          {busyKey !== `caseSave:${id}` ? <Save className="h-4 w-4" /> : null}
+          <span>保存用例</span>
+        </Button>
+        <Button
+          variant="outline"
+          size="md"
+          loading={busyKey === `caseCopy:${id}`}
           onClick={handleCopy}
         >
-          另存为独立用例
-        </button>
-        <button
-          type="button"
-          className="primary"
-          disabled={busyKey === `caseRun:${id}`}
-          aria-busy={busyKey === `caseRun:${id}` ? 'true' : undefined}
+          {busyKey !== `caseCopy:${id}` ? <Copy className="h-4 w-4" /> : null}
+          <span>另存为独立用例</span>
+        </Button>
+        <Button
+          variant={commit ? 'danger' : 'primary'}
+          size="md"
+          className="ml-auto"
+          loading={busyKey === `caseRun:${id}`}
           onClick={handleRun}
         >
-          立即执行
-        </button>
+          {busyKey !== `caseRun:${id}` ? <Play className="h-4 w-4" /> : null}
+          <span>立即执行</span>
+        </Button>
       </div>
 
-      <details>
-        <summary>关联接口候选</summary>
-        {(caseItem?.endpoints || []).length ? (
-          caseItem.endpoints.map((ep, idx) => (
-            <div className="box" key={idx} style={{ marginBottom: 8 }}>
-              <Badge text={ep.method} />{' '}
-              {joinMetaParts(ep.path, ep.controller)}
-              <br />
-              <span className="muted">{ep.confidence}</span>{' '}
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => onLinkApi(caseItem, ep)}
+      <Collapsible
+        title="关联接口候选"
+        badge={
+          endpointsCount + linkedApis.length > 0 ? (
+            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#e8f0f5] text-[#476277]">
+              {endpointsCount} 候选 / {linkedApis.length} 已关联
+            </span>
+          ) : null
+        }
+      >
+        <div className="space-y-2.5">
+          {endpointsCount ? (
+            caseItem.endpoints.map((ep, idx) => (
+              <div
+                className="rounded-[8px] border border-[#dce5ed] bg-[#fafcfd] p-3 flex flex-wrap items-center justify-between gap-2.5"
+                key={idx}
               >
-                创建接口用例
-              </button>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge text={ep.method} />
+                    <span className="font-mono text-xs text-[#132a3e] break-all">
+                      {joinMetaParts(ep.path, ep.controller)}
+                    </span>
+                  </div>
+                  {ep.confidence ? (
+                    <div className="text-xs text-[#647b8f]">
+                      {ep.confidence}
+                    </div>
+                  ) : null}
+                </div>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => onLinkApi(caseItem, ep)}
+                >
+                  <Link2 className="h-3.5 w-3.5" />
+                  <span>创建接口用例</span>
+                </Button>
+              </div>
+            ))
+          ) : (
+            <p className="m-0 text-xs text-[#647b8f]">
+              未识别到关联接口，可以在接口模块手工创建。
+            </p>
+          )}
+          {linkedApis.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#e8eff4]">
+              {linkedApis.map((a) => (
+                <Button
+                  key={a.id}
+                  variant="outline"
+                  size="xs"
+                  onClick={() => onEditApi(a.id)}
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>打开 {a.path}</span>
+                </Button>
+              ))}
             </div>
-          ))
-        ) : (
-          <span className="muted">
-            未识别到关联接口，可以在接口模块手工创建。
-          </span>
-        )}
-        <div className="toolbar" style={{ marginTop: 8 }}>
-          {linkedApis.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              className="quiet"
-              onClick={() => onEditApi(a.id)}
-            >
-              打开 {a.path}
-            </button>
-          ))}
+          ) : null}
         </div>
-      </details>
+      </Collapsible>
     </div>
   );
 }
 
 function BatchExecuteModal({ ids, writeCount, onConfirm }) {
+  const confirm = useConfirm();
   const [mode, setMode] = useState('read');
   const [submitting, setSubmitting] = useState(false);
 
   return (
-    <div>
-      <h2>执行 {ids.length} 个用例</h2>
-      <p>其中 {writeCount} 条为写入或操作类型待确认。未就绪用例会跳过。</p>
-      <div className="subtle">
-        两库独立提交。回滚无法撤销外部副作用。
+    <div className="space-y-4">
+      <div>
+        <h2 className="m-0 text-base font-semibold text-[#132a3e]">
+          执行 {ids.length} 个用例
+        </h2>
+        <p className="mt-1.5 mb-0 text-[13px] text-[#4f667a]">
+          其中{' '}
+          <strong className="font-semibold text-[#132a3e]">{writeCount}</strong>{' '}
+          条为写入或操作类型待确认。未就绪用例会跳过。
+        </p>
       </div>
-      <label htmlFor="batchMode">本次执行方式</label>
-      <select
-        id="batchMode"
-        value={mode}
-        onChange={(e) => setMode(e.target.value)}
-      >
-        <option value="read">仅查询</option>
-        <option value="rollback">查询 + 写入后回滚</option>
-        <option value="commit">查询 + 真实提交</option>
-      </select>
-      <div style={{ marginTop: 12 }}>
-        <button
-          type="button"
-          className="primary"
-          disabled={submitting}
-          aria-busy={submitting ? 'true' : undefined}
+
+      <div className="px-3.5 py-2.5 rounded-[8px] border border-[#d6e4ee] bg-[#f4f8fb] text-xs text-[#36546a] flex items-start gap-2 leading-relaxed">
+        <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#0f766e]" />
+        <span>两库独立提交。回滚无法撤销外部副作用。</span>
+      </div>
+
+      <FormField label="本次执行方式">
+        <div id="batchMode">
+          <RadioCards
+            value={mode}
+            onChange={setMode}
+            options={BATCH_MODE_OPTIONS}
+            columns={3}
+          />
+        </div>
+      </FormField>
+
+      {mode === 'commit' ? (
+        <div className="px-3.5 py-2.5 rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] text-xs text-[#b91c1c] flex items-start gap-2 leading-relaxed">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            已选择真实提交模式：将依次向 Oracle 与 GaussDB 测试库执行真实
+            COMMIT（无法跨库原子回滚），请再次核对仅连接授权测试库。
+          </span>
+        </div>
+      ) : null}
+
+      <div className="flex items-center justify-end pt-2 border-t border-[#e5edf3]">
+        <Button
+          variant={mode === 'commit' ? 'danger' : 'primary'}
+          size="md"
+          loading={submitting}
           onClick={async () => {
-            if (
-              mode === 'commit' &&
-              !window.confirm('确定向两个测试库提交真实变更？')
-            ) {
-              return;
+            if (mode === 'commit') {
+              const ok = await confirm({
+                title: '确认向双库提交真实变更？',
+                description:
+                  '将依次向 Oracle 与 GaussDB 测试库执行真实 COMMIT（无法跨库原子回滚），请确认仅连接授权测试库。',
+                confirmText: '确认提交',
+                cancelText: '取消',
+                variant: 'danger',
+              });
+              if (!ok) return;
             }
             setSubmitting(true);
             try {
@@ -637,8 +942,9 @@ function BatchExecuteModal({ ids, writeCount, onConfirm }) {
             }
           }}
         >
-          确认执行
-        </button>
+          {!submitting ? <Play className="h-4 w-4" /> : null}
+          <span>确认执行</span>
+        </Button>
       </div>
     </div>
   );
@@ -724,6 +1030,14 @@ export default function CasesPage({
     }
     return [...new Set(pageCases.map((x) => x.service).filter(Boolean))];
   }, [services, pageCases]);
+
+  const serviceOptions = useMemo(
+    () => [
+      { value: '', label: '全部微服务' },
+      ...serviceList.map((svc) => ({ value: svc, label: svc })),
+    ],
+    [serviceList],
+  );
 
   const pageGroups = useMemo(() => {
     const map = new Map();
@@ -838,7 +1152,6 @@ export default function CasesPage({
         <BatchExecuteModal
           ids={ids}
           writeCount={writeCount}
-          busyKey={busyKey}
           onConfirm={(mode) =>
             runAction('doBatch', async () => {
               const latestIds = getValidatedSelectedIds();
@@ -860,173 +1173,216 @@ export default function CasesPage({
   const activeLastRun = activeCase
     ? activeCase.lastRun || latestRunMap?.get(activeCase.id) || null
     : null;
+  const isDeletingCases =
+    selectedCount > 0 &&
+    busyKey === `delete:cases:${Array.from(selectedIds).join(',')}`;
 
   return (
     <>
-      <div className="card">
-        <div className="toolbar">
-          <input
+      <div className="card space-y-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <SearchInput
             id="caseSearch"
-            placeholder="查找 SQL ID 或文件"
+            placeholder="查找 SQL ID 或 Mapper 文件…"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                applyFilter(searchInput, caseService, caseFilter);
-              }
-            }}
+            onSearch={(kw) => applyFilter(kw, caseService, caseFilter)}
+            className="flex-1 min-w-[210px] max-w-[300px]"
           />
-          <select
+          <Select
             id="caseService"
             value={caseService}
-            onChange={(e) => applyFilter(searchInput, e.target.value, caseFilter)}
-          >
-            <option value="">全部微服务</option>
-            {serviceList.map((svc) => (
-              <option key={svc} value={svc}>
-                {svc}
-              </option>
-            ))}
-          </select>
-          <select
+            onChange={(v) => applyFilter(searchInput, v, caseFilter)}
+            searchable
+            placeholder="全部微服务"
+            aria-label="按微服务筛选"
+            className="w-[180px]"
+            options={serviceOptions}
+          />
+          <Select
             id="caseFilter"
             value={caseFilter}
-            onChange={(e) =>
-              applyFilter(searchInput, caseService, e.target.value)
-            }
-          >
-            <option value="">全部状态</option>
-            <option value="ready">参数已就绪</option>
-            <option value="fail">失败或待确认</option>
-            <option value="pending">参数待验证</option>
-            <option value="ai">待 DevAgent 处理</option>
-            {['已确认通过','已忽略','原 SQL 异常','业务未使用'].map(v =>
-              <option key={v} value={'review-' + v}>{v}</option>)}
-            <option value="read">仅查询</option>
-            <option value="delta">有数据差异</option>
-          </select>
-          <button
-            type="button"
-            className="quiet"
+            onChange={(v) => applyFilter(searchInput, caseService, v)}
+            aria-label="按状态筛选"
+            className="w-[180px]"
+            options={CASE_FILTER_OPTIONS}
+          />
+          <Button
+            variant="outline"
+            size="md"
             onClick={() => applyFilter(searchInput, caseService, caseFilter)}
           >
-            筛选
-          </button>
-          <button
-            type="button"
-            className="quiet"
+            <Filter className="h-3.5 w-3.5" />
+            <span>筛选</span>
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            className="ml-auto"
             onClick={onOpenNewCaseModal}
           >
-            新增手工用例
-          </button>
+            <Plus className="h-4 w-4" />
+            <span>新增手工用例</span>
+          </Button>
         </div>
 
-        <div className="toolbar">
-          <button
-            type="button"
-            className="quiet"
-            disabled={busyKey === 'selectAllCases' || total === 0}
-            aria-busy={busyKey === 'selectAllCases' ? 'true' : undefined}
-            onClick={handleSelectAllFiltered}
-          >
-            全选筛选结果
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={!pageCases.length}
-            onClick={() =>
-              setSelectedIds((prev) => {
-                const next = new Set(prev);
-                for (const c of pageCases) next.add(c.id);
-                return next;
-              })
-            }
-          >
-            全选本页
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={!pageCases.length}
-            onClick={() =>
-              setSelectedIds((prev) => {
-                const next = new Set(prev);
-                for (const c of pageCases) {
-                  if (next.has(c.id)) next.delete(c.id);
-                  else next.add(c.id);
-                }
-                return next;
-              })
-            }
-          >
-            反选
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => setSelectedIds(new Set())}
-          >
-            清空
-          </button>
-          <span id="picked">已选 {selectedCount} 条</span>
-          <select aria-label="处理用例" value="" disabled={!!busyKey || (!selectedCount && !selectedId)}
-            onChange={e => review(selectedCount ? Array.from(selectedIds) : [selectedId], e.target.value)}>
-            <option value="">{selectedCount ? '处理勾选项' : '处理当前用例'}</option>
-            {['待 DevAgent 检查','已确认通过','已忽略','原 SQL 异常','业务未使用','恢复'].map(v =>
-              <option key={v}>{v}</option>)}
-          </select>
-          <button type="button" disabled={!!busyKey || !selectedCount}
-            title="对勾选项自动取参并执行查询，未命中交由 DevAgent。写入请使用批量执行。"
-            onClick={() => runAction('auto', async () => onLaunch({
-              type: '执行', ids: getValidatedSelectedIds(), autoSample: true,
-              confirmWrite: false, commit: false,
-            }))}>一键自动测试</button>
-          <label htmlFor="cap">每条上限</label>
-          <input
-            type="number"
-            min="1"
-            max="10"
-            id="cap"
-            value={cap}
-            onChange={(e) => {
-              const n = Math.min(10, Math.max(1, parseInt(e.target.value, 10) || 3));
-              setCap(n);
-            }}
-          />
-          <button
-            type="button"
-            className="primary"
-            disabled={busyKey === 'params'}
-            aria-busy={busyKey === 'params' ? 'true' : undefined}
-            onClick={handleBatchParams}
-          >
-            批量生成参数
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={busyKey === 'batch'}
-            aria-busy={busyKey === 'batch' ? 'true' : undefined}
-            onClick={handleOpenBatchModal}
-          >
-            批量执行
-          </button>
-          <button
-            type="button"
-            className="danger"
-            disabled={!selectedCount || Boolean(busyKey)}
-            aria-busy={selectedCount > 0 && Boolean(busyKey) ? 'true' : undefined}
-            onClick={() => {
-              if (Array.from(selectedIds).some((id) => drafts.has(id))) {
-                setNotice('选中用例含未保存修改，请先保存或放弃修改', true);
-                return;
+        <div className="pt-3 border-t border-[#e5edf3] flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              loading={busyKey === 'selectAllCases'}
+              disabled={total === 0}
+              onClick={handleSelectAllFiltered}
+            >
+              全选筛选结果
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!pageCases.length}
+              onClick={() =>
+                setSelectedIds((prev) => {
+                  const next = new Set(prev);
+                  for (const c of pageCases) next.add(c.id);
+                  return next;
+                })
               }
-              onDeleteCase(Array.from(selectedIds));
-            }}
-          >
-            批量删除（{selectedCount}）
-          </button>
+            >
+              全选本页
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!pageCases.length}
+              onClick={() =>
+                setSelectedIds((prev) => {
+                  const next = new Set(prev);
+                  for (const c of pageCases) {
+                    if (next.has(c.id)) next.delete(c.id);
+                    else next.add(c.id);
+                  }
+                  return next;
+                })
+              }
+            >
+              反选
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={selectedCount === 0}
+              onClick={() => setSelectedIds(new Set())}
+            >
+              清空
+            </Button>
+            <span
+              id="picked"
+              className="inline-flex items-center h-8 px-2.5 rounded-full border border-[#d5e2ea] bg-[#f2f7fa] text-xs font-medium tabular-nums"
+            >
+              已选{' '}
+              <strong className="mx-0.5 font-semibold text-[#006e68]">
+                {selectedCount}
+              </strong>{' '}
+              条
+            </span>
+            <Select
+              size="sm"
+              aria-label="处理用例"
+              value=""
+              disabled={Boolean(busyKey) || (!selectedCount && !selectedId)}
+              placeholder={selectedCount ? '处理勾选项' : '处理当前用例'}
+              className="w-[140px]"
+              options={REVIEW_ACTION_OPTIONS}
+              onChange={(decision) => {
+                if (!decision) return;
+                review(
+                  selectedCount ? Array.from(selectedIds) : [selectedId],
+                  decision,
+                );
+              }}
+            />
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busyKey === 'auto'}
+              disabled={Boolean(busyKey) || !selectedCount}
+              title="对勾选项自动取参并执行查询，未命中交由 DevAgent。写入请使用批量执行。"
+              onClick={() =>
+                runAction('auto', async () =>
+                  onLaunch({
+                    type: '执行',
+                    ids: getValidatedSelectedIds(),
+                    autoSample: true,
+                    confirmWrite: false,
+                    commit: false,
+                  }),
+                )
+              }
+            >
+              {busyKey !== 'auto' ? <Sparkles className="h-3.5 w-3.5" /> : null}
+              <span>一键自动测试</span>
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            <div className="inline-flex items-center gap-1.5">
+              <label
+                htmlFor="cap"
+                className="m-0 text-xs font-medium text-[#4b6478] whitespace-nowrap"
+              >
+                每条上限
+              </label>
+              <NumberStepper
+                id="cap"
+                size="sm"
+                min={1}
+                max={10}
+                value={cap}
+                onChange={setCap}
+                suffix="条"
+                className="w-[118px]"
+                aria-label="每条采样上限"
+              />
+            </div>
+
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busyKey === 'params'}
+              onClick={handleBatchParams}
+            >
+              {busyKey !== 'params' ? (
+                <Sparkles className="h-3.5 w-3.5" />
+              ) : null}
+              <span>批量生成参数</span>
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busyKey === 'batch'}
+              onClick={handleOpenBatchModal}
+            >
+              {busyKey !== 'batch' ? <Play className="h-3.5 w-3.5" /> : null}
+              <span>批量执行</span>
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={isDeletingCases}
+              disabled={!selectedCount || Boolean(busyKey)}
+              onClick={() => {
+                if (Array.from(selectedIds).some((id) => drafts.has(id))) {
+                  setNotice('选中用例含未保存修改，请先保存或放弃修改', true);
+                  return;
+                }
+                onDeleteCase(Array.from(selectedIds));
+              }}
+            >
+              {!isDeletingCases ? <Trash2 className="h-3.5 w-3.5" /> : null}
+              <span>批量删除（{selectedCount}）</span>
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -1048,18 +1404,17 @@ export default function CasesPage({
                 </summary>
                 {g.map((x, idx) => {
                   const lr = x.lastRun || latestRunMap?.get(x.id) || null;
+                  const isActive = x.id === selectedId;
+                  const hasUnsaved = Boolean(drafts?.has(x.id));
                   return (
                     <div
                       key={x.id}
-                      className={`row leaf${x.id === selectedId ? ' active' : ''}`}
+                      className={`row leaf${isActive ? ' active' : ''}`}
                     >
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         aria-label="选择记录"
-                        className="pick"
                         checked={selectedIds.has(x.id)}
-                        onChange={(e) => {
-                          const on = e.target.checked;
+                        onCheckedChange={(on) => {
                           setSelectedIds((prev) => {
                             const next = new Set(prev);
                             if (on) next.add(x.id);
@@ -1070,29 +1425,57 @@ export default function CasesPage({
                       />
                       <button
                         type="button"
-                        className="quiet"
+                        className={`ui-btn flex-1 min-w-0 text-left px-1.5 py-1 rounded-[5px] border-0 bg-transparent text-[12.5px] cursor-pointer truncate transition-colors ${
+                          isActive
+                            ? 'font-semibold text-[#0c5e58]'
+                            : 'font-medium text-[#1e3a4f] hover:text-[#0f766e]'
+                        }`}
                         onClick={() => setSelectedId(x.id)}
                       >
                         用例 {idx + 1}
+                        {hasUnsaved ? (
+                          <span
+                            className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-[#d97706] align-middle"
+                            title="有未保存修改"
+                          />
+                        ) : null}
                       </button>
-                      {casesPageData.changed?.includes(x.id) && <mark>已更新{drafts.has(x.id) ? ' · 保留本地编辑' : ''}</mark>}
+                      {casesPageData.changed?.includes(x.id) ? (
+                        <mark className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff4d8] text-[#9a5b00]">
+                          已更新{drafts.has(x.id) ? ' · 保留本地编辑' : ''}
+                        </mark>
+                      ) : null}
                       <Badge text={x.status || '待确认'} />
-                      {x.review && <span title={x.reviewNote}><Badge text={x.review} /></span>}
-                      {lr && <small>最近执行 · {lr.status}</small>}
-                      {lr?.retryId ? <small>另有复测</small> : null}
+                      {x.review ? (
+                        <span title={x.reviewNote}>
+                          <Badge text={x.review} />
+                        </span>
+                      ) : null}
+                      {lr ? (
+                        <small className="m-0 shrink-0 text-[11px] text-[#52687c]">
+                          最近执行 · {lr.status}
+                        </small>
+                      ) : null}
+                      {lr?.retryId ? (
+                        <small className="m-0 shrink-0 text-[11px] text-[#52687c]">
+                          另有复测
+                        </small>
+                      ) : null}
                     </div>
                   );
                 })}
               </details>
             ))
           ) : (
-            <div>{casesLoading ? '加载中…' : '暂无匹配的用例'}</div>
+            <div className="py-8 text-center text-xs text-[#647b8f]">
+              {casesLoading ? '加载中…' : '暂无匹配的用例'}
+            </div>
           )}
 
-          <div className="row pager">
-            <button
-              type="button"
-              className="quiet"
+          <div className="row pager pt-2.5 mt-3 border-t border-[#e8eff4]">
+            <Button
+              variant="outline"
+              size="xs"
               disabled={safePage <= 0 || casesLoading}
               onClick={() => {
                 const nextPage = Math.max(0, safePage - 1);
@@ -1106,14 +1489,15 @@ export default function CasesPage({
                 window.scrollTo(0, 0);
               }}
             >
-              上一页
-            </button>
-            <span>
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一页</span>
+            </Button>
+            <span className="text-xs text-[#52687c]">
               {safePage + 1} / {totalPages}（共 {total} 条）
             </span>
-            <button
-              type="button"
-              className="quiet"
+            <Button
+              variant="outline"
+              size="xs"
               disabled={safePage >= totalPages - 1 || casesLoading}
               onClick={() => {
                 const nextPage = Math.min(totalPages - 1, safePage + 1);
@@ -1127,8 +1511,9 @@ export default function CasesPage({
                 window.scrollTo(0, 0);
               }}
             >
-              下一页
-            </button>
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </Button>
           </div>
         </section>
 
@@ -1155,7 +1540,21 @@ export default function CasesPage({
               onAfterRun={onAfterRun}
             />
           ) : (
-            '先从变更分析导入，或新增手工用例。'
+            <div className="py-12 px-4 text-center space-y-3">
+              <p className="m-0 text-sm text-[#52687c]">
+                先从变更分析导入，或新增手工用例。
+              </p>
+              <div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={onOpenNewCaseModal}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>新增手工用例</span>
+                </Button>
+              </div>
+            </div>
           )}
         </section>
       </div>

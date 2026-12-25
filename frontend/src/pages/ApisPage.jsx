@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Link2, Pencil, Play, Plus, Save, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import { prettyJson } from '../utils/jsonExact';
 import {
@@ -7,8 +8,43 @@ import {
   validateApiCaseInput,
 } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
+import {
+  Button,
+  Checkbox,
+  CodeTextarea,
+  Collapsible,
+  FormField,
+  Input,
+  Select,
+  TagInput,
+} from '../components/ui';
 
-const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
+const HTTP_METHODS = [
+  'GET',
+  'POST',
+  'PUT',
+  'DELETE',
+  'PATCH',
+  'HEAD',
+  'OPTIONS',
+];
+
+const HTTP_METHOD_COLORS = {
+  GET: '#0f766e',
+  POST: '#2563eb',
+  PUT: '#d97706',
+  DELETE: '#dc2626',
+  PATCH: '#7c3aed',
+  HEAD: '#64748b',
+  OPTIONS: '#0891b2',
+};
+
+const HTTP_METHOD_OPTIONS = HTTP_METHODS.map((m) => ({
+  value: m,
+  label: m,
+  mono: true,
+  dotColor: HTTP_METHOD_COLORS[m] || '#64748b',
+}));
 
 export { normalizeStoredHeaders, parseHeadersSafely };
 
@@ -39,6 +75,17 @@ export function ApiEditorForm({
   const [body, setBody] = useState(stored.body || '');
   const [ignore, setIgnore] = useState(stored.ignore || '');
   const [busyOp, setBusyOp] = useState('');
+
+  const caseSelectOptions = useMemo(
+    () =>
+      sqlCaseOptions.map((c) => ({
+        value: c.id,
+        label: c.name || c.id,
+        description: c.service || undefined,
+        searchText: `${c.name || ''} ${c.service || ''} ${c.id || ''}`,
+      })),
+    [sqlCaseOptions],
+  );
 
   const handleSaveClick = async () => {
     setBusyOp('save');
@@ -85,7 +132,9 @@ export function ApiEditorForm({
           ignore.trim() !== (stored.ignore || '').trim() ||
           prettyJson(parsedHeaders) !== prettyJson(normalizedStoredHeaders);
         if (changed) {
-          throw new Error('请求已修改，请先保存再执行，避免调用旧地址或旧参数');
+          throw new Error(
+            '请求已修改，请先保存再执行，避免调用旧地址或旧参数',
+          );
         }
         return api('apiRun', { id, side });
       });
@@ -95,142 +144,154 @@ export function ApiEditorForm({
   };
 
   return (
-    <div>
-      <h2>HTTP 接口用例</h2>
+    <div className="space-y-4">
+      <h2 className="m-0">HTTP 接口用例</h2>
 
-      <label htmlFor="aname">接口名称（可选）</label>
-      <input
-        id="aname"
-        type="text"
-        placeholder="例如 查询订单详情"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-      />
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <FormField label="接口名称（可选）" htmlFor="aname">
+          <Input
+            id="aname"
+            allowClear
+            placeholder="例如 查询订单详情"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </FormField>
 
-      <label htmlFor="amethod">HTTP 方法</label>
-      <select
-        id="amethod"
-        value={method}
-        onChange={(e) => setMethod(e.target.value)}
-      >
-        {HTTP_METHODS.map((m) => (
-          <option key={m} value={m}>
-            {m}
-          </option>
-        ))}
-      </select>
-
-      <label htmlFor="apath">接口路径（含查询参数）</label>
-      <input
-        id="apath"
-        type="text"
-        placeholder="例如 /api/orders/1001"
-        value={path}
-        onChange={(e) => setPath(e.target.value)}
-      />
-
-      <label htmlFor="acase">关联 SQL</label>
-      <select
-        id="acase"
-        value={caseId}
-        onChange={(e) => setCaseId(e.target.value)}
-      >
-        <option value="">请选择</option>
-        {sqlCaseOptions.map((c) => (
-          <option key={c.id} value={c.id}>
-            {c.name}
-          </option>
-        ))}
-      </select>
-
-      <label htmlFor="aoracle">Oracle 版本服务地址</label>
-      <input
-        id="aoracle"
-        type="text"
-        placeholder="例如 http://127.0.0.1:8081"
-        value={oracleBase}
-        onChange={(e) => setOracleBase(e.target.value)}
-      />
-
-      <label htmlFor="agauss">GaussDB 版本服务地址</label>
-      <input
-        id="agauss"
-        type="text"
-        placeholder="例如 http://127.0.0.1:8082"
-        value={gaussBase}
-        onChange={(e) => setGaussBase(e.target.value)}
-      />
-
-      <label htmlFor="ahead">请求头 JSON</label>
-      <textarea
-        id="ahead"
-        value={headersText}
-        onChange={(e) => setHeadersText(e.target.value)}
-      />
-
-      <label htmlFor="abody">请求体</label>
-      <textarea
-        id="abody"
-        value={body}
-        onChange={(e) => setBody(e.target.value)}
-      />
-
-      <label htmlFor="aignore">
-        忽略 JSON 字段路径（支持嵌套与数组，如 traceId, data.timestamp, data.items[].id）
-      </label>
-      <input
-        id="aignore"
-        type="text"
-        placeholder="例如 traceId, data.timestamp, data.items[].id"
-        value={ignore}
-        onChange={(e) => setIgnore(e.target.value)}
-      />
-
-      <div style={{ marginTop: 10 }}>
-        <button
-          type="button"
-          className="primary"
-          disabled={busyOp === 'save'}
-          aria-busy={busyOp === 'save' ? 'true' : undefined}
-          onClick={handleSaveClick}
-        >
-          保存
-        </button>
+        <FormField label="HTTP 方法" htmlFor="amethod">
+          <Select
+            id="amethod"
+            value={method}
+            onChange={setMethod}
+            options={HTTP_METHOD_OPTIONS}
+          />
+        </FormField>
       </div>
 
-      {id ? (
-        <div className="toolbar">
-          <button
-            type="button"
-            className="quiet"
-            disabled={busyOp === 'run:'}
-            aria-busy={busyOp === 'run:' ? 'true' : undefined}
-            onClick={() => handleRunClick('')}
-          >
-            执行两端
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={busyOp === 'run:oracle'}
-            aria-busy={busyOp === 'run:oracle' ? 'true' : undefined}
-            onClick={() => handleRunClick('oracle')}
-          >
-            只执行 Oracle
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            disabled={busyOp === 'run:gauss'}
-            aria-busy={busyOp === 'run:gauss' ? 'true' : undefined}
-            onClick={() => handleRunClick('gauss')}
-          >
-            只执行 GaussDB
-          </button>
-        </div>
-      ) : null}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <FormField label="接口路径（含查询参数）" htmlFor="apath">
+          <Input
+            id="apath"
+            mono
+            allowClear
+            placeholder="例如 /api/orders/1001"
+            value={path}
+            onChange={(e) => setPath(e.target.value)}
+          />
+        </FormField>
 
-      <pre>
+        <FormField label="关联 SQL" htmlFor="acase">
+          <Select
+            id="acase"
+            value={caseId}
+            onChange={setCaseId}
+            options={caseSelectOptions}
+            searchable
+            allowClear
+            placeholder="请选择关联 SQL 用例"
+            searchPlaceholder="搜索 SQL 用例名称或服务…"
+          />
+        </FormField>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <FormField label="Oracle 版本服务地址" htmlFor="aoracle">
+          <Input
+            id="aoracle"
+            mono
+            allowClear
+            placeholder="例如 http://127.0.0.1:8081"
+            value={oracleBase}
+            onChange={(e) => setOracleBase(e.target.value)}
+          />
+        </FormField>
+
+        <FormField label="GaussDB 版本服务地址" htmlFor="agauss">
+          <Input
+            id="agauss"
+            mono
+            allowClear
+            placeholder="例如 http://127.0.0.1:8082"
+            value={gaussBase}
+            onChange={(e) => setGaussBase(e.target.value)}
+          />
+        </FormField>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <CodeTextarea
+          id="ahead"
+          label="请求头 JSON"
+          badge="JSON"
+          minHeight={110}
+          placeholder='{"Authorization": "Bearer ..."}'
+          value={headersText}
+          onChange={(e) => setHeadersText(e.target.value)}
+        />
+
+        <CodeTextarea
+          id="abody"
+          label="请求体"
+          badge="Body"
+          minHeight={110}
+          placeholder='{"orderId": 1001}'
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+        />
+      </div>
+
+      <FormField
+        label="忽略 JSON 字段路径（支持嵌套与数组，输入后回车或逗号添加）"
+        htmlFor="aignore"
+      >
+        <TagInput
+          id="aignore"
+          value={ignore}
+          onChange={setIgnore}
+          placeholder="例如 traceId, data.timestamp, data.items[].id"
+        />
+      </FormField>
+
+      <div className="flex items-center flex-wrap gap-2 pt-1">
+        <Button
+          variant="primary"
+          loading={busyOp === 'save'}
+          onClick={handleSaveClick}
+        >
+          {busyOp === 'save' ? null : <Save className="h-3.5 w-3.5" />}
+          保存
+        </Button>
+
+        {id ? (
+          <>
+            <span className="h-5 w-px bg-[#dce5ed] mx-1 hidden sm:inline-block" />
+            <Button
+              variant="outline"
+              loading={busyOp === 'run:'}
+              onClick={() => handleRunClick('')}
+            >
+              {busyOp === 'run:' ? null : <Play className="h-3.5 w-3.5" />}
+              执行两端
+            </Button>
+            <Button
+              variant="outline"
+              loading={busyOp === 'run:oracle'}
+              onClick={() => handleRunClick('oracle')}
+            >
+              只执行 Oracle
+            </Button>
+            <Button
+              variant="outline"
+              loading={busyOp === 'run:gauss'}
+              onClick={() => handleRunClick('gauss')}
+            >
+              只执行 GaussDB
+            </Button>
+          </>
+        ) : null}
+      </div>
+
+      <pre className="m-0">
         {prettyJson({
           oracle: stored.oracleResponse,
           gauss: stored.gaussResponse,
@@ -352,83 +413,98 @@ export default function ApisPage({
     <div className="card">
       <h2>HTTP 接口回归</h2>
       <div className="toolbar">
-        <button
-          type="button"
-          className="primary"
+        <Button
+          variant="primary"
+          size="sm"
           onClick={() => onEditApi('', {})}
         >
+          <Plus className="h-3.5 w-3.5" />
           新增接口用例
-        </button>
-        <button
-          type="button"
-          className="quiet"
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
           disabled={!allApiIds.length}
           onClick={handleToggleAll}
         >
           {allChecked ? '取消全选' : '全选'}
-        </button>
-        <button
-          type="button"
-          className="primary"
-          disabled={busyKey === 'apiBatchRun' || selectedCount === 0}
-          aria-busy={busyKey === 'apiBatchRun' ? 'true' : undefined}
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          loading={busyKey === 'apiBatchRun'}
+          disabled={selectedCount === 0}
           onClick={handleBatchRun}
         >
+          {busyKey === 'apiBatchRun' ? null : (
+            <Play className="h-3.5 w-3.5" />
+          )}
           批量执行已选接口（{selectedCount}）
-        </button>
+        </Button>
       </div>
 
-      <details style={{ marginBottom: 12 }}>
-        <summary>
-          公共环境覆盖（Oracle Base / GaussDB Base / 公共请求头 JSON）
-        </summary>
-        <div className="split">
-          <div>
-            <label htmlFor="batchOracleBase">
-              Oracle 服务地址覆盖（留空则沿用接口自身配置）
-            </label>
-            <input
-              id="batchOracleBase"
-              type="text"
-              placeholder="例如 http://oracle-svc:8080"
-              value={oracleBase}
-              onChange={(e) => setOracleBase(e.target.value)}
-            />
+      <Collapsible
+        title="公共环境覆盖（Oracle Base / GaussDB Base / 公共请求头 JSON）"
+        className="mb-3"
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <FormField
+              label="Oracle 服务地址覆盖（留空则沿用接口自身配置）"
+              htmlFor="batchOracleBase"
+            >
+              <Input
+                id="batchOracleBase"
+                mono
+                allowClear
+                placeholder="例如 http://oracle-svc:8080"
+                value={oracleBase}
+                onChange={(e) => setOracleBase(e.target.value)}
+              />
+            </FormField>
+            <FormField
+              label="GaussDB 服务地址覆盖（留空则沿用接口自身配置）"
+              htmlFor="batchGaussBase"
+            >
+              <Input
+                id="batchGaussBase"
+                mono
+                allowClear
+                placeholder="例如 http://gauss-svc:8080"
+                value={gaussBase}
+                onChange={(e) => setGaussBase(e.target.value)}
+              />
+            </FormField>
           </div>
-          <div>
-            <label htmlFor="batchGaussBase">
-              GaussDB 服务地址覆盖（留空则沿用接口自身配置）
-            </label>
-            <input
-              id="batchGaussBase"
-              type="text"
-              placeholder="例如 http://gauss-svc:8080"
-              value={gaussBase}
-              onChange={(e) => setGaussBase(e.target.value)}
-            />
-          </div>
+
+          <CodeTextarea
+            id="batchHeaders"
+            label="公共请求头 JSON（可选，批量执行时合并覆盖各接口请求头）"
+            badge="JSON"
+            minHeight={90}
+            placeholder='{"Authorization": "Bearer ..."}'
+            value={headersText}
+            onChange={(e) => setHeadersText(e.target.value)}
+          />
         </div>
-        <label htmlFor="batchHeaders">
-          公共请求头 JSON（可选，批量执行时合并覆盖各接口请求头）
-        </label>
-        <textarea
-          id="batchHeaders"
-          placeholder='{"Authorization": "Bearer ..."}'
-          value={headersText}
-          onChange={(e) => setHeadersText(e.target.value)}
-        />
-      </details>
+      </Collapsible>
 
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>
-                <input
-                  type="checkbox"
+              <th className="w-10">
+                <Checkbox
                   aria-label="全选接口"
-                  checked={allChecked}
-                  onChange={handleToggleAll}
+                  checked={
+                    allChecked
+                      ? true
+                      : selectedCount > 0
+                        ? 'indeterminate'
+                        : false
+                  }
+                  disabled={!allApiIds.length}
+                  onCheckedChange={handleToggleAll}
                 />
               </th>
               <th>名称</th>
@@ -445,12 +521,10 @@ export default function ApisPage({
                 return (
                   <tr key={x.id}>
                     <td>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         aria-label={`选择 ${x.name || x.path || x.id}`}
                         checked={selectedIds.has(x.id)}
-                        onChange={(e) => {
-                          const on = e.target.checked;
+                        onCheckedChange={(on) => {
                           setSelectedIds((prev) => {
                             const next = new Set(prev);
                             if (on) next.add(x.id);
@@ -467,31 +541,33 @@ export default function ApisPage({
                     <td className="mon-mono">{x.path || '—'}</td>
                     <td>{caseNameById(x.caseId) || '—'}</td>
                     <td className="cell-actions">
-                      <button
-                        type="button"
-                        className="quiet"
+                      <Button
+                        size="xs"
+                        variant="outline"
                         onClick={() => onEditApi(x.id)}
                       >
+                        <Pencil className="h-3 w-3" />
                         编辑 / 执行
-                      </button>
+                      </Button>
                       {x.caseId ? (
-                        <button
-                          type="button"
-                          className="quiet"
+                        <Button
+                          size="xs"
+                          variant="outline"
                           onClick={() => onOpenCase(x.caseId)}
                         >
+                          <Link2 className="h-3 w-3" />
                           关联 SQL
-                        </button>
+                        </Button>
                       ) : null}
-                      <button
-                        type="button"
-                        className="quiet"
-                        disabled={deleting}
-                        aria-busy={deleting ? 'true' : undefined}
+                      <Button
+                        size="xs"
+                        variant="danger-outline"
+                        loading={deleting}
                         onClick={() => onDelete('apis', x.id)}
                       >
+                        {deleting ? null : <Trash2 className="h-3 w-3" />}
                         删除
-                      </button>
+                      </Button>
                     </td>
                   </tr>
                 );

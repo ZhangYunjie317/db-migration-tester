@@ -1,8 +1,30 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import {
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Filter,
+  Pencil,
+  Save,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { formatCell } from '../utils/jsonExact';
 import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
+import {
+  Button,
+  Checkbox,
+  FormField,
+  Input,
+  NumberStepper,
+  SearchInput,
+  Select,
+  Switch,
+  Textarea,
+  useConfirm,
+} from '../components/ui';
 
 function RenameBatchForm({ batch, onSave }) {
   const [name, setName] = useState(batch?.name || '');
@@ -10,27 +32,31 @@ function RenameBatchForm({ batch, onSave }) {
   const [submitting, setSubmitting] = useState(false);
 
   return (
-    <div>
-      <h2>修改批次名称和备注</h2>
-      <label htmlFor="bName">批次名称</label>
-      <input
-        id="bName"
-        type="text"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-      />
-      <label htmlFor="bNote">备注</label>
-      <textarea
-        id="bNote"
-        value={note}
-        onChange={(e) => setNote(e.target.value)}
-      />
-      <div style={{ marginTop: 12 }}>
-        <button
-          type="button"
-          className="primary"
-          disabled={submitting}
-          aria-busy={submitting ? 'true' : undefined}
+    <div className="space-y-4">
+      <h2 className="m-0">修改批次名称和备注</h2>
+      <FormField label="批次名称" htmlFor="bName">
+        <Input
+          id="bName"
+          allowClear
+          value={name}
+          placeholder="请输入批次名称"
+          onChange={(e) => setName(e.target.value)}
+        />
+      </FormField>
+      <FormField label="备注" htmlFor="bNote">
+        <Textarea
+          id="bNote"
+          mono={false}
+          rows={4}
+          value={note}
+          placeholder="可选：补充批次说明或回归备注"
+          onChange={(e) => setNote(e.target.value)}
+        />
+      </FormField>
+      <div className="pt-1">
+        <Button
+          variant="primary"
+          loading={submitting}
           onClick={async () => {
             setSubmitting(true);
             try {
@@ -40,52 +66,71 @@ function RenameBatchForm({ batch, onSave }) {
             }
           }}
         >
-          保存
-        </button>
+          {!submitting ? <Save className="h-3.5 w-3.5" /> : null}
+          <span>保存</span>
+        </Button>
       </div>
     </div>
   );
 }
 
 function CleanupForm({ onConfirm }) {
+  const confirm = useConfirm();
   const [days, setDays] = useState('30');
   const [keep, setKeep] = useState('100');
   const [submitting, setSubmitting] = useState(false);
 
   return (
-    <div>
-      <h2>清理旧执行记录</h2>
-      <div className="subtle">
+    <div className="space-y-4">
+      <h2 className="m-0">清理旧执行记录</h2>
+      <div className="subtle m-0">
         同时满足「超过保留天数」且「不在最新保留条数内」的旧记录将被清理（天数为 0 时仅按条数清理）。
       </div>
-      <label htmlFor="cleanupDays">保留最近天数（0 表示按保留条数清理）</label>
-      <input
-        id="cleanupDays"
-        type="number"
-        min="0"
-        value={days}
-        onChange={(e) => setDays(e.target.value)}
-      />
-      <label htmlFor="cleanupKeep">至少保留最新条数</label>
-      <input
-        id="cleanupKeep"
-        type="number"
-        min="0"
-        value={keep}
-        onChange={(e) => setKeep(e.target.value)}
-      />
-      <div style={{ marginTop: 12 }}>
-        <button
-          type="button"
-          className="danger"
-          disabled={submitting}
-          aria-busy={submitting ? 'true' : undefined}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <FormField
+          label="保留最近天数"
+          htmlFor="cleanupDays"
+          hint="0 表示仅按保留条数清理"
+        >
+          <NumberStepper
+            id="cleanupDays"
+            min={0}
+            max={3650}
+            suffix="天"
+            value={Number(days) || 0}
+            onChange={(v) => setDays(String(v))}
+            className="w-full max-w-[200px]"
+          />
+        </FormField>
+        <FormField label="至少保留最新条数" htmlFor="cleanupKeep">
+          <NumberStepper
+            id="cleanupKeep"
+            min={0}
+            max={100000}
+            step={10}
+            suffix="条"
+            value={Number(keep) || 0}
+            onChange={(v) => setKeep(String(v))}
+            className="w-full max-w-[200px]"
+          />
+        </FormField>
+      </div>
+      <div className="pt-1">
+        <Button
+          variant="danger"
+          loading={submitting}
           onClick={async () => {
             const d = Math.max(0, parseInt(days, 10) || 0);
             const k = Math.max(0, parseInt(keep, 10) || 0);
-            if (!window.confirm('确认清理符合条件的历史执行记录？此操作不可恢复。')) {
-              return;
-            }
+            const ok = await confirm({
+              title: '确认清理旧执行记录？',
+              description:
+                '将永久删除同时超过保留天数且不在最新保留条数内的历史记录，此操作不可恢复。',
+              confirmText: '确认清理',
+              cancelText: '取消',
+              variant: 'danger',
+            });
+            if (!ok) return;
             setSubmitting(true);
             try {
               await onConfirm({ days: d, keepDays: d, keep: k, keepCount: k });
@@ -94,8 +139,9 @@ function CleanupForm({ onConfirm }) {
             }
           }}
         >
-          确认清理
-        </button>
+          {!submitting ? <Trash2 className="h-3.5 w-3.5" /> : null}
+          <span>确认清理</span>
+        </Button>
       </div>
     </div>
   );
@@ -146,12 +192,28 @@ export default function RunsPage({
     [batches],
   );
 
+  const batchOptions = useMemo(
+    () => [
+      { value: '', label: '所有批次' },
+      ...reversedBatches.map((b) => ({ value: b.id, label: b.name })),
+    ],
+    [reversedBatches],
+  );
+
   const pageRows = runsPageData?.items || [];
   const total = runsPageData?.total ?? pageRows.length;
   const totalPages = Math.max(1, Math.ceil(total / RUNS_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(runPage, totalPages - 1));
 
   const selectedCount = runIds.size;
+
+  const selectedOnPage = useMemo(
+    () => pageRows.filter((r) => runIds.has(r.id)).length,
+    [pageRows, runIds],
+  );
+  const allPageChecked =
+    pageRows.length > 0 && selectedOnPage === pageRows.length;
+  const somePageChecked = selectedOnPage > 0 && !allPageChecked;
 
   const activeBatch = (batches || []).find((b) => b.id === runFilter);
 
@@ -195,7 +257,6 @@ export default function RunsPage({
       openModal(
         <RenameBatchForm
           batch={activeBatch}
-          busyKey={busyKey}
           onSave={(id, name, note) =>
             runAction('editBatch', async () => {
               const nextMeta = await api('batchName', {
@@ -215,7 +276,6 @@ export default function RunsPage({
   const handleCleanup = () => {
     openModal(
       <CleanupForm
-        busyKey={busyKey}
         onConfirm={(payload) =>
           runAction('cleanup', async () => {
             const res = await api('cleanup', { ...payload, compact: true });
@@ -265,48 +325,42 @@ export default function RunsPage({
     <div className="card">
       <h2>执行记录</h2>
       <div className="toolbar">
-        <select
+        <Select
           id="runBatch"
           value={runFilter}
-          onChange={(e) => applyFilter(e.target.value, searchInput)}
-        >
-          <option value="">所有批次</option>
-          {reversedBatches.map((b) => (
-            <option key={b.id} value={b.id}>
-              {b.name}
-            </option>
-          ))}
-        </select>
-        <button type="button" className="quiet" onClick={handleRename}>
-          修改名称和备注
-        </button>
-        <input
+          onChange={(val) => applyFilter(val, searchInput)}
+          searchable
+          placeholder="所有批次"
+          className="w-[210px]"
+          options={batchOptions}
+        />
+        <Button variant="outline" onClick={handleRename}>
+          <Pencil className="h-3.5 w-3.5" />
+          <span>修改名称和备注</span>
+        </Button>
+        <SearchInput
           id="runSearch"
-          placeholder="时间、SQL、微服务或状态"
+          placeholder="搜索时间、SQL、微服务或状态…"
           value={searchInput}
           onChange={(e) => setSearchInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              applyFilter(runFilter, searchInput);
-            }
-          }}
+          onSearch={(kw) => applyFilter(runFilter, kw)}
+          className="flex-1 min-w-[220px] max-w-[300px]"
         />
-        <button
-          type="button"
-          className="quiet"
+        <Button
+          variant="outline"
           onClick={() => applyFilter(runFilter, searchInput)}
         >
-          筛选
-        </button>
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === 'cleanup'}
-          aria-busy={busyKey === 'cleanup' ? 'true' : undefined}
+          <Filter className="h-3.5 w-3.5" />
+          <span>筛选</span>
+        </Button>
+        <Button
+          variant="outline"
+          loading={busyKey === 'cleanup'}
           onClick={handleCleanup}
         >
-          清理旧记录
-        </button>
+          {busyKey !== 'cleanup' ? <Trash2 className="h-3.5 w-3.5" /> : null}
+          <span>清理旧记录</span>
+        </Button>
       </div>
 
       <p className="muted">
@@ -315,18 +369,21 @@ export default function RunsPage({
       </p>
 
       <div className="toolbar">
-        <button
-          type="button"
-          className="quiet"
-          disabled={busyKey === 'selectAllRuns' || total === 0}
-          aria-busy={busyKey === 'selectAllRuns' ? 'true' : undefined}
+        <Button
+          variant="outline"
+          size="sm"
+          loading={busyKey === 'selectAllRuns'}
+          disabled={total === 0}
           onClick={handleSelectAllFiltered}
         >
-          全选筛选结果
-        </button>
-        <button
-          type="button"
-          className="quiet"
+          {busyKey !== 'selectAllRuns' ? (
+            <CheckSquare className="h-3.5 w-3.5" />
+          ) : null}
+          <span>全选筛选结果</span>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
           disabled={!pageRows.length}
           onClick={() =>
             setRunIds((prev) => {
@@ -337,44 +394,80 @@ export default function RunsPage({
           }
         >
           选本页
-        </button>
-        <button
-          type="button"
-          className="quiet"
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
           onClick={() => setRunIds(new Set())}
         >
           取消选择
-        </button>
-        <span id="runCount">已选 {selectedCount} 条</span>
-        {['xlsx', 'html', 'pdf', 'json'].map((fmt) => (
-          <button
-            key={fmt}
-            type="button"
-            className="quiet"
-            disabled={busyKey === `export:${fmt}`}
-            aria-busy={busyKey === `export:${fmt}` ? 'true' : undefined}
-            onClick={() => handleExport(fmt)}
-          >
-            {fmt.toUpperCase()}
-          </button>
-        ))}
+        </Button>
+        <span id="runCount" className="px-1 font-medium">
+          已选 {selectedCount} 条
+        </span>
+        {['xlsx', 'html', 'pdf', 'json'].map((fmt) => {
+          const isExporting = busyKey === `export:${fmt}`;
+          return (
+            <Button
+              key={fmt}
+              variant="outline"
+              size="sm"
+              loading={isExporting}
+              onClick={() => handleExport(fmt)}
+            >
+              {!isExporting ? <Download className="h-3.5 w-3.5" /> : null}
+              <span>{fmt.toUpperCase()}</span>
+            </Button>
+          );
+        })}
       </div>
 
-      <label className="check" style={{ margin: '4px 0 10px' }}>
-        <input
+      <div className="flex items-center gap-2.5 mt-1 mb-3">
+        <Switch
           id="htmlIncludeRaw"
-          type="checkbox"
+          size="sm"
           checked={includeRaw}
-          onChange={(e) => setIncludeRaw(e.target.checked)}
+          onCheckedChange={setIncludeRaw}
+          aria-label="HTML 导出包含完整技术 JSON"
         />
-        HTML 导出包含完整技术 JSON（默认勾选；大批量导出可取消以减小文件体积）
-      </label>
+        <label
+          htmlFor="htmlIncludeRaw"
+          className="m-0 text-xs text-[#3b556a] cursor-pointer select-none"
+        >
+          HTML 导出包含完整技术 JSON（大批量导出可关闭以减小文件体积）
+        </label>
+      </div>
 
       <div className="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>选择</th>
+              <th className="w-10">
+                <div className="flex items-center justify-center">
+                  <Checkbox
+                    aria-label="全选本页记录"
+                    disabled={pageRows.length === 0}
+                    checked={
+                      allPageChecked
+                        ? true
+                        : somePageChecked
+                          ? 'indeterminate'
+                          : false
+                    }
+                    onCheckedChange={(checked) => {
+                      setRunIds((prev) => {
+                        const next = new Set(prev);
+                        if (checked) {
+                          for (const r of pageRows) next.add(r.id);
+                        } else {
+                          for (const r of pageRows) next.delete(r.id);
+                        }
+                        return next;
+                      });
+                    }}
+                  />
+                </div>
+              </th>
               <th>时间 / 用例</th>
               <th>源库</th>
               <th>目标库</th>
@@ -388,21 +481,20 @@ export default function RunsPage({
               pageRows.map((x) => (
                 <tr key={x.id}>
                   <td>
-                    <input
-                      type="checkbox"
-                      aria-label="选择记录"
-                      className="mark"
-                      checked={runIds.has(x.id)}
-                      onChange={(e) => {
-                        const on = e.target.checked;
-                        setRunIds((prev) => {
-                          const next = new Set(prev);
-                          if (on) next.add(x.id);
-                          else next.delete(x.id);
-                          return next;
-                        });
-                      }}
-                    />
+                    <div className="flex items-center justify-center">
+                      <Checkbox
+                        aria-label="选择记录"
+                        checked={runIds.has(x.id)}
+                        onCheckedChange={(on) => {
+                          setRunIds((prev) => {
+                            const next = new Set(prev);
+                            if (on) next.add(x.id);
+                            else next.delete(x.id);
+                            return next;
+                          });
+                        }}
+                      />
+                    </div>
                   </td>
                   <td>
                     <small>{joinMetaParts(x.time, x.service)}</small>
@@ -421,21 +513,21 @@ export default function RunsPage({
                   </td>
                   <td>{x.brief || x.difference || '—'}</td>
                   <td className="cell-actions">
-                    <button
-                      type="button"
-                      className="quiet"
+                    <Button
+                      size="xs"
+                      variant="outline"
                       onClick={() => onOpenRun(x.id)}
                     >
                       详情
-                    </button>
+                    </Button>
                     {caseIds.has(x.caseId) ? (
-                      <button
-                        type="button"
-                        className="quiet"
+                      <Button
+                        size="xs"
+                        variant="outline"
                         onClick={() => onOpenCase(x.caseId)}
                       >
                         重测
-                      </button>
+                      </Button>
                     ) : null}
                   </td>
                 </tr>
@@ -452,9 +544,9 @@ export default function RunsPage({
       </div>
 
       <div className="row pager">
-        <button
-          type="button"
-          className="quiet"
+        <Button
+          size="sm"
+          variant="outline"
           disabled={safePage <= 0 || runsLoading}
           onClick={() => {
             const nextPage = Math.max(0, safePage - 1);
@@ -467,14 +559,15 @@ export default function RunsPage({
             window.scrollTo(0, 0);
           }}
         >
-          上一页
-        </button>
-        <span>
+          <ChevronLeft className="h-3.5 w-3.5" />
+          <span>上一页</span>
+        </Button>
+        <span className="text-xs text-[#4b6478] font-mono tabular-nums">
           {safePage + 1} / {totalPages}（共 {total} 条）
         </span>
-        <button
-          type="button"
-          className="quiet"
+        <Button
+          size="sm"
+          variant="outline"
           disabled={safePage >= totalPages - 1 || runsLoading}
           onClick={() => {
             const nextPage = Math.min(totalPages - 1, safePage + 1);
@@ -487,8 +580,9 @@ export default function RunsPage({
             window.scrollTo(0, 0);
           }}
         >
-          下一页
-        </button>
+          <span>下一页</span>
+          <ChevronRight className="h-3.5 w-3.5" />
+        </Button>
       </div>
     </div>
   );

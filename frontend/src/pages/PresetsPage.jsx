@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
+import { Save, Trash2 } from 'lucide-react';
 import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
+import { Button, CodeTextarea, FormField, Select } from '../components/ui';
 
 export default function PresetsPage({
   repos,
@@ -17,11 +19,23 @@ export default function PresetsPage({
       ...new Set((repos || []).map((x) => x.project).filter(Boolean)),
     ];
     return [
-      { id: 'global', name: '全局' },
-      ...projectNames.map((p) => ({ id: `project:${p}`, name: `项目 · ${p}` })),
+      {
+        value: 'global',
+        label: '全局',
+        group: '全局兜底',
+        badge: '默认兜底',
+        badgeTone: 'neutral',
+      },
+      ...projectNames.map((p) => ({
+        value: `project:${p}`,
+        label: `项目 · ${p}`,
+        group: '按项目',
+      })),
       ...(repos || []).map((r) => ({
-        id: `repo:${r.id}`,
-        name: `微服务 · ${r.name}`,
+        value: `repo:${r.id}`,
+        label: `微服务 · ${r.name}`,
+        description: r.project ? `项目：${r.project}` : undefined,
+        group: '按微服务',
       })),
     ];
   }, [repos]);
@@ -58,40 +72,45 @@ export default function PresetsPage({
     <>
       <div className="card">
         <h2>常用参数</h2>
-        <p className="muted">
+        <p className="muted mt-0 mb-3.5">
           同名参数按人工填写、微服务、项目、全局的顺序取值。仅填写测试数据，请勿放入密码或令牌。
         </p>
-        <label htmlFor="scope">配置范围</label>
-        <select
-          id="scope"
-          value={scope}
-          onChange={(e) => handleScopeChange(e.target.value)}
-        >
-          <option value="">请选择</option>
-          {choices.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
-        </select>
 
-        <label htmlFor="defaults">参数 JSON</label>
-        <textarea
-          id="defaults"
-          value={defaultsText}
-          onChange={(e) => setDefaultsText(e.target.value)}
-        />
+        <div className="space-y-4">
+          <FormField label="配置范围" htmlFor="scope">
+            <Select
+              id="scope"
+              value={scope}
+              onChange={handleScopeChange}
+              options={choices}
+              searchable
+              searchPlaceholder="搜索全局、项目或微服务…"
+              placeholder="请选择配置范围"
+            />
+          </FormField>
 
-        <div style={{ marginTop: 10 }}>
-          <button
-            type="button"
-            className="primary"
-            disabled={busyKey === 'presetSave'}
-            aria-busy={busyKey === 'presetSave' ? 'true' : undefined}
-            onClick={handleSave}
-          >
-            保存配置
-          </button>
+          <CodeTextarea
+            id="defaults"
+            label="参数 JSON"
+            badge="JSON"
+            minHeight={140}
+            value={defaultsText}
+            onChange={(e) => setDefaultsText(e.target.value)}
+            placeholder='{"tenantId": "1001", "status": 1}'
+          />
+
+          <div>
+            <Button
+              variant="primary"
+              loading={busyKey === 'presetSave'}
+              onClick={handleSave}
+            >
+              {busyKey === 'presetSave' ? null : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              保存配置
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -108,27 +127,29 @@ export default function PresetsPage({
             </thead>
             <tbody>
               {(presets || []).length ? (
-                presets.map((o) => (
-                  <tr key={o.id}>
-                    <td>
-                      {choices.find((c) => c.id === o.scope)?.name || o.scope}
-                    </td>
-                    <td>{Object.keys(o.params || {}).join('、')}</td>
-                    <td className="cell-actions">
-                      <button
-                        type="button"
-                        className="quiet"
-                        disabled={busyKey === `delete:presets:${o.id}`}
-                        aria-busy={
-                          busyKey === `delete:presets:${o.id}` ? 'true' : undefined
-                        }
-                        onClick={() => onDelete('presets', o.id)}
-                      >
-                        删除
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                presets.map((o) => {
+                  const deleting = busyKey === `delete:presets:${o.id}`;
+                  return (
+                    <tr key={o.id}>
+                      <td>
+                        {choices.find((c) => c.value === o.scope)?.label ||
+                          o.scope}
+                      </td>
+                      <td>{Object.keys(o.params || {}).join('、')}</td>
+                      <td className="cell-actions">
+                        <Button
+                          variant="danger-outline"
+                          size="xs"
+                          loading={deleting}
+                          onClick={() => onDelete('presets', o.id)}
+                        >
+                          {deleting ? null : <Trash2 className="h-3 w-3" />}
+                          删除
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })
               ) : (
                 <tr>
                   <td colSpan={3} className="muted">

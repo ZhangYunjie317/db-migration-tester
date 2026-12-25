@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { RefreshCw, Unplug, X } from 'lucide-react';
 import { api } from '../api/client';
+import { Button, Switch, useConfirm } from './ui';
 
 function formatUptime(sec) {
   const total = Math.max(0, Number(sec) || 0);
@@ -107,6 +109,7 @@ function resolveMetadataCache(info, data) {
 }
 
 export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) {
+  const confirm = useConfirm();
   const [data, setData] = useState(null);
   const [sysInfo, setSysInfo] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -116,6 +119,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const inFlightRef = useRef(false);
   const openRef = useRef(open);
   const reqSeqRef = useRef(0);
+  const confirmingRef = useRef(false);
   openRef.current = open;
 
   const fetchPools = useCallback(async (silent = false) => {
@@ -171,7 +175,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !confirmingRef.current) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -179,13 +183,21 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
 
   const handleEvict = async (item) => {
     if (!item.datasourceId) return;
-    if (
-      !window.confirm(
-        `确认释放「${item.name}」的空闲连接池？不会影响数据源配置，下次查询时将自动重建。`,
-      )
-    ) {
-      return;
+    confirmingRef.current = true;
+    let ok = false;
+    try {
+      ok = await confirm({
+        title: `确认释放「${item.name}」连接池？`,
+        description:
+          '将关闭当前空闲连接并释放池实例，不会影响数据源配置，下次查询时将自动重建。',
+        confirmText: '确认释放',
+        cancelText: '取消',
+        variant: 'warning',
+      });
+    } finally {
+      confirmingRef.current = false;
     }
+    if (!ok) return;
     setEvictingId(item.datasourceId);
     try {
       const next = await api('system/pools/evict', { id: item.datasourceId });
@@ -258,15 +270,19 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
               <span className="mon-pill pill-neutral">未激活 · 懒加载</span>
             ) : null}
             {!isControlPlane && item.initialized && item.datasourceId ? (
-              <button
-                type="button"
-                className="quiet pool-evict-btn"
-                disabled={evictingId === item.datasourceId}
-                aria-busy={evictingId === item.datasourceId ? 'true' : undefined}
+              <Button
+                variant="danger-outline"
+                size="xs"
+                loading={evictingId === item.datasourceId}
                 onClick={() => handleEvict(item)}
               >
-                {evictingId === item.datasourceId ? '释放中…' : '释放'}
-              </button>
+                {evictingId !== item.datasourceId ? (
+                  <Unplug className="h-3 w-3" />
+                ) : null}
+                <span>
+                  {evictingId === item.datasourceId ? '释放中…' : '释放'}
+                </span>
+              </Button>
             ) : null}
           </div>
         </div>
@@ -308,6 +324,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   return createPortal(
     <div
       className="monitor-drawer-backdrop"
+      style={{ zIndex: 55 }}
       role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -334,31 +351,39 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
             ) : null}
           </div>
           <div className="monitor-drawer-tools">
-            <label className="monitor-auto-toggle">
-              <input
-                type="checkbox"
+            <div className="inline-flex items-center gap-2">
+              <Switch
+                id="monitor-auto-refresh"
+                size="sm"
                 checked={autoRefresh}
-                onChange={(e) => setAutoRefresh(e.target.checked)}
+                onCheckedChange={setAutoRefresh}
+                aria-label="3s 自动刷新"
               />
-              <span>3s 自动刷新</span>
-            </label>
-            <button
-              type="button"
-              className="quiet"
-              disabled={loading}
-              aria-busy={loading ? 'true' : undefined}
+              <label
+                htmlFor="monitor-auto-refresh"
+                className="m-0 text-xs text-[#52687c] cursor-pointer select-none whitespace-nowrap"
+              >
+                3s 自动刷新
+              </label>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={loading}
               onClick={() => fetchPools(false)}
             >
-              {loading ? '刷新中…' : '刷新'}
-            </button>
-            <button
-              type="button"
-              className="quiet monitor-close-btn"
+              {!loading ? <RefreshCw className="h-3.5 w-3.5" /> : null}
+              <span>{loading ? '刷新中…' : '刷新'}</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-[#5b7184] hover:text-[#132a3e]"
               aria-label="关闭监控抽屉"
               onClick={onClose}
             >
-              ×
-            </button>
+              <X className="h-4 w-4" />
+            </Button>
           </div>
         </div>
 

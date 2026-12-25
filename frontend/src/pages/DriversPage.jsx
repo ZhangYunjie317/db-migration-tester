@@ -1,7 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
+import { Trash2, Upload } from 'lucide-react';
 import { uploadDriver } from '../api/client';
 import { isBuiltinDriver } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
+import { Button, FileDropzone, FormField, Input } from '../components/ui';
 
 export default function DriversPage({
   drivers,
@@ -11,17 +13,21 @@ export default function DriversPage({
   onDelete,
 }) {
   const [driverClass, setDriverClass] = useState('');
-  const fileRef = useRef(null);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [dropzoneKey, setDropzoneKey] = useState(0);
+
+  const uploading = busyKey === 'upload';
+  const driverList = drivers || [];
 
   const handleUpload = () =>
     runAction('upload', async () => {
-      const file = fileRef.current?.files?.[0];
-      if (!file) {
+      if (!selectedFile) {
         throw new Error('请选择驱动 JAR 文件');
       }
-      await uploadDriver(file, driverClass.trim());
-      if (fileRef.current) fileRef.current.value = '';
+      await uploadDriver(selectedFile, driverClass.trim());
+      setSelectedFile(null);
       setDriverClass('');
+      setDropzoneKey((k) => k + 1);
       await onRefresh();
     });
 
@@ -32,25 +38,45 @@ export default function DriversPage({
         <div className="subtle">
           上传 JDBC 驱动 JAR 文件。可自动识别 SPI 驱动类，也可以手动填写。
         </div>
-        <label htmlFor="driverFile">驱动 JAR</label>
-        <input id="driverFile" ref={fileRef} type="file" accept=".jar" />
-        <label htmlFor="driverClass">驱动类（可留空自动识别）</label>
-        <input
-          id="driverClass"
-          type="text"
-          value={driverClass}
-          onChange={(e) => setDriverClass(e.target.value)}
-        />
-        <div style={{ marginTop: 12 }}>
-          <button
-            type="button"
-            className="primary"
-            disabled={busyKey === 'upload'}
-            aria-busy={busyKey === 'upload' ? 'true' : undefined}
-            onClick={handleUpload}
+
+        <div className="space-y-3.5 max-w-2xl">
+          <FormField label="驱动 JAR" htmlFor="driverFile" required>
+            <FileDropzone
+              key={dropzoneKey}
+              id="driverFile"
+              accept=".jar"
+              file={selectedFile}
+              onFileChange={setSelectedFile}
+              disabled={uploading}
+            />
+          </FormField>
+
+          <FormField
+            label="驱动类（可留空自动识别）"
+            htmlFor="driverClass"
+            hint="若驱动包未声明标准 SPI 服务清单，可在此手动填写完整驱动类名。"
           >
-            上传
-          </button>
+            <Input
+              id="driverClass"
+              mono
+              allowClear
+              value={driverClass}
+              onChange={(e) => setDriverClass(e.target.value)}
+              placeholder="可留空自动识别，如 oracle.jdbc.OracleDriver"
+              disabled={uploading}
+            />
+          </FormField>
+
+          <div className="pt-1">
+            <Button
+              variant="primary"
+              loading={uploading}
+              onClick={handleUpload}
+            >
+              {!uploading ? <Upload className="h-3.5 w-3.5" /> : null}
+              <span>上传</span>
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -66,8 +92,8 @@ export default function DriversPage({
               </tr>
             </thead>
             <tbody>
-              {drivers.length ? (
-                drivers.map((x) => {
+              {driverList.length ? (
+                driverList.map((x) => {
                   const builtin = isBuiltinDriver(x);
                   const deleting = busyKey === `delete:drivers:${x.id}`;
                   return (
@@ -83,16 +109,17 @@ export default function DriversPage({
                       </td>
                       <td className="mon-mono">{x.class}</td>
                       <td className="cell-actions">
-                        <button
-                          type="button"
-                          className="quiet"
-                          disabled={builtin || deleting}
-                          aria-busy={deleting ? 'true' : undefined}
+                        <Button
+                          variant={builtin ? 'outline' : 'danger-outline'}
+                          size="xs"
+                          disabled={builtin}
+                          loading={deleting}
                           title={builtin ? '内置驱动不可删除' : undefined}
                           onClick={() => onDelete('drivers', x.id)}
                         >
-                          删除
-                        </button>
+                          {!deleting ? <Trash2 className="h-3.5 w-3.5" /> : null}
+                          <span>删除</span>
+                        </Button>
                       </td>
                     </tr>
                   );

@@ -1,4 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ClipboardCheck,
+  Cpu,
+  Database,
+  FileCode2,
+  FolderGit2,
+  GitCompareArrows,
+  Globe,
+  HardDrive,
+  Info,
+  LayoutDashboard,
+  ListChecks,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import { api } from './api/client';
 import { prettyJson } from './utils/jsonExact';
 import { buildLatestRunMap, sortJobsDesc } from './utils/sqlHelpers';
@@ -7,6 +24,7 @@ import DiffBox from './components/DiffBox';
 import EngineStatusCard from './components/EngineStatusCard';
 import ModalDialog from './components/ModalDialog';
 import RunDetailModal from './components/RunDetailModal';
+import { Button, Collapsible, ConfirmProvider, useConfirm } from './components/ui';
 import HomePage from './pages/HomePage';
 import DriversPage from './pages/DriversPage';
 import SourcesPage from './pages/SourcesPage';
@@ -20,17 +38,17 @@ import RunsPage from './pages/RunsPage';
 import McpPage from './pages/McpPage';
 
 const PAGES = [
-  ['home', '工作台'],
-  ['drivers', '驱动管理'],
-  ['sources', '数据源管理'],
-  ['repos', '项目与微服务'],
-  ['scan', 'Git 变更分析'],
-  ['jobs', '任务中心'],
-  ['cases', 'SQL 测试'],
-  ['preset', '参数配置'],
-  ['apis', '接口测试'],
-  ['runs', '结果与报告'],
-  ['mcp', 'MCP 工具'],
+  ['home', '工作台', LayoutDashboard],
+  ['drivers', '驱动管理', HardDrive],
+  ['sources', '数据源管理', Database],
+  ['repos', '项目与微服务', FolderGit2],
+  ['scan', 'Git 变更分析', GitCompareArrows],
+  ['jobs', '任务中心', ListChecks],
+  ['cases', 'SQL 测试', FileCode2],
+  ['preset', '参数配置', SlidersHorizontal],
+  ['apis', '接口测试', Globe],
+  ['runs', '结果与报告', ClipboardCheck],
+  ['mcp', 'MCP 工具', Cpu],
 ];
 
 const CASES_PAGE_SIZE = 50;
@@ -62,7 +80,8 @@ function normalizeMeta(raw) {
   };
 }
 
-export default function App() {
+function AppContent() {
+  const confirm = useConfirm();
   const [page, setPage] = useState('home');
   const [state, setState] = useState(EMPTY_META);
   const [tasks, setTasks] = useState([]);
@@ -518,9 +537,16 @@ export default function App() {
       runAction(`delete:${type}:${id}`, async () => {
         const many = Array.isArray(id);
         const removed = new Set(many ? id : [id]);
-        if (!window.confirm(many
-          ? '确认永久删除选中的 ' + removed.size + ' 条用例（含其他页）？执行记录将保留。'
-          : '确认删除记录？')) return;
+        const ok = await confirm({
+          title: many ? `确认永久删除 ${removed.size} 条用例？` : '确认删除此记录？',
+          description: many
+            ? `将永久删除选中的 ${removed.size} 条用例（包含其他分页已勾选条目），历史执行记录将保留。`
+            : '删除后不可恢复，关联的历史执行记录将保留。',
+          confirmText: '确认删除',
+          cancelText: '取消',
+          variant: 'danger',
+        });
+        if (!ok) return;
         const nextMeta = many
           ? await api('cases/delete', { ids: id })
           : await api('delete', { type, id, compact: true });
@@ -542,7 +568,7 @@ export default function App() {
           }
         }
       }),
-    [runAction, loadCasesPage],
+    [confirm, runAction, loadCasesPage],
   );
 
   const openRunDetail = useCallback(
@@ -573,19 +599,18 @@ export default function App() {
     (item) => {
       if (!item) return;
       openModal(
-        <div>
-          <h2>{item.name}</h2>
+        <div className="space-y-4">
+          <h2 className="text-base font-semibold m-0">{item.name}</h2>
           <DiffBox
             left={item.oldRaw || item.oldScript}
             right={item.newRaw || item.newScript}
           />
           {item.oldRaw ? (
-            <details>
-              <summary>展开公共 SQL 片段后</summary>
+            <Collapsible title="展开公共 SQL 片段后">
               <DiffBox left={item.oldScript} right={item.newScript} />
-            </details>
+            </Collapsible>
           ) : null}
-          {item.warning ? <p>{item.warning}</p> : null}
+          {item.warning ? <p className="text-xs text-[#647b8f] m-0">{item.warning}</p> : null}
         </div>,
       );
     },
@@ -801,13 +826,20 @@ export default function App() {
   const handleJobDelete = useCallback(
     (id) =>
       runAction(`deleteTask:${id}`, async () => {
-        if (!window.confirm('确认删除此任务记录？')) return;
+        const ok = await confirm({
+          title: '确认删除此任务记录？',
+          description: '仅清理任务记录及运行日志，不影响已导入的测试用例或历史执行报告。',
+          confirmText: '确认删除',
+          cancelText: '取消',
+          variant: 'danger',
+        });
+        if (!ok) return;
         await api('task/delete', { id });
         const nextJobs = sortJobsDesc(await api('tasks'));
         setTasks(nextJobs);
         setNotice('任务记录已删除。', false);
       }),
-    [runAction, setNotice],
+    [confirm, runAction, setNotice],
   );
 
   const handleJobResults = useCallback(
@@ -970,14 +1002,15 @@ export default function App() {
           </div>
         </div>
         <nav id="nav">
-          {PAGES.map(([key, label]) => (
+          {PAGES.map(([key, label, Icon]) => (
             <button
               key={key}
               type="button"
               className={key === page ? 'active' : ''}
               onClick={() => navigate(key)}
             >
-              {label}
+              <Icon className="h-4 w-4 shrink-0 opacity-85" />
+              <span className="truncate">{label}</span>
             </button>
           ))}
         </nav>
@@ -992,16 +1025,16 @@ export default function App() {
             <div className="eyebrow">Oracle　→　GaussDB</div>
             <h1 id="title">{pageTitle}</h1>
           </div>
-          <button
+          <Button
             id="refresh"
-            type="button"
-            className="quiet"
-            disabled={busyKey === 'manual-refresh'}
-            aria-busy={busyKey === 'manual-refresh' ? 'true' : undefined}
+            variant="outline"
+            size="sm"
+            loading={busyKey === 'manual-refresh'}
             onClick={() => runAction('manual-refresh', refresh)}
           >
-            刷新数据
-          </button>
+            {busyKey !== 'manual-refresh' ? <RefreshCw className="h-3.5 w-3.5" /> : null}
+            <span>刷新数据</span>
+          </Button>
         </header>
 
         <div
@@ -1010,7 +1043,27 @@ export default function App() {
           role="status"
           className={notice.bad ? 'error' : ''}
         >
-          {notice.msg}
+          {notice.msg ? (
+            <>
+              <span className="flex items-start gap-2 min-w-0 flex-1">
+                {notice.bad ? (
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#dc2626]" />
+                ) : (
+                  <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#0f766e]" />
+                )}
+                <span className="min-w-0 break-words">{notice.msg}</span>
+              </span>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-6 w-6 shrink-0 text-current opacity-70 hover:opacity-100"
+                aria-label="关闭提示"
+                onClick={() => setNotice('', false)}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
+            </>
+          ) : null}
         </div>
 
         <section id="content">
@@ -1235,5 +1288,13 @@ export default function App() {
         {modal.content}
       </ModalDialog>
     </>
+  );
+}
+
+export default function App() {
+  return (
+    <ConfirmProvider>
+      <AppContent />
+    </ConfirmProvider>
   );
 }

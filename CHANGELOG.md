@@ -6,6 +6,7 @@
 - 新增人工处理记录与批量恢复、MCP 待办和状态工具，页面自动同步变更。
 - 双空单独统计，诊断固定条件，单侧空归入差异。无别名表达式支持按位置比对，差异字段左右并列。
 - MERGE 支持双库回滚测试，写入阻断提示展示具体核验阶段。
+- **前端全量组件库升级（方案 A：shadcn/ui + Radix UI + Tailwind CSS + Lucide，100% 离线打包）**：构建统一 `components/ui/` 原语库与柔雾浅灰填充点亮交互（`Button`、`Input`/`PasswordInput`/`SearchInput`/`NumberStepper`/`CodeTextarea`/`TagInput`、支持实时搜索与分组的 `Select`、支持半选态的 `Checkbox`、`Switch`/`SwitchCard`、`Segmented`/`RadioCards`、`FileDropzone`、`Collapsible`、以及基于 Radix AlertDialog 的全局 `ConfirmDialog`），全面改造 11 个业务页面、表格工具栏、弹窗表单、运行详情弹窗与资源监控抽屉，彻底替换全部 6 处原生 `window.confirm()` 危险确认，并补齐全量前端单测与 Vitest/RTL UI 集成测试。
 
 ## 0.7.0
 
