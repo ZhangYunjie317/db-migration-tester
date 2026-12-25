@@ -157,7 +157,8 @@ class McpSanitizerAndProtocolTest {
         service.handleMcp(listReq, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}");
     assertEquals(HttpStatus.OK, listResp.getStatusCode());
     JsonArray tools = arr(obj(parse(new String(listResp.getBody(), StandardCharsets.UTF_8)), "result"), "tools");
-    assertEquals(17, tools.size());
+    assertEquals(18, tools.size());
+    assertTrue(tools.toString().contains("\"query_test_data\""));
 
     // Notification (no id) -> 202 ACCEPTED
     MockHttpServletRequest notifReq = new MockHttpServletRequest("POST", "/mcp");

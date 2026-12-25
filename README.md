@@ -211,7 +211,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，V0.5.0 延续免鉴权设计（无强制 Bearer Token 请求头），客户端按地址直连即可使用；同时服务端继续严格禁止任何改码或直接写业务表操作。
 
-针对内网 AI 128k 上下文做了全链路优化：紧凑无空序列化（节省约 35%~45% Token）、可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）、列表分页、表元数据「差异优先（`mode=diff`）」压缩、幂等草稿防克隆、以及保留错误码且脱敏字面量/长数字/IP/URL 的诊断摘要。
+针对内网 AI 128k 上下文做了全链路优化：紧凑无空序列化（节省约 35%~45% Token）、可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）、列表分页、表元数据「差异优先（`mode=diff`）」压缩、按 caseId 原位更新、以及保留错误码且脱敏字面量/长数字/IP/URL 的诊断摘要。
 
 ### 内网直连客户端配置示例
 
@@ -235,7 +235,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 - **服务发现与变更扫描**：`list_services`、`scan_sql_changes`、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
 - **用例与元数据洞察**：`get_pending_cases`、`get_case_detail`、`get_table_metadata`（支持 `diff`/`referenced`/`full` 与多表/跨 Schema）、`sample_test_data`
-- **参数生成、幂等草稿与验证**：`generate_test_parameters`（支持单条/小批量）、`validate_test_parameters`（默认就地更新参数并返回 `draftId`）、`update_test_cases`
+- **参数生成、原位更新与验证**：`generate_test_parameters`（支持单条/小批量）、`validate_test_parameters`（默认就地更新参数并返回 `draftId`）、`update_test_cases`
 - **安全执行、诊断与报告**：`run_select_tests`（支持单条/小批量）、`create_dml_task`、`get_test_results`、`analyze_failed_cases`（按错误类别聚合 + 结构差异提示）、`export_test_report`
 
 ### 给内网 AI 的最短操作步骤
@@ -284,6 +284,12 @@ cd frontend && npm run dev
 ## 安全说明
 
 本仓库为公开仓库，严格遵守 **[SECURITY.md](SECURITY.md)**。禁止提交真实数据库账号密码、内部 JDBC 地址、银行或客户数据、私有密钥、未经授权再分发的驱动，以及机密业务源码。提交前请务必检查源代码、配置、测试数据和 `git diff`。
+
+## DevAgent 取参与用例管理
+
+推荐指令：请通过 migration-tester 批量调用 `generate_test_parameters`，对未命中的用例查看失败提示，获授权后用 `query_test_data` 查询关联表并用原 caseId 调用 `validate_test_parameters`。仅汇总成功数和未解决原因，不输出真实数据，不通过网页接口绕过限制。
+
+历史派生草稿由操作人复核后在网页勾选删除，MCP 不提供自动合并或删除。
 
 SQL 测试支持跨页勾选后批量删除，确认后仅删除选中用例，保留运行历史。选中未保存编辑或编号失效时整批取消。
 
