@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.7.0）
+## 核心特性与功能模块（V0.8.0）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -23,7 +23,7 @@
 | **参数配置** | 按作用域配置可复用的公共 SQL 测试参数预设，减少重复补参 |
 | **接口测试** | 基于 **Apache HttpClient**（原生支持 `PATCH`）执行单条与**批量并发 HTTP 接口回归**，支持嵌套 JSON 路径与数组通配忽略（如 `data.traceId`、`data.items[].time`）及结构化 `fieldDiffs` 差异展示，可与 SQL 用例关联联动 |
 | **结果与报告** | 通过轻量 `/api/meta` 启动与 H2 SQL 下推服务端分页（`/api/cases/query`、`/api/runs/query`）快速检索；结果详情弹窗支持**按需懒加载 JSON 与 100 行分页渲染**；提供 **DML 变更前/变更后/自定义校验可视化差异对比表**与 `align()` 行级主键对齐（同步支持 `emptyStringAsNull`）；一键导出 **HTML（支持 `includeRaw` 精简切换）/ Excel (`.xlsx`，支持超 26 列）/ PDF（O(L) 高速渲染 + 页码 + 内置中文字体）/ JSON**；支持按天数与保留条数组合清理历史记录 |
-| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），纯内网零鉴权无脱敏直连，支持 **Batch Array 并发**；内置 **21 项工具**，默认启用 **128k 精简目录**（`compactCatalog`，省约 55%~60% 目录 Token 且旧入口全兼容）、8/6 路并发批量执行/采样（上限 20）、`compare_ad_hoc_sql` 实时双库改写沙箱、`run_dml_rollback` 纯回滚实测、`list_git_commits`、`query_test_data` 紧凑二维数组与 `side="both"`、表元数据 5 分钟 TTL 缓存、差异直出 `diffSamples` 与 `G_MCP` 禁 HTML 转义 |
+| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），纯内网零鉴权无脱敏直连，支持 **Batch Array 并发**；内置 **22 项工具**，默认启用 **128k 精简目录**（`compactCatalog`，省约 55%~60% 目录 Token 且旧入口全兼容）、8/6 路并发批量执行/采样（上限 20）、`compare_ad_hoc_sql` 实时双库改写沙箱、`run_dml_rollback` 纯回滚实测、`list_git_commits`、`query_test_data` 紧凑二维数组与 `side="both"`、表元数据 5 分钟 TTL 缓存、差异直出 `diffSamples` 与 `G_MCP` 禁 HTML 转义 |
 
 ---
 
@@ -80,7 +80,7 @@ mvn clean package
 ```
 
 打包完成后，`target/` 目录会自动产出完整部署包：
-- `target/db-migration-tester-0.7.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
+- `target/db-migration-tester-0.8.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
 - `target/start.bat` / `target/stop.bat` — Windows 一键双击启停脚本
 - `target/start.sh` / `target/stop.sh` — Linux / macOS 一键启停脚本
 
@@ -92,7 +92,7 @@ mvn clean package
 
 ### 方式一：一键脚本启停（推荐）
 
-将 `target/` 目录下的 `db-migration-tester-0.7.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
+将 `target/` 目录下的 `db-migration-tester-0.8.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
 
 - **Windows 本地使用**：
   - 双击 `start.bat`：后台启动服务、等待端口就绪并自动打开浏览器访问 `http://127.0.0.1:8080`；
@@ -116,10 +116,10 @@ mvn clean package
 
 ```bash
 # 直接启动（默认 0.0.0.0:8080）
-java -jar target/db-migration-tester-0.7.0.jar --port=8080 --data=/data/migration-data
+java -jar target/db-migration-tester-0.8.0.jar --port=8080 --data=/data/migration-data
 
 # 仅限本机访问（可选）
-java -jar target/db-migration-tester-0.7.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
+java -jar target/db-migration-tester-0.8.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
 ```
 
 ### 常用启动参数与配置项
@@ -137,7 +137,17 @@ java -jar target/db-migration-tester-0.7.0.jar --port=8080 --bind=127.0.0.1 --da
 
 ---
 
-## V0.7.0 核心能力详解
+## V0.8.0 用例处理流程
+
+1. 导入扫描结果后，缺参项显示「待 DevAgent 补充」，无参项显示「待执行」，有历史参数时先验证。导入本身不访问业务库。
+2. 在 SQL 测试页勾选用例，点击「一键自动测试」。平台按原用例联合采样，保留可识别的固定条件和关联关系，双端验证命中后原位保存并执行查询。失败保留原值，查看来源及验证记录。写入另走批量执行或回滚工具。
+3. 前台每四秒同步当前分页，后台及弹窗暂停。正在编辑的草稿会保留，出现更新标记时请先核对。用「处理当前用例」或「处理勾选项」确认、转交、忽略或恢复。已确认通过、已忽略、原 SQL 异常和业务未使用会从网页批量任务排除，恢复后可重测。历史执行记录保持不变。
+4. DevAgent 用 `get_pending_cases(scope="ai")` 领取待办，用 `get_case_detail` 查看尝试记录和缺参原因，再结合业务源码反查数据。调用 `validate_test_parameters` 时可传 `values={"_constants":{"demo.State@ACTIVE":"A"}}` 及其他参数。用例常量优先于环境变量，以 JDBC 参数绑定，不加载业务类。用 `runImmediately=true` 立即回放。无参查询调用 `generate_test_parameters` 会直接执行。
+5. 双端空且结构兼容时单列统计「空结果一致」，未覆盖有数据的分支。确认接受后用 `allowEmpty=true` 保存双空查询参数。单侧为空记数据差异。对于简单单表查询，平台最多探测四个顶层固定字符串等值条件，仅在源库确无匹配时给出具体条件。
+6. 无别名单列函数或计算表达式按位置和兼容类型比较，保留原始列名提示。依赖列名映射时开启「严格核对无别名单列表达式的列名」。差异按业务键和字段并排展示，截断样本中的缺行不能证明全表缺失。
+7. MERGE 仅允许双端事务回滚。影响行数相同仍为部分验证，可补充自定义查询核对前后结果。其他写入被阻止时查看核验阶段、影响行数及业务键。回滚异常须立即核查数据库。
+
+## 核心能力详解
 
 ### 1. 高规模深度性能架构（V0.5.0 ~ V0.7.0 持续演进）
 
@@ -151,6 +161,8 @@ java -jar target/db-migration-tester-0.7.0.jar --port=8080 --bind=127.0.0.1 --da
 - **Git 差异优先高速扫描与 XML 缓存**：基于 JGit `TreeFilter.ANY_DIFF` 仅追踪实际变更路径，并新增基于 **Blob SHA-1 的 MyBatis XML 解析缓存**（与 AST 缓存协同），大幅缩短大仓库重复扫描耗时。
 
 #### 性能表现（V0.5.0 基准实测）
+
+V0.8.0 在 Windows、JDK 8 和 H2 上复测 5,000 条用例与 10,000 条执行记录。普通关键词采用 LOCATE，含通配符或转义符的查询保留 LIKE。带服务名、关键词和最近执行记录的 50 条分页平均耗时 20.98 ms，25 条执行记录分页平均耗时 1.54 ms。500 行 × 60 列的无序比对平均 24.45 ms。基准结果受机器负载影响。
 
 以下数据基于本仓库内置压测套件（`mvn test -Dtest=PerformanceBenchmarkTest`）与打包后 Fat JAR 实机压测测得（环境：Windows + JDK 1.8，H2 模拟双库并发及本地 Mock HTTP）：
 
@@ -212,7 +224,7 @@ java -jar target/db-migration-tester-0.7.0.jar --port=8080 --bind=127.0.0.1 --da
 在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25` 及 **JSON-RPC 2.0 Batch Array** 并发数组请求，单批最多 20 条子请求）。针对纯内网自用场景，全工具免鉴权直连、不做数据/错误脱敏，可直接回显参数与采样值并自由执行只读 `query_test_data` 查询（支持 `side="source"|"target"|"both"`），同时继续严禁直接提交 DML 写库（`run_dml_rollback` 硬编码纯回滚实测，正式写库仍需经 `create_dml_task` 转交网页人工审核）。
 
 面向内网 128k 上下文 AI 的全链路性能与 Token 优化：
-- **128k 精简工具目录（`compactCatalog`，默认开启）**：向 AI 隐藏重叠旧入口（`sample_test_data`、`update_test_cases`）并高密度压缩工具说明，每轮节省约 **55%~60%** System Prompt 工具目录 Token；`tools/call` 仍 **100% 向下兼容全部 21 项工具名与旧参数**，网页端可一键切换并实时查看当前目录工具数/估算 Token 与表元数据缓存命中指标。
+- **128k 精简工具目录（`compactCatalog`，默认开启）**：向 AI 隐藏重叠旧入口（`sample_test_data`、`update_test_cases`）并高密度压缩工具说明，每轮节省约 **55%~60%** System Prompt 工具目录 Token；`tools/call` 仍 **100% 向下兼容全部 22 项工具名与旧参数**，网页端可一键切换并实时查看当前目录工具数/估算 Token 与表元数据缓存命中指标。
 - **`G_MCP` 禁用 HTML 转义 + 紧凑序列化 + 智能预算裁剪**：消除 SQL 中的 `\u003c`/`\u003d`/`\u003e` 转义膨胀（立省 **25%~40%** SQL Token），配合可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）与估算收敛裁剪算法避免超大响应撑爆上下文。
 - **并发编排与无锁架构**：内置 8 路并发执行池与 6 路并发采样池（批量上限提至 **20 条**）；`validate_test_parameters` 改为双库并行建连且零多余 RTT；`get_pending_cases` 先分页切片再解析正则；配置采用无锁 `volatile` 快照读取，审计采用异步防抖落盘 H2。
 - **表元数据 5 分钟 TTL 缓存与批量字典 SQL**：双库并行建连 + Oracle/openGauss 批量字典 SQL（支持 `refresh=true` 穿透缓存，按数据源 epoch 自动失效，精准保留 `NUMBER(p,s)`/`numeric(p,s)` 精度与小数位），并在 MCP 页面与左下角系统资源监控抽屉实时展示缓存条目与命中次数。
@@ -236,7 +248,9 @@ java -jar target/db-migration-tester-0.7.0.jar --port=8080 --bind=127.0.0.1 --da
 
 > 如服务端部署在内网其他主机，将 `127.0.0.1:8080` 替换为实际的内网 IP 与端口即可，无需额外配置 `Authorization` 请求头。
 
-### 内置 21 项工具（默认 128k 精简目录，全量向下兼容）
+### 内置 22 项工具（精简目录显示 20 项）
+
+- `mark_case_status` 接受 `caseId`、`decision` 和必填依据 `note`。支持待 DevAgent 检查、已忽略、原 SQL 异常、业务未使用及恢复。人工确认通过仅限网页。
 
 - **服务发现与变更扫描**：`list_services`、`list_git_commits`（列出分支/Tag 与提交历史，打通按提交自动扫测闭环）、`scan_sql_changes`（新增 `waitSeconds` 同步等待与 `autoImport=true` 自动导入，5 轮合 1 轮）、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
 - **用例洞察、元数据缓存与自由探查**：`get_pending_cases`（先切片分页再解析）、`get_case_detail`（新增 `includeMeta=true` 一步附带表结构差异，3 轮合 1 轮）、`get_table_metadata`（5 分钟 TTL 缓存 + 批量字典 SQL + `diff`/`referenced`/`full` + `refresh=true`）、`query_test_data`（默认 `format="compact"` 紧凑二维数组省 45%~60% Token，`format="objects"` 兼容；支持 `side="source"|"target"|"both"` 双端并发探查）、`sample_test_data`（兼容旧入口，精简目录默认隐藏）
@@ -272,8 +286,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.7.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.7.0 React 18 + Vite 5 前端源码（11 个业务模块）
+- `pom.xml`、`src/` — V0.8.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.8.0 React 18 + Vite 5 前端源码（11 个业务模块）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录

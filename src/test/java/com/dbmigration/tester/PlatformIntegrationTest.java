@@ -326,9 +326,9 @@ class PlatformIntegrationTest {
         assertTrue(s(parse(badPendingType.getBody()), "error").contains("字段类型无效: pending"), badPendingType.getBody());
 
         JsonObject initialState = postApi("state", new JsonObject());
-        assertEquals("0.7.0", s(initialState, "version"));
+        assertEquals("0.8.0", s(initialState, "version"));
         JsonObject initialMeta = postApi("meta", new JsonObject());
-        assertEquals("0.7.0", s(initialMeta, "version"));
+        assertEquals("0.8.0", s(initialMeta, "version"));
         assertTrue(initialMeta.has("drivers") && initialMeta.get("drivers").isJsonArray());
         assertTrue(initialMeta.has("sources") && initialMeta.get("sources").isJsonArray());
         assertTrue(initialMeta.has("stats") && initialMeta.get("stats").isJsonObject());
@@ -401,7 +401,7 @@ class PlatformIntegrationTest {
                                                 "url", oraUrl,
                                                 "user", "sa",
                                                 "password", "")));
-        assertEquals("0.7.0", s(savedState1, "version"));
+        assertEquals("0.8.0", s(savedState1, "version"));
         assertTrue(savedState1.has("stats") && savedState1.has("recentRuns"));
         assertTrue(savedState1.has("services") && savedState1.has("caseOptions"));
         assertFalse(savedState1.has("runs"), "compact save must return lightweight meta without full runs array");
@@ -455,7 +455,7 @@ class PlatformIntegrationTest {
 
         // 5b. Open POST to /api/meta, /api/cases/query (with attached lastRun) and /api/runs/query
         JsonObject populatedMeta = postApi("meta", new JsonObject());
-        assertEquals("0.7.0", s(populatedMeta, "version"));
+        assertEquals("0.8.0", s(populatedMeta, "version"));
         assertTrue(arr(populatedMeta, "drivers").size() >= 2);
         assertTrue(arr(populatedMeta, "sources").size() >= 2);
         assertTrue(n(obj(populatedMeta, "stats"), "caseCount", 0) >= 2);
@@ -587,7 +587,7 @@ class PlatformIntegrationTest {
         assertEquals("2025-11-25", mcpResp.getHeaders().getFirst("MCP-Protocol-Version"));
         assertFalse(mcpResp.getBody().contains("\n  "), "MCP response must be compact JSON without pretty-print");
         JsonObject mcpResult = obj(parse(mcpResp.getBody()), "result");
-        assertEquals("0.7.0", s(obj(mcpResult, "serverInfo"), "version"));
+        assertEquals("0.8.0", s(obj(mcpResult, "serverInfo"), "version"));
 
         // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 200
         ResponseEntity<String> parseErrResp =
@@ -933,7 +933,7 @@ class PlatformIntegrationTest {
 
         // 13. System resource & connection pool monitor endpoints (including MCP caches stats)
         JsonObject sysInfo = postApi("system/info", new JsonObject());
-        assertEquals("0.7.0", s(sysInfo, "version"));
+        assertEquals("0.8.0", s(sysInfo, "version"));
         assertFalse(s(sysInfo, "dataDir").isEmpty());
         assertTrue(n(sysInfo, "heapMaxMb", 0) > 0);
         assertTrue(n(sysInfo, "threadCount", 0) > 0);

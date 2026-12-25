@@ -144,7 +144,7 @@ public class SystemMonitorTest {
     JsonObject infoPost = postOk("system/info", new JsonObject());
 
     for (JsonObject info : new JsonObject[] {infoGet, infoPost}) {
-      assertEquals("0.7.0", s(info, "version"));
+      assertEquals("0.8.0", s(info, "version"));
       assertFalse(s(info, "javaVersion").isEmpty());
       assertTrue(n(info, "processors", 0) >= 1);
       assertTrue(n(info, "threadCount", 0) >= 1);

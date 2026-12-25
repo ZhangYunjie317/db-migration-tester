@@ -705,8 +705,7 @@ export default function CasesPage({
     for (const c of pageCases) {
       if (c && c.id) {
         cache.set(c.id, {
-          baseVersion: c.updatedAt || '',
-    name: c.name || '',
+          name: c.name || '',
           isSelect: isSelectSql(c.oldScript),
         });
       }
@@ -782,8 +781,7 @@ export default function CasesPage({
       for (const c of items) {
         if (c && c.id) {
           cache.set(c.id, {
-            baseVersion: c.updatedAt || '',
-    name: c.name || '',
+            name: c.name || '',
             isSelect: isSelectSql(c.oldScript),
           });
         }

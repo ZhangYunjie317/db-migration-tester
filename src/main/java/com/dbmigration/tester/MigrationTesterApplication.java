@@ -25,7 +25,7 @@ public class MigrationTesterApplication {
 
         Environment env = ctx.getEnvironment();
 
-        String version = env.getProperty("migration.version", "0.7.0");
+        String version = env.getProperty("migration.version", "0.8.0");
         String host = env.getProperty("server.address", "0.0.0.0");
         String port = env.getProperty("local.server.port");
         if (port == null || port.trim().isEmpty()) {
