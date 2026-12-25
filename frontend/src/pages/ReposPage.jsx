@@ -1527,17 +1527,17 @@ export default function ReposPage({
 
         {/* 微服务列表表格（5 列紧凑自适应 + 极窄屏右侧吸附操作列） */}
         <div className="table-wrap">
-          <table className="table-fixed w-full min-w-[780px]">
+          <table className="table-fixed w-full min-w-[680px]">
             <colgroup>
-              <col className="w-[38px]" />
-              <col className="w-[24%]" />
-              <col className="w-[27%]" />
+              <col className="w-[34px]" />
+              <col className="w-[22%]" />
+              <col className="w-[25%]" />
               <col />
-              <col className="w-[178px]" />
+              <col className="w-[194px]" />
             </colgroup>
             <thead>
               <tr>
-                <th className="px-2 text-center">
+                <th className="!px-1.5 text-center">
                   <div className="flex items-center justify-center">
                     <Checkbox
                       id="repos-select-all"
@@ -1548,10 +1548,10 @@ export default function ReposPage({
                     />
                   </div>
                 </th>
-                <th className="px-2.5">微服务 / 项目</th>
-                <th className="px-2.5">本地 Git 路径 / 状态</th>
-                <th className="px-2.5">迁移双库（Oracle → GaussDB）</th>
-                <th className="sticky right-0 z-[4] bg-[#f7fafc] px-2.5 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">
+                <th className="!px-2">微服务 / 项目</th>
+                <th className="!px-2">本地 Git 路径 / 状态</th>
+                <th className="!px-2">迁移双库（Oracle → GaussDB）</th>
+                <th className="sticky right-0 z-[4] bg-[#f7fafc] !px-2 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">
                   操作
                 </th>
               </tr>
@@ -1567,14 +1567,14 @@ export default function ReposPage({
                   const probe = gitProbeMap[x.id] || null;
                   const caseCount = caseCountByService.get(x.name) || 0;
                   const repoPresets = presetsByRepoId.get(x.id) || [];
-                  const displayPath = formatMiddlePath(x.path);
+                  const displayPath = formatMiddlePath(x.path, 34);
 
                   return (
                     <tr
                       key={x.id}
                       className={`group${isNew ? ' row-just-added' : ''}`}
                     >
-                      <td className="px-2 text-center">
+                      <td className="!px-1.5 text-center">
                         <div className="flex items-center justify-center">
                           <Checkbox
                             id={`repo-select-${x.id}`}
@@ -1587,16 +1587,16 @@ export default function ReposPage({
                         </div>
                       </td>
 
-                      <td className="px-2.5">
-                        <div className="flex items-center gap-2 min-w-0">
+                      <td className="!px-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <span
-                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
                               ready
                                 ? 'bg-[#e6f7f5] text-[#0f766e] border-[#bce8e2]'
                                 : 'bg-[#fff6e0] text-[#b45309] border-[#f6dc9c]'
                             }`}
                           >
-                            <FolderGit2 className="h-4 w-4" />
+                            <FolderGit2 className="h-3.5 w-3.5" />
                           </span>
                           <div className="min-w-0 flex-1">
                             <div
@@ -1642,7 +1642,7 @@ export default function ReposPage({
                         </div>
                       </td>
 
-                      <td className="px-2.5">
+                      <td className="!px-2">
                         <div className="flex items-center gap-1 min-w-0">
                           <code
                             className="font-mono text-[12px] text-[#1e3a4f] truncate min-w-0"
@@ -1656,7 +1656,7 @@ export default function ReposPage({
                               aria-label={`复制路径 ${x.path}`}
                               title={isCopied ? '已复制完整路径' : '复制完整路径'}
                               onClick={() => handleCopyPath(x)}
-                              className={`ui-btn inline-flex items-center justify-center rounded border-0 bg-transparent p-1 text-[11px] transition-all cursor-pointer shrink-0 ${
+                              className={`ui-btn inline-flex items-center justify-center rounded border-0 bg-transparent p-0.5 text-[11px] transition-all cursor-pointer shrink-0 ${
                                 isCopied
                                   ? 'bg-[#e6f7f2] text-[#0b6b5c] opacity-100'
                                   : 'text-[#647b8f] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[#e8eff4] hover:text-[#132a3e]'
@@ -1711,41 +1711,41 @@ export default function ReposPage({
                         </div>
                       </td>
 
-                      <td className="px-2.5">
+                      <td className="!px-2">
                         <div className="space-y-1.5 min-w-0">
                           {renderCompactBindingRow(x, 'source')}
                           {renderCompactBindingRow(x, 'target')}
                         </div>
                       </td>
 
-                      <td className="cell-actions sticky right-0 z-[1] bg-white group-hover:bg-[#f7fbfc] px-2.5 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.14)]">
+                      <td className="cell-actions sticky right-0 z-[1] bg-white group-hover:bg-[#f7fbfc] !px-2 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.14)]">
                         <div className="inline-flex items-center justify-end gap-1">
                           <Button
                             variant="outline"
                             size="xs"
-                            className="px-2"
+                            className="px-1.5 gap-1"
                             onClick={() => setDetailRepoId(x.id)}
                           >
-                            <Eye className="h-3.5 w-3.5" />
+                            <Eye className="h-3 w-3" />
                             <span>详情</span>
                           </Button>
                           <Button
                             variant="outline"
                             size="xs"
-                            className="px-2"
+                            className="px-1.5 gap-1"
                             onClick={() => openEditorModal(x)}
                           >
-                            <Pencil className="h-3.5 w-3.5" />
+                            <Pencil className="h-3 w-3" />
                             <span>编辑</span>
                           </Button>
                           <Button
                             variant="danger-outline"
                             size="xs"
-                            className="px-2"
+                            className="px-1.5 gap-1"
                             loading={deleting}
                             onClick={() => requestDeleteRepos([x])}
                           >
-                            {!deleting ? <Trash2 className="h-3.5 w-3.5" /> : null}
+                            {!deleting ? <Trash2 className="h-3 w-3" /> : null}
                             <span>删除</span>
                           </Button>
                         </div>
