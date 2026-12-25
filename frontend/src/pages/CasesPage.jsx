@@ -1070,6 +1070,7 @@ export default function CasesPage({
                       >
                         用例 {idx + 1}
                       </button>
+                      {casesPageData.changed?.includes(x.id) && <mark>已更新{drafts.has(x.id) ? ' · 保留本地编辑' : ''}</mark>}
                       <Badge text={x.status || '待确认'} />
                       {x.review && <span title={x.reviewNote}><Badge text={x.review} /></span>}
                       {lr && <small>最近执行 · {lr.status}</small>}

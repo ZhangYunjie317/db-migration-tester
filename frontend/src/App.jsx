@@ -214,7 +214,7 @@ export default function App() {
       page: opts.page !== undefined ? opts.page : caseQueryRef.current.page,
     };
     const seq = ++casesReqSeqRef.current;
-    setCasesLoading(true);
+    if (!opts.quiet) setCasesLoading(true);
     try {
       const res = await api('cases/query', {
         service: q.service || '',
@@ -239,7 +239,16 @@ export default function App() {
         caseQueryRef.current = { ...q, page: maxPage };
         return loadCasesPage({ ...q, page: maxPage });
       }
-      setCasesPageData(normalized);
+      if (opts.quiet && pageRef.current !== 'cases') return null;
+      setCasesPageData(prev => {
+        if (!opts.quiet) return normalized;
+        const old = new Map(prev.items.map(row => [row.id, row]));
+        const changed = items.filter(row => old.has(row.id) &&
+          prettyJson(row) !== prettyJson(old.get(row.id))).map(row => row.id);
+        if (!changed.length && prev.total === total && prev.items.length === items.length &&
+            items.every((row,i) => row.id === prev.items[i].id)) return prev;
+        return { ...normalized, changed };
+      });
       return normalized;
     } finally {
       if (seq === casesReqSeqRef.current) {
@@ -365,6 +374,28 @@ export default function App() {
     emptyState: EMPTY_META,
     setNotice,
   });
+
+  useEffect(() => {
+    if (page !== 'cases' || busyKey || casesLoading) return;
+    let running = false;
+    const poll = async () => {
+      if (running || document.hidden || modalOpenRef.current || pageRef.current !== 'cases') return;
+      running = true;
+      try {
+        await loadCasesPage({ quiet: true });
+      } catch (e) {
+        setNotice('用例同步失败，稍后自动重试', true);
+      } finally {
+        running = false;
+      }
+    };
+    const timer = window.setInterval(poll, 4000);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [page, busyKey, casesLoading, loadCasesPage, setNotice]);
 
   const handleLoadCasesPage = useCallback(
     (opts) =>
