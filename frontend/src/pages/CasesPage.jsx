@@ -995,6 +995,17 @@ export default function CasesPage({
           >
             批量执行
           </button>
+          <button type="button" className="danger"
+            disabled={!selectedCount || Boolean(busyKey)}
+            onClick={() => {
+              if (Array.from(selectedIds).some((id) => drafts.has(id))) {
+                setNotice('选中用例含未保存修改，请先保存或放弃修改');
+                return;
+              }
+              onDeleteCase(Array.from(selectedIds));
+            }}>
+            批量删除（{selectedCount}）
+          </button>
         </div>
       </div>
 

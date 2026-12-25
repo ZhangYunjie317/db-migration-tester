@@ -485,21 +485,27 @@ export default function App() {
   const handleDelete = useCallback(
     (type, id) =>
       runAction(`delete:${type}:${id}`, async () => {
-        if (!window.confirm('确认删除记录？')) return;
-        const nextMeta = await api('delete', { type, id, compact: true });
+        const many = Array.isArray(id);
+        const removed = new Set(many ? id : [id]);
+        if (!window.confirm(many
+          ? '确认永久删除选中的 ' + removed.size + ' 条用例（含其他页）？执行记录将保留。'
+          : '确认删除记录？')) return;
+        const nextMeta = many
+          ? await api('cases/delete', { ids: id })
+          : await api('delete', { type, id, compact: true });
         setState(normalizeMeta(nextMeta));
         if (type === 'cases') {
           setSelectedIds((prev) => {
             const next = new Set(prev);
-            next.delete(id);
+            removed.forEach((key) => next.delete(key));
             return next;
           });
           setDrafts((prev) => {
             const next = new Map(prev);
-            next.delete(id);
+            removed.forEach((key) => next.delete(key));
             return next;
           });
-          setPinnedCase((prev) => (prev?.id === id ? null : prev));
+          setPinnedCase((prev) => (removed.has(prev?.id) ? null : prev));
           if (pageRef.current === 'cases') {
             await loadCasesPage();
           }

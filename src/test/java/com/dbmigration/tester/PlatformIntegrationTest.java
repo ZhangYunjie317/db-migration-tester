@@ -180,6 +180,18 @@ class PlatformIntegrationTest {
         return edited;
     }
 
+    @Test
+    void deleteSelectionIsAtomic() throws Exception {
+        String a = s(stateService.saveItem("cases", jo("name", "remove-a")), "id");
+        String z = s(stateService.saveItem("cases", jo("name", "remove-z")), "id");
+        assertThrows(IllegalArgumentException.class, () -> stateService.deleteCases(
+                arr(jo("ids", Arrays.asList(a, "nonexistent")), "ids")));
+        assertEquals(a, s(stateService.getItem("cases", a), "id"));
+        postApi("cases/delete", jo("ids", Arrays.asList(a, a, z)));
+        assertThrows(IllegalArgumentException.class, () -> stateService.getItem("cases", a));
+        assertThrows(IllegalArgumentException.class, () -> stateService.getItem("cases", z));
+    }
+
     private void initH2(String url) throws Exception {
         try (Connection c = DriverManager.getConnection(url, "sa", "");
                 Statement st = c.createStatement()) {

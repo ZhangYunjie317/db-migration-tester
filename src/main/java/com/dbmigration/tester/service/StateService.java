@@ -440,6 +440,21 @@ public class StateService {
   }
 
   @Transactional
+  public int deleteCases(JsonArray ids) {
+    LinkedHashSet<String> selected = new LinkedHashSet<String>();
+    for (JsonElement item : ids) {
+      require(item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()
+          && !item.getAsString().trim().isEmpty(), "用例编号无效");
+      selected.add(item.getAsString());
+    }
+    require(!selected.isEmpty(), "请选择用例");
+    for (String cid : selected) {
+      require(testCaseMapper.deleteById(cid) == 1, "部分用例已变更，本次未删除，请刷新");
+    }
+    return selected.size();
+  }
+
+  @Transactional
   public void deleteItem(String type, String id) {
     require(DELETABLE_TYPES.contains(type), "无效类型");
 
