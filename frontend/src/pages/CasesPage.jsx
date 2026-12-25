@@ -19,6 +19,7 @@ function buildInitialFields(caseItem, draft) {
     keys: c.keys || '',
     oldVerify: c.oldVerify || '',
     newVerify: c.newVerify || '',
+    strictColumnNames: Boolean(c.strictColumnNames),
     emptyStringAsNull: Boolean(c.emptyStringAsNull),
     ignoreMidnightTime: Boolean(c.ignoreMidnightTime),
     ignoreColumns: c.ignoreColumns || '',
@@ -123,6 +124,7 @@ export function CaseEditor({
       keys: (fields.keys || '').trim(),
       oldVerify: fields.oldVerify,
       newVerify: fields.newVerify,
+      strictColumnNames: Boolean(fields.strictColumnNames),
       emptyStringAsNull: Boolean(fields.emptyStringAsNull),
       ignoreMidnightTime: Boolean(fields.ignoreMidnightTime),
       ignoreColumns: (fields.ignoreColumns || '').trim(),
@@ -470,6 +472,11 @@ export function CaseEditor({
 
       <details>
         <summary>高级比对选项</summary>
+        <label className="check">
+          <input type="checkbox" checked={fields.strictColumnNames}
+            onChange={e => updateField('strictColumnNames', e.target.checked)} />
+          严格核对无别名单列表达式的列名
+        </label>
         <label className="check">
           <input
             id="ignoreMidnightTime"

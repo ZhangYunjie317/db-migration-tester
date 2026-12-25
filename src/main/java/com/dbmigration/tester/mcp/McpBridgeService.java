@@ -115,7 +115,7 @@ public class McpBridgeService {
 
   private static final String[] COMPARE_OPTION_KEYS =
       new String[] {
-        "emptyStringAsNull", "ignoreMidnightTime", "numericTolerance", "ignoreColumns"
+        "emptyStringAsNull", "ignoreMidnightTime", "numericTolerance", "ignoreColumns", "strictColumnNames"
       };
 
   private static final Map<String, String> DEFAULT_TOOLS = new LinkedHashMap<String, String>();

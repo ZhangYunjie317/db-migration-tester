@@ -861,6 +861,27 @@ public class ResultComparator {
   public JsonObject compare(
       JsonObject oracleRes, JsonObject gaussRes, boolean ordered, CompareOptions options) {
     CompareOptions opts = options == null ? DEFAULT_OPTS : options;
+    return compareQuery(oracleRes, gaussRes, ordered, opts, false);
+  }
+
+  static boolean anonymousExpression(String sql) {
+    try {
+      net.sf.jsqlparser.statement.select.Select select =
+          (net.sf.jsqlparser.statement.select.Select) net.sf.jsqlparser.parser.CCJSqlParserUtil.parse(sql);
+      net.sf.jsqlparser.statement.select.PlainSelect body =
+          (net.sf.jsqlparser.statement.select.PlainSelect) select.getSelectBody();
+      if (body.getSelectItems().size() != 1) return false;
+      net.sf.jsqlparser.statement.select.SelectExpressionItem item =
+          (net.sf.jsqlparser.statement.select.SelectExpressionItem) body.getSelectItems().get(0);
+      return item.getAlias() == null && (item.getExpression() instanceof net.sf.jsqlparser.expression.Function
+          || item.getExpression() instanceof net.sf.jsqlparser.expression.BinaryExpression);
+    } catch (Exception unsupported) {
+      return false;
+    }
+  }
+
+  public JsonObject compareQuery(JsonObject oracleRes, JsonObject gaussRes, boolean ordered,
+      CompareOptions opts, boolean anonymous) {
     JsonArray ac = arr(oracleRes, "columns");
     JsonArray zc = arr(gaussRes, "columns");
     boolean filterCols = !opts.getIgnoreColumns().isEmpty();
@@ -879,7 +900,10 @@ public class ResultComparator {
       int xp = n(x, "precision", 0), yp = n(y, "precision", 0);
       int xs = n(x, "scale", 0), ys = n(y, "scale", 0);
       String reason;
-      if (!x.has("name") || !y.has("name") || !s(x, "name").equalsIgnoreCase(s(y, "name"))) {
+      if (anonymous && ac.size() == 1 && zc.size() == 1 && xt != 0 && yt != 0
+          && typeCategory(xt) == typeCategory(yt) && !s(x, "name").equalsIgnoreCase(s(y, "name"))) {
+        reason = "无别名单列表达式，数据库自动列名不同，已按位置比较";
+      } else if (!x.has("name") || !y.has("name") || !s(x, "name").equalsIgnoreCase(s(y, "name"))) {
         reason = "不兼容：缺列或列名、顺序不一致";
         structure = false;
       } else if (typeCategory(xt) != typeCategory(yt)) {

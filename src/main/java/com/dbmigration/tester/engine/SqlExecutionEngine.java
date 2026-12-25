@@ -760,7 +760,12 @@ public class SqlExecutionEngine {
         throwIfDualFailed(queryOut, result);
 
         boolean ordered = SqlClassifier.hasOrderBy(old.sql) && SqlClassifier.hasOrderBy(ne.sql);
-        JsonObject d = resultComparator.compare(queryOut.oracle, queryOut.gauss, ordered, opts);
+        JsonArray leftCols = arr(queryOut.oracle, "columns");
+        JsonArray rightCols = arr(queryOut.gauss, "columns");
+        boolean anonymous = !b(req, "strictColumnNames") && leftCols.size() == 1 && rightCols.size() == 1
+            && !s(leftCols.get(0).getAsJsonObject(), "name").equalsIgnoreCase(s(rightCols.get(0).getAsJsonObject(), "name"))
+            && ResultComparator.anonymousExpression(old.sql) && ResultComparator.anonymousExpression(ne.sql);
+        JsonObject d = resultComparator.compareQuery(queryOut.oracle, queryOut.gauss, ordered, opts, anonymous);
         result.add("comparison", d);
         result.addProperty("status", s(d, "status"));
       } else {
