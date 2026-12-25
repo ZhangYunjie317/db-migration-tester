@@ -122,12 +122,12 @@ export default function HomePage({
               <tbody>
                 {recentRuns.map((x) => (
                   <tr key={x.id}>
-                    <td>{x.time}</td>
+                    <td className="cell-num">{x.time}</td>
                     <td>{x.name}</td>
                     <td>
                       <Badge text={x.status} />
                     </td>
-                    <td>
+                    <td className="cell-actions">
                       <button
                         type="button"
                         className="quiet"

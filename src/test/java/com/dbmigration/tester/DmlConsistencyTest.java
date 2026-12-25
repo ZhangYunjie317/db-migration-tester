@@ -11,6 +11,8 @@ import com.dbmigration.tester.service.StateService;
 import com.google.gson.JsonObject;
 import java.math.BigDecimal;
 import java.sql.*;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,7 +54,7 @@ class DmlConsistencyTest {
 
   private JsonObject request(String a, String z) {
     return jo("source", "a", "target", "z", "oldScript", a, "newScript", z,
-        "params", jo("id", 3), "confirmRisk", true, "confirmWrite", true, "commit", true);
+        "params", jo("id", 3), "commit", true);
   }
 
   private void check(String url, int count, int total) throws Exception {
@@ -181,5 +183,175 @@ class DmlConsistencyTest {
         }
       }
     }
+  }
+
+  @Test
+  void dmlRunsWithoutConfirmFlagsAndDefaultsToRollbackEvenForHighRiskUpdate() throws Exception {
+    // No confirmWrite / confirmRisk / commit flags -> runs and rolls back cleanly
+    JsonObject q =
+        jo(
+            "source", "a",
+            "target", "z",
+            "oldScript", "UPDATE t SET v = 99",
+            "newScript", "UPDATE t SET v = 99",
+            "params", new JsonObject());
+    JsonObject res = engine.doRun(q);
+    assertEquals("回滚", s(res, "mode"));
+    assertFalse(b(res, "oracleCommitted"));
+    assertFalse(b(res, "gaussCommitted"));
+    assertEquals(2, n(res, "oracleAffected", -1));
+    assertEquals(2, n(res, "gaussAffected", -1));
+    check(left, 2, 0);
+    check(right, 2, 0);
+
+    // Same JDBC URL + user guard is still enforced for DML
+    when(state.getItem("sources", "zSame")).thenReturn(jo("url", left, "user", "sa"));
+    when(state.getItem("sources", "aSame")).thenReturn(jo("url", left, "user", "sa"));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            engine.doRun(
+                jo(
+                    "source", "aSame",
+                    "target", "zSame",
+                    "oldScript", "UPDATE t SET v = 1 WHERE id = 1",
+                    "newScript", "UPDATE t SET v = 1 WHERE id = 1",
+                    "params", new JsonObject())));
+  }
+
+  @Test
+  void parallelDmlFailureOnOneSideRollsBackBothSidesCleanly() throws Exception {
+    JsonObject q =
+        jo(
+            "source", "a",
+            "target", "z",
+            "oldScript", "UPDATE t SET v = 88 WHERE id = 1",
+            "newScript", "UPDATE non_existent_table SET v = 88 WHERE id = 1",
+            "params", new JsonObject(),
+            "commit", true);
+    JsonObject res = engine.doRun(q);
+    assertEquals("测试失败", s(res, "status"));
+    assertFalse(b(res, "oracleCommitted"));
+    assertFalse(b(res, "gaussCommitted"));
+    assertEquals("GaussDB", s(res, "side"));
+    check(left, 2, 0);
+    check(right, 2, 0);
+  }
+
+  @Test
+  void selectAvoidsExtraRttsSetsFetchSizeRendersOnceAndLeaksZeroConnectionsOnError()
+      throws Exception {
+    try (Connection rawLeft = DriverManager.getConnection(left);
+        Connection rawRight = DriverManager.getConnection(right)) {
+      Connection spyLeft = spy(rawLeft);
+      Connection spyRight = spy(rawRight);
+      doReturn(spyLeft).when(manager).connect("a");
+      doReturn(spyRight).when(manager).connect("z");
+
+      AtomicInteger renderCalls = new AtomicInteger(0);
+      MyBatisSqlRenderer countingRenderer =
+          new MyBatisSqlRenderer() {
+            @Override
+            public com.dbmigration.tester.model.BoundSqlResult render(
+                String script, JsonObject params) {
+              renderCalls.incrementAndGet();
+              return super.render(script, params);
+            }
+          };
+      SqlExecutionEngine customEngine =
+          new SqlExecutionEngine(
+              props, countingRenderer, new ResultComparator(), new DmlVerifier(), manager, state, null);
+
+      JsonObject res =
+          customEngine.execute(
+              jo(
+                  "id", "sel-zero-rtt",
+                  "name", "select-perf",
+                  "source", "a",
+                  "target", "z",
+                  "oldScript", "SELECT id, v FROM t WHERE id = #{id}",
+                  "newScript", "SELECT id, v FROM t WHERE id = #{id}",
+                  "params", jo("id", 1)));
+      assertEquals("执行通过", s(res, "status"), res.toString());
+      // P-SQL-6: oldScript rendered once + newScript rendered once = 2 total (not 3)
+      assertEquals(2, renderCalls.get(), "execute() should render each script only once");
+      // P-SQL-1: read-only SELECT must not call setAutoCommit / setReadOnly / rollback
+      verify(spyLeft, never()).setAutoCommit(anyBoolean());
+      verify(spyRight, never()).setAutoCommit(anyBoolean());
+      verify(spyLeft, never()).setReadOnly(anyBoolean());
+      verify(spyRight, never()).setReadOnly(anyBoolean());
+      verify(spyLeft, never()).rollback();
+      verify(spyRight, never()).rollback();
+      verify(spyLeft, atLeastOnce()).close();
+      verify(spyRight, atLeastOnce()).close();
+      customEngine.shutdown();
+    }
+
+    // P-SQL-2: executeQuery sets fetchSize <= 200
+    Connection mockConn = mock(Connection.class);
+    PreparedStatement mockPs = mock(PreparedStatement.class);
+    ResultSet mockRs = mock(ResultSet.class);
+    ResultSetMetaData mockMd = mock(ResultSetMetaData.class);
+    when(mockConn.prepareStatement(anyString())).thenReturn(mockPs);
+    when(mockPs.executeQuery()).thenReturn(mockRs);
+    when(mockRs.getMetaData()).thenReturn(mockMd);
+    when(mockMd.getColumnCount()).thenReturn(0);
+    when(mockRs.next()).thenReturn(false);
+    com.dbmigration.tester.model.BoundSqlResult bound =
+        new com.dbmigration.tester.model.BoundSqlResult();
+    bound.sql = "SELECT 1";
+    SqlExecutionEngine.executeQuery(mockConn, bound, props);
+    verify(mockPs).setFetchSize(Math.min(props.getMaxRows() + 1, 200));
+
+    // P-SQL-3: parallel connect closes surviving connection when the other side throws
+    Connection surviving = mock(Connection.class);
+    doReturn(surviving).when(manager).connect("a");
+    doThrow(new SQLException("target connect timeout")).when(manager).connect("z");
+    JsonObject failRes =
+        engine.doRun(
+            jo(
+                "source", "a",
+                "target", "z",
+                "oldScript", "SELECT 1 FROM t",
+                "newScript", "SELECT 1 FROM t",
+                "params", new JsonObject()));
+    assertEquals("测试失败", s(failRes, "status"));
+    assertTrue(s(failRes, "error").contains("target connect timeout"));
+    verify(surviving, times(1)).close();
+  }
+
+  @Test
+  void inferDatasourcesSupportsQuotedTablesReturnsReadableErrorsAndHasOrai18n() throws Exception {
+    // BUG-03: verify orai18n is available on classpath for Oracle ZHS16GBK support
+    assertNotNull(
+        Class.forName("oracle.sql.converter.CharacterConverterFactoryJDBC"),
+        "orai18n must be present on classpath");
+
+    try (Statement st = keepLeft.createStatement()) {
+      st.execute("CREATE SCHEMA IF NOT EXISTS SRC_APP");
+      st.execute("CREATE TABLE IF NOT EXISTS SRC_APP.ZZ_TABLE (id INT)");
+    }
+    when(state.listItems("sources"))
+        .thenReturn(
+            Arrays.asList(
+                jo("id", "ds-ok", "name", "OracleOK", "role", "source", "schema", "SRC_APP"),
+                jo("id", "ds-err", "name", "OracleBroken", "role", "source", "schema", "")));
+    when(manager.connect("ds-ok")).thenAnswer(i -> DriverManager.getConnection(left));
+    when(manager.connect("ds-err"))
+        .thenThrow(new SQLException("Non supported character set (add orai18n.jar): ZHS16GBK"));
+
+    JsonObject inferred =
+        engine.inferDatasources(
+            jo(
+                "oldScript", "SELECT * FROM \"SRC_APP\".\"ZZ_TABLE\" WHERE id = 1",
+                "newScript", "SELECT * FROM \"ZZ_TABLE\""));
+    JsonObject srcSide = obj(inferred, "source");
+    assertEquals(1, arr(srcSide, "matches").size(), srcSide.toString());
+    assertEquals("ds-ok", s(arr(srcSide, "matches").get(0).getAsJsonObject(), "id"));
+    assertEquals(1, arr(srcSide, "errors").size(), srcSide.toString());
+    String errText = s(arr(srcSide, "errors").get(0).getAsJsonObject(), "error");
+    assertTrue(
+        errText.contains("SQLException") && errText.contains("ZHS16GBK"),
+        "inferDatasources must surface full readable error detail: " + errText);
   }
 }

@@ -22,6 +22,8 @@ import org.apache.ibatis.mapping.ParameterMapping;
 import org.apache.ibatis.reflection.MetaObject;
 import org.apache.ibatis.scripting.xmltags.XMLLanguageDriver;
 import org.apache.ibatis.session.Configuration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
@@ -30,6 +32,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class MyBatisSqlRenderer {
 
+  private static final Logger log = LoggerFactory.getLogger(MyBatisSqlRenderer.class);
   private static final Pattern HASH_PARAM_PATTERN =
       Pattern.compile("#\\{\\s*([a-zA-Z_][\\w.]*)");
   private static final Pattern TEST_ATTR_PATTERN =
@@ -40,8 +43,14 @@ public class MyBatisSqlRenderer {
       Pattern.compile("(?:!=|==|>=|<=|>|<)\\s*([a-zA-Z_]\\w*(?:\\.\\w+)*)\\b");
   private static final Pattern METHOD_CALL_PARAM_PATTERN =
       Pattern.compile("\\b([a-zA-Z_]\\w*(?:\\.\\w+)*)\\.(?:size|length|isEmpty)\\s*\\(");
-  private static final Pattern FOREACH_COLLECTION_PATTERN =
-      Pattern.compile("(?i)<foreach\\b[^>]*\\bcollection\\s*=\\s*[\"']([a-zA-Z_][\\w.]*)[\"']");
+  private static final Pattern FOREACH_TAG_PATTERN =
+      Pattern.compile("(?is)<foreach\\b[^>]*>");
+  private static final Pattern FOREACH_ATTR_PATTERN =
+      Pattern.compile("(?i)\\b(collection|item|index)\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')");
+  private static final Pattern MYBATIS_DYNAMIC_TAG_PATTERN =
+      Pattern.compile(
+          "(?is)<(if|where|foreach|choose|when|otherwise|trim|set)\\b[^>]*>[\\s\\S]*?</\\1\\s*>"
+              + "|<bind\\b[^>]*/>");
   private static final Set<String> OGNL_KEYWORDS =
       new HashSet<String>(
           Arrays.asList(
@@ -68,12 +77,57 @@ public class MyBatisSqlRenderer {
   private final JsonObject constants;
 
   public MyBatisSqlRenderer() {
-    this(System.getenv("DBMT_SQL_CONSTANTS"));
+    this.constants = parseConstantsSafely(System.getenv("DBMT_SQL_CONSTANTS"), false);
   }
 
   MyBatisSqlRenderer(String config) {
-    constants = config == null || config.trim().isEmpty() ? new JsonObject()
-        : com.dbmigration.tester.util.JsonUtil.parse(config);
+    this.constants = parseConstantsSafely(config, true);
+  }
+
+  private static JsonObject parseConstantsSafely(String config, boolean strict) {
+    if (config == null || config.trim().isEmpty()) {
+      return new JsonObject();
+    }
+    try {
+      JsonElement parsed = com.dbmigration.tester.util.JsonUtil.parseElement(config);
+      if (parsed == null || !parsed.isJsonObject()) {
+        throw new IllegalArgumentException(
+            "环境变量 DBMT_SQL_CONSTANTS 必须为 JSON 对象（例如 {\"pkg.Cls@KEY\":\"VAL\"}）");
+      }
+      return parsed.getAsJsonObject();
+    } catch (IllegalArgumentException e) {
+      if (strict) {
+        throw e;
+      }
+      log.warn("环境变量 DBMT_SQL_CONSTANTS 配置非法，已忽略静态常量配置: {}", e.getMessage());
+      return new JsonObject();
+    } catch (Exception e) {
+      String msg =
+          "环境变量 DBMT_SQL_CONSTANTS 配置了非法 JSON，请检查格式（例如 {\"pkg.Cls@KEY\":\"VAL\"}）: "
+              + e.getMessage();
+      if (strict) {
+        throw new IllegalArgumentException(msg, e);
+      }
+      log.warn("{}，已忽略静态常量配置", msg);
+      return new JsonObject();
+    }
+  }
+
+  public static String ensureScriptWrapper(String script) {
+    if (script == null) {
+      return "";
+    }
+    String trimmed = script.trim();
+    if (trimmed.isEmpty() || trimmed.startsWith("<script>")) {
+      return script;
+    }
+    if (trimmed.regionMatches(true, 0, "<script>", 0, 8)) {
+      return "<script>" + trimmed.substring(8).replaceFirst("(?i)</script>\\s*$", "</script>");
+    }
+    if (MYBATIS_DYNAMIC_TAG_PATTERN.matcher(trimmed).find()) {
+      return "<script>" + trimmed + "</script>";
+    }
+    return script;
   }
 
   private String bindConstants(String script, JsonObject params) {
@@ -101,6 +155,7 @@ public class MyBatisSqlRenderer {
       script = bindConstants(script, safeParams);
       require(!script.contains("${"), "仅支持已配置的静态常量，动态 SQL 片段需人工展开");
     }
+    script = ensureScriptWrapper(script);
     BoundSqlResult b = new BoundSqlResult();
     String trimmed = script.trim();
 
@@ -158,14 +213,36 @@ public class MyBatisSqlRenderer {
       return names;
     }
 
-    Matcher m = HASH_PARAM_PATTERN.matcher(text);
-    while (m.find()) {
-      addIfParam(names, m.group(1));
+    Set<String> foreachAliases = new HashSet<String>();
+    Set<String> foreachCollections = new LinkedHashSet<String>();
+    Matcher tagMatcher = FOREACH_TAG_PATTERN.matcher(text);
+    while (tagMatcher.find()) {
+      Matcher attrMatcher = FOREACH_ATTR_PATTERN.matcher(tagMatcher.group());
+      while (attrMatcher.find()) {
+        String attrName = attrMatcher.group(1).toLowerCase(java.util.Locale.ROOT);
+        String attrVal = attrMatcher.group(2) != null ? attrMatcher.group(2) : attrMatcher.group(3);
+        if (attrVal == null) {
+          continue;
+        }
+        String cleanVal = attrVal.trim();
+        if (cleanVal.isEmpty()) {
+          continue;
+        }
+        if ("collection".equals(attrName)) {
+          foreachCollections.add(cleanVal);
+        } else if ("item".equals(attrName) || "index".equals(attrName)) {
+          foreachAliases.add(cleanVal);
+        }
+      }
     }
 
-    Matcher fm = FOREACH_COLLECTION_PATTERN.matcher(text);
-    while (fm.find()) {
-      addIfParam(names, fm.group(1));
+    Matcher m = HASH_PARAM_PATTERN.matcher(text);
+    while (m.find()) {
+      addIfParam(names, m.group(1), foreachAliases);
+    }
+
+    for (String col : foreachCollections) {
+      addIfParam(names, col, foreachAliases);
     }
 
     Matcher tm = TEST_ATTR_PATTERN.matcher(text);
@@ -177,27 +254,30 @@ public class MyBatisSqlRenderer {
       String cleaned = expr.replaceAll("'(?:''|[^'])*'", "''");
       Matcher lhs = LHS_CMP_PATTERN.matcher(cleaned);
       while (lhs.find()) {
-        addIfParam(names, lhs.group(1));
+        addIfParam(names, lhs.group(1), foreachAliases);
       }
       Matcher rhs = RHS_CMP_PATTERN.matcher(cleaned);
       while (rhs.find()) {
-        addIfParam(names, rhs.group(1));
+        addIfParam(names, rhs.group(1), foreachAliases);
       }
       Matcher mc = METHOD_CALL_PARAM_PATTERN.matcher(cleaned);
       while (mc.find()) {
-        addIfParam(names, mc.group(1));
+        addIfParam(names, mc.group(1), foreachAliases);
       }
     }
 
     return names;
   }
 
-  private static void addIfParam(Set<String> target, String candidate) {
+  private static void addIfParam(Set<String> target, String candidate, Set<String> excludedRoots) {
     if (candidate == null || candidate.isEmpty()) {
       return;
     }
     String root = candidate.contains(".") ? candidate.substring(0, candidate.indexOf('.')) : candidate;
     if (OGNL_KEYWORDS.contains(root.toLowerCase(java.util.Locale.ROOT))) {
+      return;
+    }
+    if (excludedRoots != null && excludedRoots.contains(root)) {
       return;
     }
     target.add(candidate);

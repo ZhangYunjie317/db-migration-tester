@@ -13,12 +13,18 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -280,5 +286,160 @@ class CleanupAndPaginationTest {
         assertEquals(2, byBoth.size());
         assertEquals("r-4", s(byBoth.get(0), "id"));
         assertEquals("r-2", s(byBoth.get(1), "id"));
+    }
+
+    @Test
+    void queryCasesAndRunsMatchUnescapedHtmlCharsAndLegacyEscapedRows() throws Exception {
+        // 1. Newly saved case stores raw '=', '<', '>', '&', '\'' (disableHtmlEscaping)
+        stateService.saveItem(
+                "cases",
+                jo(
+                        "id", "html-new",
+                        "name", "html-char-search-new",
+                        "service", "search-svc",
+                        "status", "参数已就绪",
+                        "pending", false,
+                        "oldScript",
+                                "<script>SELECT * FROM orders WHERE ID=900 AND a = 1 AND x < 10 AND y > 0 AND tag = 'A&B' <foreach collection=\"ids\" item=\"i\">#{i}</foreach></script>",
+                        "newScript", "SELECT 1"));
+
+        // 2. Simulate legacy H2 row saved by older Gson with HTML Unicode escapes (\u003d, \u003c, \u003e, \u0026, \u0027)
+        String legacyPayload =
+                "{\"id\":\"html-legacy\",\"name\":\"html-char-search-legacy\",\"service\":\"search-svc\","
+                        + "\"oldScript\":\"SELECT * FROM orders WHERE ID\\u003d900 AND x \\u003c 10 AND y \\u003e 0 AND tag \\u003d \\u0027A\\u0026B\\u0027 \\u003cforeach\\u003e\"}";
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps =
+                        conn.prepareStatement(
+                                "INSERT INTO test_cases (id, payload_json, service, status, pending, group_key, scan_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, "html-legacy");
+            ps.setString(2, legacyPayload);
+            ps.setString(3, "search-svc");
+            ps.setString(4, "待验证");
+            ps.setBoolean(5, true);
+            ps.setString(6, "");
+            ps.setString(7, "");
+            ps.setString(8, "2026-01-01 00:00:00");
+            ps.executeUpdate();
+        }
+
+        // All 5 HTML-sensitive tokens must hit BOTH new unescaped row AND legacy escaped row
+        for (String kw : new String[] {"ID=900", "x < 10", "y > 0", "<foreach", "A&B", "'A&B'"}) {
+            JsonObject res = stateService.queryCases("search-svc", null, kw, null, 0, 20);
+            assertEquals(
+                    2,
+                    n(res, "total", -1),
+                    "Keyword '" + kw + "' must match both new and legacy rows: " + res);
+        }
+        JsonObject whereEq = stateService.queryCases("search-svc", null, "WHERE a = 1", null, 0, 20);
+        assertEquals(0, n(whereEq, "total", -1));
+        JsonObject andEq = stateService.queryCases("search-svc", null, "AND a = 1", null, 0, 20);
+        assertEquals(1, n(andEq, "total", -1));
+
+        // Same check on queryRuns for legacy \u003d in summary_json and new '=' in summary_json
+        String nowStr = LocalDateTime.now().format(RUN_TIME_FMT);
+        seedRun("run-eq-new", "html-new", "b-eq", "SELECT ID=900 <tag>", "执行通过", nowStr);
+        try (Connection conn = dataSource.getConnection();
+                PreparedStatement ps =
+                        conn.prepareStatement(
+                                "INSERT INTO test_runs (id, case_id, batch_id, summary_json, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")) {
+            String legacyRun = "{\"id\":\"run-eq-legacy\",\"name\":\"SELECT ID\\u003d900 \\u003ctag\\u003e\",\"status\":\"执行通过\"}";
+            ps.setString(1, "run-eq-legacy");
+            ps.setString(2, "html-legacy");
+            ps.setString(3, "b-eq");
+            ps.setString(4, legacyRun);
+            ps.setString(5, legacyRun);
+            ps.setString(6, nowStr);
+            ps.executeUpdate();
+        }
+        JsonObject runHits = stateService.queryRuns(null, "b-eq", "ID=900 <tag>", 0, 10);
+        assertEquals(2, n(runHits, "total", -1), "queryRuns must match both new and legacy escaped summaries");
+    }
+
+    @Test
+    void saveCasesPreventsZombieResurrectionValidatesApisAndSynchronizesScanImport()
+            throws Exception {
+        // 1. Custom ID creation without updatedAt/expectedVersion still works
+        JsonObject created =
+                stateService.saveItem(
+                        "cases",
+                        jo("id", "custom-new-1", "name", "custom-case", "oldScript", "SELECT 1"));
+        assertEquals("custom-new-1", s(created, "id"));
+        assertFalse(s(created, "updatedAt").isEmpty());
+
+        // 2. Normal update carrying updatedAt succeeds
+        JsonObject edited = created.deepCopy();
+        edited.addProperty("name", "custom-case-v2");
+        JsonObject updated = stateService.saveItem("cases", edited);
+        assertEquals("custom-case-v2", s(updated, "name"));
+
+        // 3. Stale expectedVersion rejected
+        JsonObject wrongVersion = updated.deepCopy();
+        wrongVersion.addProperty("expectedVersion", "1999-01-01 00:00:00");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> stateService.saveItem("cases", wrongVersion));
+
+        // 4. Delete case, then stale client carrying id + updatedAt MUST NOT resurrect zombie case
+        stateService.deleteItem("cases", "custom-new-1");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> stateService.saveItem("cases", updated));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> stateService.getItem("cases", "custom-new-1"));
+
+        // 5. Copying from an existing object with empty id creates a fresh case
+        JsonObject copy = updated.deepCopy();
+        copy.addProperty("id", "");
+        copy.addProperty("name", "copied-branch");
+        JsonObject copied = stateService.saveItem("cases", copy);
+        assertFalse(s(copied, "id").isEmpty());
+        assertNotEquals("custom-new-1", s(copied, "id"));
+
+        // 6. Empty API shell rejected; valid API accepted
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> stateService.saveItem("apis", new JsonObject()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> stateService.saveItem("apis", jo("method", "GET", "path", "")));
+        JsonObject validApi =
+                stateService.saveItem(
+                        "apis",
+                        jo("method", "GET", "path", "/health", "oracleBase", "http://127.0.0.1:8080"));
+        assertFalse(s(validApi, "id").isEmpty());
+        stateService.deleteItem("apis", s(validApi, "id"));
+
+        // 7. Concurrent addScannedCases with identical IDs commits safely without duplicate/PK failure
+        final JsonArray batch = new JsonArray();
+        for (int i = 0; i < 10; i++) {
+            batch.add(
+                    jo(
+                            "id", "scan-concurrent-" + i,
+                            "name", "scan-case-" + i,
+                            "group", "grp-scan",
+                            "oldScript", "SELECT " + i));
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<Void>> futures = new ArrayList<Future<Void>>();
+            for (int t = 0; t < 4; t++) {
+                futures.add(
+                        pool.submit(
+                                new Callable<Void>() {
+                                    @Override
+                                    public Void call() {
+                                        stateService.addScannedCases(batch);
+                                        return null;
+                                    }
+                                }));
+            }
+            for (Future<Void> f : futures) {
+                f.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals(10, stateService.findCasesByGroupKey("grp-scan").size());
     }
 }

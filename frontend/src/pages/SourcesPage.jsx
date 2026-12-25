@@ -121,7 +121,12 @@ export function SourceEditorForm({ source, drivers, onSave, onError }) {
           <option value="service">Service Name</option>
           <option value="sid">SID</option>
         </select>
-        <button type="button" className="quiet" onClick={handleBuildJdbc}>
+        <button
+          type="button"
+          className="quiet"
+          style={{ marginTop: 8 }}
+          onClick={handleBuildJdbc}
+        >
           填入连接串
         </button>
       </details>
@@ -156,6 +161,7 @@ export function SourceEditorForm({ source, drivers, onSave, onError }) {
           type="button"
           className="primary"
           disabled={submitting}
+          aria-busy={submitting ? 'true' : undefined}
           onClick={handleSubmit}
         >
           保存
@@ -234,15 +240,16 @@ export default function SourcesPage({
               sources.map((x) => (
                 <tr key={x.id}>
                   <td>{x.name}</td>
-                  <td>{x.url}</td>
+                  <td className="cell-url">{x.url}</td>
                   <td>{x.user}</td>
                   <td>{x.schema || '数据库默认'}</td>
                   <td>{driverNameById(x.driver)}</td>
-                  <td>
+                  <td className="cell-actions">
                     <button
                       type="button"
                       className="quiet"
                       disabled={busyKey === `test:${x.id}`}
+                      aria-busy={busyKey === `test:${x.id}` ? 'true' : undefined}
                       onClick={() => handleTest(x.id)}
                     >
                       连接测试
@@ -258,6 +265,9 @@ export default function SourcesPage({
                       type="button"
                       className="quiet"
                       disabled={busyKey === `delete:sources:${x.id}`}
+                      aria-busy={
+                        busyKey === `delete:sources:${x.id}` ? 'true' : undefined
+                      }
                       onClick={() => onDelete('sources', x.id)}
                     >
                       删除

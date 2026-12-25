@@ -1,24 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
-import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
+import { prettyJson } from '../utils/jsonExact';
+import {
+  normalizeStoredHeaders,
+  parseHeadersSafely,
+  validateApiCaseInput,
+} from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
 
-export function parseHeadersSafely(text) {
-  const trimmed = (text || '').trim();
-  if (!trimmed) return {};
-  let parsed;
-  try {
-    parsed = parseExact(trimmed);
-  } catch {
-    throw new Error('请求头必须是合法的 JSON 对象');
-  }
-  if (!isPlainJsonObject(parsed)) {
-    throw new Error('请求头必须是合法的 JSON 对象');
-  }
-  return parsed;
-}
+export { normalizeStoredHeaders, parseHeadersSafely };
 
 export function ApiEditorForm({
   apiItem,
@@ -30,35 +22,47 @@ export function ApiEditorForm({
   const stored = apiItem || {};
   const id = stored.id || '';
   const sqlCaseOptions = caseOptions || cases || [];
+  const normalizedStoredHeaders = useMemo(
+    () => normalizeStoredHeaders(stored.headers),
+    [stored.headers],
+  );
+
+  const [name, setName] = useState(stored.name || '');
   const [method, setMethod] = useState(stored.method || 'GET');
   const [path, setPath] = useState(stored.path || '');
   const [caseId, setCaseId] = useState(stored.caseId || '');
   const [oracleBase, setOracleBase] = useState(stored.oracleBase || '');
   const [gaussBase, setGaussBase] = useState(stored.gaussBase || '');
-  const [headersText, setHeadersText] = useState(
-    prettyJson(stored.headers || {}),
+  const [headersText, setHeadersText] = useState(() =>
+    prettyJson(normalizeStoredHeaders(stored.headers)),
   );
   const [body, setBody] = useState(stored.body || '');
   const [ignore, setIgnore] = useState(stored.ignore || '');
-  const [confirmWrite, setConfirmWrite] = useState(false);
   const [busyOp, setBusyOp] = useState('');
 
   const handleSaveClick = async () => {
     setBusyOp('save');
     try {
       await onSave(async () => {
+        const valid = validateApiCaseInput({
+          method,
+          path,
+          oracleBase,
+          gaussBase,
+        });
         const headers = parseHeadersSafely(headersText);
         return {
           ...stored,
           id,
-          method,
-          path,
+          name: name.trim(),
+          method: valid.method,
+          path: valid.path,
           caseId,
-          oracleBase,
-          gaussBase,
+          oracleBase: valid.oracleBase,
+          gaussBase: valid.gaussBase,
           headers,
           body,
-          ignore,
+          ignore: ignore.trim(),
         };
       });
     } finally {
@@ -70,22 +74,20 @@ export function ApiEditorForm({
     setBusyOp(`run:${side}`);
     try {
       await onRun(side, async () => {
-        if (!confirmWrite) {
-          throw new Error('请确认可能产生业务写入');
-        }
         const parsedHeaders = parseHeadersSafely(headersText);
         const changed =
+          name.trim() !== (stored.name || '').trim() ||
           method !== (stored.method || '') ||
-          path !== (stored.path || '') ||
-          oracleBase !== (stored.oracleBase || '') ||
-          gaussBase !== (stored.gaussBase || '') ||
+          path.trim() !== (stored.path || '').trim() ||
+          oracleBase.trim() !== (stored.oracleBase || '').trim() ||
+          gaussBase.trim() !== (stored.gaussBase || '').trim() ||
           body !== (stored.body || '') ||
-          ignore !== (stored.ignore || '') ||
-          prettyJson(parsedHeaders) !== prettyJson(stored.headers || {});
+          ignore.trim() !== (stored.ignore || '').trim() ||
+          prettyJson(parsedHeaders) !== prettyJson(normalizedStoredHeaders);
         if (changed) {
           throw new Error('请求已修改，请先保存再执行，避免调用旧地址或旧参数');
         }
-        return api('apiRun', { id, side, confirm: true });
+        return api('apiRun', { id, side });
       });
     } finally {
       setBusyOp('');
@@ -95,6 +97,16 @@ export function ApiEditorForm({
   return (
     <div>
       <h2>HTTP 接口用例</h2>
+
+      <label htmlFor="aname">接口名称（可选）</label>
+      <input
+        id="aname"
+        type="text"
+        placeholder="例如 查询订单详情"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+
       <label htmlFor="amethod">HTTP 方法</label>
       <select
         id="amethod"
@@ -112,6 +124,7 @@ export function ApiEditorForm({
       <input
         id="apath"
         type="text"
+        placeholder="例如 /api/orders/1001"
         value={path}
         onChange={(e) => setPath(e.target.value)}
       />
@@ -134,6 +147,7 @@ export function ApiEditorForm({
       <input
         id="aoracle"
         type="text"
+        placeholder="例如 http://127.0.0.1:8081"
         value={oracleBase}
         onChange={(e) => setOracleBase(e.target.value)}
       />
@@ -142,13 +156,12 @@ export function ApiEditorForm({
       <input
         id="agauss"
         type="text"
+        placeholder="例如 http://127.0.0.1:8082"
         value={gaussBase}
         onChange={(e) => setGaussBase(e.target.value)}
       />
 
-      <label htmlFor="ahead">
-        请求头 JSON（会本地保存，请勿填写长期敏感凭据）
-      </label>
+      <label htmlFor="ahead">请求头 JSON</label>
       <textarea
         id="ahead"
         value={headersText}
@@ -178,6 +191,7 @@ export function ApiEditorForm({
           type="button"
           className="primary"
           disabled={busyOp === 'save'}
+          aria-busy={busyOp === 'save' ? 'true' : undefined}
           onClick={handleSaveClick}
         >
           保存
@@ -185,43 +199,35 @@ export function ApiEditorForm({
       </div>
 
       {id ? (
-        <>
-          <label className="check">
-            <input
-              id="aconfirm"
-              type="checkbox"
-              checked={confirmWrite}
-              onChange={(e) => setConfirmWrite(e.target.checked)}
-            />
-            确认请求可能产生业务写入
-          </label>
-          <div className="toolbar">
-            <button
-              type="button"
-              className="quiet"
-              disabled={busyOp === 'run:'}
-              onClick={() => handleRunClick('')}
-            >
-              执行两端
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              disabled={busyOp === 'run:oracle'}
-              onClick={() => handleRunClick('oracle')}
-            >
-              只执行 Oracle
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              disabled={busyOp === 'run:gauss'}
-              onClick={() => handleRunClick('gauss')}
-            >
-              只执行 GaussDB
-            </button>
-          </div>
-        </>
+        <div className="toolbar">
+          <button
+            type="button"
+            className="quiet"
+            disabled={busyOp === 'run:'}
+            aria-busy={busyOp === 'run:' ? 'true' : undefined}
+            onClick={() => handleRunClick('')}
+          >
+            执行两端
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busyOp === 'run:oracle'}
+            aria-busy={busyOp === 'run:oracle' ? 'true' : undefined}
+            onClick={() => handleRunClick('oracle')}
+          >
+            只执行 Oracle
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            disabled={busyOp === 'run:gauss'}
+            aria-busy={busyOp === 'run:gauss' ? 'true' : undefined}
+            onClick={() => handleRunClick('gauss')}
+          >
+            只执行 GaussDB
+          </button>
+        </div>
       ) : null}
 
       <pre>
@@ -293,17 +299,9 @@ export default function ApisPage({
         throw new Error('请先勾选要批量执行的接口用例');
       }
       const headers = parseHeadersSafely(headersText);
-      if (
-        !window.confirm(
-          `确认批量执行已选的 ${ids.length} 个 HTTP 接口？请求可能产生业务写入。`,
-        )
-      ) {
-        return;
-      }
       const res = await api('apiBatchRun', {
         ids,
         side: '',
-        confirm: true,
         oracleBase: oracleBase.trim(),
         gaussBase: gaussBase.trim(),
         headers,
@@ -373,6 +371,7 @@ export default function ApisPage({
           type="button"
           className="primary"
           disabled={busyKey === 'apiBatchRun' || selectedCount === 0}
+          aria-busy={busyKey === 'apiBatchRun' ? 'true' : undefined}
           onClick={handleBatchRun}
         >
           批量执行已选接口（{selectedCount}）
@@ -432,6 +431,7 @@ export default function ApisPage({
                   onChange={handleToggleAll}
                 />
               </th>
+              <th>名称</th>
               <th>方法</th>
               <th>路径</th>
               <th>关联 SQL</th>
@@ -440,58 +440,65 @@ export default function ApisPage({
           </thead>
           <tbody>
             {(apis || []).length ? (
-              apis.map((x) => (
-                <tr key={x.id}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      aria-label={`选择 ${x.path}`}
-                      checked={selectedIds.has(x.id)}
-                      onChange={(e) => {
-                        const on = e.target.checked;
-                        setSelectedIds((prev) => {
-                          const next = new Set(prev);
-                          if (on) next.add(x.id);
-                          else next.delete(x.id);
-                          return next;
-                        });
-                      }}
-                    />
-                  </td>
-                  <td>
-                    <Badge text={x.method} />
-                  </td>
-                  <td>{x.path}</td>
-                  <td>{caseNameById(x.caseId)}</td>
-                  <td>
-                    <button
-                      type="button"
-                      className="quiet"
-                      onClick={() => onEditApi(x.id)}
-                    >
-                      编辑 / 执行
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet"
-                      onClick={() => onOpenCase(x.caseId)}
-                    >
-                      关联 SQL
-                    </button>
-                    <button
-                      type="button"
-                      className="quiet"
-                      disabled={busyKey === `delete:apis:${x.id}`}
-                      onClick={() => onDelete('apis', x.id)}
-                    >
-                      删除
-                    </button>
-                  </td>
-                </tr>
-              ))
+              apis.map((x) => {
+                const deleting = busyKey === `delete:apis:${x.id}`;
+                return (
+                  <tr key={x.id}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`选择 ${x.name || x.path || x.id}`}
+                        checked={selectedIds.has(x.id)}
+                        onChange={(e) => {
+                          const on = e.target.checked;
+                          setSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            if (on) next.add(x.id);
+                            else next.delete(x.id);
+                            return next;
+                          });
+                        }}
+                      />
+                    </td>
+                    <td>{x.name || '—'}</td>
+                    <td>
+                      <Badge text={x.method || '—'} />
+                    </td>
+                    <td className="mon-mono">{x.path || '—'}</td>
+                    <td>{caseNameById(x.caseId) || '—'}</td>
+                    <td className="cell-actions">
+                      <button
+                        type="button"
+                        className="quiet"
+                        onClick={() => onEditApi(x.id)}
+                      >
+                        编辑 / 执行
+                      </button>
+                      {x.caseId ? (
+                        <button
+                          type="button"
+                          className="quiet"
+                          onClick={() => onOpenCase(x.caseId)}
+                        >
+                          关联 SQL
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={deleting}
+                        aria-busy={deleting ? 'true' : undefined}
+                        onClick={() => onDelete('apis', x.id)}
+                      >
+                        删除
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
             ) : (
               <tr>
-                <td colSpan={5} className="muted">
+                <td colSpan={6} className="muted">
                   暂无记录
                 </td>
               </tr>

@@ -21,6 +21,7 @@ import com.dbmigration.tester.service.HttpTestService;
 import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -116,8 +117,7 @@ public class PlatformApiController {
         String name = request.getHeader("X-Driver-Name");
         String clazz = request.getHeader("X-Driver-Class");
         String nameEncoding = request.getHeader("X-Name-Encoding");
-        boolean trusted = "true".equals(request.getHeader("X-Trusted"));
-        return json(stateService.uploadDriver(name, clazz, nameEncoding, trusted, bytes));
+        return json(stateService.uploadDriver(name, clazz, nameEncoding, true, bytes));
     }
 
     @PostMapping("/api/testConnection")
@@ -231,10 +231,12 @@ public class PlatformApiController {
     @PostMapping("/api/cases/query")
     public ResponseEntity<byte[]> queryCases(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
-        Boolean pending =
-                q.has("pending") && !q.get("pending").isJsonNull()
-                        ? Boolean.valueOf(q.get("pending").getAsBoolean())
-                        : null;
+        Boolean pending = null;
+        if (q.has("pending") && !q.get("pending").isJsonNull()) {
+            JsonElement pendingEl = q.get("pending");
+            require(pendingEl.isJsonPrimitive(), "字段类型无效: pending");
+            pending = Boolean.valueOf(pendingEl.getAsBoolean());
+        }
         int offset = Math.max(0, n(q, "offset", 0));
         int limit = Math.max(1, Math.min(500, n(q, "limit", 25)));
         return json(
@@ -331,13 +333,14 @@ public class PlatformApiController {
         require(
                 format != null && REPORT_FORMAT_PATTERN.matcher(format).matches(),
                 "格式不支持");
+        String normalizedFormat = ReportService.normalizeFormat(format);
         JsonObject q = parseBody(request);
-        byte[] data = reportService.generateReport(format, q);
-        String contentType = reportService.contentType(format);
+        byte[] data = reportService.generateReport(normalizedFormat, q);
+        String contentType = reportService.contentType(normalizedFormat);
         return ResponseEntity.ok()
                 .header(
                         HttpHeaders.CONTENT_DISPOSITION,
-                        "attachment; filename=migration-report." + format)
+                        "attachment; filename=migration-report." + normalizedFormat)
                 .header(HttpHeaders.CONTENT_TYPE, contentType)
                 .body(data);
     }

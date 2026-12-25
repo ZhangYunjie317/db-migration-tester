@@ -1,0 +1,174 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildTasksSnapshotKey,
+  getBadgeVariant,
+  hasColumnMetaWarning,
+  isBuiltinDriver,
+  joinMetaParts,
+  normalizeStoredHeaders,
+  parseHeadersSafely,
+  validateApiCaseInput,
+} from '../src/utils/uiHelpers.js';
+
+test('getBadgeVariant 正确映射已开启及状态徽章语义', () => {
+  assert.equal(getBadgeVariant('已开启'), 'pass');
+  assert.equal(getBadgeVariant('执行通过'), 'pass');
+  assert.equal(getBadgeVariant('响应一致'), 'pass');
+  assert.equal(getBadgeVariant('已关闭'), '');
+  assert.equal(getBadgeVariant('数据差异'), 'warning');
+  assert.equal(getBadgeVariant('测试失败'), 'fail');
+  assert.equal(getBadgeVariant(null), '');
+});
+
+test('isBuiltinDriver 识别内置驱动（builtin:classpath 或 builtin- 前缀）', () => {
+  assert.equal(
+    isBuiltinDriver({ id: 'builtin-oracle-ojdbc8', file: 'builtin:classpath' }),
+    true,
+  );
+  assert.equal(isBuiltinDriver({ id: 'builtin-custom', file: '' }), true);
+  assert.equal(
+    isBuiltinDriver({ id: 'drv-1', file: 'builtin:classpath' }),
+    true,
+  );
+  assert.equal(isBuiltinDriver({ id: 'drv-2', file: 'custom.jar' }), false);
+  assert.equal(isBuiltinDriver(null), false);
+});
+
+test('normalizeStoredHeaders 与 parseHeadersSafely 容错历史字符串 headers 且避免二次转义', () => {
+  assert.deepEqual(normalizeStoredHeaders({ Authorization: 'Bearer x' }), {
+    Authorization: 'Bearer x',
+  });
+  assert.deepEqual(
+    normalizeStoredHeaders('{"Content-Type":"application/json"}'),
+    { 'Content-Type': 'application/json' },
+  );
+  assert.deepEqual(
+    normalizeStoredHeaders('"{\\"X-Trace\\":\\"123\\"}"'),
+    { 'X-Trace': '123' },
+  );
+  assert.deepEqual(normalizeStoredHeaders('invalid-json'), {});
+  assert.deepEqual(normalizeStoredHeaders('[]'), {});
+  assert.deepEqual(normalizeStoredHeaders(null), {});
+
+  assert.deepEqual(parseHeadersSafely(''), {});
+  assert.deepEqual(parseHeadersSafely('{"X-Env":"uat"}'), { 'X-Env': 'uat' });
+  assert.throws(() => parseHeadersSafely('[]'), /请求头必须是合法的 JSON 对象/);
+  assert.throws(() => parseHeadersSafely('{bad'), /请求头必须是合法的 JSON 对象/);
+});
+
+test('validateApiCaseInput 校验方法、路径与服务地址必填项', () => {
+  assert.deepEqual(
+    validateApiCaseInput({
+      method: 'post',
+      path: ' /api/orders ',
+      oracleBase: ' http://oracle:8080 ',
+      gaussBase: '',
+    }),
+    {
+      method: 'POST',
+      path: '/api/orders',
+      oracleBase: 'http://oracle:8080',
+      gaussBase: '',
+    },
+  );
+  assert.throws(
+    () =>
+      validateApiCaseInput({
+        method: '',
+        path: '/api/a',
+        oracleBase: 'http://a',
+        gaussBase: '',
+      }),
+    /HTTP 方法/,
+  );
+  assert.throws(
+    () =>
+      validateApiCaseInput({
+        method: 'GET',
+        path: '   ',
+        oracleBase: 'http://a',
+        gaussBase: '',
+      }),
+    /接口路径/,
+  );
+  assert.throws(
+    () =>
+      validateApiCaseInput({
+        method: 'GET',
+        path: '/api/a',
+        oracleBase: '',
+        gaussBase: '  ',
+      }),
+    /至少填写一个服务地址/,
+  );
+});
+
+test('hasColumnMetaWarning 检出需复核与不兼容列元数据告警', () => {
+  assert.equal(hasColumnMetaWarning([]), false);
+  assert.equal(hasColumnMetaWarning(null), false);
+  assert.equal(
+    hasColumnMetaWarning([
+      { column: 'ID', reason: '同类可比较，仍需核对取值范围' },
+    ]),
+    false,
+  );
+  assert.equal(
+    hasColumnMetaWarning([
+      { column: 'AMT', reason: '需复核：目标整数位或小数位减少' },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasColumnMetaWarning([
+      { column: 'REMARK', reason: '不兼容：类型类别不同' },
+    ]),
+    true,
+  );
+  assert.equal(hasColumnMetaWarning(['不兼容：缺列']), true);
+});
+
+test('joinMetaParts 去除空字段避免孤立分隔符', () => {
+  assert.equal(joinMetaParts('2026-04-01 10:00:00', ''), '2026-04-01 10:00:00');
+  assert.equal(
+    joinMetaParts('2026-04-01 10:00:00', 'orders-svc'),
+    '2026-04-01 10:00:00 · orders-svc',
+  );
+  assert.equal(joinMetaParts('case.xml', null, undefined, '  '), 'case.xml');
+});
+
+test('buildTasksSnapshotKey 仅对核心字段生成稳定摘要', () => {
+  const a = [
+    {
+      id: 't1',
+      state: '运行中',
+      count: 3,
+      total: 10,
+      found: 2,
+      current: 'OrderMapper.xml',
+      error: '',
+      updated: '10:00:01',
+    },
+  ];
+  const b = [
+    {
+      id: 't1',
+      state: '运行中',
+      count: 3,
+      total: 10,
+      found: 2,
+      current: 'OrderMapper.xml',
+      error: '',
+      updated: '10:00:03',
+    },
+  ];
+  const c = [
+    {
+      ...a[0],
+      count: 4,
+    },
+  ];
+  assert.equal(buildTasksSnapshotKey(a), buildTasksSnapshotKey(b));
+  assert.notEqual(buildTasksSnapshotKey(a), buildTasksSnapshotKey(c));
+  assert.equal(buildTasksSnapshotKey([]), '');
+});

@@ -296,26 +296,28 @@ public class SystemMonitorTest {
   }
 
   @Test
-  void infersDbTypesMasksJdbcQueryParamsAndReflectsCacheSizes() {
+  void infersDbTypesReturnsFullJdbcUrlsAndReflectsCacheSizes() {
     String driverId = ensureH2Driver();
+    String oraFullUrl = "jdbc:oracle:thin:@//10.0.0.1:1521/ORCL?oracle.net.CONNECT_TIMEOUT=5000";
+    String ogFullUrl = "jdbc:opengauss://10.0.0.2:5432/demo?sslmode=disable&currentSchema=tgt_app";
     JsonObject dsOra =
         stateService.saveItem(
             "sources",
             jo(
-                "name", "OracleMaskTest",
+                "name", "OracleFullUrlTest",
                 "driver", driverId,
                 "role", "source",
-                "url", "jdbc:oracle:thin:@//10.0.0.1:1521/ORCL?oracle.net.CONNECT_TIMEOUT=5000",
+                "url", oraFullUrl,
                 "user", "u1",
                 "password", ""));
     JsonObject dsOg =
         stateService.saveItem(
             "sources",
             jo(
-                "name", "GaussMaskTest",
+                "name", "GaussFullUrlTest",
                 "driver", driverId,
                 "role", "target",
-                "url", "jdbc:opengauss://10.0.0.2:5432/demo?sslmode=disable&token=abc",
+                "url", ogFullUrl,
                 "user", "u2",
                 "password", ""));
     JsonObject dsPg =
@@ -341,13 +343,16 @@ public class SystemMonitorTest {
     JsonObject pPg = findDsPool(pools, s(dsPg, "id"));
 
     assertEquals("Oracle", s(pOra, "dbType"));
-    assertEquals("jdbc:oracle:thin:@//10.0.0.1:1521/ORCL", s(pOra, "url"));
+    assertEquals(oraFullUrl, s(pOra, "url"), "Full Oracle JDBC URL including params must be returned");
     assertEquals("GaussDB", s(pOg, "dbType"));
-    assertEquals("jdbc:opengauss://10.0.0.2:5432/demo", s(pOg, "url"));
-    assertFalse(s(pOg, "url").contains("token="), "Query params should be masked from URL");
+    assertEquals(ogFullUrl, s(pOg, "url"), "Full openGauss JDBC URL including currentSchema must be returned");
     assertEquals("PG/Gauss", s(pPg, "dbType"));
 
     assertTrue(n(obj(pools, "system"), "astCacheSize", 0) >= 1);
+
+    // GET on POST-only evict endpoint must return 405 Method Not Allowed
+    ResponseEntity<String> getEvict = callApi(HttpMethod.GET, "system/pools/evict", null);
+    assertEquals(HttpStatus.METHOD_NOT_ALLOWED, getEvict.getStatusCode());
 
     stateService.deleteItem("sources", s(dsOra, "id"));
     stateService.deleteItem("sources", s(dsOg, "id"));

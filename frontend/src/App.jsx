@@ -935,7 +935,7 @@ export default function App() {
           <span className="logo">↔</span>
           <div>
             迁移测试平台
-            <small>DB Migration Tester · 0.6.0</small>
+            <small>v0.6.0 · 迁移回归</small>
           </div>
         </div>
         <nav id="nav">
@@ -966,6 +966,7 @@ export default function App() {
             type="button"
             className="quiet"
             disabled={busyKey === 'manual-refresh'}
+            aria-busy={busyKey === 'manual-refresh' ? 'true' : undefined}
             onClick={() => runAction('manual-refresh', refresh)}
           >
             刷新数据

@@ -16,15 +16,21 @@ import com.dbmigration.tester.service.StateService;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -38,6 +44,13 @@ import org.springframework.stereotype.Service;
 @Service
 public class ReportService {
 
+  private static final Set<String> SUPPORTED_FORMATS =
+      Collections.unmodifiableSet(
+          new HashSet<String>(Arrays.asList("pdf", "xlsx", "json", "html")));
+  private static final Object FONT_CACHE_LOCK = new Object();
+  private static volatile byte[] cachedEmbeddedFontBytes;
+  private static volatile boolean embeddedFontLoaded;
+
   private final MigrationProperties migrationProperties;
   private final StateService stateService;
 
@@ -48,11 +61,20 @@ public class ReportService {
     this.stateService = stateService;
   }
 
+  public static String normalizeFormat(String format) {
+    String normalized = format == null ? "" : format.trim().toLowerCase(Locale.ROOT);
+    require(SUPPORTED_FORMATS.contains(normalized), "格式不支持");
+    return normalized;
+  }
+
   public byte[] generateReport(String format, JsonObject req) throws Exception {
+    String fmt = normalizeFormat(format);
+
     List<String> ids = new ArrayList<String>();
     if (req != null && req.has("ids")) {
       for (JsonElement el : arr(req, "ids")) {
         if (el != null && !el.isJsonNull()) {
+          require(el.isJsonPrimitive(), "字段类型无效: ids");
           ids.add(el.getAsString());
         }
       }
@@ -67,30 +89,30 @@ public class ReportService {
     List<JsonObject> picked = stateService.getFullRunsByIds(ids);
     require(picked != null && !picked.isEmpty(), "请选择测试记录");
 
-    if ("pdf".equals(format)) {
-      return pdf(picked);
+    BatchLabelResolver batchLabels = new BatchLabelResolver(stateService);
+
+    if ("pdf".equals(fmt)) {
+      return pdf(picked, batchLabels);
     }
-    if ("xlsx".equals(format)) {
-      return xlsx(picked);
+    if ("xlsx".equals(fmt)) {
+      return xlsx(picked, batchLabels);
     }
-    if ("json".equals(format)) {
-      return json(picked);
+    if ("json".equals(fmt)) {
+      return json(picked, batchLabels);
     }
-    if ("html".equals(format)) {
-      boolean includeRaw = req == null || !req.has("includeRaw") || b(req, "includeRaw");
-      return html(picked, includeRaw);
-    }
-    throw new IllegalArgumentException("格式不支持");
+    boolean includeRaw = req == null || !req.has("includeRaw") || b(req, "includeRaw");
+    return html(picked, includeRaw, batchLabels);
   }
 
   public String contentType(String format) {
-    if ("pdf".equals(format)) {
+    String fmt = format == null ? "" : format.trim().toLowerCase(Locale.ROOT);
+    if ("pdf".equals(fmt)) {
       return "application/pdf";
     }
-    if ("json".equals(format)) {
-      return "application/json";
+    if ("json".equals(fmt)) {
+      return "application/json;charset=utf-8";
     }
-    if ("html".equals(format)) {
+    if ("html".equals(fmt)) {
       return "text/html;charset=utf-8";
     }
     return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -131,12 +153,49 @@ public class ReportService {
         + z.substring(begin, z.length() - end);
   }
 
-  private String batchLabel(JsonObject r) {
-    String label = stateService.getBatchLabel(s(r, "batch"));
-    return label == null || label.isEmpty() ? "单次" : label;
+  private static final class BatchLabelResolver {
+    private final StateService stateService;
+    private final Map<String, String> labels;
+    private final boolean bulkLoaded;
+
+    BatchLabelResolver(StateService stateService) {
+      this.stateService = stateService;
+      List<JsonObject> batches = stateService.listItems("batches");
+      if (batches != null && !batches.isEmpty()) {
+        this.labels = new HashMap<String, String>(batches.size() * 2);
+        for (JsonObject b : batches) {
+          String bid = s(b, "id");
+          if (!bid.isEmpty()) {
+            this.labels.put(bid, s(b, "name") + " " + s(b, "note"));
+          }
+        }
+        this.bulkLoaded = true;
+      } else {
+        this.labels = new HashMap<String, String>();
+        this.bulkLoaded = false;
+      }
+    }
+
+    String resolve(JsonObject r) {
+      String bid = s(r, "batch");
+      if (bid.isEmpty()) {
+        return "单次";
+      }
+      String label = labels.get(bid);
+      if (label != null) {
+        return label.isEmpty() ? "单次" : label;
+      }
+      if (bulkLoaded) {
+        return "单次";
+      }
+      String fetched = stateService.getBatchLabel(bid);
+      String normalized = (fetched == null || fetched.isEmpty()) ? "单次" : fetched;
+      labels.put(bid, normalized);
+      return normalized;
+    }
   }
 
-  private List<String[]> rowsForExport(List<JsonObject> picked) {
+  private List<String[]> rowsForExport(List<JsonObject> picked, BatchLabelResolver batchLabels) {
     List<String[]> rows = new ArrayList<String[]>();
     rows.add(
         new String[] {
@@ -164,7 +223,7 @@ public class ReportService {
       rows.add(
           new String[] {
             s(r, "time"),
-            batchLabel(r),
+            batchLabels.resolve(r),
             s(r, "service"),
             s(r, "name"),
             s(r, "status"),
@@ -187,12 +246,12 @@ public class ReportService {
     return rows;
   }
 
-  private byte[] json(List<JsonObject> picked) {
+  private byte[] json(List<JsonObject> picked, BatchLabelResolver batchLabels) {
     JsonArray array = new JsonArray();
     for (JsonObject item : picked) {
       JsonObject r = item.deepCopy();
       r.addProperty("sqlDiff", delta(r));
-      r.addProperty("batchName", batchLabel(r));
+      r.addProperty("batchName", batchLabels.resolve(r));
       r.addProperty("brief", SqlExecutionEngine.brief(r));
       array.add(r);
     }
@@ -205,7 +264,7 @@ public class ReportService {
     int failed = 0;
     for (JsonObject r : picked) {
       String st = s(r, "status");
-      if ("执行通过".equals(st) || "测试通过".equals(st)) {
+      if ("执行通过".equals(st) || "测试通过".equals(st) || "响应一致".equals(st)) {
         passed++;
       } else if (st.contains("失败")) {
         failed++;
@@ -217,7 +276,7 @@ public class ReportService {
   }
 
   private static String statusBadgeClass(String status) {
-    if ("执行通过".equals(status) || "测试通过".equals(status)) {
+    if ("执行通过".equals(status) || "测试通过".equals(status) || "响应一致".equals(status)) {
       return "badge-pass";
     }
     if (status != null && status.contains("失败")) {
@@ -226,7 +285,8 @@ public class ReportService {
     return "badge-review";
   }
 
-  private byte[] html(List<JsonObject> picked, boolean includeRaw) {
+  private byte[] html(
+      List<JsonObject> picked, boolean includeRaw, BatchLabelResolver batchLabels) {
     int[] kpi = tallyCounts(picked);
     StringBuilder out =
         new StringBuilder(
@@ -278,7 +338,7 @@ public class ReportService {
           .append("\">")
           .append(esc(st))
           .append("</span></h3><p>")
-          .append(esc(batchLabel(r) + " · " + s(r, "time") + " " + s(r, "difference")))
+          .append(esc(batchLabels.resolve(r) + " · " + s(r, "time") + " " + s(r, "difference")))
           .append("</p><b>")
           .append(esc(SqlExecutionEngine.brief(r)))
           .append("</b><pre>")
@@ -304,7 +364,7 @@ public class ReportService {
     return sb.reverse().toString();
   }
 
-  private byte[] xlsx(List<JsonObject> picked) throws IOException {
+  private byte[] xlsx(List<JsonObject> picked, BatchLabelResolver batchLabels) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     try (ZipOutputStream z = new ZipOutputStream(out)) {
       zipEntry(
@@ -345,7 +405,7 @@ public class ReportService {
               "<worksheet"
                   + " xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
       int idx = 0;
-      for (String[] row : rowsForExport(picked)) {
+      for (String[] row : rowsForExport(picked, batchLabels)) {
         sheet.append("<row r=\"").append(++idx).append("\">");
         for (int i = 0; i < row.length; i++) {
           String raw = row[i] == null ? "" : row[i];
@@ -370,7 +430,33 @@ public class ReportService {
 
   private static final String PDF_SECTION_SEP = "\u0000__PDF_SECTION_SEP__";
 
-  private byte[] pdf(List<JsonObject> picked) throws Exception {
+  private static byte[] loadEmbeddedFontBytes() throws IOException {
+    if (embeddedFontLoaded) {
+      return cachedEmbeddedFontBytes;
+    }
+    synchronized (FONT_CACHE_LOCK) {
+      if (embeddedFontLoaded) {
+        return cachedEmbeddedFontBytes;
+      }
+      try (InputStream in =
+          ReportService.class.getResourceAsStream("/fonts/NotoSansSC-Regular.ttf")) {
+        if (in != null) {
+          ByteArrayOutputStream out = new ByteArrayOutputStream(1024 * 1024);
+          byte[] buf = new byte[16384];
+          int len;
+          while ((len = in.read(buf)) != -1) {
+            out.write(buf, 0, len);
+          }
+          cachedEmbeddedFontBytes = out.toByteArray();
+        }
+      } finally {
+        embeddedFontLoaded = true;
+      }
+      return cachedEmbeddedFontBytes;
+    }
+  }
+
+  private byte[] pdf(List<JsonObject> picked, BatchLabelResolver batchLabels) throws Exception {
     try (PDDocument d = new PDDocument()) {
       PDFont font = null;
       String fontPath =
@@ -378,12 +464,10 @@ public class ReportService {
       if (!fontPath.isEmpty()) {
         font = PDType0Font.load(d, new File(fontPath));
       } else {
-        try (InputStream in =
-            ReportService.class.getResourceAsStream("/fonts/NotoSansSC-Regular.ttf")) {
-          if (in != null) {
-            font = PDType0Font.load(d, in, true);
-            fontPath = "embedded";
-          }
+        byte[] fontBytes = loadEmbeddedFontBytes();
+        if (fontBytes != null && fontBytes.length > 0) {
+          font = PDType0Font.load(d, new ByteArrayInputStream(fontBytes), true);
+          fontPath = "embedded";
         }
       }
       if (font == null) {
@@ -421,7 +505,13 @@ public class ReportService {
       for (int idx = 0; idx < picked.size(); idx++) {
         JsonObject r = picked.get(idx);
         lines.add(
-            batchLabel(r) + " | " + s(r, "time") + " | " + s(r, "name") + " | " + s(r, "status"));
+            batchLabels.resolve(r)
+                + " | "
+                + s(r, "time")
+                + " | "
+                + s(r, "name")
+                + " | "
+                + s(r, "status"));
         lines.add(s(r, "difference") + " " + SqlExecutionEngine.brief(r));
         lines.add(delta(r));
         if (idx < picked.size() - 1) {

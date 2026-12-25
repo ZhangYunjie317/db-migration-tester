@@ -2,9 +2,16 @@
 
 ## 0.6.0
 
-- query_test_data 需要下文所述的独立凭据。在 DBMT_READ_POLICY 同一源库 ID 下增加 "tables":{"demo.orders":["code","kind"]}（表名小写，含 Schema），仅授权脱敏测试库只读账号。示例请求 {"caseId":"用例ID","sql":"SELECT code FROM demo.orders WHERE kind = ?","args":["active"],"limit":3}。仅支持源库关联表，最多 8 列、10 行、5 秒查询超时。禁止星号、函数、子查询和写操作。返回值为字符串，请转换后传 validate_test_parameters；无需再次 update。
-
-- 受控回显默认关闭。仅在受信任的隔离测试环境设置 DBMT_READ_TOKEN（至少 32 位随机密钥）和 DBMT_READ_POLICY（例如 {"源库ID":{"cases":{"用例ID":["code","dateList"]}}}），重启后在 DevAgent 的保密请求头 X-DBMT-Read-Token 配置同一密钥。仅走回环或受保护的 HTTPS。get_case_detail 和 sample_test_data 需显式 includeValues=true，仅返回该用例获准字段。禁止把密钥放入提示词、SQL 或代码。
+- **纯内网零鉴权与去脱敏精简**：
+  - 彻底移除 `McpReadAccess`（`DBMT_READ_TOKEN` / `DBMT_READ_POLICY` 白名单）与 `McpSanitizer` 数据掩码，MCP 错误与诊断直出原始完整信息；`get_case_detail`、`sample_test_data`、`list_services` 直接返回真实参数、样本与仓库路径；`query_test_data` 放开任意只读 `SELECT` / `WITH` 查询（支持 `SELECT *`、函数、子查询及 `side="source"|"target"`，默认 20 行、上限 200 行）。
+  - 移除 MCP 废弃 `token`、JDBC URL 脱敏、驱动上传「确认可信」与 HTTP 接口「确认写入」勾选；数据源密码改为明文落库并自动无感兼容读取历史 `local.key` AES-GCM 密文；DML 保留默认回滚优先并精简冗余二次确认。
+- **核心引擎性能优化（SQL 回放 / Git 分析 / 参数采样 / 报告导出）**：
+  - SQL 只读 SELECT 保持默认 `autoCommit=true` 消除每次 4 次多余网络 RTT（实库云端 openGauss 热池 P50 由 825ms 降至 192ms，提速 4.3x）；增加 `setFetchSize(200)` 加速 Oracle 大结果集拉取；SELECT/DML/采样全部改为双库并发建连且 DML 前后查与更新全阶段并发；批量并发扩至 8 路执行 / 6 路采样 / 24 线程查询池 / 16 线程采样池 / 单源 16 连接池；消除 `execute()` 双重 MyBatis 渲染。
+  - Git 深度扫描改为双版本单次 `TreeWalk` 合并遍历与同 SHA-1 `<sql>` DOM 共享、多核并行 JavaParser AST/XML 解析与 POJO 轻量预筛、多变更文件并行 `analyze()` 及 `Transformer` 复用。
+  - 报告导出一次性加载批次映射消除 N+1 并进程级缓存 PDF 字体；静态 `/assets/**` 配置 `immutable` 强缓存；前端轮询按摘要去重且空闲自动降频。
+- **全量功能与前端样式缺陷修复**：
+  - 修复 `--data=` 启动参数失效及 `start.bat` 空格路径、`stop.bat` 按端口精准停服问题；引入 `orai18n` 彻底解决真实 Oracle `ZHS16GBK` 字符集下 `get_table_metadata` 与 `/api/infer` 失败问题；修复 `SqlParameterSampler.COND_PATTERN` 缺少词边界导致 `KIND`/`LOGIN`/`MIN_AMT` 等列名采样失败及双 `<foreach>` 同 `item` 崩溃、`extractParamNames` 误含循环别名问题；禁用 Gson HTML 转义修复搜索含 `=`/`<`/`>` 返回 0 条；修复 `analyze_failed_cases` 误报、预算硬截断超限、跨 Schema 元数据错配、`create_dml_task` 原位更新及报告遗漏 HTTP `"响应一致"` 统计。
+  - 前端修复 30 列宽表横滚与首列粘性固定、三段式防遮挡 `ModalDialog`（支持点击遮罩关闭）、1024×768 与 1280×620 侧栏/Logo 适配、WCAG AA 对比度恢复、`ReposPage` `#root` ID 冲突及缺失 `favicon.svg` 404 问题。
 
 - 采样失败提示区分集合运算、带引号标识符和无法反推的条件，展示绑定名及去除字面值的表达式。请按提示提供 values，避免相同请求反复重试。
 

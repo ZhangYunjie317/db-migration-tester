@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import ResourceMonitorDrawer from './ResourceMonitorDrawer';
 
@@ -57,6 +57,14 @@ function useSystemSnapshot() {
 const EngineStatusCard = React.memo(function EngineStatusCard() {
   const { info, online } = useSystemSnapshot();
   const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+  }, []);
+
+  const handlePoolChanged = useCallback(() => {
+    triggerRefreshSystemInfo(true);
+  }, []);
 
   useEffect(() => {
     triggerRefreshSystemInfo(true);
@@ -209,8 +217,8 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
 
       <ResourceMonitorDrawer
         open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        onPoolChanged={() => triggerRefreshSystemInfo(true)}
+        onClose={handleCloseDrawer}
+        onPoolChanged={handlePoolChanged}
       />
 
       <div

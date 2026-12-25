@@ -2,7 +2,6 @@ package com.dbmigration.tester.service;
 
 import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
 import static com.dbmigration.tester.util.JsonUtil.arr;
-import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.id;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
@@ -109,7 +108,6 @@ public class HttpTestService {
   }
 
   public JsonObject apiRun(JsonObject req) throws Exception {
-    require(b(req, "confirm"), "请确认 HTTP 请求可能产生业务写入");
     JsonObject c = stateService.getItem("apis", s(req, "id")).deepCopy();
     JsonObject before = c.deepCopy();
     String only = s(req, "side").trim();
@@ -251,13 +249,12 @@ public class HttpTestService {
   }
 
   public JsonObject apiBatchRun(final JsonObject req) throws Exception {
-    require(b(req, "confirm"), "请确认 HTTP 请求可能产生业务写入");
-
     final List<String> targetIds = new ArrayList<String>();
     JsonArray requestedIds = arr(req, "ids");
     if (requestedIds.size() > 0) {
       for (JsonElement el : requestedIds) {
         if (el != null && !el.isJsonNull()) {
+          require(el.isJsonPrimitive(), "字段类型无效: ids");
           String caseId = el.getAsString().trim();
           if (!caseId.isEmpty() && !targetIds.contains(caseId)) {
             targetIds.add(caseId);
@@ -292,7 +289,6 @@ public class HttpTestService {
                   try {
                     JsonObject singleReq = new JsonObject();
                     singleReq.addProperty("id", caseId);
-                    singleReq.addProperty("confirm", true);
                     if (!side.isEmpty()) {
                       singleReq.addProperty("side", side);
                     }
@@ -394,6 +390,7 @@ public class HttpTestService {
         continue;
       }
       if (h.getValue() != null && !h.getValue().isJsonNull()) {
+        require(h.getValue().isJsonPrimitive(), "请求头值类型无效: " + headerName);
         request.setHeader(headerName, h.getValue().getAsString());
       }
     }

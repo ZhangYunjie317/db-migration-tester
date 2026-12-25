@@ -34,9 +34,14 @@
                 AND pending = #{pending}
             </if>
             <if test="keyword != null and keyword != ''">
+                <bind name="escapedKw" value="keyword.replace(&quot;&amp;&quot;, &quot;\\u0026&quot;).replace(&quot;&lt;&quot;, &quot;\\u003c&quot;).replace(&quot;&gt;&quot;, &quot;\\u003e&quot;).replace(&quot;=&quot;, &quot;\\u003d&quot;).replace(&quot;'&quot;, &quot;\\u0027&quot;)"/>
                 AND (LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
                      OR LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                     OR LOWER(payload_json) LIKE CONCAT('%', LOWER(#{keyword}), '%'))
+                     OR LOWER(payload_json) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                     <if test="escapedKw != keyword">
+                     OR LOCATE(LOWER(#{escapedKw}), LOWER(payload_json)) &gt; 0
+                     </if>
+                )
             </if>
         </where>
     </sql>

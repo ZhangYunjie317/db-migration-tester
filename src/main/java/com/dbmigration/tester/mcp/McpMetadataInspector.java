@@ -41,43 +41,61 @@ public class McpMetadataInspector {
   }
 
   public JsonObject handleGetTableMetadata(JsonObject c, JsonObject q) throws Exception {
-    String combinedSql = s(c, "oldScript") + "\n" + s(c, "newScript");
-    List<String> requestedTables = new ArrayList<String>();
+    String oldScript = s(c, "oldScript");
+    String newScript = s(c, "newScript");
+    String combinedSql = oldScript + "\n" + newScript;
+
+    List<TablePair> alignedAll = extractAlignedTables(oldScript, newScript);
+    Map<String, TablePair> alignedByKey = new LinkedHashMap<String, TablePair>();
+    for (TablePair pair : alignedAll) {
+      alignedByKey.put(pair.canonicalName, pair);
+    }
+
+    List<TablePair> requestedPairs = new ArrayList<TablePair>();
+    Set<String> addedKeys = new LinkedHashSet<String>();
+    List<String> rawRequested = new ArrayList<String>();
     if (q.has("tables") && q.get("tables").isJsonArray()) {
       for (JsonElement el : arr(q, "tables")) {
-        if (el != null && !el.isJsonNull()) {
+        if (el != null && el.isJsonPrimitive()) {
           String t = el.getAsString().trim();
-          if (!t.isEmpty() && !requestedTables.contains(t)) {
-            requestedTables.add(t);
+          if (!t.isEmpty()) {
+            rawRequested.add(t);
           }
         }
       }
     }
     String singleTable = s(q, "table").trim();
-    if (!singleTable.isEmpty() && !requestedTables.contains(singleTable)) {
-      requestedTables.add(singleTable);
+    if (!singleTable.isEmpty()) {
+      rawRequested.add(singleTable);
     }
-    if (requestedTables.isEmpty()) {
-      List<String> autoTables = extractTables(s(c, "oldScript"), s(c, "newScript"));
-      for (int i = 0; i < autoTables.size() && i < MAX_META_TABLES; i++) {
-        requestedTables.add(autoTables.get(i));
+
+    if (rawRequested.isEmpty()) {
+      for (int i = 0; i < alignedAll.size() && i < MAX_META_TABLES; i++) {
+        requestedPairs.add(alignedAll.get(i));
+      }
+    } else {
+      for (String tbl : rawRequested) {
+        require(SAFE_TABLE_PATTERN.matcher(tbl).matches(), "表名格式非法: " + tbl);
+        String key = shortTableKey(tbl);
+        TablePair matched = alignedByKey.get(key);
+        boolean referenced =
+            matched != null
+                || Pattern.compile(
+                        "(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+(?:[a-zA-Z_][\\w$]*\\.)?"
+                            + Pattern.quote(key)
+                            + "\\b")
+                    .matcher(combinedSql)
+                    .find();
+        require(referenced, "仅支持查询当前用例关联表: " + tbl);
+        if (!addedKeys.add(key)) {
+          continue;
+        }
+        requestedPairs.add(resolveRequestedPair(tbl, key, matched));
       }
     }
-    require(!requestedTables.isEmpty(), "未指定表名且未能从 SQL 自动提取关联表");
-    require(requestedTables.size() <= MAX_META_TABLES, "单次最多查询 " + MAX_META_TABLES + " 张关联表");
 
-    for (String tbl : requestedTables) {
-      require(SAFE_TABLE_PATTERN.matcher(tbl).matches(), "表名格式非法: " + tbl);
-      String shortName = tbl.contains(".") ? tbl.substring(tbl.lastIndexOf('.') + 1) : tbl;
-      boolean referenced =
-          Pattern.compile(
-                  "(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+(?:[a-zA-Z_][\\w$]*\\.)?"
-                      + Pattern.quote(shortName)
-                      + "\\b")
-              .matcher(combinedSql)
-              .find();
-      require(referenced, "仅支持查询当前用例关联表: " + tbl);
-    }
+    require(!requestedPairs.isEmpty(), "未指定表名且未能从 SQL 自动提取关联表");
+    require(requestedPairs.size() <= MAX_META_TABLES, "单次最多查询 " + MAX_META_TABLES + " 张关联表");
 
     String mode = s(q, "mode").trim().toLowerCase(Locale.ROOT);
     if (mode.isEmpty()) {
@@ -91,19 +109,43 @@ public class McpMetadataInspector {
     JsonArray tableResults = new JsonArray();
     try (Connection srcCon = jdbcConnectionManager.connect(s(c, "source"));
         Connection tgtCon = jdbcConnectionManager.connect(s(c, "target"))) {
-      for (String tbl : requestedTables) {
-        TableMeta oraMeta = loadTableMeta(srcCon, tbl);
-        TableMeta gauMeta = loadTableMeta(tgtCon, tbl);
-        tableResults.add(formatTableMeta(tbl, oraMeta, gauMeta, mode, sqlTokens));
+      for (TablePair pair : requestedPairs) {
+        TableMeta oraMeta = loadTableMeta(srcCon, pair.sourceSpec);
+        TableMeta gauMeta = loadTableMeta(tgtCon, pair.targetSpec);
+        JsonObject formatted =
+            formatTableMeta(pair.displayName, oraMeta, gauMeta, mode, sqlTokens);
+        if (!pair.sourceSpec.equalsIgnoreCase(pair.targetSpec)) {
+          formatted.addProperty("sourceTable", pair.sourceSpec);
+          formatted.addProperty("targetTable", pair.targetSpec);
+        }
+        tableResults.add(formatted);
       }
     }
 
-    if (requestedTables.size() == 1 && !q.has("tables")) {
+    if (requestedPairs.size() == 1 && !q.has("tables")) {
       JsonObject single = tableResults.get(0).getAsJsonObject();
       single.addProperty("mode", mode);
       return single;
     }
     return jo("mode", mode, "tables", tableResults);
+  }
+
+  private static TablePair resolveRequestedPair(String tbl, String key, TablePair matched) {
+    if (matched == null) {
+      return new TablePair(key, tbl, tbl, tbl);
+    }
+    if (!tbl.contains(".")) {
+      return new TablePair(key, matched.sourceSpec, matched.targetSpec, tbl);
+    }
+    boolean matchesSrc = tbl.equalsIgnoreCase(matched.sourceSpec);
+    boolean matchesTgt = tbl.equalsIgnoreCase(matched.targetSpec);
+    if (matchesSrc && !matchesTgt) {
+      return new TablePair(key, tbl, matched.targetSpec, matched.displayName);
+    }
+    if (matchesTgt && !matchesSrc) {
+      return new TablePair(key, matched.sourceSpec, tbl, matched.displayName);
+    }
+    return new TablePair(key, tbl, tbl, tbl);
   }
 
   public TableMeta loadTableMeta(Connection con, String tableSpec) throws Exception {
@@ -298,22 +340,84 @@ public class McpMetadataInspector {
     return out;
   }
 
-  public static List<String> extractTables(String oldSql, String newSql) {
-    Set<String> seen = new LinkedHashSet<String>();
-    for (String sql : new String[] {oldSql, newSql}) {
-      if (sql == null || sql.isEmpty()) {
+  /**
+   * 分别提取源端与目标端表清单（各自保留显式 Schema），按去 Schema 后的小写表名归并对齐，
+   * 消除大小写重复查表及跨库 Schema 错配。
+   */
+  public static List<TablePair> extractAlignedTables(String oldSql, String newSql) {
+    Map<String, String> srcMap = extractTablesByShortName(oldSql);
+    Map<String, String> tgtMap = extractTablesByShortName(newSql);
+    Set<String> allKeys = new LinkedHashSet<String>(srcMap.keySet());
+    allKeys.addAll(tgtMap.keySet());
+
+    List<TablePair> pairs = new ArrayList<TablePair>(allKeys.size());
+    for (String key : allKeys) {
+      String srcSpec = srcMap.get(key);
+      String tgtSpec = tgtMap.get(key);
+      String resolvedSrc = srcSpec != null ? srcSpec : key;
+      String resolvedTgt = tgtSpec != null ? tgtSpec : key;
+      String display;
+      if (srcSpec != null && tgtSpec != null) {
+        if (srcSpec.equalsIgnoreCase(tgtSpec)) {
+          display = srcSpec;
+        } else if (!srcSpec.contains(".")) {
+          display = srcSpec;
+        } else if (!tgtSpec.contains(".")) {
+          display = tgtSpec;
+        } else {
+          display = key;
+        }
+      } else if (srcSpec != null) {
+        display = srcSpec;
+      } else {
+        display = tgtSpec;
+      }
+      pairs.add(new TablePair(key, resolvedSrc, resolvedTgt, display));
+    }
+    return pairs;
+  }
+
+  static Map<String, String> extractTablesByShortName(String sql) {
+    Map<String, String> map = new LinkedHashMap<String, String>();
+    if (sql == null || sql.isEmpty()) {
+      return map;
+    }
+    String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
+    Matcher m = TABLE_REF_PATTERN.matcher(stripped);
+    while (m.find()) {
+      String tbl = m.group(1);
+      if (tbl == null || tbl.isEmpty()) {
         continue;
       }
-      String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
-      Matcher m = TABLE_REF_PATTERN.matcher(stripped);
-      while (m.find()) {
-        String tbl = m.group(1);
-        if (tbl != null && !tbl.isEmpty()) {
-          seen.add(tbl);
-        }
+      String key = shortTableKey(tbl);
+      if (key.isEmpty()) {
+        continue;
+      }
+      String existing = map.get(key);
+      if (existing == null || (!existing.contains(".") && tbl.contains("."))) {
+        map.put(key, tbl);
       }
     }
-    return new ArrayList<String>(seen);
+    return map;
+  }
+
+  static String shortTableKey(String tableSpec) {
+    if (tableSpec == null) {
+      return "";
+    }
+    String t = tableSpec.trim();
+    int dot = t.lastIndexOf('.');
+    String shortName = dot >= 0 ? t.substring(dot + 1) : t;
+    return shortName.toLowerCase(Locale.ROOT);
+  }
+
+  public static List<String> extractTables(String oldSql, String newSql) {
+    List<TablePair> pairs = extractAlignedTables(oldSql, newSql);
+    List<String> out = new ArrayList<String>(pairs.size());
+    for (TablePair pair : pairs) {
+      out.add(pair.displayName);
+    }
+    return out;
   }
 
   public static Set<String> extractUpperIdentifiers(String sql) {
@@ -365,6 +469,21 @@ public class McpMetadataInspector {
       arr.add(cm.toJson());
     }
     return arr;
+  }
+
+  public static final class TablePair {
+    public final String canonicalName;
+    public final String sourceSpec;
+    public final String targetSpec;
+    public final String displayName;
+
+    public TablePair(
+        String canonicalName, String sourceSpec, String targetSpec, String displayName) {
+      this.canonicalName = canonicalName;
+      this.sourceSpec = sourceSpec;
+      this.targetSpec = targetSpec;
+      this.displayName = displayName;
+    }
   }
 
   public static final class TableMeta {

@@ -7,7 +7,9 @@ import static com.dbmigration.tester.util.JsonUtil.s;
 import static com.dbmigration.tester.util.JsonUtil.utf;
 
 import com.dbmigration.tester.config.MigrationProperties;
-import com.github.javaparser.StaticJavaParser;
+import com.github.javaparser.JavaParser;
+import com.github.javaparser.ParseProblemException;
+import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.expr.AnnotationExpr;
@@ -15,11 +17,11 @@ import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.io.ByteArrayInputStream;
-import java.io.File;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -38,11 +40,21 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
+import javax.annotation.PreDestroy;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -56,6 +68,7 @@ import org.eclipse.jgit.api.ListBranchCommand;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
+import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
@@ -79,6 +92,8 @@ public class GitScanEngine {
 
   private static final long MAX_SCAN_FILE_BYTES = 4L * 1024L * 1024L;
   public static final int MAX_XML_CACHE_ENTRIES = 8000;
+  private static final int PARSE_THREADS =
+      Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 8));
   private static final ConcurrentHashMap<String, XmlBlobSummary> XML_CACHE =
       new ConcurrentHashMap<String, XmlBlobSummary>();
 
@@ -102,6 +117,10 @@ public class GitScanEngine {
           } catch (Exception ignored) {
           }
           try {
+            f.setFeature("http://apache.org/xml/features/dom/defer-node-expansion", false);
+          } catch (Exception ignored) {
+          }
+          try {
             f.setFeature("http://xml.org/sax/features/external-general-entities", false);
             f.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
             f.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
@@ -114,38 +133,92 @@ public class GitScanEngine {
         }
       };
 
-  private static final ThreadLocal<TransformerFactory> TRANSFORMER_FACTORY =
-      new ThreadLocal<TransformerFactory>() {
+  private static final ThreadLocal<DocumentBuilder> DOC_BUILDER =
+      new ThreadLocal<DocumentBuilder>() {
         @Override
-        protected TransformerFactory initialValue() {
-          TransformerFactory tf = TransformerFactory.newInstance();
+        protected DocumentBuilder initialValue() {
           try {
-            tf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-          } catch (Exception ignored) {
+            DocumentBuilder d = DOC_BUILDER_FACTORY.get().newDocumentBuilder();
+            d.setErrorHandler(SILENT_ERROR_HANDLER);
+            d.setEntityResolver(EMPTY_ENTITY_RESOLVER);
+            return d;
+          } catch (Exception e) {
+            throw new IllegalStateException("无法创建安全的 XML 解析器", e);
           }
-          return tf;
+        }
+      };
+
+  private static final ThreadLocal<Transformer> XML_TRANSFORMER =
+      new ThreadLocal<Transformer>() {
+        @Override
+        protected Transformer initialValue() {
+          try {
+            TransformerFactory tf = TransformerFactory.newInstance();
+            try {
+              tf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            } catch (Exception ignored) {
+            }
+            Transformer t = tf.newTransformer();
+            t.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
+            return t;
+          } catch (Exception e) {
+            throw new IllegalStateException("无法创建 XML 序列化器", e);
+          }
+        }
+      };
+
+  private static final ThreadLocal<JavaParser> JAVA_PARSER =
+      new ThreadLocal<JavaParser>() {
+        @Override
+        protected JavaParser initialValue() {
+          return new JavaParser();
         }
       };
 
   /** 单个 XML Blob 的不可变元数据摘要（按 Git Blob SHA-1 跨提交/跨扫描复用）。 */
   public static final class XmlBlobSummary {
     static final XmlBlobSummary NON_MAPPER =
-        new XmlBlobSummary(false, false, false, Collections.<String, String>emptyMap());
+        new XmlBlobSummary(
+            false,
+            false,
+            false,
+            Collections.<String, String>emptyMap(),
+            Collections.<String, Element>emptyMap());
     static final XmlBlobSummary MAPPER_PLAIN =
-        new XmlBlobSummary(true, false, false, Collections.<String, String>emptyMap());
+        new XmlBlobSummary(
+            true,
+            false,
+            false,
+            Collections.<String, String>emptyMap(),
+            Collections.<String, Element>emptyMap());
     static final XmlBlobSummary MAPPER_INCLUDE_ONLY =
-        new XmlBlobSummary(true, true, false, Collections.<String, String>emptyMap());
+        new XmlBlobSummary(
+            true,
+            true,
+            false,
+            Collections.<String, String>emptyMap(),
+            Collections.<String, Element>emptyMap());
 
     public final boolean isMapper;
     public final boolean hasInclude;
     public final boolean hasSql;
     public final Map<String, String> sqlFragmentsXml;
+    final Map<String, Element> sqlFragmentElements;
 
     public XmlBlobSummary(
         boolean isMapper,
         boolean hasInclude,
         boolean hasSql,
         Map<String, String> sqlFragmentsXml) {
+      this(isMapper, hasInclude, hasSql, sqlFragmentsXml, Collections.<String, Element>emptyMap());
+    }
+
+    XmlBlobSummary(
+        boolean isMapper,
+        boolean hasInclude,
+        boolean hasSql,
+        Map<String, String> sqlFragmentsXml,
+        Map<String, Element> sqlFragmentElements) {
       this.isMapper = isMapper;
       this.hasInclude = hasInclude;
       this.hasSql = hasSql;
@@ -153,6 +226,11 @@ public class GitScanEngine {
           (sqlFragmentsXml == null || sqlFragmentsXml.isEmpty())
               ? Collections.<String, String>emptyMap()
               : Collections.unmodifiableMap(new LinkedHashMap<String, String>(sqlFragmentsXml));
+      this.sqlFragmentElements =
+          (sqlFragmentElements == null || sqlFragmentElements.isEmpty())
+              ? Collections.<String, Element>emptyMap()
+              : Collections.unmodifiableMap(
+                  new LinkedHashMap<String, Element>(sqlFragmentElements));
     }
   }
 
@@ -189,20 +267,56 @@ public class GitScanEngine {
   }
 
   private final MigrationProperties props;
+  private final ExecutorService parseExecutor = createParseExecutor();
 
   public GitScanEngine(MigrationProperties props) {
     this.props = props;
   }
 
+  private static ExecutorService createParseExecutor() {
+    final AtomicInteger seq = new AtomicInteger(1);
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            PARSE_THREADS,
+            PARSE_THREADS,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(),
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "dmt-git-parse-" + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+              }
+            });
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  @PreDestroy
+  public void shutdown() {
+    parseExecutor.shutdownNow();
+  }
+
+  private static Path resolveExistingPath(String rawPath) throws Exception {
+    String trimmed = rawPath.trim();
+    try {
+      return Paths.get(trimmed).toRealPath();
+    } catch (NoSuchFileException e) {
+      throw new IllegalArgumentException("目录不存在: " + trimmed, e);
+    }
+  }
+
   public Git openGit(String path) throws Exception {
     require(path != null && !path.trim().isEmpty(), "请填写仓库路径");
-    Path dir = Paths.get(path.trim()).toRealPath();
+    Path dir = resolveExistingPath(path);
     return Git.open(dir.toFile());
   }
 
   public JsonArray discover(String path) throws Exception {
     require(path != null && !path.trim().isEmpty(), "请填写项目根目录");
-    Path base = Paths.get(path.trim()).toRealPath();
+    Path base = resolveExistingPath(path);
     require(Files.isDirectory(base), "项目路径必须是目录");
 
     JsonArray a = new JsonArray();
@@ -331,18 +445,28 @@ public class GitScanEngine {
   }
 
   public Document xml(String content) throws Exception {
-    DocumentBuilder d = DOC_BUILDER_FACTORY.get().newDocumentBuilder();
-    d.setErrorHandler(SILENT_ERROR_HANDLER);
-    d.setEntityResolver(EMPTY_ENTITY_RESOLVER);
-    return d.parse(new ByteArrayInputStream(utf(content)));
+    DocumentBuilder d = DOC_BUILDER.get();
+    try {
+      d.reset();
+      d.setErrorHandler(SILENT_ERROR_HANDLER);
+      d.setEntityResolver(EMPTY_ENTITY_RESOLVER);
+      return d.parse(new ByteArrayInputStream(utf(content)));
+    } catch (Exception e) {
+      DOC_BUILDER.remove();
+      throw e;
+    }
   }
 
   private static String serialize(Node node) throws Exception {
-    Transformer t = TRANSFORMER_FACTORY.get().newTransformer();
-    t.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
-    StringWriter sw = new StringWriter();
-    t.transform(new DOMSource(node), new StreamResult(sw));
-    return sw.toString();
+    Transformer t = XML_TRANSFORMER.get();
+    try {
+      StringWriter sw = new StringWriter();
+      t.transform(new DOMSource(node), new StreamResult(sw));
+      return sw.toString();
+    } catch (Exception e) {
+      XML_TRANSFORMER.remove();
+      throw e;
+    }
   }
 
   private static void includes(Node root, String ns, Map<String, Element> fragments, int depth)
@@ -359,7 +483,15 @@ public class GitScanEngine {
         Element frag = fragments.get(ref);
         require(frag != null, "未找到 SQL 片段: " + ref);
         require(e.getElementsByTagName("property").getLength() == 0, "include property 需要人工处理");
-        Node cp = root.getOwnerDocument().importNode(frag, true);
+        Node cp;
+        Document owner = frag.getOwnerDocument();
+        if (owner != null) {
+          synchronized (owner) {
+            cp = root.getOwnerDocument().importNode(frag, true);
+          }
+        } else {
+          cp = root.getOwnerDocument().importNode(frag, true);
+        }
         includes(cp, ref.substring(0, ref.lastIndexOf('.')), fragments, depth + 1);
         while (cp.getFirstChild() != null) {
           root.insertBefore(cp.getFirstChild(), node);
@@ -464,7 +596,11 @@ public class GitScanEngine {
               || content.contains("@Update")
               || content.contains("@Delete"))) {
         try {
-          CompilationUnit cu = StaticJavaParser.parse(content);
+          ParseResult<CompilationUnit> pr = JAVA_PARSER.get().parse(content);
+          if (!pr.isSuccessful() || !pr.getResult().isPresent()) {
+            throw new ParseProblemException(pr.getProblems());
+          }
+          CompilationUnit cu = pr.getResult().get();
           for (MethodDeclaration m : cu.findAll(MethodDeclaration.class)) {
             for (AnnotationExpr a : m.getAnnotations()) {
               String t = a.getName().getIdentifier().toUpperCase(Locale.ROOT);
@@ -678,32 +814,31 @@ public class GitScanEngine {
     Set<String> changedPaths = new TreeSet<String>(diffMap.keySet());
 
     if (deep) {
-      Snapshot fullBefore = openSnapshot(r, beforeRev, false, cancelled, progress, logger);
-      Snapshot fullAfter = openSnapshot(r, afterRev, true, cancelled, progress, logger);
-      return new SnapshotPair(fullBefore, fullAfter, changedPaths, false);
+      return openDualSnapshot(r, beforeRev, afterRev, true, changedPaths, cancelled, progress, logger);
     }
 
     boolean needsFullScan = false;
-    for (Map.Entry<String, ObjectId[]> entry : diffMap.entrySet()) {
-      if (cancelled != null && cancelled.getAsBoolean()) {
-        throw new CancellationException();
-      }
-      String p = entry.getKey();
-      if (!isXmlPath(p)) {
-        continue;
-      }
-      ObjectId[] pair = entry.getValue();
-      if (xmlBlobNeedsFullScan(r, p, pair[0], logger)
-          || xmlBlobNeedsFullScan(r, p, pair[1], logger)) {
-        needsFullScan = true;
-        break;
+    try (ObjectReader reader = r.newObjectReader()) {
+      for (Map.Entry<String, ObjectId[]> entry : diffMap.entrySet()) {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+          throw new CancellationException();
+        }
+        String p = entry.getKey();
+        if (!isXmlPath(p)) {
+          continue;
+        }
+        ObjectId[] pair = entry.getValue();
+        if (xmlBlobNeedsFullScan(reader, p, pair[0], logger)
+            || xmlBlobNeedsFullScan(reader, p, pair[1], logger)) {
+          needsFullScan = true;
+          break;
+        }
       }
     }
 
     if (needsFullScan) {
-      Snapshot fullBefore = openSnapshot(r, beforeRev, false, cancelled, progress, logger);
-      Snapshot fullAfter = openSnapshot(r, afterRev, false, cancelled, progress, logger);
-      return new SnapshotPair(fullBefore, fullAfter, changedPaths, false);
+      return openDualSnapshot(
+          r, beforeRev, afterRev, false, changedPaths, cancelled, progress, logger);
     }
 
     // ULTRA-FAST PATH：!deep 且所有变更 XML 均不含 <include>/<sql>，无需扫描未变更文件
@@ -722,6 +857,160 @@ public class GitScanEngine {
     return new SnapshotPair(fastBefore, fastAfter, changedPaths, true);
   }
 
+  private static final class BlobTask {
+    final String path;
+    final ObjectId blobId;
+    final String blobHash;
+    final boolean isJava;
+
+    BlobTask(String path, ObjectId blobId, boolean isJava) {
+      this.path = path;
+      this.blobId = blobId;
+      this.blobHash = blobId.name();
+      this.isJava = isJava;
+    }
+  }
+
+  private static final class ParsedBlob {
+    final CallIndex.FileSummary javaSummary;
+    final XmlBlobSummary xmlSummary;
+    final String errorMessage;
+
+    ParsedBlob(CallIndex.FileSummary javaSummary, XmlBlobSummary xmlSummary, String errorMessage) {
+      this.javaSummary = javaSummary;
+      this.xmlSummary = xmlSummary;
+      this.errorMessage = errorMessage;
+    }
+  }
+
+  private SnapshotPair openDualSnapshot(
+      Repository r,
+      String beforeRev,
+      String afterRev,
+      boolean deep,
+      Set<String> changedPaths,
+      BooleanSupplier cancelled,
+      Consumer<String> progress,
+      Consumer<String> logger)
+      throws Exception {
+    Snapshot beforeSnap = new Snapshot(r);
+    Snapshot afterSnap = new Snapshot(r);
+
+    List<String> javaAfterOrder = new ArrayList<String>();
+    Map<String, String> javaAfterHash = new HashMap<String, String>();
+    List<String> xmlOrder = new ArrayList<String>();
+    Map<String, ObjectId> xmlBeforeIds = new HashMap<String, ObjectId>();
+    Map<String, ObjectId> xmlAfterIds = new HashMap<String, ObjectId>();
+
+    Map<String, BlobTask> uncachedByHash = new LinkedHashMap<String, BlobTask>();
+    List<String> uncachedJavaPaths = new ArrayList<String>();
+
+    try (RevWalk rw = new RevWalk(r);
+        TreeWalk tw = new TreeWalk(r)) {
+      ObjectId beforeOid = r.resolve(beforeRev + "^{commit}");
+      require(beforeOid != null, "无法解析 Commit " + beforeRev);
+      ObjectId afterOid = r.resolve(afterRev + "^{commit}");
+      require(afterOid != null, "无法解析 Commit " + afterRev);
+      tw.addTree(rw.parseCommit(beforeOid).getTree());
+      tw.addTree(rw.parseCommit(afterOid).getTree());
+      tw.setRecursive(true);
+
+      while (tw.next()) {
+        if (cancelled != null && cancelled.getAsBoolean()) {
+          throw new CancellationException();
+        }
+        String p = tw.getPathString();
+        if (!isScannablePath(p)) {
+          continue;
+        }
+        ObjectId beforeBlob = extractFileBlobId(tw, 0);
+        ObjectId afterBlob = extractFileBlobId(tw, 1);
+        if (beforeBlob != null) {
+          beforeSnap.paths.put(p, beforeBlob);
+        }
+        if (afterBlob != null) {
+          afterSnap.paths.put(p, afterBlob);
+        }
+
+        if (deep && isJavaPath(p) && afterBlob != null) {
+          String hash = afterBlob.name();
+          javaAfterOrder.add(p);
+          javaAfterHash.put(p, hash);
+          if (CallIndex.getCached(hash) == null) {
+            uncachedJavaPaths.add(p);
+            if (!uncachedByHash.containsKey(hash)) {
+              uncachedByHash.put(hash, new BlobTask(p, afterBlob, true));
+            }
+          }
+        } else if (isXmlPath(p)) {
+          xmlOrder.add(p);
+          if (beforeBlob != null) {
+            xmlBeforeIds.put(p, beforeBlob);
+            String bHash = beforeBlob.name();
+            if (getXmlCached(bHash) == null && !uncachedByHash.containsKey(bHash)) {
+              uncachedByHash.put(bHash, new BlobTask(p, beforeBlob, false));
+            }
+          }
+          if (afterBlob != null) {
+            xmlAfterIds.put(p, afterBlob);
+            if (!Objects.equals(beforeBlob, afterBlob)) {
+              String aHash = afterBlob.name();
+              if (getXmlCached(aHash) == null && !uncachedByHash.containsKey(aHash)) {
+                uncachedByHash.put(aHash, new BlobTask(p, afterBlob, false));
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (progress != null) {
+      for (String jp : uncachedJavaPaths) {
+        progress.accept("索引接口 · " + jp);
+      }
+    }
+
+    Map<String, ParsedBlob> parsedResults =
+        parseBlobsParallel(r, new ArrayList<BlobTask>(uncachedByHash.values()), cancelled);
+
+    for (String p : javaAfterOrder) {
+      String hash = javaAfterHash.get(p);
+      CallIndex.FileSummary summary = CallIndex.getCached(hash);
+      if (summary == null) {
+        ParsedBlob pb = parsedResults.get(hash);
+        if (pb != null) {
+          if (pb.errorMessage != null) {
+            if (logger != null) {
+              logger.accept(p + " " + pb.errorMessage);
+            }
+            continue;
+          }
+          summary = pb.javaSummary;
+        }
+      }
+      if (summary != null) {
+        afterSnap.javaFiles.merge(summary);
+      }
+    }
+
+    for (String p : xmlOrder) {
+      ObjectId beforeBlob = xmlBeforeIds.get(p);
+      ObjectId afterBlob = xmlAfterIds.get(p);
+      boolean sameBlob = beforeBlob != null && Objects.equals(beforeBlob, afterBlob);
+
+      if (beforeBlob != null) {
+        applyXmlToSnapshot(beforeSnap, p, beforeBlob.name(), parsedResults, logger);
+      }
+      if (afterBlob != null) {
+        // When beforeBlob and afterBlob share the same SHA-1, applyXmlToSnapshot reuses the exact
+        // same XmlBlobSummary and its cached <sql> Element references for both snapshots.
+        applyXmlToSnapshot(afterSnap, p, afterBlob.name(), parsedResults, sameBlob ? null : logger);
+      }
+    }
+
+    return new SnapshotPair(beforeSnap, afterSnap, changedPaths, false);
+  }
+
   public Snapshot openSnapshot(
       Repository r,
       String rev,
@@ -731,6 +1020,14 @@ public class GitScanEngine {
       Consumer<String> logger)
       throws Exception {
     Snapshot snap = new Snapshot(r);
+    List<String> javaOrder = new ArrayList<String>();
+    Map<String, String> javaHashes = new HashMap<String, String>();
+    List<String> xmlOrder = new ArrayList<String>();
+    Map<String, String> xmlHashes = new HashMap<String, String>();
+
+    Map<String, BlobTask> uncachedByHash = new LinkedHashMap<String, BlobTask>();
+    List<String> uncachedJavaPaths = new ArrayList<String>();
+
     try (RevWalk rw = new RevWalk(r);
         TreeWalk w = new TreeWalk(r)) {
       ObjectId oid = r.resolve(rev + "^{commit}");
@@ -747,56 +1044,198 @@ public class GitScanEngine {
         }
         ObjectId blobId = w.getObjectId(0);
         snap.paths.put(p, blobId);
-        if (isXmlPath(p) || (deep && isJavaPath(p))) {
-          try {
-            if (isJavaPath(p)) {
-              String blobHash = blobId.name();
-              CallIndex.FileSummary cached = CallIndex.getCached(blobHash);
-              if (cached != null) {
-                snap.javaFiles.merge(cached);
-              } else {
-                if (progress != null) {
-                  progress.accept("索引接口 · " + p);
-                }
-                String src = readBlob(r, p, blobId);
-                CallIndex.FileSummary parsed = CallIndex.parseFile(src);
-                CallIndex.putCached(blobHash, parsed);
-                snap.javaFiles.merge(parsed);
-              }
-            } else {
-              String blobHash = blobId.name();
-              XmlBlobSummary cached = getXmlCached(blobHash);
-              if (cached != null) {
-                if (cached.isMapper) {
-                  if (cached.hasInclude) {
-                    snap.includePaths.add(p);
-                  }
-                  if (cached.hasSql) {
-                    snap.sqlFragmentPaths.add(p);
-                    materializeCachedFragments(cached, snap.fragments);
-                  }
-                }
-              } else {
-                XmlBlobSummary parsed = inspectAndCacheXmlBlob(r, p, blobId, snap.fragments);
-                if (parsed.isMapper) {
-                  if (parsed.hasInclude) {
-                    snap.includePaths.add(p);
-                  }
-                  if (parsed.hasSql) {
-                    snap.sqlFragmentPaths.add(p);
-                  }
-                }
-              }
+        if (deep && isJavaPath(p)) {
+          String hash = blobId.name();
+          javaOrder.add(p);
+          javaHashes.put(p, hash);
+          if (CallIndex.getCached(hash) == null) {
+            uncachedJavaPaths.add(p);
+            if (!uncachedByHash.containsKey(hash)) {
+              uncachedByHash.put(hash, new BlobTask(p, blobId, true));
             }
-          } catch (Exception e) {
-            if (logger != null) {
-              logger.accept(p + " " + e.getMessage());
-            }
+          }
+        } else if (isXmlPath(p)) {
+          String hash = blobId.name();
+          xmlOrder.add(p);
+          xmlHashes.put(p, hash);
+          if (getXmlCached(hash) == null && !uncachedByHash.containsKey(hash)) {
+            uncachedByHash.put(hash, new BlobTask(p, blobId, false));
           }
         }
       }
     }
+
+    if (progress != null) {
+      for (String jp : uncachedJavaPaths) {
+        progress.accept("索引接口 · " + jp);
+      }
+    }
+
+    Map<String, ParsedBlob> parsedResults =
+        parseBlobsParallel(r, new ArrayList<BlobTask>(uncachedByHash.values()), cancelled);
+
+    for (String p : javaOrder) {
+      String hash = javaHashes.get(p);
+      CallIndex.FileSummary summary = CallIndex.getCached(hash);
+      if (summary == null) {
+        ParsedBlob pb = parsedResults.get(hash);
+        if (pb != null) {
+          if (pb.errorMessage != null) {
+            if (logger != null) {
+              logger.accept(p + " " + pb.errorMessage);
+            }
+            continue;
+          }
+          summary = pb.javaSummary;
+        }
+      }
+      if (summary != null) {
+        snap.javaFiles.merge(summary);
+      }
+    }
+
+    for (String p : xmlOrder) {
+      applyXmlToSnapshot(snap, p, xmlHashes.get(p), parsedResults, logger);
+    }
     return snap;
+  }
+
+  private void applyXmlToSnapshot(
+      Snapshot snap,
+      String path,
+      String blobHash,
+      Map<String, ParsedBlob> parsedResults,
+      Consumer<String> logger) {
+    XmlBlobSummary summary = getXmlCached(blobHash);
+    if (summary == null) {
+      ParsedBlob pb = parsedResults.get(blobHash);
+      if (pb != null) {
+        if (pb.errorMessage != null) {
+          if (logger != null) {
+            logger.accept(path + " " + pb.errorMessage);
+          }
+          return;
+        }
+        summary = pb.xmlSummary;
+      }
+    }
+    if (summary == null || !summary.isMapper) {
+      return;
+    }
+    if (summary.hasInclude) {
+      snap.includePaths.add(path);
+    }
+    if (summary.hasSql) {
+      snap.sqlFragmentPaths.add(path);
+      try {
+        materializeCachedFragments(summary, snap.fragments);
+      } catch (Exception e) {
+        if (logger != null) {
+          logger.accept(path + " " + e.getMessage());
+        }
+      }
+    }
+  }
+
+  private Map<String, ParsedBlob> parseBlobsParallel(
+      final Repository r, final List<BlobTask> tasks, final BooleanSupplier cancelled)
+      throws Exception {
+    if (tasks.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    if (tasks.size() <= 2 || PARSE_THREADS <= 1) {
+      Map<String, ParsedBlob> single = new HashMap<String, ParsedBlob>(tasks.size() * 2);
+      try (ObjectReader reader = r.newObjectReader()) {
+        for (BlobTask task : tasks) {
+          if (cancelled != null && cancelled.getAsBoolean()) {
+            throw new CancellationException();
+          }
+          single.put(task.blobHash, parseSingleBlob(reader, task));
+        }
+      }
+      return single;
+    }
+
+    int workerCount = Math.min(PARSE_THREADS, tasks.size());
+    final int chunkSize = (tasks.size() + workerCount - 1) / workerCount;
+    List<Future<Map<String, ParsedBlob>>> futures =
+        new ArrayList<Future<Map<String, ParsedBlob>>>(workerCount);
+    for (int w = 0; w < workerCount; w++) {
+      final int from = w * chunkSize;
+      final int to = Math.min(tasks.size(), from + chunkSize);
+      if (from >= to) {
+        break;
+      }
+      futures.add(
+          parseExecutor.submit(
+              new Callable<Map<String, ParsedBlob>>() {
+                @Override
+                public Map<String, ParsedBlob> call() throws Exception {
+                  Map<String, ParsedBlob> local =
+                      new HashMap<String, ParsedBlob>((to - from) * 2);
+                  try (ObjectReader reader = r.newObjectReader()) {
+                    for (int i = from; i < to; i++) {
+                      if (cancelled != null && cancelled.getAsBoolean()) {
+                        throw new CancellationException();
+                      }
+                      BlobTask task = tasks.get(i);
+                      local.put(task.blobHash, parseSingleBlob(reader, task));
+                    }
+                  }
+                  return local;
+                }
+              }));
+    }
+
+    Map<String, ParsedBlob> merged = new HashMap<String, ParsedBlob>(tasks.size() * 2);
+    CancellationException cancelErr = null;
+    Throwable firstErr = null;
+    for (Future<Map<String, ParsedBlob>> f : futures) {
+      try {
+        merged.putAll(f.get());
+      } catch (ExecutionException ee) {
+        Throwable cause = ee.getCause();
+        if (cause instanceof CancellationException) {
+          cancelErr = (CancellationException) cause;
+        } else if (firstErr == null) {
+          firstErr = cause != null ? cause : ee;
+        }
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        if (cancelErr == null) {
+          cancelErr = new CancellationException();
+        }
+      }
+    }
+    if (cancelErr != null) {
+      throw cancelErr;
+    }
+    if (firstErr != null) {
+      if (firstErr instanceof Exception) {
+        throw (Exception) firstErr;
+      }
+      if (firstErr instanceof Error) {
+        throw (Error) firstErr;
+      }
+      throw new RuntimeException(firstErr);
+    }
+    return merged;
+  }
+
+  private ParsedBlob parseSingleBlob(ObjectReader reader, BlobTask task) {
+    try {
+      if (task.isJava) {
+        String src = readBlob(reader, task.path, task.blobId);
+        CallIndex.FileSummary parsed = CallIndex.parseFile(src);
+        CallIndex.putCached(task.blobHash, parsed);
+        return new ParsedBlob(parsed, null, null);
+      } else {
+        XmlBlobSummary parsed = inspectAndCacheXmlBlob(reader, task.path, task.blobId, null);
+        return new ParsedBlob(null, parsed, null);
+      }
+    } catch (Exception e) {
+      return new ParsedBlob(null, null, e.getMessage());
+    }
   }
 
   private Map<String, ObjectId[]> diffChangedBlobs(
@@ -833,7 +1272,7 @@ public class GitScanEngine {
   }
 
   private boolean xmlBlobNeedsFullScan(
-      Repository r, String path, ObjectId blobId, Consumer<String> logger) {
+      ObjectReader reader, String path, ObjectId blobId, Consumer<String> logger) {
     if (blobId == null) {
       return false;
     }
@@ -841,7 +1280,7 @@ public class GitScanEngine {
       String blobHash = blobId.name();
       XmlBlobSummary summary = getXmlCached(blobHash);
       if (summary == null) {
-        summary = inspectAndCacheXmlBlob(r, path, blobId, null);
+        summary = inspectAndCacheXmlBlob(reader, path, blobId, null);
       }
       return summary.isMapper && (summary.hasInclude || summary.hasSql);
     } catch (Exception e) {
@@ -853,10 +1292,10 @@ public class GitScanEngine {
   }
 
   private XmlBlobSummary inspectAndCacheXmlBlob(
-      Repository r, String path, ObjectId blobId, Map<String, Element> targetFragments)
+      ObjectReader reader, String path, ObjectId blobId, Map<String, Element> targetFragments)
       throws Exception {
     String blobHash = blobId.name();
-    String src = readBlob(r, path, blobId);
+    String src = readBlob(reader, path, blobId);
     if (!src.contains("<mapper")) {
       putXmlCached(blobHash, XmlBlobSummary.NON_MAPPER);
       return XmlBlobSummary.NON_MAPPER;
@@ -877,18 +1316,29 @@ public class GitScanEngine {
     String ns = d.getDocumentElement().getAttribute("namespace");
     NodeList ll = d.getElementsByTagName("sql");
     Map<String, String> fragXmlMap = new LinkedHashMap<String, String>();
-    for (int i = 0; i < ll.getLength(); i++) {
-      Element e = (Element) ll.item(i);
-      String key = ns + "." + e.getAttribute("id");
-      if (targetFragments != null) {
-        targetFragments.put(key, e);
+    Map<String, Element> fragElemMap = new LinkedHashMap<String, Element>();
+    if (ll.getLength() > 0) {
+      // Copy only <sql> fragment nodes into a tiny dedicated Document so the full mapper DOM can
+      // be garbage-collected while cache hits reuse the parsed Elements with zero XML re-parsing.
+      Document fragDoc = DOC_BUILDER.get().newDocument();
+      Element wrapper = fragDoc.createElement("_fragments");
+      fragDoc.appendChild(wrapper);
+      for (int i = 0; i < ll.getLength(); i++) {
+        Element e = (Element) ll.item(i);
+        String key = ns + "." + e.getAttribute("id");
+        Element imported = (Element) fragDoc.importNode(e, true);
+        wrapper.appendChild(imported);
+        fragElemMap.put(key, imported);
+        if (targetFragments != null) {
+          targetFragments.put(key, imported);
+        }
+        fragXmlMap.put(key, serialize(imported));
       }
-      fragXmlMap.put(key, serialize(e));
     }
     boolean hasSql = !fragXmlMap.isEmpty();
     XmlBlobSummary summary =
         hasSql
-            ? new XmlBlobSummary(true, hasInclude, true, fragXmlMap)
+            ? new XmlBlobSummary(true, hasInclude, true, fragXmlMap, fragElemMap)
             : (hasInclude ? XmlBlobSummary.MAPPER_INCLUDE_ONLY : XmlBlobSummary.MAPPER_PLAIN);
     putXmlCached(blobHash, summary);
     return summary;
@@ -896,14 +1346,39 @@ public class GitScanEngine {
 
   private void materializeCachedFragments(
       XmlBlobSummary summary, Map<String, Element> targetFragments) throws Exception {
-    if (summary == null || summary.sqlFragmentsXml.isEmpty() || targetFragments == null) {
+    if (summary == null || targetFragments == null) {
       return;
     }
-    for (Map.Entry<String, String> en : summary.sqlFragmentsXml.entrySet()) {
-      Document d = xml(en.getValue());
+    if (!summary.sqlFragmentElements.isEmpty()) {
+      targetFragments.putAll(summary.sqlFragmentElements);
+      return;
+    }
+    if (summary.sqlFragmentsXml.isEmpty()) {
+      return;
+    }
+    if (summary.sqlFragmentsXml.size() == 1) {
+      Map.Entry<String, String> only = summary.sqlFragmentsXml.entrySet().iterator().next();
+      Document d = xml(only.getValue());
       Element root = d.getDocumentElement();
       if (root != null) {
-        targetFragments.put(en.getKey(), root);
+        targetFragments.put(only.getKey(), root);
+      }
+      return;
+    }
+    List<String> keys = new ArrayList<String>(summary.sqlFragmentsXml.size());
+    StringBuilder combined = new StringBuilder("<_fragments>");
+    for (Map.Entry<String, String> en : summary.sqlFragmentsXml.entrySet()) {
+      keys.add(en.getKey());
+      combined.append(en.getValue());
+    }
+    combined.append("</_fragments>");
+    Document d = xml(combined.toString());
+    int idx = 0;
+    for (Node child = d.getDocumentElement().getFirstChild();
+        child != null && idx < keys.size();
+        child = child.getNextSibling()) {
+      if (child instanceof Element) {
+        targetFragments.put(keys.get(idx++), (Element) child);
       }
     }
   }
@@ -921,7 +1396,14 @@ public class GitScanEngine {
   }
 
   private static String readBlob(Repository repo, String path, ObjectId blobId) throws Exception {
-    ObjectLoader loader = repo.open(blobId);
+    try (ObjectReader reader = repo.newObjectReader()) {
+      return readBlob(reader, path, blobId);
+    }
+  }
+
+  private static String readBlob(ObjectReader reader, String path, ObjectId blobId)
+      throws Exception {
+    ObjectLoader loader = reader.open(blobId);
     require(loader.getSize() <= MAX_SCAN_FILE_BYTES, "超过 4 MB，需人工检查 " + path);
     return new String(loader.getBytes(), StandardCharsets.UTF_8);
   }

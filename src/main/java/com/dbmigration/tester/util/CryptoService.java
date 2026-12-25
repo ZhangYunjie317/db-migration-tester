@@ -1,17 +1,12 @@
 package com.dbmigration.tester.util;
 
 import com.dbmigration.tester.config.MigrationProperties;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
-import javax.annotation.PostConstruct;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -22,96 +17,85 @@ public class CryptoService {
 
   private static final int KEY_BYTES = 16;
   private static final int IV_BYTES = 12;
-  private static final int GCM_TAG_BITS = 128;
+  private static final int GCM_TAG_BYTES = 16;
+  private static final int GCM_TAG_BITS = GCM_TAG_BYTES * 8;
+  private static final int MIN_LEGACY_CIPHERTEXT_BYTES = IV_BYTES + GCM_TAG_BYTES;
 
   private final MigrationProperties properties;
-  private final SecureRandom secureRandom = new SecureRandom();
-  private volatile byte[] key;
+  private volatile byte[] legacyKey;
+  private volatile Path legacyKeyPath;
+  private volatile long legacyKeyMtime = -1L;
 
   public CryptoService(MigrationProperties properties) {
     this.properties = properties;
   }
 
-  @PostConstruct
-  public void init() {
-    ensureKeyLoaded();
-  }
-
-  private byte[] ensureKeyLoaded() {
-    byte[] current = this.key;
-    if (current != null) {
-      return current;
-    }
-    synchronized (this) {
-      if (this.key != null) {
-        return this.key;
-      }
-      Path root = properties.getRootPath();
-      Path keyPath = root.resolve("local.key");
-      try {
-        Files.createDirectories(root);
-        if (!Files.exists(keyPath)) {
-          byte[] generated = new byte[KEY_BYTES];
-          secureRandom.nextBytes(generated);
-          Files.write(keyPath, generated, StandardOpenOption.CREATE_NEW);
-        }
-        byte[] loaded = Files.readAllBytes(keyPath);
-        JsonUtil.require(loaded.length == KEY_BYTES, "密钥无效");
-        this.key = loaded;
-        return this.key;
-      } catch (IOException e) {
-        throw new IllegalStateException("加载本地密钥失败: " + e.getMessage(), e);
-      }
-    }
-  }
-
   public String encrypt(String plaintext) {
-    if (plaintext == null) {
-      plaintext = "";
-    }
-    try {
-      byte[] k = ensureKeyLoaded();
-      byte[] iv = new byte[IV_BYTES];
-      secureRandom.nextBytes(iv);
-      Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-      cipher.init(
-          Cipher.ENCRYPT_MODE, new SecretKeySpec(k, "AES"), new GCMParameterSpec(GCM_TAG_BITS, iv));
-      byte[] encrypted = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
-      ByteArrayOutputStream out = new ByteArrayOutputStream(IV_BYTES + encrypted.length);
-      out.write(iv);
-      out.write(encrypted);
-      return Base64.getEncoder().encodeToString(out.toByteArray());
-    } catch (Exception e) {
-      throw new IllegalStateException("加密失败: " + e.getMessage(), e);
-    }
+    return plaintext == null ? "" : plaintext;
   }
 
-  public String decrypt(String ciphertext) {
-    if (ciphertext == null || ciphertext.isEmpty()) {
+  public String decrypt(String stored) {
+    if (stored == null || stored.isEmpty()) {
       return "";
     }
+    byte[] k = loadLegacyKeyIfPresent();
+    if (k == null) {
+      return stored;
+    }
     try {
-      byte[] k = ensureKeyLoaded();
-      byte[] raw = Base64.getDecoder().decode(ciphertext);
-      JsonUtil.require(raw.length >= IV_BYTES, "密文格式无效");
+      byte[] raw = Base64.getDecoder().decode(stored);
+      if (raw.length < MIN_LEGACY_CIPHERTEXT_BYTES) {
+        return stored;
+      }
       byte[] iv = Arrays.copyOf(raw, IV_BYTES);
       byte[] body = Arrays.copyOfRange(raw, IV_BYTES, raw.length);
       Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
       cipher.init(
           Cipher.DECRYPT_MODE, new SecretKeySpec(k, "AES"), new GCMParameterSpec(GCM_TAG_BITS, iv));
       return new String(cipher.doFinal(body), StandardCharsets.UTF_8);
-    } catch (IllegalArgumentException e) {
-      throw e;
-    } catch (Exception e) {
-      throw new IllegalStateException("解密失败: " + e.getMessage(), e);
+    } catch (Exception ignored) {
+      return stored;
     }
   }
 
-  public static boolean constantTimeEquals(String a, String b) {
-    if (a == null || b == null) {
-      return false;
+  private byte[] loadLegacyKeyIfPresent() {
+    Path keyPath = properties.getRootPath().resolve("local.key");
+    try {
+      if (!Files.isRegularFile(keyPath)) {
+        this.legacyKey = null;
+        this.legacyKeyPath = null;
+        this.legacyKeyMtime = -1L;
+        return null;
+      }
+      long mtime = Files.getLastModifiedTime(keyPath).toMillis();
+      byte[] cached = this.legacyKey;
+      if (cached != null && keyPath.equals(this.legacyKeyPath) && mtime == this.legacyKeyMtime) {
+        return cached;
+      }
+      synchronized (this) {
+        if (!Files.isRegularFile(keyPath)) {
+          this.legacyKey = null;
+          this.legacyKeyPath = null;
+          this.legacyKeyMtime = -1L;
+          return null;
+        }
+        mtime = Files.getLastModifiedTime(keyPath).toMillis();
+        if (this.legacyKey != null
+            && keyPath.equals(this.legacyKeyPath)
+            && mtime == this.legacyKeyMtime) {
+          return this.legacyKey;
+        }
+        byte[] loaded = Files.readAllBytes(keyPath);
+        if (loaded.length != KEY_BYTES) {
+          return null;
+        }
+        this.legacyKey = loaded;
+        this.legacyKeyPath = keyPath;
+        this.legacyKeyMtime = mtime;
+        return loaded;
+      }
+    } catch (IOException e) {
+      return null;
     }
-    return MessageDigest.isEqual(
-        a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
   }
 }

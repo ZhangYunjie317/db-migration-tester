@@ -67,8 +67,10 @@ public class TaskService {
   private static final List<String> ALLOWED_TYPES = Arrays.asList("扫描", "执行", "参数");
   private static final List<String> REPO_COPY_KEYS =
       Arrays.asList("path", "name", "source", "target", "project");
-  private static final int BATCH_EXEC_CONCURRENCY = 6;
-  private static final int BATCH_PARAM_CONCURRENCY = 4;
+  private static final int BATCH_EXEC_CONCURRENCY = 8;
+  private static final int BATCH_PARAM_CONCURRENCY = 6;
+  private static final int SCAN_ANALYZE_PARALLEL_THRESHOLD = 4;
+  private static final int SCAN_ANALYZE_CHUNK_SIZE = 32;
   private static final long PERSIST_INTERVAL_MS = 500L;
   private static final int PERSIST_BATCH_COUNT = 10;
 
@@ -423,55 +425,143 @@ public class TaskService {
                 cancelled,
                 progress,
                 logger);
-        GitScanEngine.Snapshot a = pair.before;
-        GitScanEngine.Snapshot z = pair.after;
+        final GitScanEngine.Snapshot a = pair.before;
+        final GitScanEngine.Snapshot z = pair.after;
+        final boolean deep = b(q, "deep");
         Set<String> paths = pair.affectedPaths();
 
         total += paths.size();
         j.set("total", Math.max(total, n(j.info, "total", 0)));
 
+        List<String> pendingPaths = new ArrayList<String>();
         for (String path : paths) {
-          j.check();
           String key = UUID.nameUUIDFromBytes(utf(s(rp, "id") + ":" + path)).toString();
-          if (j.done(key)) {
-            continue;
+          if (!j.done(key)) {
+            pendingPaths.add(path);
           }
-          j.set("current", s(rp, "name") + " / " + path);
-          JsonObject found;
-          try {
-            found =
-                gitScanEngine.analyze(
-                    rp,
-                    a.one(path),
-                    z.one(path),
-                    a.fragments,
-                    z.fragments,
-                    b(q, "deep") ? z.javaFiles : null);
-            for (JsonElement c : arr(found, "cases")) {
-              JsonObject o = c.getAsJsonObject();
-              o.addProperty("repoId", s(rp, "id"));
-              o.addProperty("service", s(rp, "name"));
-              o.addProperty("group", s(rp, "id") + "|" + s(o, "name"));
-              o.addProperty("scanId", j.uid);
+        }
+
+        if (pendingPaths.size() < SCAN_ANALYZE_PARALLEL_THRESHOLD) {
+          for (String path : pendingPaths) {
+            j.check();
+            j.set("current", s(rp, "name") + " / " + path);
+            ScanFileOutcome outcome = analyzeScanPath(j, rp, path, a, z, deep);
+            persistScanOutcome(j, rp, outcome, persistedRequestJson);
+          }
+        } else {
+          for (int offset = 0; offset < pendingPaths.size(); offset += SCAN_ANALYZE_CHUNK_SIZE) {
+            j.check();
+            int end = Math.min(pendingPaths.size(), offset + SCAN_ANALYZE_CHUNK_SIZE);
+            List<Future<ScanFileOutcome>> futures =
+                new ArrayList<Future<ScanFileOutcome>>(end - offset);
+            for (int i = offset; i < end; i++) {
+              final String path = pendingPaths.get(i);
+              futures.add(
+                  batchItemPool.submit(
+                      new Callable<ScanFileOutcome>() {
+                        @Override
+                        public ScanFileOutcome call() {
+                          if (j.stop) {
+                            throw new CancellationException();
+                          }
+                          return analyzeScanPath(j, rp, path, a, z, deep);
+                        }
+                      }));
             }
-          } catch (Exception e) {
-            String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
-            found =
-                jo(
-                    "changes",
-                    Collections.singletonList(jo("path", path, "status", "未处理 · " + errMsg)));
-            j.log(errMsg);
+            for (int i = 0; i < futures.size(); i++) {
+              Future<ScanFileOutcome> f = futures.get(i);
+              if (j.stop) {
+                for (int k = i; k < futures.size(); k++) {
+                  futures.get(k).cancel(false);
+                }
+                throw new CancellationException();
+              }
+              ScanFileOutcome outcome;
+              try {
+                outcome = f.get();
+              } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (cause instanceof CancellationException) {
+                  throw (CancellationException) cause;
+                }
+                if (cause instanceof Exception) {
+                  throw (Exception) cause;
+                }
+                throw new RuntimeException(cause != null ? cause : ee);
+              } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException();
+              }
+              j.set("current", s(rp, "name") + " / " + outcome.path);
+              persistScanOutcome(j, rp, outcome, persistedRequestJson);
+            }
           }
-          TaskScanFileEntity fileEntity =
-              new TaskScanFileEntity(j.uid, key, null, G_COMPACT.toJson(found));
-          if (taskMapper.updateScanFile(fileEntity) == 0) {
-            taskMapper.insertScanFile(fileEntity);
-          }
-          j.finish(key, s(rp, "name") + " / " + path, arr(found, "cases").size());
-          persistJobThrottled(j, persistedRequestJson);
         }
       }
     }
+  }
+
+  private static final class ScanFileOutcome {
+    final String key;
+    final String path;
+    final JsonObject found;
+    final String errorMessage;
+
+    ScanFileOutcome(String key, String path, JsonObject found, String errorMessage) {
+      this.key = key;
+      this.path = path;
+      this.found = found;
+      this.errorMessage = errorMessage;
+    }
+  }
+
+  private ScanFileOutcome analyzeScanPath(
+      Job j,
+      JsonObject rp,
+      String path,
+      GitScanEngine.Snapshot a,
+      GitScanEngine.Snapshot z,
+      boolean deep) {
+    String key = UUID.nameUUIDFromBytes(utf(s(rp, "id") + ":" + path)).toString();
+    try {
+      JsonObject found =
+          gitScanEngine.analyze(
+              rp,
+              a.one(path),
+              z.one(path),
+              a.fragments,
+              z.fragments,
+              deep ? z.javaFiles : null);
+      for (JsonElement c : arr(found, "cases")) {
+        JsonObject o = c.getAsJsonObject();
+        o.addProperty("repoId", s(rp, "id"));
+        o.addProperty("service", s(rp, "name"));
+        o.addProperty("group", s(rp, "id") + "|" + s(o, "name"));
+        o.addProperty("scanId", j.uid);
+      }
+      return new ScanFileOutcome(key, path, found, null);
+    } catch (Exception e) {
+      String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
+      JsonObject found =
+          jo(
+              "changes",
+              Collections.singletonList(jo("path", path, "status", "未处理 · " + errMsg)));
+      return new ScanFileOutcome(key, path, found, errMsg);
+    }
+  }
+
+  private void persistScanOutcome(
+      Job j, JsonObject rp, ScanFileOutcome outcome, String persistedRequestJson) {
+    if (outcome.errorMessage != null) {
+      j.log(outcome.errorMessage);
+    }
+    TaskScanFileEntity fileEntity =
+        new TaskScanFileEntity(j.uid, outcome.key, null, G_COMPACT.toJson(outcome.found));
+    if (taskMapper.updateScanFile(fileEntity) == 0) {
+      taskMapper.insertScanFile(fileEntity);
+    }
+    j.finish(outcome.key, s(rp, "name") + " / " + outcome.path, arr(outcome.found, "cases").size());
+    persistJobThrottled(j, persistedRequestJson);
   }
 
   private void batchJob(final Job j, final JsonObject q, final String persistedRequestJson)

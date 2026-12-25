@@ -187,7 +187,7 @@ public class SystemController {
         item.addProperty("role", ds.getRole() == null ? "" : ds.getRole());
         item.addProperty("dbType", inferDbType(ds.getUrl()));
         item.addProperty("schema", ds.getSchemaName() == null ? "" : ds.getSchemaName());
-        item.addProperty("url", maskJdbcUrl(ds.getUrl()));
+        item.addProperty("url", ds.getUrl() == null ? "" : ds.getUrl());
         if (st != null && st.initialized) {
           activeDynamicCount++;
           active += st.activeConnections;
@@ -345,14 +345,6 @@ public class SystemController {
       // Different drive root on Windows: fall back to clean normalized path
       return path.toAbsolutePath().normalize().toString().replace('\\', '/');
     }
-  }
-
-  private static String maskJdbcUrl(String url) {
-    if (url == null || url.isEmpty()) {
-      return "";
-    }
-    int q = url.indexOf('?');
-    return q > 0 ? url.substring(0, q) : url;
   }
 
   private ResponseEntity<byte[]> json(Object payload) {

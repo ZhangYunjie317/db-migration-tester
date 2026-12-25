@@ -15,9 +15,11 @@ spring:
       max-request-size: 80MB
   datasource:
     driver-class-name: org.h2.Driver
-    url: jdbc:h2:file:${migration.data.resolved}/platform;DB_CLOSE_DELAY=-1;WRITE_DELAY=50;MODE=Regular
+    url: jdbc:h2:file:${migration.data.resolved}/platform;DB_CLOSE_DELAY=-1;WRITE_DELAY=50;MODE=Regular;LOB_TIMEOUT=1000;MAX_LENGTH_INPLACE_LOB=65536
     username: sa
     password: ""
+    hikari:
+      maximum-pool-size: 20
   sql:
     init:
       mode: always

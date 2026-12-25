@@ -55,8 +55,11 @@ echo 数据目录: %DATA_DIR%
 echo 日志文件: %OUT_LOG%
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$java = $env:JAVA_EXE; $opts = $env:JAVA_OPTS -split '\s+' | Where-Object { $_ }; " ^
-  "$argsList = @($opts + @('-jar', $env:JAR_FILE, ('--port=' + $env:PORT), ('--data=' + $env:DATA_DIR))); " ^
+  "$q = [char]34; " ^
+  "function QuoteArg([string]$s) { if ($s -match '[\s\x22]') { return $q + ($s -replace '(\\+)(?=\x22|$)', '$1$1' -replace '\x22', ('\' + $q)) + $q }; return $s }; " ^
+  "$java = $env:JAVA_EXE; $opts = @($env:JAVA_OPTS -split '\s+' | Where-Object { $_ }); " ^
+  "$rawArgs = @($opts + @('-jar', $env:JAR_FILE, ('--port=' + $env:PORT), ('--data=' + $env:DATA_DIR))); " ^
+  "$argsList = @($rawArgs | ForEach-Object { QuoteArg $_ }); " ^
   "$p = Start-Process -FilePath $java -ArgumentList $argsList -WorkingDirectory $env:APP_DIR -WindowStyle Hidden -RedirectStandardOutput $env:OUT_LOG -RedirectStandardError $env:ERR_LOG -PassThru; " ^
   "Set-Content -Path $env:PID_FILE -Value $p.Id -Encoding ASCII"
 
@@ -94,8 +97,8 @@ if "%WAIT_RC%"=="0" (
 
 if "%WAIT_RC%"=="2" (
     echo [错误] 服务进程意外退出，最近日志如下:
-    if exist "%OUT_LOG%" powershell -NoProfile -Command "Get-Content -Path '%OUT_LOG%' -Tail 20"
-    if exist "%ERR_LOG%" powershell -NoProfile -Command "Get-Content -Path '%ERR_LOG%' -Tail 20"
+    if exist "%OUT_LOG%" powershell -NoProfile -Command "Get-Content -LiteralPath $env:OUT_LOG -Tail 20"
+    if exist "%ERR_LOG%" powershell -NoProfile -Command "Get-Content -LiteralPath $env:ERR_LOG -Tail 20"
     del /f /q "%PID_FILE%" >nul 2>&1
     if not "%NO_PAUSE%"=="1" pause
     exit /b 1

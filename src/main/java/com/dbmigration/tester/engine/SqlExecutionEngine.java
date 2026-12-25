@@ -59,8 +59,14 @@ public class SqlExecutionEngine {
 
   public static final ThreadLocal<Integer> QUERY_LIMIT = new ThreadLocal<Integer>();
 
+  private static final String TABLE_IDENT = "(?:\"[^\"\\r\\n]+\"|[a-zA-Z_][\\w$]*)";
   private static final Pattern TABLE_EXTRACT_PATTERN =
-      Pattern.compile("(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+([a-zA-Z_][\\w.$]*(?:@[\\w.$]+)?)");
+      Pattern.compile(
+          "(?i)\\b(?:FROM|JOIN|UPDATE|INTO)\\s+("
+              + TABLE_IDENT
+              + "(?:\\."
+              + TABLE_IDENT
+              + ")*(?:@[\\w.$\"]+)?)");
   private static final String[] SUMMARY_KEYS =
       "id caseId batch name time status type difference oracleAffected gaussAffected oracleCommitted gaussCommitted commitBlocked retryOf retryId retryStatus service mode variant"
           .split(" ");
@@ -110,8 +116,8 @@ public class SqlExecutionEngine {
     final AtomicInteger seq = new AtomicInteger(1);
     ThreadPoolExecutor pool =
         new ThreadPoolExecutor(
-            8,
-            8,
+            24,
+            24,
             60L,
             TimeUnit.SECONDS,
             new LinkedBlockingQueue<Runnable>(),
@@ -125,6 +131,231 @@ public class SqlExecutionEngine {
             });
     pool.allowCoreThreadTimeOut(true);
     return pool;
+  }
+
+  static Connection[] connectPair(
+      ExecutorService executor,
+      final JdbcConnectionManager connectionManager,
+      final String sourceId,
+      final String targetId,
+      final boolean autoCommitFalse)
+      throws Exception {
+    Future<Connection> fA =
+        executor.submit(
+            new Callable<Connection>() {
+              @Override
+              public Connection call() throws Exception {
+                Connection conn = connectionManager.connect(sourceId);
+                if (autoCommitFalse) {
+                  try {
+                    conn.setAutoCommit(false);
+                  } catch (Exception e) {
+                    try {
+                      conn.close();
+                    } catch (Exception ignored) {
+                    }
+                    throw e;
+                  }
+                }
+                return conn;
+              }
+            });
+    Future<Connection> fZ;
+    try {
+      fZ =
+          executor.submit(
+              new Callable<Connection>() {
+                @Override
+                public Connection call() throws Exception {
+                  Connection conn = connectionManager.connect(targetId);
+                  if (autoCommitFalse) {
+                    try {
+                      conn.setAutoCommit(false);
+                    } catch (Exception e) {
+                      try {
+                        conn.close();
+                      } catch (Exception ignored) {
+                      }
+                      throw e;
+                    }
+                  }
+                  return conn;
+                }
+              });
+    } catch (Throwable submitErr) {
+      try {
+        Connection c = fA.get();
+        if (c != null) {
+          c.close();
+        }
+      } catch (Throwable ignored) {
+      }
+      if (submitErr instanceof Exception) {
+        throw (Exception) submitErr;
+      }
+      if (submitErr instanceof Error) {
+        throw (Error) submitErr;
+      }
+      throw new RuntimeException(submitErr);
+    }
+
+    Connection connA = null;
+    Connection connZ = null;
+    Throwable errA = null;
+    Throwable errZ = null;
+
+    try {
+      connA = fA.get();
+    } catch (ExecutionException ee) {
+      errA = ee.getCause() != null ? ee.getCause() : ee;
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      errA = ie;
+    }
+
+    try {
+      connZ = fZ.get();
+    } catch (ExecutionException ee) {
+      errZ = ee.getCause() != null ? ee.getCause() : ee;
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      errZ = ie;
+    }
+
+    if (errA != null || errZ != null) {
+      if (connA != null) {
+        try {
+          connA.close();
+        } catch (Exception ignored) {
+        }
+      }
+      if (connZ != null) {
+        try {
+          connZ.close();
+        } catch (Exception ignored) {
+        }
+      }
+      if (errA != null && errZ != null) {
+        throw new RuntimeException(
+            "Oracle: " + errA.getMessage() + " | GaussDB: " + errZ.getMessage(), errA);
+      }
+      Throwable single = errA != null ? errA : errZ;
+      if (single instanceof Exception) {
+        throw (Exception) single;
+      }
+      if (single instanceof Error) {
+        throw (Error) single;
+      }
+      throw new RuntimeException(single);
+    }
+    return new Connection[] {connA, connZ};
+  }
+
+  private static final class DualOutcome<T> {
+    final T oracle;
+    final T gauss;
+    final Exception oracleErr;
+    final Exception gaussErr;
+
+    DualOutcome(T oracle, T gauss, Exception oracleErr, Exception gaussErr) {
+      this.oracle = oracle;
+      this.gauss = gauss;
+      this.oracleErr = oracleErr;
+      this.gaussErr = gaussErr;
+    }
+  }
+
+  private <T> DualOutcome<T> executeDual(
+      final Callable<T> oracleTask, final Callable<T> gaussTask) {
+    final Integer inheritedLimit = QUERY_LIMIT.get();
+    Future<T> oracleFuture =
+        oracleTask == null
+            ? null
+            : queryExecutor.submit(
+                new Callable<T>() {
+                  @Override
+                  public T call() throws Exception {
+                    if (inheritedLimit != null) {
+                      QUERY_LIMIT.set(inheritedLimit);
+                    } else {
+                      QUERY_LIMIT.remove();
+                    }
+                    try {
+                      return oracleTask.call();
+                    } finally {
+                      QUERY_LIMIT.remove();
+                    }
+                  }
+                });
+    Future<T> gaussFuture =
+        gaussTask == null
+            ? null
+            : queryExecutor.submit(
+                new Callable<T>() {
+                  @Override
+                  public T call() throws Exception {
+                    if (inheritedLimit != null) {
+                      QUERY_LIMIT.set(inheritedLimit);
+                    } else {
+                      QUERY_LIMIT.remove();
+                    }
+                    try {
+                      return gaussTask.call();
+                    } finally {
+                      QUERY_LIMIT.remove();
+                    }
+                  }
+                });
+
+    T x = null;
+    T y = null;
+    Exception oracleErr = null;
+    Exception gaussErr = null;
+    if (oracleFuture != null) {
+      try {
+        x = oracleFuture.get();
+      } catch (ExecutionException ee) {
+        oracleErr =
+            ee.getCause() instanceof Exception
+                ? (Exception) ee.getCause()
+                : new RuntimeException(ee.getCause());
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        oracleErr = ie;
+      }
+    }
+    if (gaussFuture != null) {
+      try {
+        y = gaussFuture.get();
+      } catch (ExecutionException ee) {
+        gaussErr =
+            ee.getCause() instanceof Exception
+                ? (Exception) ee.getCause()
+                : new RuntimeException(ee.getCause());
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        gaussErr = ie;
+      }
+    }
+    return new DualOutcome<T>(x, y, oracleErr, gaussErr);
+  }
+
+  private static void throwIfDualFailed(DualOutcome<?> out, JsonObject result) throws Exception {
+    if (out.oracleErr != null && out.gaussErr != null) {
+      result.addProperty("side", "Oracle / GaussDB");
+      throw new RuntimeException(
+          "Oracle: " + out.oracleErr.getMessage() + " | GaussDB: " + out.gaussErr.getMessage(),
+          out.oracleErr);
+    }
+    if (out.oracleErr != null) {
+      result.addProperty("side", "Oracle");
+      throw out.oracleErr;
+    }
+    if (out.gaussErr != null) {
+      result.addProperty("side", "GaussDB");
+      throw out.gaussErr;
+    }
+    result.remove("side");
   }
 
   @PreDestroy
@@ -158,6 +389,10 @@ public class SqlExecutionEngine {
     long start = System.nanoTime();
     try (PreparedStatement p = prepare(c, b, props)) {
       p.setMaxRows(maxRows + 1);
+      try {
+        p.setFetchSize(Math.max(1, Math.min(maxRows + 1, 200)));
+      } catch (Throwable ignored) {
+      }
       try (ResultSet r = p.executeQuery()) {
         ResultSetMetaData md = r.getMetaData();
         int colCount = md.getColumnCount();
@@ -393,17 +628,24 @@ public class SqlExecutionEngine {
   }
 
   public JsonObject doRun(JsonObject req) throws Exception {
+    return doRun(req, null, null);
+  }
+
+  private JsonObject doRun(
+      JsonObject req, BoundSqlResult preRenderedOld, BoundSqlResult preRenderedNew)
+      throws Exception {
     JsonObject c = req;
     JsonObject params = obj(c, "params");
-    BoundSqlResult old = renderer.render(s(c, "oldScript"), params);
-    BoundSqlResult ne = renderer.render(s(c, "newScript"), params);
+    final BoundSqlResult old =
+        preRenderedOld != null ? preRenderedOld : renderer.render(s(c, "oldScript"), params);
+    final BoundSqlResult ne =
+        preRenderedNew != null ? preRenderedNew : renderer.render(s(c, "newScript"), params);
     String k = SqlClassifier.kind(old.sql);
     String kk = SqlClassifier.kind(ne.sql);
     require(k.equals(kk), "两端 SQL 操作类型不同");
     renderer.checkRequired(old, ne);
 
     boolean write = !"SELECT".equals(k);
-    require(!write || b(req, "confirmWrite"), "写入必须确认");
     boolean commit = b(req, "commit");
 
     JsonObject result =
@@ -453,115 +695,48 @@ public class SqlExecutionEngine {
     boolean ca = false;
     boolean cz = false;
     try {
-      a = connectionManager.connect(s(c, "source"));
-      z = connectionManager.connect(s(c, "target"));
-      a.setAutoCommit(false);
-      z.setAutoCommit(false);
+      Connection[] pair =
+          connectPair(queryExecutor, connectionManager, s(c, "source"), s(c, "target"), write);
+      a = pair[0];
+      z = pair[1];
+      final Connection connA = a;
+      final Connection connZ = z;
 
       if (!write) {
-        a.setReadOnly(true);
-        z.setReadOnly(true);
-        final Connection connA = a;
-        final Connection connZ = z;
-        final BoundSqlResult boundOld = old;
-        final BoundSqlResult boundNew = ne;
-        final Integer inheritedLimit = QUERY_LIMIT.get();
-
-        Future<JsonObject> oracleFuture =
-            queryExecutor.submit(
+        DualOutcome<JsonObject> queryOut =
+            executeDual(
                 new Callable<JsonObject>() {
                   @Override
                   public JsonObject call() throws Exception {
-                    if (inheritedLimit != null) {
-                      QUERY_LIMIT.set(inheritedLimit);
-                    } else {
-                      QUERY_LIMIT.remove();
-                    }
-                    try {
-                      return query(connA, boundOld);
-                    } finally {
-                      QUERY_LIMIT.remove();
-                    }
+                    return query(connA, old);
                   }
-                });
-        Future<JsonObject> gaussFuture =
-            queryExecutor.submit(
+                },
                 new Callable<JsonObject>() {
                   @Override
                   public JsonObject call() throws Exception {
-                    if (inheritedLimit != null) {
-                      QUERY_LIMIT.set(inheritedLimit);
-                    } else {
-                      QUERY_LIMIT.remove();
-                    }
-                    try {
-                      return query(connZ, boundNew);
-                    } finally {
-                      QUERY_LIMIT.remove();
-                    }
+                    return query(connZ, ne);
                   }
                 });
 
-        JsonObject x = null;
-        JsonObject y = null;
-        Exception oracleErr = null;
-        Exception gaussErr = null;
-        try {
-          x = oracleFuture.get();
-        } catch (ExecutionException ee) {
-          oracleErr =
-              ee.getCause() instanceof Exception
-                  ? (Exception) ee.getCause()
-                  : new RuntimeException(ee.getCause());
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
-          oracleErr = ie;
+        if (queryOut.oracle != null) {
+          result.add("oracle", queryOut.oracle);
         }
-        try {
-          y = gaussFuture.get();
-        } catch (ExecutionException ee) {
-          gaussErr =
-              ee.getCause() instanceof Exception
-                  ? (Exception) ee.getCause()
-                  : new RuntimeException(ee.getCause());
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
-          gaussErr = ie;
+        if (queryOut.gauss != null) {
+          result.add("gauss", queryOut.gauss);
         }
-
-        if (x != null) {
-          result.add("oracle", x);
-        }
-        if (y != null) {
-          result.add("gauss", y);
-        }
-        if (oracleErr != null && gaussErr != null) {
-          result.addProperty("side", "Oracle / GaussDB");
-          throw new RuntimeException(
-              "Oracle: " + oracleErr.getMessage() + " | GaussDB: " + gaussErr.getMessage(),
-              oracleErr);
-        }
-        if (oracleErr != null) {
-          result.addProperty("side", "Oracle");
-          throw oracleErr;
-        }
-        if (gaussErr != null) {
-          result.addProperty("side", "GaussDB");
-          throw gaussErr;
-        }
-        result.remove("side");
+        throwIfDualFailed(queryOut, result);
 
         boolean ordered = SqlClassifier.hasOrderBy(old.sql) && SqlClassifier.hasOrderBy(ne.sql);
-        JsonObject d = resultComparator.compare(x, y, ordered, opts);
+        JsonObject d = resultComparator.compare(queryOut.oracle, queryOut.gauss, ordered, opts);
         result.add("comparison", d);
         result.addProperty("status", s(d, "status"));
       } else {
         // Custom checks supplement the actual affected rows, never replace them.
-        BoundSqlResult va = dmlVerifier.verifyBound(old);
-        BoundSqlResult vz = dmlVerifier.verifyBound(ne);
-        boolean custom = !s(c, "oldVerify").isEmpty() || !s(c, "newVerify").isEmpty();
-        BoundSqlResult extraA = custom ? verificationQuery(c, "oldVerify", params) : null;
-        BoundSqlResult extraZ = custom ? verificationQuery(c, "newVerify", params) : null;
+        final BoundSqlResult va = dmlVerifier.verifyBound(old);
+        final BoundSqlResult vz = dmlVerifier.verifyBound(ne);
+        final boolean custom = !s(c, "oldVerify").isEmpty() || !s(c, "newVerify").isEmpty();
+        final BoundSqlResult extraA = custom ? verificationQuery(c, "oldVerify", params) : null;
+        final BoundSqlResult extraZ = custom ? verificationQuery(c, "newVerify", params) : null;
         if (va != null) {
           renderer.checkRequired(va);
           require("SELECT".equals(SqlClassifier.kind(va.sql)), "验证语句必须为 SELECT");
@@ -571,42 +746,85 @@ public class SqlExecutionEngine {
           require("SELECT".equals(SqlClassifier.kind(vz.sql)), "验证语句必须为 SELECT");
         }
 
-        JsonObject preA = va == null ? null : query(a, va);
-        JsonObject preZ = vz == null ? null : query(z, vz);
+        DualOutcome<JsonObject[]> preOut =
+            executeDual(
+                new Callable<JsonObject[]>() {
+                  @Override
+                  public JsonObject[] call() throws Exception {
+                    JsonObject pre = va == null ? null : query(connA, va);
+                    JsonObject extra = custom ? query(connA, extraA) : null;
+                    return new JsonObject[] {pre, extra};
+                  }
+                },
+                new Callable<JsonObject[]>() {
+                  @Override
+                  public JsonObject[] call() throws Exception {
+                    JsonObject pre = vz == null ? null : query(connZ, vz);
+                    JsonObject extra = custom ? query(connZ, extraZ) : null;
+                    return new JsonObject[] {pre, extra};
+                  }
+                });
+        throwIfDualFailed(preOut, result);
+
+        JsonObject preA = preOut.oracle[0];
+        JsonObject preZ = preOut.gauss[0];
         result.add("beforeOracle", G.toJsonTree(preA));
         result.add("beforeGauss", G.toJsonTree(preZ));
-
         if (custom) {
-          result.add("customBeforeOracle", query(a, extraA));
-          result.add("customBeforeGauss", query(z, extraZ));
+          result.add("customBeforeOracle", preOut.oracle[1]);
+          result.add("customBeforeGauss", preOut.gauss[1]);
         }
-        boolean risk =
-            (!s(c, "oldVerify").isEmpty()
-                || !s(c, "newVerify").isEmpty()
-                || va == null
-                || vz == null
-                || b(preA, "truncated")
-                || b(preZ, "truncated")
-                || n(preA, "count", 0) > 100
-                || n(preZ, "count", 0) > 100
-                || (("UPDATE".equals(k) || "DELETE".equals(k))
-                    && (!SqlClassifier.hasWhereClause(old.sql)
-                        || !SqlClassifier.hasWhereClause(ne.sql))));
-        require(!risk || b(req, "confirmRisk"), "高风险或无法估算影响范围：需二次确认");
 
-        int x;
-        int y;
-        try (PreparedStatement p = prepare(a, old, props)) {
-          x = p.executeUpdate();
+        DualOutcome<Integer> updOut =
+            executeDual(
+                new Callable<Integer>() {
+                  @Override
+                  public Integer call() throws Exception {
+                    try (PreparedStatement p = prepare(connA, old, props)) {
+                      return p.executeUpdate();
+                    }
+                  }
+                },
+                new Callable<Integer>() {
+                  @Override
+                  public Integer call() throws Exception {
+                    try (PreparedStatement p = prepare(connZ, ne, props)) {
+                      return p.executeUpdate();
+                    }
+                  }
+                });
+        if (updOut.oracle != null) {
+          result.addProperty("oracleAffected", updOut.oracle.intValue());
         }
-        result.addProperty("oracleAffected", x);
-        try (PreparedStatement p = prepare(z, ne, props)) {
-          y = p.executeUpdate();
+        if (updOut.gauss != null) {
+          result.addProperty("gaussAffected", updOut.gauss.intValue());
         }
-        result.addProperty("gaussAffected", y);
+        throwIfDualFailed(updOut, result);
+        int x = updOut.oracle.intValue();
+        int y = updOut.gauss.intValue();
 
-        JsonObject postA = va == null ? null : query(a, va);
-        JsonObject postZ = vz == null ? null : query(z, vz);
+        DualOutcome<JsonObject[]> postOut =
+            executeDual(
+                new Callable<JsonObject[]>() {
+                  @Override
+                  public JsonObject[] call() throws Exception {
+                    JsonObject post = va == null ? null : query(connA, va);
+                    JsonObject extra = custom ? query(connA, extraA) : null;
+                    return new JsonObject[] {post, extra};
+                  }
+                },
+                new Callable<JsonObject[]>() {
+                  @Override
+                  public JsonObject[] call() throws Exception {
+                    JsonObject post = vz == null ? null : query(connZ, vz);
+                    JsonObject extra = custom ? query(connZ, extraZ) : null;
+                    return new JsonObject[] {post, extra};
+                  }
+                });
+        throwIfDualFailed(postOut, result);
+
+        JsonObject postA = postOut.oracle[0];
+        JsonObject postZ = postOut.gauss[0];
         result.add("afterOracle", G.toJsonTree(postA));
         result.add("afterGauss", G.toJsonTree(postZ));
 
@@ -617,8 +835,8 @@ public class SqlExecutionEngine {
         String status =
             verifyChanges(result, k, keys, old, ne, preA, preZ, postA, postZ, x, y, opts);
         if (custom) {
-          JsonObject extraLeft = query(a, extraA);
-          JsonObject extraRight = query(z, extraZ);
+          JsonObject extraLeft = postOut.oracle[1];
+          JsonObject extraRight = postOut.gauss[1];
           result.add("customAfterOracle", extraLeft);
           result.add("customAfterGauss", extraRight);
           JsonObject check = resultComparator.compare(extraLeft, extraRight, false, opts);
@@ -646,12 +864,12 @@ public class SqlExecutionEngine {
           "status", ca && !cz ? "单边提交警告" : b(result, "commitStarted") ? "提交状态待确认" : "测试失败");
     } finally {
       if (a != null) {
-        try {
-          if (!ca) {
+        if (write && !ca) {
+          try {
             a.rollback();
+          } catch (Exception e) {
+            result.addProperty("oracleRollbackError", e.toString());
           }
-        } catch (Exception e) {
-          result.addProperty("oracleRollbackError", e.toString());
         }
         try {
           a.close();
@@ -659,12 +877,12 @@ public class SqlExecutionEngine {
         }
       }
       if (z != null) {
-        try {
-          if (!cz) {
+        if (write && !cz) {
+          try {
             z.rollback();
+          } catch (Exception e) {
+            result.addProperty("gaussRollbackError", e.toString());
           }
-        } catch (Exception e) {
-          result.addProperty("gaussRollbackError", e.toString());
         }
         try {
           z.close();
@@ -689,15 +907,17 @@ public class SqlExecutionEngine {
 
   public JsonObject execute(JsonObject c) throws Exception {
     require(!s(c, "source").isEmpty() && !s(c, "target").isEmpty(), "请先选择两端数据源");
-    BoundSqlResult sql = renderer.render(s(c, "oldScript"), obj(c, "params"));
-    String typ = SqlClassifier.kind(sql.sql);
+    JsonObject params = obj(c, "params");
+    BoundSqlResult oldBound = renderer.render(s(c, "oldScript"), params);
+    BoundSqlResult newBound = renderer.render(s(c, "newScript"), params);
+    String typ = SqlClassifier.kind(oldBound.sql);
     JsonObject r;
     if (!"SELECT".equals(typ)) {
       synchronized (writeLock) {
-        r = doRun(c);
+        r = doRun(c, oldBound, newBound);
       }
     } else {
-      r = doRun(c);
+      r = doRun(c, oldBound, newBound);
     }
     r.addProperty("type", typ);
     boolean retry = false;
@@ -844,12 +1064,10 @@ public class SqlExecutionEngine {
               "动态条件未绑定，请先确认参数");
         }
         require(!s(c, "source").equals(s(c, "target")), "请选择不同的数据源");
-        try (Connection a = connectionManager.connect(s(c, "source"));
-            Connection z = connectionManager.connect(s(c, "target"))) {
-          a.setReadOnly(true);
-          z.setReadOnly(true);
-          a.setAutoCommit(false);
-          z.setAutoCommit(false);
+        Connection[] pair =
+            connectPair(queryExecutor, connectionManager, s(c, "source"), s(c, "target"), false);
+        try (Connection a = pair[0];
+            Connection z = pair[1]) {
           JsonObject check = sampler.validate(a, z, c, obj(c, "params"));
           require(b(check, "valid"), "参数未双端命中，请重新取参");
         }
@@ -886,7 +1104,13 @@ public class SqlExecutionEngine {
       Set<String> tables = new LinkedHashSet<String>();
       Matcher m = TABLE_EXTRACT_PATTERN.matcher(script);
       while (m.find()) {
-        tables.add(m.group(1));
+        String rawTable = m.group(1);
+        if (rawTable != null) {
+          String unquoted = rawTable.replace("\"", "").trim();
+          if (!unquoted.isEmpty()) {
+            tables.add(unquoted);
+          }
+        }
       }
       JsonArray matched = new JsonArray();
       JsonArray errors = new JsonArray();
@@ -905,7 +1129,8 @@ public class SqlExecutionEngine {
               ok = false;
               break;
             }
-            String[] parts = table.split("\\.");
+            String cleanTable = table.replace("\"", "").trim();
+            String[] parts = cleanTable.split("\\.");
             String name = parts[parts.length - 1];
             String schema = parts.length > 1 ? parts[parts.length - 2] : s(ds, "schema");
             if (schema.isEmpty()) {
@@ -945,7 +1170,15 @@ public class SqlExecutionEngine {
             matched.add(jo("id", s(ds, "id"), "name", s(ds, "name")));
           }
         } catch (Exception e) {
-          errors.add(jo("name", s(ds, "name"), "error", e.getClass().getSimpleName()));
+          String msg = e.getMessage();
+          if ((msg == null || msg.trim().isEmpty()) && e.getCause() != null) {
+            msg = e.getCause().getMessage();
+          }
+          String detail =
+              (msg == null || msg.trim().isEmpty())
+                  ? e.getClass().getSimpleName()
+                  : e.getClass().getSimpleName() + ": " + msg.trim();
+          errors.add(jo("name", s(ds, "name"), "error", detail));
         }
       }
       result.add(side, jo("tables", tables, "matches", matched, "errors", errors));

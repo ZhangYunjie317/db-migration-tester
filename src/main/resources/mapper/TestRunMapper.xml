@@ -86,7 +86,12 @@
                 AND batch_id = #{batchId}
             </if>
             <if test="keyword != null and keyword != ''">
-                AND LOWER(summary_json) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                <bind name="escapedKw" value="keyword.replace(&quot;&amp;&quot;, &quot;\\u0026&quot;).replace(&quot;&lt;&quot;, &quot;\\u003c&quot;).replace(&quot;&gt;&quot;, &quot;\\u003e&quot;).replace(&quot;=&quot;, &quot;\\u003d&quot;).replace(&quot;'&quot;, &quot;\\u0027&quot;)"/>
+                AND (LOWER(summary_json) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                     <if test="escapedKw != keyword">
+                     OR LOCATE(LOWER(#{escapedKw}), LOWER(summary_json)) &gt; 0
+                     </if>
+                )
             </if>
         </where>
     </sql>

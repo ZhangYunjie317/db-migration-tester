@@ -72,19 +72,22 @@ export default function McpPage({
 
   return (
     <div id="mcp-body" className="card">
-      <h2>MCP 服务（128k 上下文优化 · 纯内网直连）</h2>
+      <h2>MCP 服务（128k 上下文优化 · 纯内网零鉴权直连）</h2>
       <Badge text={mcp.enabled ? '已开启' : '已关闭'} />
-      <p>{url}</p>
+      <p className="mon-mono">{url}</p>
       <p className="muted">
-        支持本机及内网 HTTP MCP 客户端直接接入（JSON-RPC 2.0 Streamable HTTP，纯内网直连模式，无需配置 Bearer Token）。
-        内置 {ruleKeys.length} 项只读/草稿工具，默认紧凑序列化并启用单次输出字符预算护栏，增删改仅支持登记申请，绝不自动写入业务库。
+        纯内网零鉴权直连模式（JSON-RPC 2.0 Streamable HTTP，无需配置鉴权凭据或访问白名单）。
+        不做数据脱敏，完整返回用例参数、仓库路径与原始报错便于排障，支持免凭据调用{' '}
+        <code>query_test_data</code> 对源库或目标库执行只读 SQL 探查。
+        内置 {ruleKeys.length} 项工具，默认紧凑序列化并启用单次输出字符预算护栏；增删改仅支持登记草稿转交网页审核，绝不自动写入业务库。
       </p>
 
       <div className="toolbar">
         <button
           type="button"
-          className="primary"
+          className={mcp.enabled ? 'quiet' : 'primary'}
           disabled={busyKey === 'mcpToggle'}
+          aria-busy={busyKey === 'mcpToggle' ? 'true' : undefined}
           onClick={handleToggle}
         >
           {mcp.enabled ? '关闭服务' : '启用服务'}
@@ -93,6 +96,7 @@ export default function McpPage({
           type="button"
           className="quiet"
           disabled={busyKey === 'mcpCopy'}
+          aria-busy={busyKey === 'mcpCopy' ? 'true' : undefined}
           onClick={handleCopyConfig}
         >
           复制配置 JSON
@@ -101,6 +105,7 @@ export default function McpPage({
           type="button"
           className="quiet"
           disabled={busyKey === 'resetRules'}
+          aria-busy={busyKey === 'resetRules' ? 'true' : undefined}
           onClick={handleReset}
         >
           恢复默认描述
@@ -146,6 +151,7 @@ export default function McpPage({
           type="button"
           className="primary"
           disabled={busyKey === 'mcpSave'}
+          aria-busy={busyKey === 'mcpSave' ? 'true' : undefined}
           onClick={handleSave}
         >
           保存 MCP 配置与规则
@@ -169,10 +175,12 @@ export default function McpPage({
               {auditRows.length ? (
                 auditRows.map((x, idx) => (
                   <tr key={`${x.time}-${x.tool}-${idx}`}>
-                    <td>{x.time}</td>
-                    <td>{x.tool}</td>
+                    <td className="cell-num">{x.time}</td>
+                    <td className="mon-mono">{x.tool}</td>
                     <td>{x.ok ? '成功' : '失败'}</td>
-                    <td>{typeof x.ms === 'number' ? `${x.ms} ms` : '-'}</td>
+                    <td className="cell-num">
+                      {typeof x.ms === 'number' ? `${x.ms} ms` : '-'}
+                    </td>
                     <td>{x.truncated ? '已裁剪' : '-'}</td>
                   </tr>
                 ))

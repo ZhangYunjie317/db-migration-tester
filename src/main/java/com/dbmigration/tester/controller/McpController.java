@@ -1,6 +1,9 @@
 package com.dbmigration.tester.controller;
 
 import com.dbmigration.tester.mcp.McpBridgeService;
+import com.dbmigration.tester.util.JsonUtil;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,6 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class McpController {
 
     private static final int MAX_MCP_BODY_BYTES = 1024 * 1024;
+    private static final String JSON_CONTENT_TYPE = "application/json;charset=utf-8";
 
     private final McpBridgeService mcpBridgeService;
 
@@ -24,19 +28,33 @@ public class McpController {
     }
 
     @RequestMapping("/mcp")
-    public ResponseEntity<?> handleMcp(HttpServletRequest request) throws Exception {
+    public ResponseEntity<?> handleMcp(HttpServletRequest request) {
         String body = "";
         if ("POST".equalsIgnoreCase(request.getMethod())) {
             try {
                 body = readBodyUtf8(request.getInputStream(), MAX_MCP_BODY_BYTES);
             } catch (IOException e) {
                 return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
-                        .header(HttpHeaders.CONTENT_TYPE, "application/json;charset=utf-8")
+                        .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
                         .body(
                                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request body too large\"}}");
             }
         }
-        return mcpBridgeService.handleMcp(request, body);
+        try {
+            return mcpBridgeService.handleMcp(request, body);
+        } catch (Exception e) {
+            JsonObject errResp = new JsonObject();
+            errResp.addProperty("jsonrpc", "2.0");
+            errResp.add("id", JsonNull.INSTANCE);
+            String msg =
+                    (e.getMessage() == null || e.getMessage().trim().isEmpty())
+                            ? e.getClass().getSimpleName()
+                            : e.getMessage();
+            errResp.add("error", JsonUtil.jo("code", -32603, "message", "Internal error: " + msg));
+            return ResponseEntity.ok()
+                    .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
+                    .body(JsonUtil.utf(JsonUtil.G_COMPACT.toJson(errResp)));
+        }
     }
 
     private static String readBodyUtf8(InputStream in, int maxBytes) throws IOException {

@@ -69,6 +69,7 @@ export function RepoEditorForm({ repo, sources, onSave }) {
           type="button"
           className="primary"
           disabled={submitting}
+          aria-busy={submitting ? 'true' : undefined}
           onClick={async () => {
             setSubmitting(true);
             try {
@@ -169,9 +170,9 @@ export default function ReposPage({
     <>
       <div className="card">
         <h2>发现微服务</h2>
-        <label htmlFor="root">服务器上的项目根目录或仓库路径</label>
+        <label htmlFor="repo-root-path">服务器上的项目根目录或仓库路径</label>
         <input
-          id="root"
+          id="repo-root-path"
           type="text"
           value={projectRoot}
           onChange={(e) => setProjectRoot(e.target.value)}
@@ -181,6 +182,7 @@ export default function ReposPage({
             type="button"
             className="primary"
             disabled={busyKey === 'discover'}
+            aria-busy={busyKey === 'discover' ? 'true' : undefined}
             onClick={handleDiscover}
           >
             发现 Git 仓库
@@ -212,6 +214,7 @@ export default function ReposPage({
               type="button"
               className="primary"
               disabled={busyKey === 'addRepos'}
+              aria-busy={busyKey === 'addRepos' ? 'true' : undefined}
               onClick={handleAddRepos}
             >
               添加所选
@@ -241,11 +244,11 @@ export default function ReposPage({
                     <td>
                       {x.project || '默认项目'}
                       <br />
-                      {x.path}
+                      <span className="cell-path">{x.path}</span>
                     </td>
                     <td>{sourceNameById(x.source)}</td>
                     <td>{sourceNameById(x.target)}</td>
-                    <td>
+                    <td className="cell-actions">
                       <button
                         type="button"
                         className="quiet"
@@ -257,6 +260,9 @@ export default function ReposPage({
                         type="button"
                         className="quiet"
                         disabled={busyKey === `delete:repos:${x.id}`}
+                        aria-busy={
+                          busyKey === `delete:repos:${x.id}` ? 'true' : undefined
+                        }
                         onClick={() => onDelete('repos', x.id)}
                       >
                         删除

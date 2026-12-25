@@ -56,11 +56,16 @@ import java.util.jar.JarFile;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionCallbackWithoutResult;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class StateService {
@@ -73,6 +78,8 @@ public class StateService {
       Arrays.asList("repos", "cases", "apis", "sources", "presets");
   private static final List<String> DELETABLE_TYPES =
       Arrays.asList("drivers", "sources", "repos", "cases", "runs", "apis", "presets");
+  private static final List<String> ALLOWED_HTTP_METHODS =
+      Arrays.asList("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
   private static final Pattern LEADING_SCRIPT_TAG = Pattern.compile("(?i)^<script\\b[^>]*>");
   private static final Pattern LEADING_BLOCK_COMMENT = Pattern.compile("^/\\*[\\s\\S]*?\\*/");
   private static final Pattern LEADING_LINE_COMMENT = Pattern.compile("^--[^\\r\\n]*");
@@ -97,6 +104,8 @@ public class StateService {
   private final CryptoService cryptoService;
   private final JdbcConnectionManager jdbcConnectionManager;
   private final MigrationProperties properties;
+  private final TransactionTemplate transactionTemplate;
+  private final Object scanImportLock = new Object();
 
   public StateService(
       DriverMapper driverMapper,
@@ -110,6 +119,35 @@ public class StateService {
       CryptoService cryptoService,
       JdbcConnectionManager jdbcConnectionManager,
       MigrationProperties properties) {
+    this(
+        driverMapper,
+        dataSourceMapper,
+        repoMapper,
+        testCaseMapper,
+        testRunMapper,
+        apiCaseMapper,
+        batchMapper,
+        presetMapper,
+        cryptoService,
+        jdbcConnectionManager,
+        properties,
+        null);
+  }
+
+  @Autowired
+  public StateService(
+      DriverMapper driverMapper,
+      DataSourceMapper dataSourceMapper,
+      RepoMapper repoMapper,
+      TestCaseMapper testCaseMapper,
+      TestRunMapper testRunMapper,
+      ApiCaseMapper apiCaseMapper,
+      BatchMapper batchMapper,
+      PresetMapper presetMapper,
+      CryptoService cryptoService,
+      JdbcConnectionManager jdbcConnectionManager,
+      MigrationProperties properties,
+      PlatformTransactionManager transactionManager) {
     this.driverMapper = driverMapper;
     this.dataSourceMapper = dataSourceMapper;
     this.repoMapper = repoMapper;
@@ -121,6 +159,8 @@ public class StateService {
     this.cryptoService = cryptoService;
     this.jdbcConnectionManager = jdbcConnectionManager;
     this.properties = properties;
+    this.transactionTemplate =
+        transactionManager == null ? null : new TransactionTemplate(transactionManager);
   }
 
   @EventListener(ApplicationReadyEvent.class)
@@ -358,6 +398,20 @@ public class StateService {
     }
 
     if ("apis".equals(type)) {
+      String path = s(o, "path").trim();
+      String oracleBase = s(o, "oracleBase").trim();
+      String gaussBase = s(o, "gaussBase").trim();
+      require(
+          !path.isEmpty() || !oracleBase.isEmpty() || !gaussBase.isEmpty(),
+          "请填写接口路径或服务地址");
+      require(!path.isEmpty(), "请填写接口路径");
+      String method = s(o, "method").trim().toUpperCase(Locale.ROOT);
+      if (method.isEmpty()) {
+        method = "GET";
+      }
+      require(ALLOWED_HTTP_METHODS.contains(method), "HTTP 方法不支持");
+      o.addProperty("method", method);
+      require(!o.has("headers") || o.get("headers").isJsonObject(), "请求头必须是 JSON 对象");
       o.remove("oracleResponse");
       o.remove("gaussResponse");
       putApiDirect(o);
@@ -370,6 +424,36 @@ public class StateService {
       o.remove("confirmWrite");
       o.remove("confirmRisk");
       o.remove("commit");
+      String existingId = s(o, "id").trim();
+      String expectedVersion = s(o, "expectedVersion").trim();
+      String prevUpdatedAt = s(o, "updatedAt").trim();
+      o.remove("expectedVersion");
+      if (!existingId.isEmpty() && (!expectedVersion.isEmpty() || !prevUpdatedAt.isEmpty())) {
+        if (!expectedVersion.isEmpty()) {
+          TestCaseEntity current = testCaseMapper.findById(existingId);
+          require(current != null, "用例不存在或已被删除，无法保存，请刷新列表");
+          String curVer = current.getUpdatedAt() == null ? "" : current.getUpdatedAt().trim();
+          require(
+              curVer.isEmpty() || expectedVersion.equals(curVer),
+              "用例已被其他操作修改，请刷新后重试");
+        }
+        String ts = now();
+        o.addProperty("id", existingId);
+        o.addProperty("updatedAt", ts);
+        TestCaseEntity entity =
+            new TestCaseEntity(
+                existingId,
+                null,
+                G_COMPACT.toJson(o),
+                s(o, "service"),
+                s(o, "status"),
+                b(o, "pending"),
+                s(o, "group"),
+                s(o, "scanId"),
+                ts);
+        require(testCaseMapper.update(entity) == 1, "用例不存在或已被删除，无法保存，请刷新列表");
+        return o;
+      }
       putCaseDirect(o);
       return o;
     }
@@ -457,6 +541,7 @@ public class StateService {
   @Transactional
   public void deleteItem(String type, String id) {
     require(DELETABLE_TYPES.contains(type), "无效类型");
+    require(id != null && !id.trim().isEmpty(), "缺少记录 ID");
 
     if ("drivers".equals(type)) {
       require(dataSourceMapper.countByDriverId(id) == 0, "驱动仍被数据源引用");
@@ -524,7 +609,6 @@ public class StateService {
     }
     require(
         decodedName != null && decodedName.toLowerCase(Locale.ROOT).endsWith(".jar"), "请选择 JAR");
-    require(trusted, "请确认可信驱动");
     require(jarBytes != null && jarBytes.length > 0, "请选择 JAR");
     require(jarBytes.length <= MAX_DRIVER_BYTES, "内容超过限制");
 
@@ -557,6 +641,10 @@ public class StateService {
             jf.getJarEntry(resolvedClass.replace('.', '/') + ".class") != null,
             "JAR 中未发现指定驱动类");
       }
+
+      DriverEntity entity = new DriverEntity(uid, decodedName, resolvedClass, fileName, now());
+      driverMapper.insert(entity);
+      return toDriverJson(entity);
     } catch (RuntimeException e) {
       safeDeleteFile(jarPath);
       throw e;
@@ -564,10 +652,6 @@ public class StateService {
       safeDeleteFile(jarPath);
       throw new IllegalArgumentException("无法解析驱动 JAR: " + e.getMessage(), e);
     }
-
-    DriverEntity entity = new DriverEntity(uid, decodedName, resolvedClass, fileName, now());
-    driverMapper.insert(entity);
-    return toDriverJson(entity);
   }
 
   @Transactional
@@ -680,11 +764,26 @@ public class StateService {
     return out;
   }
 
-  @Transactional
-  public synchronized void addScannedCases(JsonArray casesList) {
+  public void addScannedCases(final JsonArray casesList) {
     if (casesList == null || casesList.size() == 0) {
       return;
     }
+    synchronized (scanImportLock) {
+      if (transactionTemplate != null) {
+        transactionTemplate.execute(
+            new TransactionCallbackWithoutResult() {
+              @Override
+              protected void doInTransactionWithoutResult(TransactionStatus status) {
+                doAddScannedCases(casesList);
+              }
+            });
+      } else {
+        doAddScannedCases(casesList);
+      }
+    }
+  }
+
+  private void doAddScannedCases(JsonArray casesList) {
     List<JsonObject> existingCases = listItems("cases");
     for (JsonElement element : casesList) {
       if (element == null || !element.isJsonObject()) {
@@ -726,11 +825,26 @@ public class StateService {
   public void updateCaseParams(JsonObject previous, JsonObject updated) {
     String cid = s(previous, "id");
     TestCaseEntity stored = testCaseMapper.findById(cid);
-    require(stored != null && cid.equals(s(updated, "id"))
-        && G_COMPACT.toJson(parse(stored.getPayloadJson())).equals(G_COMPACT.toJson(previous))
-        && testCaseMapper.updateParams(cid, stored.getPayloadJson(), G_COMPACT.toJson(updated),
-            b(updated, "pending"), s(updated, "status"), now()) == 1,
+    String ts = now();
+    JsonObject next = updated == null ? null : updated.deepCopy();
+    if (next != null) {
+      next.addProperty("updatedAt", ts);
+    }
+    require(
+        stored != null
+            && next != null
+            && cid.equals(s(next, "id"))
+            && G_COMPACT.toJson(parse(stored.getPayloadJson())).equals(G_COMPACT.toJson(previous))
+            && testCaseMapper.updateParams(
+                    cid,
+                    stored.getPayloadJson(),
+                    G_COMPACT.toJson(next),
+                    b(next, "pending"),
+                    s(next, "status"),
+                    ts)
+                == 1,
         "用例已修改或删除，请重新获取详情");
+    updated.addProperty("updatedAt", ts);
   }
 
   // A run may finish after someone has edited or deleted the case.
@@ -758,9 +872,9 @@ public class StateService {
     }
     live.addProperty("pending", false);
     live.addProperty("status", "参数已就绪");
-    return testCaseMapper.markReady(
-            cid, entity.getPayloadJson(), G_COMPACT.toJson(live), now())
-        == 1;
+    String ts = now();
+    live.addProperty("updatedAt", ts);
+    return testCaseMapper.markReady(cid, entity.getPayloadJson(), G_COMPACT.toJson(live), ts) == 1;
   }
 
   @Transactional
@@ -771,6 +885,8 @@ public class StateService {
       cid = id();
       testCase.addProperty("id", cid);
     }
+    String ts = now();
+    testCase.addProperty("updatedAt", ts);
     TestCaseEntity entity =
         new TestCaseEntity(
             cid,
@@ -781,7 +897,7 @@ public class StateService {
             b(testCase, "pending"),
             s(testCase, "group"),
             s(testCase, "scanId"),
-            now());
+            ts);
     if (testCaseMapper.update(entity) == 0) {
       testCaseMapper.insert(entity);
     }

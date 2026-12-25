@@ -1,5 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { uploadDriver } from '../api/client';
+import { isBuiltinDriver } from '../utils/uiHelpers';
+import Badge from '../components/Badge';
 
 export default function DriversPage({
   drivers,
@@ -9,19 +11,17 @@ export default function DriversPage({
   onDelete,
 }) {
   const [driverClass, setDriverClass] = useState('');
-  const [trusted, setTrusted] = useState(false);
   const fileRef = useRef(null);
 
   const handleUpload = () =>
     runAction('upload', async () => {
       const file = fileRef.current?.files?.[0];
-      if (!file || !trusted) {
-        throw new Error('请选择并确认可信驱动');
+      if (!file) {
+        throw new Error('请选择驱动 JAR 文件');
       }
-      await uploadDriver(file, driverClass.trim(), true);
+      await uploadDriver(file, driverClass.trim());
       if (fileRef.current) fileRef.current.value = '';
       setDriverClass('');
-      setTrusted(false);
       await onRefresh();
     });
 
@@ -30,7 +30,7 @@ export default function DriversPage({
       <div className="card">
         <h2>上传 JDBC 驱动</h2>
         <div className="subtle">
-          仅加载行内批准的可信 JAR。可自动识别 SPI 驱动类，也可以手动填写。
+          上传 JDBC 驱动 JAR 文件。可自动识别 SPI 驱动类，也可以手动填写。
         </div>
         <label htmlFor="driverFile">驱动 JAR</label>
         <input id="driverFile" ref={fileRef} type="file" accept=".jar" />
@@ -41,23 +41,17 @@ export default function DriversPage({
           value={driverClass}
           onChange={(e) => setDriverClass(e.target.value)}
         />
-        <label className="check">
-          <input
-            id="trusted"
-            type="checkbox"
-            checked={trusted}
-            onChange={(e) => setTrusted(e.target.checked)}
-          />
-          确认此文件是可信 JDBC 驱动
-        </label>
-        <button
-          type="button"
-          className="primary"
-          disabled={busyKey === 'upload'}
-          onClick={handleUpload}
-        >
-          上传
-        </button>
+        <div style={{ marginTop: 12 }}>
+          <button
+            type="button"
+            className="primary"
+            disabled={busyKey === 'upload'}
+            aria-busy={busyKey === 'upload' ? 'true' : undefined}
+            onClick={handleUpload}
+          >
+            上传
+          </button>
+        </div>
       </div>
 
       <div className="card">
@@ -73,22 +67,36 @@ export default function DriversPage({
             </thead>
             <tbody>
               {drivers.length ? (
-                drivers.map((x) => (
-                  <tr key={x.id}>
-                    <td>{x.name}</td>
-                    <td>{x.class}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="quiet"
-                        disabled={busyKey === `delete:drivers:${x.id}`}
-                        onClick={() => onDelete('drivers', x.id)}
-                      >
-                        删除
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                drivers.map((x) => {
+                  const builtin = isBuiltinDriver(x);
+                  const deleting = busyKey === `delete:drivers:${x.id}`;
+                  return (
+                    <tr key={x.id}>
+                      <td>
+                        <span>{x.name}</span>
+                        {builtin ? (
+                          <>
+                            {' '}
+                            <Badge text="内置" />
+                          </>
+                        ) : null}
+                      </td>
+                      <td className="mon-mono">{x.class}</td>
+                      <td className="cell-actions">
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={builtin || deleting}
+                          aria-busy={deleting ? 'true' : undefined}
+                          title={builtin ? '内置驱动不可删除' : undefined}
+                          onClick={() => onDelete('drivers', x.id)}
+                        >
+                          删除
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               ) : (
                 <tr>
                   <td colSpan={3} className="muted">

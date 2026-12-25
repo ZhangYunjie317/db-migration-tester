@@ -20,7 +20,6 @@ public class MigrationTesterApplication {
         DataDirInitializer.prepareDataDir(safeArgs);
 
         SpringApplication app = new SpringApplication(MigrationTesterApplication.class);
-        app.addInitializers(new DataDirInitializer());
         ConfigurableApplicationContext ctx =
                 app.run(springArgs.toArray(new String[0]));
 
@@ -52,6 +51,7 @@ public class MigrationTesterApplication {
     static List<String> translateCliArgs(String[] args) {
         List<String> mapped = new ArrayList<String>();
         boolean bindExplicit = false;
+        boolean dataDirExplicit = false;
 
         for (String arg : args) {
             if (arg == null) {
@@ -72,6 +72,24 @@ public class MigrationTesterApplication {
             } else if (arg.startsWith("--bind=")) {
                 bindExplicit = true;
                 mapped.add("--server.address=" + arg.substring(7).trim());
+            } else if (arg.startsWith("--migration.data-dir=")) {
+                String dataVal = arg.substring("--migration.data-dir=".length()).trim();
+                if (!dataVal.isEmpty() && !dataDirExplicit) {
+                    dataDirExplicit = true;
+                    mapped.add("--migration.data-dir=" + dataVal);
+                }
+            } else if (arg.startsWith("--migration.data=")) {
+                String dataVal = arg.substring("--migration.data=".length()).trim();
+                if (!dataVal.isEmpty() && !dataDirExplicit) {
+                    dataDirExplicit = true;
+                    mapped.add("--migration.data-dir=" + dataVal);
+                }
+            } else if (arg.startsWith("--data=")) {
+                String dataVal = arg.substring("--data=".length()).trim();
+                if (!dataVal.isEmpty() && !dataDirExplicit) {
+                    dataDirExplicit = true;
+                    mapped.add("--migration.data-dir=" + dataVal);
+                }
             } else {
                 if (arg.startsWith("--server.address=")) {
                     bindExplicit = true;

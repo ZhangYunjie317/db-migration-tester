@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
+import { hasColumnMetaWarning } from '../utils/uiHelpers';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
 
@@ -177,7 +178,7 @@ function RawSideTable({ data }) {
 
   return (
     <div>
-      <div className="table-wrap">
+      <div className="table-wrap compare-table-wrap">
         <table>
           <thead>
             <tr>
@@ -190,9 +191,14 @@ function RawSideTable({ data }) {
             {visibleRows.length ? (
               visibleRows.map((r, rIdx) => (
                 <tr key={start + rIdx}>
-                  {r.map((val, cIdx) => (
-                    <td key={cIdx}>{formatCellOrNull(val)}</td>
-                  ))}
+                  {r.map((val, cIdx) => {
+                    const text = formatCellOrNull(val);
+                    return (
+                      <td key={cIdx} title={text}>
+                        {text}
+                      </td>
+                    );
+                  })}
                 </tr>
               ))
             ) : (
@@ -272,7 +278,7 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
       <p className="muted">
         按 {aligned.keys} 对齐 · {aligned.diffs} 行差异，仅辅助展示
       </p>
-      <div className="table-wrap">
+      <div className="table-wrap compare-table-wrap has-sticky-side">
         <table>
           <thead>
             <tr>
@@ -300,7 +306,7 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
                           p.a < 0 ||
                           p.b < 0;
                         return (
-                          <td key={colIdx}>
+                          <td key={colIdx} title={val}>
                             {isDiff ? (
                               <mark className={n ? 'plus' : 'minus'}>{val}</mark>
                             ) : (
@@ -392,10 +398,28 @@ function DmlCompareSection({
 }
 
 function ColumnMetaDiffsSection({ diffs }) {
+  const hasWarning = useMemo(() => hasColumnMetaWarning(diffs), [diffs]);
+  const [open, setOpen] = useState(() => hasColumnMetaWarning(diffs));
+
+  useEffect(() => {
+    setOpen(hasColumnMetaWarning(diffs));
+  }, [diffs]);
+
   if (!Array.isArray(diffs) || diffs.length === 0) return null;
   return (
-    <details>
-      <summary>列类型元数据差异（{diffs.length} 项）</summary>
+    <details
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>
+        列类型元数据差异（{diffs.length} 项）
+        {hasWarning ? (
+          <>
+            {' '}
+            <span className="badge warning">含需复核 / 不兼容项</span>
+          </>
+        ) : null}
+      </summary>
       <div className="table-wrap">
         <table>
           <thead>
@@ -469,13 +493,13 @@ function HttpRunSection({ run }) {
           <tbody>
             <tr>
               <td>HTTP 状态码</td>
-              <td>{oracle.code !== undefined ? formatCell(oracle.code) : '—'}</td>
-              <td>{gauss.code !== undefined ? formatCell(gauss.code) : '—'}</td>
+              <td className="cell-num">{oracle.code !== undefined ? formatCell(oracle.code) : '—'}</td>
+              <td className="cell-num">{gauss.code !== undefined ? formatCell(gauss.code) : '—'}</td>
             </tr>
             <tr>
               <td>响应耗时</td>
-              <td>{typeof oracle.ms === 'number' ? `${oracle.ms} ms` : '—'}</td>
-              <td>{typeof gauss.ms === 'number' ? `${gauss.ms} ms` : '—'}</td>
+              <td className="cell-num">{typeof oracle.ms === 'number' ? `${oracle.ms} ms` : '—'}</td>
+              <td className="cell-num">{typeof gauss.ms === 'number' ? `${gauss.ms} ms` : '—'}</td>
             </tr>
             {hasError ? (
               <tr>
@@ -652,8 +676,8 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
               <tbody>
                 <tr>
                   <td>影响行数</td>
-                  <td>{formatCell(run.oracleAffected)}</td>
-                  <td>{formatCell(run.gaussAffected)}</td>
+                  <td className="cell-num">{formatCell(run.oracleAffected)}</td>
+                  <td className="cell-num">{formatCell(run.gaussAffected)}</td>
                 </tr>
                 <tr>
                   <td>事务提交</td>
@@ -716,6 +740,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
               type="button"
               className="quiet"
               disabled={aligning}
+              aria-busy={aligning ? 'true' : undefined}
               onClick={handleAlign}
             >
               重新对齐

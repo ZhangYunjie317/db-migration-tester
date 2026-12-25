@@ -10,6 +10,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.dbmigration.tester.config.MigrationProperties;
@@ -314,6 +317,102 @@ class GitScanAndReportTest {
         assertEquals(2, exported.size());
         assertEquals("回归批次-01", s(exported.get(0).getAsJsonObject(), "batchName"));
         assertTrue(s(exported.get(0).getAsJsonObject(), "sqlDiff").contains("COALESCE"));
+    }
+
+    @Test
+    void reportServiceValidatesFormatFirstCountsHttpPassEliminatesBatchNPlusOneAndSetsUtf8()
+            throws Exception {
+        StateService mockState = mock(StateService.class);
+        ReportService reportService = new ReportService(new MigrationProperties(), mockState);
+
+        // 1. Invalid format MUST fail BEFORE loading runs from DB
+        IllegalArgumentException badFmt =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> reportService.generateReport("csv", jo()));
+        assertEquals("格式不支持", badFmt.getMessage());
+        verify(mockState, never()).listItems(anyString());
+        verify(mockState, never()).getFullRunsByIds(anyCollection());
+
+        // 2. contentType("json") includes charset=utf-8 and handles uppercase formats
+        assertEquals("application/json;charset=utf-8", reportService.contentType("json"));
+        assertEquals("application/json;charset=utf-8", reportService.contentType("JSON"));
+        assertEquals("text/html;charset=utf-8", reportService.contentType("HTML"));
+        assertEquals("application/pdf", reportService.contentType("PDF"));
+
+        // 3. Batch N+1 elimination & "响应一致" counted as passed with badge-pass
+        when(mockState.listItems("batches"))
+                .thenReturn(Arrays.asList(jo("id", "b-1", "name", "批次元数据", "note", "全量回归")));
+        JsonObject sqlPass =
+                jo(
+                        "id", "r-sql",
+                        "name", "SqlCase",
+                        "status", "执行通过",
+                        "difference", "一致",
+                        "time", "2026-01-15 10:00:00",
+                        "batch", "b-1",
+                        "old", jo("sql", "SELECT 1"),
+                        "new", jo("sql", "SELECT 1"));
+        JsonObject httpPass =
+                jo(
+                        "id", "r-http",
+                        "name", "GET /api/meta",
+                        "status", "响应一致",
+                        "difference", "",
+                        "time", "2026-01-15 10:01:00",
+                        "batch", "b-1",
+                        "type", "HTTP");
+        JsonObject sqlDiff =
+                jo(
+                        "id", "r-diff",
+                        "name", "DiffCase",
+                        "status", "数据差异",
+                        "difference", "行数不同",
+                        "time", "2026-01-15 10:02:00",
+                        "batch", "b-1");
+        when(mockState.getFullRunsByIds(anyCollection()))
+                .thenReturn(Arrays.asList(sqlPass, httpPass, sqlDiff));
+
+        JsonArray ids = new JsonArray();
+        ids.add("r-sql");
+        ids.add("r-http");
+        ids.add("r-diff");
+
+        // Uppercase "HTML" works and counts both 执行通过 and 响应一致 as passed (= 2), review (= 1)
+        String html =
+                new String(
+                        reportService.generateReport("HTML", jo("ids", ids, "includeRaw", false)),
+                        StandardCharsets.UTF_8);
+        assertTrue(
+                html.contains("<div class=\"kpi kpi-pass\"><div class=\"kpi-label\">通过</div><div class=\"kpi-val\">2</div></div>"),
+                "HTML KPI must count 响应一致 in passed: " + html);
+        assertTrue(
+                html.contains("<div class=\"kpi kpi-review\"><div class=\"kpi-label\">需复核 / 差异</div><div class=\"kpi-val\">1</div></div>"),
+                "HTML KPI review count should be 1: " + html);
+        assertTrue(
+                html.contains("<span class=\"badge badge-pass\">响应一致</span>"),
+                "响应一致 must render with badge-pass");
+        assertTrue(html.contains("批次元数据 全量回归"));
+
+        // Verify N+1 batch lookup is eliminated: listItems("batches") called once, getBatchLabel never called
+        verify(mockState, times(1)).listItems("batches");
+        verify(mockState, never()).getBatchLabel(anyString());
+
+        // Repeat PDF export twice to confirm cached font byte[] works safely across repeated loads
+        byte[] pdf1 = reportService.generateReport("PDF", jo("ids", ids));
+        byte[] pdf2 = reportService.generateReport("pdf", jo("ids", ids));
+        try (PDDocument d1 = PDDocument.load(pdf1);
+                PDDocument d2 = PDDocument.load(pdf2)) {
+            assertTrue(d1.getNumberOfPages() >= 1);
+            assertTrue(d2.getNumberOfPages() >= 1);
+        }
+
+        // Invalid element type in ids throws IllegalArgumentException instead of UnsupportedOperationException
+        JsonArray badIds = new JsonArray();
+        badIds.add(new JsonObject());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> reportService.generateReport("json", jo("ids", badIds)));
     }
 
     private static void writeUtf8(Path path, String content) throws Exception {

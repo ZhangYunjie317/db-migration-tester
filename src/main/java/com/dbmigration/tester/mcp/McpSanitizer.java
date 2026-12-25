@@ -20,13 +20,12 @@ import java.util.regex.Pattern;
 
 public final class McpSanitizer {
 
+  private static final int MAX_ERROR_CHARS = 2000;
+
   private static final Pattern ERROR_CODE_PATTERN =
       Pattern.compile("(?i)\\b(ORA-\\d{5}|GAUSS-\\d{5}|OG-\\d{5}|SQLSTATE[:\\s=]*[0-9A-Z]{5})\\b");
-  private static final Pattern SQL_STRING_LITERAL = Pattern.compile("'[^']{1,240}'");
-  private static final Pattern LONG_DIGITS = Pattern.compile("\\b\\d{6,}\\b");
-  private static final Pattern JDBC_URL_PATTERN = Pattern.compile("(?i)jdbc:[^\\s,;)'\"]+");
-  private static final Pattern IPV4_PATTERN =
-      Pattern.compile("\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b");
+  private static final Pattern REFERENCED_COLUMN_TAIL =
+      Pattern.compile("(?is)(?:\\bwhere\\s*:\\s*)?\\breferenced\\s+column\\s*:.*$");
 
   private McpSanitizer() {}
 
@@ -46,17 +45,13 @@ public final class McpSanitizer {
       return "";
     }
     String text = raw.trim();
-    // Keep first meaningful line before stack trace
+    // Keep full error details before Java stack trace lines without masking literals/IPs/URLs
     text = text.split("(?i)[\\r\\n]+\\s*at\\s+[a-zA-Z0-9_$.]+\\(")[0];
     text = text.replaceFirst("^[\\w.$]+(?:Exception|Error):\\s*", "");
     text = text.replaceAll("[\\r\\n\\t]+", " ");
-    text = JDBC_URL_PATTERN.matcher(text).replaceAll("<JDBC_URL>");
-    text = IPV4_PATTERN.matcher(text).replaceAll("<IP>");
-    text = SQL_STRING_LITERAL.matcher(text).replaceAll("'<STR>'");
-    text = LONG_DIGITS.matcher(text).replaceAll("<NUM>");
     text = text.replaceAll("\\s{2,}", " ").trim();
-    if (text.length() > 240) {
-      text = text.substring(0, 240) + "...";
+    if (text.length() > MAX_ERROR_CHARS) {
+      text = text.substring(0, MAX_ERROR_CHARS) + "...";
     }
     return text;
   }
@@ -65,15 +60,25 @@ public final class McpSanitizer {
     if (raw == null || raw.trim().isEmpty()) {
       return "参数校验失败";
     }
-    String text = raw.trim().replaceAll("[\\r\\n\\t]+", " ");
-    text = JDBC_URL_PATTERN.matcher(text).replaceAll("<JDBC_URL>");
-    text = IPV4_PATTERN.matcher(text).replaceAll("<IP>");
-    return text.length() > 240 ? text.substring(0, 240) + "..." : text;
+    String text = raw.trim().replaceAll("[\\r\\n\\t]+", " ").replaceAll("\\s{2,}", " ").trim();
+    return text.length() > MAX_ERROR_CHARS ? text.substring(0, MAX_ERROR_CHARS) + "..." : text;
+  }
+
+  public static boolean isPassDifference(String diff) {
+    return diff == null
+        || diff.isEmpty()
+        || "一致".equals(diff)
+        || "影响行数相同".equals(diff)
+        || "归一化一致，原始有差异".equals(diff);
   }
 
   public static String classify(String msg, String status, String diff) {
-    String u = msg == null ? "" : msg.toUpperCase(Locale.ROOT);
-    if (!u.isEmpty()) {
+    String rawUpper = msg == null ? "" : msg.toUpperCase(Locale.ROOT).trim();
+    if (!rawUpper.isEmpty()) {
+      String u = REFERENCED_COLUMN_TAIL.matcher(rawUpper).replaceAll("").trim();
+      if (u.isEmpty()) {
+        u = rawUpper;
+      }
       if (u.matches("(?s).*(FUNCTION|PROCEDURE|NO FUNCTION MATCHES).*")) {
         return "函数不兼容";
       }
@@ -81,14 +86,15 @@ public final class McpSanitizer {
           "(?s).*(ORA-00942|TABLE OR VIEW|RELATION\\s+\"?\\w+\"?\\s+DOES NOT EXIST|RELATION|SCHEMA|PERMISSION|PRIVILEGE|权限).*")) {
         return "表、Schema 或权限";
       }
+      if (u.matches(
+          "(?s).*(INVALID INPUT SYNTAX|OUT OF RANGE|OPERATOR DOES NOT EXIST|ORA-01722|ORA-00932|\\bDATA\\s*TYPE\\b|\\bTYPE\\b|\\bCAST\\b|\\bNUMERIC\\b|类型).*")) {
+        return "数据类型或隐式转换";
+      }
       if (u.matches("(?s).*(ORA-00904|COLUMN|UNDEFINED_COLUMN|字段).*")) {
         return "字段或映射";
       }
       if (u.matches("(?s).*(ORA-018|DATE|TIMESTAMP|TO_DATE|INTERVAL|日期|时间).*")) {
         return "日期或时间参数";
-      }
-      if (u.matches("(?s).*(OPERATOR DOES NOT EXIST|ORA-01722|ORA-00932|TYPE|CAST|NUMERIC|类型).*")) {
-        return "数据类型或隐式转换";
       }
       if (u.matches("(?s).*(SYNTAX|ORA-00933|ORA-00907|ORA-00936|语法).*")) {
         return "SQL 语法差异";
@@ -104,8 +110,7 @@ public final class McpSanitizer {
       }
       return "SQL 执行异常";
     }
-    if ("数据差异".equals(status)
-        || (diff != null && !diff.isEmpty() && !"一致".equals(diff) && !"影响行数相同".equals(diff))) {
+    if ("数据差异".equals(status) || !isPassDifference(diff)) {
       return "数据或结构差异";
     }
     return diff == null ? "" : diff;

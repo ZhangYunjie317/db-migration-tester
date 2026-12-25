@@ -29,12 +29,11 @@ export async function api(path, data = {}, raw = false) {
   return result;
 }
 
-export async function uploadDriver(file, driverClass, trusted) {
+export async function uploadDriver(file, driverClass) {
   const headers = {
     'X-Driver-Name': encodeURIComponent(file.name),
     'X-Name-Encoding': 'uri',
     'X-Driver-Class': driverClass || '',
-    'X-Trusted': trusted ? 'true' : 'false',
   };
   const r = await fetch('/api/upload', {
     method: 'POST',

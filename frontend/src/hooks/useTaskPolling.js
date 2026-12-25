@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { api } from '../api/client';
 import { isActiveTask, sortJobsDesc } from '../utils/sqlHelpers';
+import { buildTasksSnapshotKey } from '../utils/uiHelpers';
 
 const POLL_PAGES = ['home', 'jobs', 'scan'];
+const ACTIVE_POLL_INTERVAL_MS = 1800;
+const IDLE_POLL_INTERVAL_MS = 6000;
 
 export default function useTaskPolling({
   page,
@@ -17,13 +20,22 @@ export default function useTaskPolling({
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
 
+  const hasActiveTasks = (tasks || []).some(isActiveTask);
+
   const poll = useCallback(async () => {
     if (pollingRef.current || document.hidden) return;
     pollingRef.current = true;
     try {
-      const prevTasks = tasksRef.current;
+      const prevTasks = tasksRef.current || [];
       const nextJobs = sortJobsDesc(await api('tasks'));
-      setTasks(nextJobs);
+      const prevKey = buildTasksSnapshotKey(prevTasks);
+      const nextKey = buildTasksSnapshotKey(nextJobs);
+
+      if (nextKey !== prevKey) {
+        tasksRef.current = nextJobs;
+        setTasks(nextJobs);
+      }
+
       if (pageRef.current === 'home' && nextJobs.length) {
         const finishedNow = nextJobs.some(
           (t) =>
@@ -50,11 +62,14 @@ export default function useTaskPolling({
 
   useEffect(() => {
     if (!POLL_PAGES.includes(page)) return;
+    const intervalMs = hasActiveTasks
+      ? ACTIVE_POLL_INTERVAL_MS
+      : IDLE_POLL_INTERVAL_MS;
     const timer = setInterval(() => {
       if (!document.hidden) {
         poll();
       }
-    }, 1800);
+    }, intervalMs);
     const onVisibility = () => {
       if (!document.hidden && POLL_PAGES.includes(pageRef.current)) {
         poll();
@@ -65,7 +80,7 @@ export default function useTaskPolling({
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [page, pageRef, poll]);
+  }, [page, pageRef, hasActiveTasks, poll]);
 
   return { poll };
 }

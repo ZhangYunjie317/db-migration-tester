@@ -87,6 +87,7 @@ export default function PresetsPage({
             type="button"
             className="primary"
             disabled={busyKey === 'presetSave'}
+            aria-busy={busyKey === 'presetSave' ? 'true' : undefined}
             onClick={handleSave}
           >
             保存配置
@@ -102,7 +103,7 @@ export default function PresetsPage({
               <tr>
                 <th>范围</th>
                 <th>参数名</th>
-                <th />
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -113,11 +114,14 @@ export default function PresetsPage({
                       {choices.find((c) => c.id === o.scope)?.name || o.scope}
                     </td>
                     <td>{Object.keys(o.params || {}).join('、')}</td>
-                    <td>
+                    <td className="cell-actions">
                       <button
                         type="button"
                         className="quiet"
                         disabled={busyKey === `delete:presets:${o.id}`}
+                        aria-busy={
+                          busyKey === `delete:presets:${o.id}` ? 'true' : undefined
+                        }
                         onClick={() => onDelete('presets', o.id)}
                       >
                         删除

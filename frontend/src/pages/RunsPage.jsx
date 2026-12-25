@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import { formatCell } from '../utils/jsonExact';
+import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 
 function RenameBatchForm({ batch, onSave }) {
@@ -29,6 +30,7 @@ function RenameBatchForm({ batch, onSave }) {
           type="button"
           className="primary"
           disabled={submitting}
+          aria-busy={submitting ? 'true' : undefined}
           onClick={async () => {
             setSubmitting(true);
             try {
@@ -77,6 +79,7 @@ function CleanupForm({ onConfirm }) {
           type="button"
           className="danger"
           disabled={submitting}
+          aria-busy={submitting ? 'true' : undefined}
           onClick={async () => {
             const d = Math.max(0, parseInt(days, 10) || 0);
             const k = Math.max(0, parseInt(keep, 10) || 0);
@@ -299,6 +302,7 @@ export default function RunsPage({
           type="button"
           className="quiet"
           disabled={busyKey === 'cleanup'}
+          aria-busy={busyKey === 'cleanup' ? 'true' : undefined}
           onClick={handleCleanup}
         >
           清理旧记录
@@ -315,6 +319,7 @@ export default function RunsPage({
           type="button"
           className="quiet"
           disabled={busyKey === 'selectAllRuns' || total === 0}
+          aria-busy={busyKey === 'selectAllRuns' ? 'true' : undefined}
           onClick={handleSelectAllFiltered}
         >
           全选筛选结果
@@ -347,6 +352,7 @@ export default function RunsPage({
             type="button"
             className="quiet"
             disabled={busyKey === `export:${fmt}`}
+            aria-busy={busyKey === `export:${fmt}` ? 'true' : undefined}
             onClick={() => handleExport(fmt)}
           >
             {fmt.toUpperCase()}
@@ -399,16 +405,14 @@ export default function RunsPage({
                     />
                   </td>
                   <td>
-                    <small>
-                      {x.time} · {x.service}
-                    </small>
+                    <small>{joinMetaParts(x.time, x.service)}</small>
                     {x.name}
                     {x.variant ? <small>用例 {x.variant}</small> : null}
                   </td>
-                  <td>
+                  <td className="cell-num">
                     {formatCell(x.oracleCount ?? x.oracleAffected ?? '—')}
                   </td>
-                  <td>
+                  <td className="cell-num">
                     {formatCell(x.gaussCount ?? x.gaussAffected ?? '—')}
                   </td>
                   <td>
@@ -416,7 +420,7 @@ export default function RunsPage({
                     {x.retryId ? <small>另有复测</small> : null}
                   </td>
                   <td>{x.brief || x.difference || '—'}</td>
-                  <td>
+                  <td className="cell-actions">
                     <button
                       type="button"
                       className="quiet"

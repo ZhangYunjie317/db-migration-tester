@@ -12,6 +12,8 @@ import static com.dbmigration.tester.util.JsonUtil.s;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.dbmigration.tester.config.DataDirInitializer;
@@ -441,17 +443,26 @@ public class PerformanceBenchmarkTest {
     stateService.queryRuns(hotCaseId, null, null, 0, 25);
     stateService.findLatestRunByCaseId(hotCaseId);
 
-    // 1. Compare publicMeta() vs publicState() latency & payload size
+    // 1. Compare publicMeta() vs publicState() latency & payload size (avg of 3 runs to smooth GC jitter)
+    int stateIters = 3;
+    JsonObject metaObj = null;
+    String metaJson = "";
     long tMeta = System.nanoTime();
-    JsonObject metaObj = stateService.publicMeta();
-    String metaJson = G_COMPACT.toJson(metaObj);
-    double metaMs = (System.nanoTime() - tMeta) / 1_000_000.0;
+    for (int i = 0; i < stateIters; i++) {
+      metaObj = stateService.publicMeta();
+      metaJson = G_COMPACT.toJson(metaObj);
+    }
+    double metaMs = ((System.nanoTime() - tMeta) / (double) stateIters) / 1_000_000.0;
     int metaBytes = metaJson.getBytes(StandardCharsets.UTF_8).length;
 
+    JsonObject fullObj = null;
+    String fullJson = "";
     long tFull = System.nanoTime();
-    JsonObject fullObj = stateService.publicState();
-    String fullJson = G_COMPACT.toJson(fullObj);
-    double fullMs = (System.nanoTime() - tFull) / 1_000_000.0;
+    for (int i = 0; i < stateIters; i++) {
+      fullObj = stateService.publicState();
+      fullJson = G_COMPACT.toJson(fullObj);
+    }
+    double fullMs = ((System.nanoTime() - tFull) / (double) stateIters) / 1_000_000.0;
     int fullBytes = fullJson.getBytes(StandardCharsets.UTF_8).length;
 
     assertTrue(n(obj(metaObj, "stats"), "caseCount", 0) >= totalCases);
@@ -1074,6 +1085,159 @@ public class PerformanceBenchmarkTest {
         "Expected 18-case concurrent batch SELECT < 1200ms (serial ~1440ms / ~2880ms), actual="
             + elapsedMs
             + " ms");
+  }
+
+  @Test
+  void benchmarkParallelDualDbDmlRollbackAndGitDualTreeParallelScan() throws Exception {
+    ensureDualPerfDatabases();
+
+    // 1. P-SQL-5: Parallel dual-DB DML execution (100ms delay in UPDATE WHERE on each side -> concurrent)
+    String dmlSql = "UPDATE perf_items SET amount = 300.00 WHERE id = #{id} AND SLEEP_MS(100) >= 0";
+    JsonObject dmlReq =
+        jo(
+            "source", oraSourceId,
+            "target", gauSourceId,
+            "oldScript", dmlSql,
+            "newScript", dmlSql,
+            "params", jo("id", 1));
+    // Warm up once
+    JsonObject warmDml = sqlExecutionEngine.doRun(dmlReq);
+    assertEquals("测试通过", s(warmDml, "status"), warmDml.toString());
+    assertFalse(b(warmDml, "oracleCommitted"));
+    assertFalse(b(warmDml, "gaussCommitted"));
+
+    long dmlStart = System.nanoTime();
+    JsonObject dmlRes = sqlExecutionEngine.doRun(dmlReq);
+    double dmlMs = (System.nanoTime() - dmlStart) / 1_000_000.0;
+    assertEquals("测试通过", s(dmlRes, "status"), dmlRes.toString());
+    assertEquals("回滚", s(dmlRes, "mode"));
+    // Pre-query (100ms) + executeUpdate (100ms) + post-query (100ms) = ~300ms parallel vs ~600ms serial
+    System.out.println(
+        String.format(
+            Locale.ROOT,
+            "[PERF] Parallel Dual-DB DML Rollback (3 stages x 2 DBs x 100ms): elapsed=%.1f ms (serial ~600ms, speedup=%.2fx)",
+            dmlMs,
+            600.0 / Math.max(1.0, dmlMs)));
+    assertTrue(
+        dmlMs < 520.0,
+        "Expected parallel dual-DB DML rollback < 520ms (serial ~600ms), actual=" + dmlMs + " ms");
+
+    // 2. F-05: Git discover/openGit nonexistent path throws friendly Chinese message
+    String missingPath = tempDir.resolve("definitely-does-not-exist-repo").toString();
+    IllegalArgumentException discErr =
+        assertThrows(IllegalArgumentException.class, () -> gitScanEngine.discover(missingPath));
+    assertTrue(discErr.getMessage().startsWith("目录不存在: "), discErr.getMessage());
+    IllegalArgumentException openErr =
+        assertThrows(IllegalArgumentException.class, () -> gitScanEngine.openGit(missingPath));
+    assertTrue(openErr.getMessage().startsWith("目录不存在: "), openErr.getMessage());
+
+    // 3. P-GIT-1/2/3/4: Dual-tree openSnapshotPair shares <sql> fragment Element refs + skips POJO/Enum AST + parallel scanJob
+    Path dualRepoDir = tempDir.resolve("git-dual-tree-parallel-repo");
+    Files.createDirectories(dualRepoDir);
+    String c1;
+    String c2;
+    try (Git git = Git.init().setDirectory(dualRepoDir.toFile()).call()) {
+      // Shared <sql> fragment XML (unchanged between c1 and c2)
+      writeUtf8(
+          dualRepoDir.resolve("src/main/resources/mapper/SharedColsMapper.xml"),
+          "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              + "<mapper namespace=\"com.demo.mapper.SharedColsMapper\">\n"
+              + "  <sql id=\"commonCols\">id, name, amount</sql>\n"
+              + "</mapper>\n");
+      // Pure enum, constant class, and getter/setter POJO (should be pre-screened cleanly)
+      writeUtf8(
+          dualRepoDir.resolve("src/main/java/com/demo/model/StatusEnum.java"),
+          "package com.demo.model; public enum StatusEnum { OPEN, CLOSED }");
+      writeUtf8(
+          dualRepoDir.resolve("src/main/java/com/demo/model/ItemDto.java"),
+          "package com.demo.model; public class ItemDto { private Long id; public Long getId() { return id; } public void setId(Long id) { this.id = id; } }");
+      // 8 Mapper XMLs that include shared fragment + Controller/Service call chain
+      for (int i = 1; i <= 8; i++) {
+        writeUtf8(
+            dualRepoDir.resolve("src/main/java/com/demo/mapper/Dual" + i + "Mapper.java"),
+            "package com.demo.mapper; public interface Dual" + i + "Mapper { Object findItem(Long id); }");
+        writeUtf8(
+            dualRepoDir.resolve("src/main/java/com/demo/service/Dual" + i + "Service.java"),
+            "package com.demo.service; import com.demo.mapper.Dual" + i + "Mapper; "
+                + "public class Dual" + i + "Service { private Dual" + i + "Mapper m; public Object load(Long id) { return m.findItem(id); } }");
+        writeUtf8(
+            dualRepoDir.resolve("src/main/java/com/demo/controller/Dual" + i + "Controller.java"),
+            "package com.demo.controller; import com.demo.service.Dual" + i + "Service; "
+                + "@RequestMapping(\"/api/dual" + i + "\") public class Dual" + i + "Controller { private Dual" + i + "Service s; "
+                + "@GetMapping(\"/item\") public Object get(Long id) { return s.load(id); } }");
+        writeUtf8(
+            dualRepoDir.resolve("src/main/resources/mapper/Dual" + i + "Mapper.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<mapper namespace=\"com.demo.mapper.Dual" + i + "Mapper\">\n"
+                + "  <select id=\"findItem\">SELECT <include refid=\"com.demo.mapper.SharedColsMapper.commonCols\"/>, NVL(name,'x') FROM t_" + i + " WHERE id=#{id}</select>\n"
+                + "</mapper>\n");
+      }
+      git.add().addFilepattern(".").call();
+      c1 = git.commit().setMessage("init dual repo").setAuthor("bench", "b@local").call().getName();
+
+      // Modify all 8 mapper XMLs so scanJob triggers parallel analyze (>= 4 files)
+      for (int i = 1; i <= 8; i++) {
+        writeUtf8(
+            dualRepoDir.resolve("src/main/resources/mapper/Dual" + i + "Mapper.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<mapper namespace=\"com.demo.mapper.Dual" + i + "Mapper\">\n"
+                + "  <select id=\"findItem\">SELECT <include refid=\"com.demo.mapper.SharedColsMapper.commonCols\"/>, COALESCE(name,'x') FROM t_" + i + " WHERE id=#{id}</select>\n"
+                + "</mapper>\n");
+      }
+      git.add().addFilepattern(".").call();
+      c2 = git.commit().setMessage("migrate 8 mappers").setAuthor("bench", "b@local").call().getName();
+
+      GitScanEngine.clearXmlCache();
+      CallIndex.clearAstCache();
+      GitScanEngine.SnapshotPair pair =
+          gitScanEngine.openSnapshotPair(git.getRepository(), c1, c2, true, null, null, null);
+      assertFalse(pair.fastPath);
+      assertSame(
+          pair.before.fragments.get("com.demo.mapper.SharedColsMapper.commonCols"),
+          pair.after.fragments.get("com.demo.mapper.SharedColsMapper.commonCols"),
+          "Unchanged XML <sql> fragment DOM Element should be shared between before & after snapshots");
+      for (int i = 1; i <= 8; i++) {
+        assertEquals(
+            1,
+            pair.after.javaFiles.candidates("com.demo.mapper.Dual" + i + "Mapper.findItem").size(),
+            "Controller endpoint must be discovered for Dual" + i + "Mapper");
+      }
+    }
+
+    // Trigger TaskService scanJob (>= 4 affected files -> parallel analyze + ordered persistence)
+    JsonObject repoReg =
+        stateService.saveItem(
+            "repos",
+            jo(
+                "name", "dual-scan-svc",
+                "path", dualRepoDir.toAbsolutePath().toString(),
+                "source", oraSourceId,
+                "target", gauSourceId,
+                "project", "demo"));
+    JsonArray repos = new JsonArray();
+    repos.add(jo("id", s(repoReg, "id"), "before", c1, "after", c2));
+    JsonObject scanJob = taskService.startTask("扫描", jo("repos", repos, "deep", true));
+    String scanId = s(scanJob, "id");
+    JsonObject scanSnap = jo();
+    for (int i = 0; i < 300; i++) {
+      scanSnap = obj(taskService.getLogs(scanId), "task");
+      String st = s(scanSnap, "state");
+      if ("完成".equals(st) || "失败".equals(st) || "已中止".equals(st)) {
+        break;
+      }
+      Thread.sleep(20L);
+    }
+    assertEquals("完成", s(scanSnap, "state"), scanSnap.toString());
+    JsonObject scanResults = taskService.getScanResults(scanId);
+    JsonArray cases = arr(scanResults, "cases");
+    assertEquals(8, cases.size(), scanResults.toString());
+    for (int i = 0; i < 8; i++) {
+      JsonObject cs = cases.get(i).getAsJsonObject();
+      assertEquals("com.demo.mapper.Dual" + (i + 1) + "Mapper.findItem", s(cs, "name"));
+      assertTrue(s(cs, "oldScript").contains("NVL(name,'x')"));
+      assertTrue(s(cs, "newScript").contains("COALESCE(name,'x')"));
+      assertEquals(1, arr(cs, "endpoints").size());
+    }
   }
 
   private static void writeUtf8(Path path, String content) throws IOException {

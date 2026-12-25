@@ -3,7 +3,9 @@ package com.dbmigration.tester.engine;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.s;
 
-import com.github.javaparser.StaticJavaParser;
+import com.github.javaparser.JavaParser;
+import com.github.javaparser.ParseProblemException;
+import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
@@ -32,6 +34,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 
 /**
  * 基于 JavaParser 的静态反向调用索引与 Spring MVC 端点提取器。
@@ -43,6 +46,15 @@ public final class CallIndex {
   public static final int MAX_AST_CACHE_ENTRIES = 5000;
   private static final ConcurrentHashMap<String, FileSummary> AST_CACHE =
       new ConcurrentHashMap<String, FileSummary>();
+  private static final Pattern CLASS_OR_INTERFACE_PATTERN =
+      Pattern.compile("\\b(?:class|interface)\\b");
+  private static final ThreadLocal<JavaParser> JAVA_PARSER =
+      new ThreadLocal<JavaParser>() {
+        @Override
+        protected JavaParser initialValue() {
+          return new JavaParser();
+        }
+      };
 
   /** 单个 Java 源文件解析后的调用关系与端点摘要（不可变缓存载体，按 Git Blob SHA-1 复用）。 */
   public static final class FileSummary {
@@ -89,12 +101,81 @@ public final class CallIndex {
     AST_CACHE.clear();
   }
 
+  static boolean shouldParseAst(String source) {
+    if (source == null || source.isEmpty()) {
+      return false;
+    }
+    if (source.contains("Mapping")) {
+      return true;
+    }
+    if (!CLASS_OR_INTERFACE_PATTERN.matcher(source).find()) {
+      return false;
+    }
+    int len = source.length();
+    int depth = 0;
+    for (int i = 0; i < len; i++) {
+      char c = source.charAt(i);
+      if (c == '/' && i + 1 < len) {
+        char next = source.charAt(i + 1);
+        if (next == '/') {
+          i += 2;
+          while (i < len && source.charAt(i) != '\n' && source.charAt(i) != '\r') {
+            i++;
+          }
+          continue;
+        }
+        if (next == '*') {
+          i += 2;
+          while (i < len) {
+            if (source.charAt(i) == '*' && i + 1 < len && source.charAt(i + 1) == '/') {
+              i++;
+              break;
+            }
+            i++;
+          }
+          continue;
+        }
+      }
+      if (c == '"' || c == '\'') {
+        char quote = c;
+        i++;
+        while (i < len) {
+          char qc = source.charAt(i);
+          if (qc == '\\') {
+            i++;
+          } else if (qc == quote) {
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (c == '{') {
+        depth++;
+      } else if (c == '}') {
+        if (depth > 0) {
+          depth--;
+        }
+      } else if (c == '(' && depth >= 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public static FileSummary parseFile(String source) {
     if (source == null || source.trim().isEmpty()) {
       return FileSummary.EMPTY;
     }
+    if (!shouldParseAst(source)) {
+      return FileSummary.EMPTY;
+    }
     FileSummary summary = new FileSummary();
-    CompilationUnit cu = StaticJavaParser.parse(source);
+    ParseResult<CompilationUnit> parseResult = JAVA_PARSER.get().parse(source);
+    if (!parseResult.isSuccessful() || !parseResult.getResult().isPresent()) {
+      throw new ParseProblemException(parseResult.getProblems());
+    }
+    CompilationUnit cu = parseResult.getResult().get();
     Set<String> fileImports = new HashSet<String>();
     for (ImportDeclaration imp : cu.getImports()) {
       String name = imp.getNameAsString();

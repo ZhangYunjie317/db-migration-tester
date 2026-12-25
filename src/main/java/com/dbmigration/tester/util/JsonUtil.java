@@ -22,31 +22,47 @@ import java.util.UUID;
 
 public final class JsonUtil {
 
-  public static final Gson G = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
-  public static final Gson G_COMPACT = new GsonBuilder().serializeNulls().create();
+  public static final Gson G =
+      new GsonBuilder().serializeNulls().disableHtmlEscaping().setPrettyPrinting().create();
+  public static final Gson G_COMPACT =
+      new GsonBuilder().serializeNulls().disableHtmlEscaping().create();
   private static final DateTimeFormatter TIME_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
   private JsonUtil() {}
 
   public static String s(JsonObject o, String k) {
-    return o != null && o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : "";
+    if (o == null || !o.has(k) || o.get(k).isJsonNull()) {
+      return "";
+    }
+    JsonElement el = o.get(k);
+    if (!el.isJsonPrimitive()) {
+      throw new IllegalArgumentException("字段类型无效: " + k);
+    }
+    return el.getAsString();
   }
 
   public static boolean b(JsonObject o, String k) {
-    return o != null
-        && o.has(k)
-        && !o.get(k).isJsonNull()
-        && o.get(k).isJsonPrimitive()
-        && o.get(k).getAsBoolean();
+    if (o == null || !o.has(k) || o.get(k).isJsonNull()) {
+      return false;
+    }
+    JsonElement el = o.get(k);
+    if (!el.isJsonPrimitive()) {
+      throw new IllegalArgumentException("字段类型无效: " + k);
+    }
+    return el.getAsBoolean();
   }
 
   public static int n(JsonObject o, String k, int d) {
     if (o == null || !o.has(k) || o.get(k).isJsonNull()) {
       return d;
     }
+    JsonElement el = o.get(k);
+    if (!el.isJsonPrimitive()) {
+      throw new IllegalArgumentException("字段类型无效: " + k);
+    }
     try {
-      return o.get(k).getAsInt();
+      return el.getAsInt();
     } catch (Exception e) {
       return d;
     }
@@ -73,7 +89,11 @@ public final class JsonUtil {
   }
 
   public static JsonObject parse(String x) {
-    return JsonParser.parseString(x).getAsJsonObject();
+    JsonElement el = JsonParser.parseString(x);
+    if (el == null || !el.isJsonObject()) {
+      throw new IllegalArgumentException("请求体必须是 JSON 对象");
+    }
+    return el.getAsJsonObject();
   }
 
   public static JsonElement parseElement(String x) {

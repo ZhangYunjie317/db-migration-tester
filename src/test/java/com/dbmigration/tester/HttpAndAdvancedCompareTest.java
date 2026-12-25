@@ -131,7 +131,7 @@ class HttpAndAdvancedCompareTest {
         try {
             String base = "http://127.0.0.1:" + server.getAddress().getPort();
 
-            // 1. With nested ignore paths: data.traceId, data.items[].ts -> 响应一致
+            // 1. With nested ignore paths: data.traceId, data.items[].ts -> 响应一致 (no confirm needed!)
             apiStore.put(
                     "api-ignored",
                     jo(
@@ -143,11 +143,11 @@ class HttpAndAdvancedCompareTest {
                             "ignore", "data.traceId, data.items[].ts",
                             "headers", new JsonObject()));
             JsonObject ignoredRun =
-                    httpTestService.apiRun(jo("id", "api-ignored", "confirm", true));
+                    httpTestService.apiRun(jo("id", "api-ignored"));
             assertEquals("响应一致", s(ignoredRun, "status"), ignoredRun.toString());
             assertFalse(obj(ignoredRun, "comparison").has("fieldDiffs"));
 
-            // 2. Without ignore paths -> 响应差异 with structured comparison.fieldDiffs
+            // 2. Without ignore paths -> 响应差异 with structured comparison.fieldDiffs (no confirm needed!)
             apiStore.put(
                     "api-diff",
                     jo(
@@ -158,7 +158,7 @@ class HttpAndAdvancedCompareTest {
                             "gaussBase", base + "/gauss",
                             "ignore", "",
                             "headers", new JsonObject()));
-            JsonObject diffRun = httpTestService.apiRun(jo("id", "api-diff", "confirm", true));
+            JsonObject diffRun = httpTestService.apiRun(jo("id", "api-diff"));
             assertEquals("响应差异", s(diffRun, "status"), diffRun.toString());
             JsonArray diffs = arr(obj(diffRun, "comparison"), "fieldDiffs");
             assertEquals(2, diffs.size(), diffs.toString());
@@ -169,7 +169,7 @@ class HttpAndAdvancedCompareTest {
             assertTrue(diffPaths.contains("data.traceId"), "Missing data.traceId in " + diffPaths);
             assertTrue(diffPaths.contains("data.items[0].ts"), "Missing data.items[0].ts in " + diffPaths);
 
-            // 3. apiBatchRun across multiple API cases
+            // 3. apiBatchRun across multiple API cases (no confirm needed!)
             apiStore.put(
                     "api-ping",
                     jo(
@@ -184,7 +184,7 @@ class HttpAndAdvancedCompareTest {
             batchIds.add("api-diff");
             batchIds.add("api-ping");
             JsonObject batchResp =
-                    httpTestService.apiBatchRun(jo("ids", batchIds, "confirm", true));
+                    httpTestService.apiBatchRun(jo("ids", batchIds));
             assertEquals(3, n(batchResp, "total", -1));
             assertEquals(2, n(batchResp, "passed", -1));
             assertEquals(1, n(batchResp, "diff", -1));

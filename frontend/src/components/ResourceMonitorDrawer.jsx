@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 
@@ -67,24 +67,44 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const [error, setError] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [evictingId, setEvictingId] = useState('');
+  const inFlightRef = useRef(false);
+  const openRef = useRef(open);
+  const reqSeqRef = useRef(0);
+  openRef.current = open;
 
   const fetchPools = useCallback(async (silent = false) => {
+    if (!openRef.current) return;
+    if (silent && inFlightRef.current) return;
+    inFlightRef.current = true;
+    const seq = ++reqSeqRef.current;
     if (!silent) setLoading(true);
     try {
       const snap = await api('system/pools');
+      if (!openRef.current || seq !== reqSeqRef.current) return;
       setData(snap);
       setError('');
     } catch (e) {
+      if (!openRef.current || seq !== reqSeqRef.current) return;
       if (!silent) {
         setError(e?.message || '加载资源与连接池状态失败');
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (seq === reqSeqRef.current) {
+        inFlightRef.current = false;
+      }
+      if (!silent && openRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      reqSeqRef.current++;
+      inFlightRef.current = false;
+      setLoading(false);
+      return;
+    }
     fetchPools(false);
   }, [open, fetchPools]);
 
@@ -119,12 +139,19 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     setEvictingId(item.datasourceId);
     try {
       const next = await api('system/pools/evict', { id: item.datasourceId });
-      setData(next);
-      setError('');
-      if (onPoolChanged) onPoolChanged();
-      window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
+      if (openRef.current) {
+        setData(next);
+        setError('');
+      }
+      if (onPoolChanged) {
+        onPoolChanged();
+      } else {
+        window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
+      }
     } catch (e) {
-      setError(e?.message || '释放连接池失败');
+      if (openRef.current) {
+        setError(e?.message || '释放连接池失败');
+      }
     } finally {
       setEvictingId('');
     }
@@ -179,6 +206,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 type="button"
                 className="quiet pool-evict-btn"
                 disabled={evictingId === item.datasourceId}
+                aria-busy={evictingId === item.datasourceId ? 'true' : undefined}
                 onClick={() => handleEvict(item)}
               >
                 {evictingId === item.datasourceId ? '释放中…' : '释放'}
@@ -262,6 +290,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
               type="button"
               className="quiet"
               disabled={loading}
+              aria-busy={loading ? 'true' : undefined}
               onClick={() => fetchPools(false)}
             >
               {loading ? '刷新中…' : '刷新'}

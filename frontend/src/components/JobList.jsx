@@ -69,6 +69,7 @@ export default function JobList({
                 type="button"
                 className="quiet"
                 disabled={busyKey === `logs:${x.id}`}
+                aria-busy={busyKey === `logs:${x.id}` ? 'true' : undefined}
                 onClick={() => onLogs(x.id)}
               >
                 查看日志
@@ -78,6 +79,7 @@ export default function JobList({
                   type="button"
                   className="danger"
                   disabled={busyKey === `stop:${x.id}`}
+                  aria-busy={busyKey === `stop:${x.id}` ? 'true' : undefined}
                   onClick={() => onStop(x.id)}
                 >
                   取消任务
@@ -89,6 +91,7 @@ export default function JobList({
                       type="button"
                       className="quiet"
                       disabled={busyKey === `resume:${x.id}`}
+                      aria-busy={busyKey === `resume:${x.id}` ? 'true' : undefined}
                       onClick={() => onResume(x.id)}
                     >
                       继续任务
@@ -99,6 +102,7 @@ export default function JobList({
                       type="button"
                       className="quiet"
                       disabled={busyKey === `deleteTask:${x.id}`}
+                      aria-busy={busyKey === `deleteTask:${x.id}` ? 'true' : undefined}
                       onClick={() => onDelete(x.id)}
                     >
                       删除任务
@@ -111,6 +115,7 @@ export default function JobList({
                   type="button"
                   className="primary"
                   disabled={busyKey === `results:${x.id}`}
+                  aria-busy={busyKey === `results:${x.id}` ? 'true' : undefined}
                   onClick={() => onResults(x.id)}
                 >
                   查看扫描结果

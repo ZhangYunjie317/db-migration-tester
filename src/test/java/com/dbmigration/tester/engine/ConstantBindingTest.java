@@ -22,4 +22,14 @@ class ConstantBindingTest {
         () -> renderer.render("SELECT ${@example.Kind@UNKNOWN}", params));
     assertThrows(IllegalArgumentException.class, () -> renderer.render("SELECT ${expr}", params));
   }
+
+  @Test void invalidConstantsConfigThrowsClearChineseMessage() {
+    IllegalArgumentException badSyntax =
+        assertThrows(IllegalArgumentException.class, () -> new MyBatisSqlRenderer("{invalid json"));
+    assertTrue(badSyntax.getMessage().contains("DBMT_SQL_CONSTANTS"), badSyntax.getMessage());
+
+    IllegalArgumentException nonObject =
+        assertThrows(IllegalArgumentException.class, () -> new MyBatisSqlRenderer("[1, 2, 3]"));
+    assertTrue(nonObject.getMessage().contains("DBMT_SQL_CONSTANTS"), nonObject.getMessage());
+  }
 }

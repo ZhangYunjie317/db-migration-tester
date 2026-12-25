@@ -24,7 +24,6 @@ import com.dbmigration.tester.report.ReportService;
 import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
-import com.dbmigration.tester.util.CryptoService;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -59,12 +58,10 @@ public class McpBridgeService {
   private static final int MAX_PAGE_LIMIT = 50;
   private static final int MAX_BATCH_CASES = 10;
 
-  private final McpReadAccess readAccess = new McpReadAccess(
-      System.getenv("DBMT_READ_TOKEN"), System.getenv("DBMT_READ_POLICY"));
-
   private static final String DEFAULT_GUIDE =
-      "面向128k上下文渐进式排障：先用list_services/get_pending_cases分页定位，再用get_case_detail获取SQL与路径，"
-          + "用get_table_metadata(mode=diff)看表结构差异。补参推荐validate_test_parameters(自动保存就绪草稿)后直接run_select_tests。"
+      "面向128k上下文渐进式排障：先用list_services/get_pending_cases分页定位，再用get_case_detail获取SQL、参数与路径，"
+          + "用get_table_metadata(mode=diff)看表结构差异，或直接用query_test_data查源库/目标库探索真实数据。"
+          + "补参推荐validate_test_parameters(自动保存就绪草稿)后直接run_select_tests。"
           + "严禁自动修改业务代码或执行真实DML写入。";
 
   private static final List<String> SUPPORTED_PROTOCOL_VERSIONS =
@@ -76,11 +73,12 @@ public class McpBridgeService {
   private static final Map<String, String> DEFAULT_TOOLS = new LinkedHashMap<String, String>();
 
   static {
-    DEFAULT_TOOLS.put("query_test_data",
-        "受控源库取数，需专用凭据。仅 SELECT 列 FROM schema.table WHERE 列 = ?，支持 AND、IS NOT NULL。"
-        + "args 按顺序绑定，输出为字符串，最多 10 行。按需转换后传 validate_test_parameters，禁止在对话复述真实值。");
     DEFAULT_TOOLS.put(
-        "list_services", "分页列出平台已配置的微服务名与数据源绑定状态（不含本机路径），供 scan_sql_changes 等使用。");
+        "query_test_data",
+        "自由只读查询源库或目标库（支持任意 SELECT / 只读 WITH...SELECT、SELECT *、函数、别名、子查询、字面量、OR 等，禁止分号多语句与写操作）。"
+            + "可传 caseId（配合 side=source/target）或直接传 sourceId；args 可选，支持字符串/数字/布尔/null 按 ? 顺序绑定；默认返回 20 行，最大 200 行。");
+    DEFAULT_TOOLS.put(
+        "list_services", "分页列出平台已配置的微服务名、本机仓库路径与数据源绑定状态，供 scan_sql_changes、query_test_data 等使用。");
     DEFAULT_TOOLS.put(
         "scan_sql_changes", "按服务名 service 和 before、after 提交哈希发起扫描，可选 deep=true 深度分析调用链。");
     DEFAULT_TOOLS.put(
@@ -94,38 +92,37 @@ public class McpBridgeService {
         "分页查询待补参或全部 SQL 用例摘要（含路径、SQL类型、关联表、参数名），支持 service/scope/status/keyword/limit/offset。");
     DEFAULT_TOOLS.put(
         "get_case_detail",
-        "按 caseId 获取单条用例详情（Mapper路径、双端SQL、关联表、参数名与最近执行脱敏摘要），支持 maxSqlChars 控长。");
+        "按 caseId 获取单条用例详情（完整 Mapper 路径、双端 SQL、关联表、参数名、完整真实 params 与最近执行摘要），支持 maxSqlChars 控长。");
     DEFAULT_TOOLS.put(
         "get_table_metadata",
         "按 caseId 获取关联表双端元数据，默认 mode=diff 仅展开差异列与主键极大省 Token；支持单表 table、多表 tables(≤5) 与 SCHEMA.TABLE。");
     DEFAULT_TOOLS.put(
-        "sample_test_data", "按 caseId 对查询用例只读采样返回命中摘要（如需生成草稿建议直接调 generate_test_parameters 避免重复采样）。");
+        "sample_test_data", "按 caseId 对查询用例只读采样并返回真实 params 与候选值（如需落盘草稿可调用 generate_test_parameters）。");
     DEFAULT_TOOLS.put(
         "generate_test_parameters",
-        "为单个 caseId 或小批量 caseIds(≤10) 自动采样并验证参数，幂等复用草稿避免重复克隆。");
+        "为单个 caseId 或小批量 caseIds(≤10) 自动采样并验证参数，原位更新用例参数避免重复克隆。");
     DEFAULT_TOOLS.put(
         "validate_test_parameters",
         "传 caseId 和 values 在双库只读验证条件（不写业务表）；默认 saveDraft=true，验证通过自动就地更新用例并返回 draftId。");
     DEFAULT_TOOLS.put(
         "update_test_cases",
-        "传 caseId 和 values 幂等保存为参数草稿（不改 SQL）；可选 validate=true 一步完成双端验证。");
+        "传 caseId 和 values 原位保存参数草稿（不改 SQL）；可选 validate=true 一步完成双端验证。");
     DEFAULT_TOOLS.put(
         "run_select_tests",
-        "按单个 caseId 或小批量 caseIds(≤10) 执行已就绪的 SELECT 用例，返回双端脱敏比对摘要与差异诊断。");
+        "按单个 caseId 或小批量 caseIds(≤10) 执行已就绪的 SELECT 用例，返回双端比对摘要与差异诊断。");
     DEFAULT_TOOLS.put(
-        "create_dml_task", "按 caseId（可选 values）登记增删改申请草稿，需用户在网页审核后手动执行。");
+        "create_dml_task", "按 caseId（可选 values）原位登记增删改申请，需用户在网页审核后手动执行。");
     DEFAULT_TOOLS.put(
         "get_test_results",
-        "分页返回执行记录脱敏摘要（含错误码与清洗后报错线索），支持 caseId/batchId/status/limit/offset 过滤。");
+        "分页返回执行记录摘要（含错误码与完整报错线索），支持 caseId/batchId/status/limit/offset 过滤。");
     DEFAULT_TOOLS.put(
         "analyze_failed_cases",
-        "分页获取失败与数据差异记录，按错误类别聚合统计并附带脱敏 SQL 报错与结构差异提示（不含真实行数据）。");
+        "分页获取失败与数据差异记录，按错误类别聚合统计并附带真实 SQL 报错与结构差异提示。");
     DEFAULT_TOOLS.put(
-        "export_test_report", "按 ids 导出测试报告（format: xlsx/html/pdf/json），仅保存到服务端数据目录。");
+        "export_test_report", "按 ids 导出测试报告（format: xlsx/html/pdf/json），保存到服务端数据目录并返回实际导出条数。");
   }
 
   private final MigrationProperties migrationProperties;
-  private final CryptoService cryptoService;
   private final McpConfigMapper mcpConfigMapper;
   private final StateService stateService;
   private final TaskService taskService;
@@ -140,11 +137,9 @@ public class McpBridgeService {
   private final Object auditLock = new Object();
   private final Object caseValidateLock = new Object();
   private JsonObject config;
-  private String cachedEncryptedToken;
 
   public McpBridgeService(
       MigrationProperties migrationProperties,
-      CryptoService cryptoService,
       McpConfigMapper mcpConfigMapper,
       StateService stateService,
       TaskService taskService,
@@ -154,7 +149,6 @@ public class McpBridgeService {
       SqlParameterSampler sqlParameterSampler,
       MyBatisSqlRenderer myBatisSqlRenderer) {
     this.migrationProperties = migrationProperties;
-    this.cryptoService = cryptoService;
     this.mcpConfigMapper = mcpConfigMapper;
     this.stateService = stateService;
     this.taskService = taskService;
@@ -183,7 +177,6 @@ public class McpBridgeService {
     synchronized (configLock) {
       ensureConfigLoaded();
       boolean changed = false;
-      boolean tokenChanged = false;
       if (q != null) {
         if (q.has("enabled")) {
           config.addProperty("enabled", b(q, "enabled"));
@@ -200,11 +193,6 @@ public class McpBridgeService {
                   MIN_RESPONSE_CHARS,
                   MAX_RESPONSE_CHARS);
           config.addProperty("maxResponseChars", budget);
-          changed = true;
-        }
-        if (b(q, "rotate")) {
-          config.addProperty("token", id() + id());
-          tokenChanged = true;
           changed = true;
         }
         if (q.has("rules")) {
@@ -225,7 +213,7 @@ public class McpBridgeService {
           changed = true;
         }
         if (changed) {
-          persistConfig(tokenChanged);
+          persistConfig();
         }
       }
       return config.deepCopy();
@@ -273,23 +261,46 @@ public class McpBridgeService {
           jsonRpcError(null, -32700, "Parse error: malformed JSON"), responseProto);
     }
 
-    String method = s(rpc, "method");
-    if (method.isEmpty()) {
+    JsonElement idEl = rpc.get("id");
+    boolean hasId = rpc.has("id");
+    if (hasId && !isValidJsonRpcId(idEl)) {
       return jsonRpcResponse(
-          jsonRpcError(rpc.get("id"), -32600, "Invalid Request: missing method"), responseProto);
+          jsonRpcError(null, -32600, "Invalid Request: id must be string, number, or null"),
+          responseProto);
     }
-    if (!rpc.has("id")) {
+
+    JsonElement methodEl = rpc.get("method");
+    if (methodEl == null
+        || !methodEl.isJsonPrimitive()
+        || !methodEl.getAsJsonPrimitive().isString()
+        || methodEl.getAsString().trim().isEmpty()) {
+      return jsonRpcResponse(
+          jsonRpcError(hasId ? idEl : null, -32600, "Invalid Request: method must be a non-empty string"),
+          responseProto);
+    }
+    String method = methodEl.getAsString();
+
+    if (!hasId) {
       return ResponseEntity.status(HttpStatus.ACCEPTED).build();
     }
 
     JsonObject response = new JsonObject();
     response.addProperty("jsonrpc", "2.0");
-    response.add("id", rpc.get("id"));
-    JsonObject args = obj(rpc, "params");
+    response.add("id", idEl);
+
+    JsonElement paramsEl = rpc.get("params");
+    if (paramsEl != null && !paramsEl.isJsonNull() && !paramsEl.isJsonObject()) {
+      response.add("error", jo("code", -32602, "message", "Invalid params: params must be an object"));
+      return jsonRpcResponse(response, responseProto);
+    }
+    JsonObject args =
+        (paramsEl != null && paramsEl.isJsonObject())
+            ? paramsEl.getAsJsonObject()
+            : new JsonObject();
     JsonObject result = null;
 
     if ("initialize".equals(method)) {
-      String version = s(args, "protocolVersion");
+      String version = optString(args, "protocolVersion");
       if (!SUPPORTED_PROTOCOL_VERSIONS.contains(version)) {
         version = "2025-11-25";
       }
@@ -305,17 +316,31 @@ public class McpBridgeService {
               "instructions",
               s(cfg, "guide")
                   + "\n已知参数用 validate_test_parameters。未知参数优先直接调用 "
-                  + "generate_test_parameters（支持 caseIds），无需先采样。按 nextHint 操作，"
+                  + "generate_test_parameters（支持 caseIds）或用 query_test_data 直接探查源库/目标库。按 nextHint 操作，"
                   + "参数写回原 caseId，draftId 为同一编号。用返回的 draftId 执行查询和查看历史，不重复失败请求，不绕过 MCP 调用 REST。");
     } else if ("ping".equals(method)) {
       result = new JsonObject();
     } else if ("tools/list".equals(method)) {
       result = catalog(cfg);
     } else if ("tools/call".equals(method)) {
-      String k = s(args, "name");
-      if (k.isEmpty()) {
-        response.add("error", jo("code", -32602, "message", "Invalid params: missing tool name"));
+      JsonElement nameEl = args.get("name");
+      JsonElement toolArgsEl = args.get("arguments");
+      if (nameEl == null
+          || !nameEl.isJsonPrimitive()
+          || !nameEl.getAsJsonPrimitive().isString()
+          || nameEl.getAsString().trim().isEmpty()) {
+        response.add(
+            "error", jo("code", -32602, "message", "Invalid params: name must be a non-empty string"));
+      } else if (toolArgsEl != null && !toolArgsEl.isJsonNull() && !toolArgsEl.isJsonObject()) {
+        response.add(
+            "error",
+            jo("code", -32602, "message", "Invalid params: arguments must be a JSON object"));
       } else {
+        String k = nameEl.getAsString();
+        JsonObject toolArgs =
+            (toolArgsEl != null && toolArgsEl.isJsonObject())
+                ? toolArgsEl.getAsJsonObject()
+                : new JsonObject();
         long start = System.currentTimeMillis();
         boolean failed = false;
         int budget =
@@ -325,7 +350,7 @@ public class McpBridgeService {
                 MAX_RESPONSE_CHARS);
         JsonObject content;
         try {
-          content = callTool(k, obj(args, "arguments"), req.getHeader("X-DBMT-Read-Token"));
+          content = callTool(k, toolArgs);
         } catch (IllegalArgumentException e) {
           failed = true;
           content =
@@ -383,8 +408,6 @@ public class McpBridgeService {
           jo(
               "enabled",
               false,
-              "token",
-              id() + id(),
               "rules",
               DEFAULT_TOOLS,
               "guide",
@@ -393,16 +416,8 @@ public class McpBridgeService {
               new JsonArray(),
               "maxResponseChars",
               DEFAULT_MAX_RESPONSE_CHARS);
-      persistConfig(true);
+      persistConfig();
       return;
-    }
-
-    String token;
-    if (entity.getEncryptedToken() != null && !entity.getEncryptedToken().isEmpty()) {
-      cachedEncryptedToken = entity.getEncryptedToken();
-      token = cryptoService.decrypt(entity.getEncryptedToken());
-    } else {
-      token = id() + id();
     }
 
     JsonObject rules = new JsonObject();
@@ -436,8 +451,6 @@ public class McpBridgeService {
         jo(
             "enabled",
             Boolean.TRUE.equals(entity.getEnabled()),
-            "token",
-            token,
             "rules",
             rules,
             "guide",
@@ -446,16 +459,9 @@ public class McpBridgeService {
             audit,
             "maxResponseChars",
             maxChars);
-
-    if (entity.getEncryptedToken() == null || entity.getEncryptedToken().isEmpty()) {
-      persistConfig(true);
-    }
   }
 
-  private void persistConfig(boolean reEncryptToken) {
-    if (reEncryptToken || cachedEncryptedToken == null || cachedEncryptedToken.isEmpty()) {
-      cachedEncryptedToken = cryptoService.encrypt(s(config, "token"));
-    }
+  private void persistConfig() {
     int maxChars =
         McpBudgetGuard.clamp(
             n(config, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
@@ -465,7 +471,7 @@ public class McpBridgeService {
         new McpConfigEntity(
             1,
             b(config, "enabled"),
-            cachedEncryptedToken,
+            "",
             s(config, "guide"),
             McpBudgetGuard.G_MCP.toJson(obj(config, "rules")),
             McpBudgetGuard.G_MCP.toJson(arr(config, "audit")),
@@ -594,7 +600,7 @@ public class McpBridgeService {
             ruleDesc(rules, "get_case_detail"),
             propsOf(
                 prop("caseId", "string", "用例 ID"),
-                propBool("includeValues", "仅授权测试用例可返回白名单参数，默认关闭"),
+                propBool("includeValues", "兼容参数（现已默认直接返回完整真实 params）"),
                 propBool("includeSql", "是否返回 oldScript/newScript，默认 true"),
                 propInt("maxSqlChars", "单侧 SQL 最大字符数，默认3000，最大8000", 3000, 8000)),
             Collections.singletonList("caseId"),
@@ -623,8 +629,9 @@ public class McpBridgeService {
         toolDef(
             "sample_test_data",
             ruleDesc(rules, "sample_test_data"),
-            propsOf(prop("caseId", "string", "已保存的查询用例 ID"),
-                propBool("includeValues", "仅授权测试用例可返回命中的白名单参数，默认关闭")),
+            propsOf(
+                prop("caseId", "string", "已保存的查询用例 ID"),
+                propBool("includeValues", "兼容参数（现已默认直接返回采样得到的真实 params 与候选值）")),
             Collections.singletonList("caseId"),
             true,
             true,
@@ -736,16 +743,28 @@ public class McpBridgeService {
             true,
             false));
 
-    list.add(toolDef("query_test_data", ruleDesc(rules, "query_test_data"),
-        propsOf(prop("caseId", "string", "已保存用例编号"),
-            prop("sql", "string", "仅允许已授权单表 SELECT，指定 schema 和字段"),
-            propStrArray("args", "依次绑定的条件值，可省略"),
-            propInt("limit", "最多返回 10 行，默认 3 行", 3, 10)),
-        Arrays.asList("caseId", "sql"), true, true, false));
+    list.add(
+        toolDef(
+            "query_test_data",
+            ruleDesc(rules, "query_test_data"),
+            propsOf(
+                prop("caseId", "string", "已保存用例编号（与 sourceId 二选一，配合 side 定位源库或目标库）"),
+                prop("sourceId", "string", "数据源 ID（与 caseId 二选一，可直接指定任意已配置数据源）"),
+                propEnum(
+                    "side",
+                    "查询哪一侧数据源（传 caseId 时生效）：source=源库(默认)，target=目标库",
+                    Arrays.asList("source", "target")),
+                prop("sql", "string", "任意只读 SELECT 或 WITH ... SELECT 语句（禁止分号多语句与写操作）"),
+                propScalarArray("args", "可选，按 ? 顺序绑定的标量参数（支持字符串/数字/布尔/null）；无 ? 时可省略"),
+                propInt("limit", "最多返回行数，默认 20，最大 200", McpProbe.DEFAULT_LIMIT, McpProbe.MAX_LIMIT)),
+            Collections.singletonList("sql"),
+            true,
+            true,
+            false));
     return jo("tools", list);
   }
 
-  private JsonObject callTool(String k, JsonObject q, String credential) throws Exception {
+  private JsonObject callTool(String k, JsonObject q) throws Exception {
     require(DEFAULT_TOOLS.containsKey(k), "工具不存在: " + k);
     String cid = s(q, "caseId");
 
@@ -787,13 +806,7 @@ public class McpBridgeService {
 
     if ("get_case_detail".equals(k)) {
       require(!cid.isEmpty(), "缺少参数 caseId");
-      JsonObject detail = handleGetCaseDetail(cid, q);
-      if (b(q, "includeValues")) {
-        JsonObject item = stateService.getItem("cases", cid);
-        detail.add("values", readAccess.filter(readAccess.authorize(credential, item),
-            item, obj(item, "params")));
-      }
-      return detail;
+      return handleGetCaseDetail(cid, q);
     }
 
     if ("generate_test_parameters".equals(k)) {
@@ -804,12 +817,12 @@ public class McpBridgeService {
       return handleRunSelectTests(q);
     }
 
+    if ("query_test_data".equals(k)) {
+      return handleQueryTestData(q);
+    }
+
     require(!cid.isEmpty(), "缺少参数 caseId");
     JsonObject c = stateService.getItem("cases", cid).deepCopy();
-
-    if ("query_test_data".equals(k)) {
-      return McpProbe.query(jdbcConnectionManager, c, readAccess.authorize(credential, c), q);
-    }
 
     if ("get_table_metadata".equals(k)) {
       return metadataInspector.handleGetTableMetadata(c, q);
@@ -828,7 +841,18 @@ public class McpBridgeService {
     }
 
     // sample_test_data
-    return handleSampleTestData(c, b(q, "includeValues") ? readAccess.authorize(credential, c) : null);
+    return handleSampleTestData(c);
+  }
+
+  private JsonObject handleQueryTestData(JsonObject q) throws Exception {
+    String explicitSourceId = s(q, "sourceId").trim();
+    JsonObject c = null;
+    if (explicitSourceId.isEmpty()) {
+      String cid = s(q, "caseId").trim();
+      require(!cid.isEmpty(), "缺少参数 caseId 或 sourceId");
+      c = stateService.getItem("cases", cid);
+    }
+    return McpProbe.query(jdbcConnectionManager, c, q);
   }
 
   private JsonObject handleScanSqlChanges(JsonObject q) throws Exception {
@@ -888,27 +912,45 @@ public class McpBridgeService {
     require(ids.size() > 0, "请选择至少一条执行记录 ids");
     String fmt = s(q, "format").trim().toLowerCase(Locale.ROOT);
     require(ALLOWED_REPORT_FORMATS.contains(fmt), "format 仅支持 xlsx/html/pdf/json");
+    List<String> idList = new ArrayList<String>(ids.size());
+    for (JsonElement el : ids) {
+      if (el != null && el.isJsonPrimitive()) {
+        String v = el.getAsString().trim();
+        if (!v.isEmpty()) {
+          idList.add(v);
+        }
+      }
+    }
+    require(!idList.isEmpty(), "请选择至少一条执行记录 ids");
+    List<JsonObject> validRuns = stateService.getFullRunsByIds(idList);
+    require(validRuns != null && !validRuns.isEmpty(), "请选择测试记录");
     byte[] data = reportService.generateReport(fmt, q);
     Path root = migrationProperties.getRootPath();
     Files.createDirectories(root);
     Path out = root.resolve("report-" + id() + "." + fmt);
     Files.write(out, data);
-    return jo("file", out.getFileName().toString(), "format", fmt, "count", ids.size());
+    return jo("file", out.getFileName().toString(), "format", fmt, "count", validRuns.size());
   }
 
   private JsonObject handleCreateDmlTask(JsonObject c, JsonObject q) {
-    if (q.has("values") && q.get("values").isJsonObject()) {
-      c.add("params", obj(q, "values"));
+    JsonObject draft = c.deepCopy();
+    if (q.has("values") && !q.get("values").isJsonNull()) {
+      require(q.get("values").isJsonObject(), "values 必须为 JSON 对象");
+      draft.add("params", obj(q, "values").deepCopy());
     }
-    String sql = myBatisSqlRenderer.render(s(c, "oldScript"), obj(c, "params")).sql;
-    require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL");
-    JsonObject draft = prepareIdempotentDraft(c, "AI 草稿");
+    require(
+        !s(draft, "oldScript").trim().isEmpty() && !s(draft, "newScript").trim().isEmpty(),
+        "缺少 SQL，请在网页保存两端脚本");
+    for (String field : new String[] {"oldScript", "newScript"}) {
+      String sql = myBatisSqlRenderer.render(s(draft, field), obj(draft, "params")).sql;
+      require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL（两端脚本均须为非 SELECT 写语句）");
+    }
     draft.addProperty("status", "待网页确认写入");
     draft.addProperty("requested", true);
     draft.addProperty("pending", true);
     draft.remove("confirmWrite");
     draft.remove("confirmRisk");
-    stateService.putCaseDirect(draft);
+    stateService.updateCaseParams(c, draft);
     return jo(
         "draftId",
         s(draft, "id"),
@@ -918,27 +960,28 @@ public class McpBridgeService {
         "已登记 DML 写入申请，请通知用户在网页「SQL 测试」页面审核并手动执行。");
   }
 
-  private JsonObject handleSampleTestData(JsonObject c, JsonObject policy) throws Exception {
+  private JsonObject handleSampleTestData(JsonObject c) throws Exception {
     JsonObject gen = sqlParameterSampler.generate(c, 1, null);
     JsonArray candidates = arr(gen, "candidates");
     JsonObject row = candidates.size() > 0 ? candidates.get(0).getAsJsonObject() : new JsonObject();
-    JsonObject summary = jo(
+    JsonObject sampledParams = obj(row, "params").deepCopy();
+    return jo(
         "hit",
         b(row, "sampled"),
         "paramNames",
         arr(gen, "names"),
         "sampledKeys",
-        new ArrayList<String>(obj(row, "params").keySet()),
+        new ArrayList<String>(sampledParams.keySet()),
+        "params",
+        sampledParams,
+        "candidates",
+        candidates,
         "note",
         s(row, "note"),
         "nextHint",
         b(row, "sampled")
-            ? "采样命中，如需创建可执行草稿请调用 generate_test_parameters"
-            : "采样未命中，请用 get_case_detail 结合本地 DTO/枚举推导参数后调 validate_test_parameters");
-    if (policy != null && b(row, "sampled")) {
-      summary.add("values", readAccess.filter(policy, c, obj(row, "params")));
-    }
-    return summary;
+            ? "采样命中，可直接将 params 传给 validate_test_parameters 或调用 generate_test_parameters 自动落盘"
+            : "采样未命中，可用 query_test_data 查库探索候选数据后调 validate_test_parameters");
   }
 
   private JsonObject handleListServices(JsonObject q) {
@@ -963,6 +1006,12 @@ public class McpBridgeService {
               name,
               "project",
               project,
+              "path",
+              s(repo, "path"),
+              "sourceId",
+              s(repo, "source"),
+              "targetId",
+              s(repo, "target"),
               "hasSource",
               !s(repo, "source").isEmpty(),
               "hasTarget",
@@ -1138,9 +1187,17 @@ public class McpBridgeService {
     out.addProperty("kind", McpMetadataInspector.safeSqlKind(oldScript, newScript));
     out.add("tables", McpBudgetGuard.G_MCP.toJsonTree(tables));
     out.add("paramNames", McpBudgetGuard.G_MCP.toJsonTree(paramNames));
+    JsonObject realParams = obj(c, "params").deepCopy();
+    out.add("params", realParams);
     out.add(
         "configuredParamKeys",
-        McpBudgetGuard.G_MCP.toJsonTree(new ArrayList<String>(obj(c, "params").keySet())));
+        McpBudgetGuard.G_MCP.toJsonTree(new ArrayList<String>(realParams.keySet())));
+    if (!s(c, "source").isEmpty()) {
+      out.addProperty("sourceId", s(c, "source"));
+    }
+    if (!s(c, "target").isEmpty()) {
+      out.addProperty("targetId", s(c, "target"));
+    }
     for (String side : new String[] {"source", "target"}) {
       try {
         String schema = s(stateService.getItem("sources", s(c, side)), "schema");
@@ -1220,12 +1277,18 @@ public class McpBridgeService {
     validRes.addProperty("readyToRun", false);
     if (!isValid) {
       validRes.addProperty("nextHint", "未双端命中，原用例保持不变，请核对参数");
+    } else if (!saveDraft) {
+      validRes.addProperty(
+          "nextHint",
+          "参数双端验证通过（因 saveDraft=false 未写入用例）；如需保存并执行测试，请传 saveDraft=true 调用 validate_test_parameters(caseId='"
+              + cid
+              + "') 或调用 update_test_cases 保存");
     }
     if (saveDraft && isValid) {
       synchronized (caseValidateLock) {
         JsonObject saved = testCopy;
-        saved.addProperty("pending", !isValid);
-        saved.addProperty("status", isValid ? "参数已就绪" : "待验证");
+        saved.addProperty("pending", false);
+        saved.addProperty("status", "参数已就绪");
         saved.remove("confirmWrite");
         saved.remove("confirmRisk");
         stateService.updateCaseParams(c, saved);
@@ -1233,12 +1296,10 @@ public class McpBridgeService {
         String draftId = s(saved, "id");
         validRes.addProperty("draftId", draftId);
         validRes.addProperty("status", s(saved, "status"));
-        validRes.addProperty("readyToRun", isValid);
+        validRes.addProperty("readyToRun", true);
         validRes.addProperty(
             "nextHint",
-            isValid
-                ? "验证通过且草稿已就绪，可直接调用 run_select_tests(caseId='" + draftId + "') 执行双端比对"
-                : "参数未在双库同时命中数据，请调整 values 后重试验证");
+            "验证通过且草稿已就绪，可直接调用 run_select_tests(caseId='" + draftId + "') 执行双端比对");
       }
     }
     return validRes;
@@ -1436,14 +1497,24 @@ public class McpBridgeService {
     require(
         !s(c, "oldScript").trim().isEmpty() && !s(c, "newScript").trim().isEmpty(),
         "缺少 SQL，请在网页保存两端脚本");
+    for (String field : new String[] {"oldScript", "newScript"}) {
+      String sqlKind;
+      try {
+        String renderedSql = myBatisSqlRenderer.render(s(c, field), obj(c, "params")).sql;
+        sqlKind = SqlClassifier.kind(renderedSql);
+      } catch (IllegalArgumentException e) {
+        String fallbackKind = McpMetadataInspector.safeSqlKind(s(c, field), "");
+        if (!fallbackKind.isEmpty() && !"SELECT".equals(fallbackKind)) {
+          throw new IllegalArgumentException("写操作请使用 create_dml_task 转交网页审核");
+        }
+        throw e;
+      }
+      require("SELECT".equals(sqlKind), "写操作请使用 create_dml_task 转交网页审核");
+    }
     String skip = sqlExecutionEngine.skipReason(c);
     require(
         skip.isEmpty() && !b(c, "pending"),
         "用例未就绪(" + (skip.isEmpty() ? "待验证" : skip) + ")，请先验证参数");
-    for (String field : new String[] {"oldScript", "newScript"}) {
-      String sql = myBatisSqlRenderer.render(s(c, field), obj(c, "params")).sql;
-      require("SELECT".equals(SqlClassifier.kind(sql)), "MCP 仅可执行预存 SELECT 查询");
-    }
     c.addProperty("confirmWrite", false);
     JsonObject fullRun = sqlExecutionEngine.execute(c);
     return McpSanitizer.compact(fullRun, true, stateService);
@@ -1501,13 +1572,16 @@ public class McpBridgeService {
       if (!batchId.isEmpty() && !batchId.equals(s(x, "batch"))) {
         continue;
       }
-      if (Arrays.asList("执行通过", "测试通过").contains(s(x, "status"))
-          && Arrays.asList("", "一致", "影响行数相同").contains(s(x, "difference"))) {
+      String status = s(x, "status");
+      String diff = s(x, "difference");
+      String rawErr = !s(x, "error").isEmpty() ? s(x, "error") : s(x, "brief");
+      boolean isPassStatus =
+          "执行通过".equals(status) || "测试通过".equals(status) || "响应一致".equals(status);
+      if (isPassStatus && rawErr.isEmpty() && McpSanitizer.isPassDifference(diff)) {
         continue;
       }
       failedRuns.add(x);
-      String rawErr = !s(x, "error").isEmpty() ? s(x, "error") : s(x, "brief");
-      String cat = McpSanitizer.classify(rawErr, s(x, "status"), s(x, "difference"));
+      String cat = McpSanitizer.classify(rawErr, status, diff);
       if (cat.isEmpty()) {
         cat = "其他异常";
       }
@@ -1555,44 +1629,6 @@ public class McpBridgeService {
         to < total,
         "items",
         items);
-  }
-
-  private JsonObject prepareIdempotentDraft(JsonObject sourceCase, String origin) {
-    if (isDraftCase(sourceCase)) {
-      JsonObject reused = sourceCase.deepCopy();
-      reused.addProperty("origin", origin);
-      return reused;
-    }
-    String baseId = s(sourceCase, "id");
-    String oldSql = s(sourceCase, "oldScript");
-    String newSql = s(sourceCase, "newScript");
-    String group = s(sourceCase, "group");
-    List<JsonObject> candidates =
-        !group.isEmpty()
-            ? stateService.findCasesByGroupKey(group)
-            : stateService.listItems("cases");
-    for (JsonObject existing : candidates) {
-      if (baseId.equals(s(existing, "baseCaseId"))
-          && isDraftCase(existing)
-          && s(sourceCase, "source").equals(s(existing, "source"))
-          && s(sourceCase, "target").equals(s(existing, "target"))
-          && oldSql.equals(s(existing, "oldScript"))
-          && newSql.equals(s(existing, "newScript"))) {
-        JsonObject reused = existing.deepCopy();
-        reused.addProperty("origin", origin);
-        return reused;
-      }
-    }
-    JsonObject created = sourceCase.deepCopy();
-    created.addProperty("id", id());
-    created.addProperty("baseCaseId", baseId);
-    created.addProperty("origin", origin);
-    return created;
-  }
-
-  private static boolean isDraftCase(JsonObject c) {
-    String origin = s(c, "origin");
-    return "AI 草稿".equals(origin) || "MCP 采样".equals(origin) || !s(c, "baseCaseId").isEmpty();
   }
 
   private static List<String> extractCaseIds(JsonObject q, int maxCount) {
@@ -1736,9 +1772,40 @@ public class McpBridgeService {
         name, jo("type", "array", "description", desc, "items", jo("type", "string")));
   }
 
+  private static Map.Entry<String, JsonObject> propScalarArray(String name, String desc) {
+    JsonArray allowedTypes = new JsonArray();
+    allowedTypes.add("string");
+    allowedTypes.add("number");
+    allowedTypes.add("boolean");
+    allowedTypes.add("null");
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
+        name, jo("type", "array", "description", desc, "items", jo("type", allowedTypes)));
+  }
+
   private static Map.Entry<String, JsonObject> propObj(String name, String desc) {
     return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(
         name, jo("type", "object", "description", desc));
+  }
+
+  private static boolean isValidJsonRpcId(JsonElement el) {
+    if (el == null || el.isJsonNull()) {
+      return true;
+    }
+    if (!el.isJsonPrimitive()) {
+      return false;
+    }
+    return el.getAsJsonPrimitive().isString() || el.getAsJsonPrimitive().isNumber();
+  }
+
+  private static String optString(JsonObject obj, String key) {
+    if (obj == null || !obj.has(key)) {
+      return "";
+    }
+    JsonElement el = obj.get(key);
+    if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {
+      return "";
+    }
+    return el.getAsString();
   }
 
   private static JsonObject jsonRpcError(JsonElement idEl, int code, String message) {

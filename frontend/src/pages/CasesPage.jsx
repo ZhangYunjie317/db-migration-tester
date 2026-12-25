@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
 import { isSelectSql } from '../utils/sqlHelpers';
+import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 import DiffBox from '../components/DiffBox';
 
@@ -53,8 +54,6 @@ export function CaseEditor({
   const [fields, setFields] = useState(() => buildInitialFields(caseItem, draft));
   // Rollback-first safety: commit defaults to UNCHECKED (false)
   const [commit, setCommit] = useState(false);
-  const [confirmWrite, setConfirmWrite] = useState(false);
-  const [confirmRisk, setConfirmRisk] = useState(false);
   const [candidatesData, setCandidatesData] = useState(null);
   const [previewData, setPreviewData] = useState(null);
   const activeCaseIdRef = useRef(id);
@@ -71,8 +70,6 @@ export function CaseEditor({
     if (idChanged) {
       setFields(buildInitialFields(caseItem, draftRef.current));
       setCommit(false);
-      setConfirmWrite(false);
-      setConfirmRisk(false);
       setCandidatesData(null);
       setPreviewData(null);
     } else if (itemChanged && !draftRef.current) {
@@ -131,8 +128,6 @@ export function CaseEditor({
       ignoreColumns: (fields.ignoreColumns || '').trim(),
       numericTolerance,
       commit,
-      confirmWrite,
-      confirmRisk,
       status: unchanged ? caseItem.status : '人工填写',
       pending: unchanged ? Boolean(caseItem.pending) : false,
       origin: unchanged ? caseItem.origin : '人工填写',
@@ -206,19 +201,8 @@ export function CaseEditor({
       if (!payload.source || !payload.target || payload.source === payload.target) {
         throw new Error('请选择两个不同的数据源');
       }
-      if (
-        payload.confirmWrite &&
-        !window.confirm(
-          payload.commit
-            ? '本次将向两个测试库真实提交，确认继续？'
-            : '本次写入后回滚，确认继续？',
-        )
-      ) {
-        return;
-      }
       const hadDraft = Boolean(draft);
-      if (payload.confirmWrite) setConfirmWrite(false);
-      if (payload.confirmRisk) setConfirmRisk(false);
+      if (payload.commit) setCommit(false);
       const result = await api('run', payload);
       await onAfterRun({ id, payload, hadDraft, result });
     });
@@ -261,6 +245,7 @@ export function CaseEditor({
               type="button"
               className="quiet"
               disabled={busyKey === `delete:cases:${id}`}
+              aria-busy={busyKey === `delete:cases:${id}` ? 'true' : undefined}
               onClick={() => onDeleteCase(id)}
             >
               删除用例
@@ -276,8 +261,10 @@ export function CaseEditor({
             ) : null}
           </div>
           <p className="muted">
-            {caseItem.path || caseItem.name} ·{' '}
-            {caseItem.origin || caseItem.warning || ''}
+            {joinMetaParts(
+              caseItem.path || caseItem.name,
+              caseItem.origin || caseItem.warning,
+            )}
           </p>
           {caseItem.trials ? (
             <details>
@@ -364,6 +351,7 @@ export function CaseEditor({
           type="button"
           className="quiet"
           disabled={busyKey === `infer:${id}`}
+          aria-busy={busyKey === `infer:${id}` ? 'true' : undefined}
           onClick={handleInfer}
         >
           辅助识别数据源
@@ -372,6 +360,7 @@ export function CaseEditor({
           type="button"
           className="quiet"
           disabled={busyKey === `generate:${id}`}
+          aria-busy={busyKey === `generate:${id}` ? 'true' : undefined}
           onClick={handleGenerate}
         >
           自动生成候选
@@ -380,6 +369,7 @@ export function CaseEditor({
           type="button"
           className="quiet"
           disabled={busyKey === `render:${id}`}
+          aria-busy={busyKey === `render:${id}` ? 'true' : undefined}
           onClick={handleRender}
         >
           预览最终 SQL
@@ -461,7 +451,7 @@ export function CaseEditor({
       </details>
 
       <div className="subtle">
-        增删改需确认。真实写入可能导致数据变化及单边提交。仅连接测试库。
+        增删改默认仅在事务内执行并自动回滚验证，不会改动库内数据；如需真实落库请勾选下方「真实写入」。仅连接测试库。
       </div>
 
       <label className="check">
@@ -516,27 +506,7 @@ export function CaseEditor({
           checked={commit}
           onChange={(e) => setCommit(e.target.checked)}
         />
-        真实写入（取消则执行后回滚）
-      </label>
-
-      <label className="check">
-        <input
-          id="write"
-          type="checkbox"
-          checked={confirmWrite}
-          onChange={(e) => setConfirmWrite(e.target.checked)}
-        />
-        确认允许本次增删改
-      </label>
-
-      <label className="check">
-        <input
-          id="risk"
-          type="checkbox"
-          checked={confirmRisk}
-          onChange={(e) => setConfirmRisk(e.target.checked)}
-        />
-        二次确认高风险或无法估算的写入
+        真实写入（默认不勾选，仅事务回滚验证）
       </label>
 
       <div className="toolbar">
@@ -544,6 +514,7 @@ export function CaseEditor({
           type="button"
           className="primary"
           disabled={busyKey === `caseSave:${id}`}
+          aria-busy={busyKey === `caseSave:${id}` ? 'true' : undefined}
           onClick={handleSave}
         >
           保存用例
@@ -552,6 +523,7 @@ export function CaseEditor({
           type="button"
           className="quiet"
           disabled={busyKey === `caseCopy:${id}`}
+          aria-busy={busyKey === `caseCopy:${id}` ? 'true' : undefined}
           onClick={handleCopy}
         >
           另存为独立用例
@@ -560,6 +532,7 @@ export function CaseEditor({
           type="button"
           className="primary"
           disabled={busyKey === `caseRun:${id}`}
+          aria-busy={busyKey === `caseRun:${id}` ? 'true' : undefined}
           onClick={handleRun}
         >
           立即执行
@@ -571,7 +544,8 @@ export function CaseEditor({
         {(caseItem?.endpoints || []).length ? (
           caseItem.endpoints.map((ep, idx) => (
             <div className="box" key={idx} style={{ marginBottom: 8 }}>
-              <Badge text={ep.method} /> {ep.path} · {ep.controller}
+              <Badge text={ep.method} />{' '}
+              {joinMetaParts(ep.path, ep.controller)}
               <br />
               <span className="muted">{ep.confidence}</span>{' '}
               <button
@@ -614,7 +588,7 @@ function BatchExecuteModal({ ids, writeCount, onConfirm }) {
       <h2>执行 {ids.length} 个用例</h2>
       <p>其中 {writeCount} 条为写入或操作类型待确认。未就绪用例会跳过。</p>
       <div className="subtle">
-        两库独立提交。高风险写入仍须逐条确认。回滚无法撤销外部副作用。
+        两库独立提交。回滚无法撤销外部副作用。
       </div>
       <label htmlFor="batchMode">本次执行方式</label>
       <select
@@ -631,6 +605,7 @@ function BatchExecuteModal({ ids, writeCount, onConfirm }) {
           type="button"
           className="primary"
           disabled={submitting}
+          aria-busy={submitting ? 'true' : undefined}
           onClick={async () => {
             if (
               mode === 'commit' &&
@@ -924,6 +899,7 @@ export default function CasesPage({
             type="button"
             className="quiet"
             disabled={busyKey === 'selectAllCases' || total === 0}
+            aria-busy={busyKey === 'selectAllCases' ? 'true' : undefined}
             onClick={handleSelectAllFiltered}
           >
             全选筛选结果
@@ -983,6 +959,7 @@ export default function CasesPage({
             type="button"
             className="primary"
             disabled={busyKey === 'params'}
+            aria-busy={busyKey === 'params' ? 'true' : undefined}
             onClick={handleBatchParams}
           >
             批量生成参数
@@ -991,19 +968,24 @@ export default function CasesPage({
             type="button"
             className="primary"
             disabled={busyKey === 'batch'}
+            aria-busy={busyKey === 'batch' ? 'true' : undefined}
             onClick={handleOpenBatchModal}
           >
             批量执行
           </button>
-          <button type="button" className="danger"
+          <button
+            type="button"
+            className="danger"
             disabled={!selectedCount || Boolean(busyKey)}
+            aria-busy={selectedCount > 0 && Boolean(busyKey) ? 'true' : undefined}
             onClick={() => {
               if (Array.from(selectedIds).some((id) => drafts.has(id))) {
-                setNotice('选中用例含未保存修改，请先保存或放弃修改');
+                setNotice('选中用例含未保存修改，请先保存或放弃修改', true);
                 return;
               }
               onDeleteCase(Array.from(selectedIds));
-            }}>
+            }}
+          >
             批量删除（{selectedCount}）
           </button>
         </div>

@@ -103,4 +103,15 @@ class OracleGaussComparisonAndDmlTest {
         JsonObject post = jo("columns", cols, "rows", postRows, "count", 1, "truncated", false);
         assertTrue(verifier.updateVerified(litUpd, pre, post, 1));
     }
+
+    @Test
+    void jdbcConnectionManagerMaxPoolSizeIsExpandedTo16() {
+        com.dbmigration.tester.service.JdbcConnectionManager mgr =
+                new com.dbmigration.tester.service.JdbcConnectionManager(null, null, null, null);
+        try {
+            assertEquals(16, mgr.getMaxIdlePerSource());
+        } finally {
+            mgr.shutdown();
+        }
+    }
 }

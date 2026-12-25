@@ -3,38 +3,58 @@ setlocal enabledelayedexpansion
 chcp 65001 >nul
 cd /d "%~dp0"
 
+if "%PORT%"=="" set "PORT=8080"
 set "PID_FILE=%~dp0app.pid"
 set "STOPPED=0"
 
-if exist "%PID_FILE%" (
-    set /p APP_PID=<"%PID_FILE%"
-    if defined APP_PID (
-        echo 正在停止 DB Migration Tester ^(PID: !APP_PID!^) ...
-        taskkill /PID !APP_PID! >nul 2>&1
-        powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-          "$pidVal = [int]$env:APP_PID; " ^
-          "for ($i = 0; $i -lt 16; $i++) { if (-not (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)) { exit 0 }; Start-Sleep -Milliseconds 250 }; " ^
-          "Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue"
-        set "STOPPED=1"
-    )
-    del /f /q "%PID_FILE%" >nul 2>&1
-)
-
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$procs = Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*db-migration-tester.jar*' }; " ^
-  "if ($procs) { " ^
-  "  foreach ($p in $procs) { " ^
-  "    Write-Host ('正在停止残留进程 PID: ' + $p.ProcessId); " ^
-  "    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue " ^
+  "$port = [int]$env:PORT; $pidFile = $env:PID_FILE; $stoppedIds = @(); " ^
+  "function Stop-ProcGracefully([int]$procId) { " ^
+  "  Write-Host ('正在停止 DB Migration Tester (端口: ' + $port + ', PID: ' + $procId + ') ...'); " ^
+  "  & taskkill /PID $procId *> $null; " ^
+  "  for ($i = 0; $i -lt 16; $i++) { if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { return }; Start-Sleep -Milliseconds 250 }; " ^
+  "  Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue " ^
+  "}; " ^
+  "$allJarProcs = @(Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*db-migration-tester.jar*' }); " ^
+  "$listenPids = @(); " ^
+  "try { $listenPids = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) } catch {}; " ^
+  "if (-not $listenPids -or $listenPids.Count -eq 0) { " ^
+  "  $netLines = netstat -ano -p tcp 2>$null; " ^
+  "  foreach ($line in $netLines) { " ^
+  "    if ($line -match ('^\s*TCP\s+\S+:' + $port + '\s+\S+\s+LISTENING\s+(\d+)\s*$')) { $listenPids += [int]$Matches[1] } " ^
+  "  }; " ^
+  "  $listenPids = @($listenPids | Select-Object -Unique) " ^
+  "}; " ^
+  "$targets = @($allJarProcs | Where-Object { $listenPids -contains [int]$_.ProcessId }); " ^
+  "foreach ($p in $targets) { Stop-ProcGracefully ([int]$p.ProcessId); $stoppedIds += [int]$p.ProcessId }; " ^
+  "if ($stoppedIds.Count -eq 0 -and (Test-Path -LiteralPath $pidFile)) { " ^
+  "  $rawPid = (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1); " ^
+  "  if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) { " ^
+  "    $filePid = [int]$rawPid.Trim(); " ^
+  "    $match = $allJarProcs | Where-Object { [int]$_.ProcessId -eq $filePid } | Select-Object -First 1; " ^
+  "    if ($match) { " ^
+  "      $otherPort = ($match.CommandLine -match '(?:--port=|--server\.port=)(\d+)') -and ([int]$Matches[1] -ne $port); " ^
+  "      if (-not $otherPort) { Stop-ProcGracefully $filePid; $stoppedIds += $filePid } " ^
+  "    } " ^
   "  } " ^
-  "  exit 10 " ^
-  "} else { exit 0 }"
+  "}; " ^
+  "if ($stoppedIds.Count -eq 0) { " ^
+  "  $portArgRe = '(?:--port=|--server\.port=)' + $port + '(?:\s|$|\x22|'')'; " ^
+  "  $cmdTargets = @($allJarProcs | Where-Object { $_.CommandLine -match $portArgRe }); " ^
+  "  foreach ($p in $cmdTargets) { Stop-ProcGracefully ([int]$p.ProcessId); $stoppedIds += [int]$p.ProcessId } " ^
+  "}; " ^
+  "if (Test-Path -LiteralPath $pidFile) { " ^
+  "  $rawPid = (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1); " ^
+  "  $cleanPid = -1; if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) { $cleanPid = [int]$rawPid.Trim() }; " ^
+  "  if ($cleanPid -lt 0 -or ($stoppedIds -contains $cleanPid) -or -not (Get-Process -Id $cleanPid -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue } " ^
+  "}; " ^
+  "if ($stoppedIds.Count -gt 0) { exit 10 } else { exit 0 }"
 if "%ERRORLEVEL%"=="10" set "STOPPED=1"
 
 if "%STOPPED%"=="1" (
-    echo [完成] DB Migration Tester 已关闭。
+    echo [完成] DB Migration Tester ^(端口 %PORT%^) 已关闭。
 ) else (
-    echo [提示] 未发现正在运行的 DB Migration Tester 进程。
+    echo [提示] 未发现监听端口 %PORT% 的 DB Migration Tester 进程。
 )
 
 if not "%NO_PAUSE%"=="1" timeout /t 3 >nul

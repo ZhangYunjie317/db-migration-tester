@@ -66,7 +66,8 @@ public class SqlParameterSampler {
               + FIELD_REGEX
               + ")(?:\\s*,[^()]*)?\\s*\\)$");
   private static final Pattern COND_PATTERN =
-      Pattern.compile("(?i)^(.+?)\\s*(=|>=|<=|>|<|LIKE|BETWEEN|IN)\\s*(.*)$");
+      Pattern.compile(
+          "(?i)^(.+?)\\s*(>=|<=|=|>|<|(?<=\\s|[)\"])(?:LIKE|BETWEEN|IN)\\b(?=\\s|\\(|'|\\?))\\s*(.*)$");
   private static final Pattern IN_PLACEHOLDERS_PATTERN =
       Pattern.compile("^\\(\\s*\\?(?:\\s*,\\s*\\?)*\\s*\\)$");
 
@@ -95,8 +96,8 @@ public class SqlParameterSampler {
     final AtomicInteger seq = new AtomicInteger(1);
     ThreadPoolExecutor pool =
         new ThreadPoolExecutor(
-            4,
-            4,
+            16,
+            16,
             60L,
             TimeUnit.SECONDS,
             new LinkedBlockingQueue<Runnable>(),
@@ -405,7 +406,7 @@ public class SqlParameterSampler {
       String shape = SqlClassifier.stripCommentsAndLiterals(condition)
           .replaceAll("\\b\\d+\\b", "?").replaceAll("\\s+", " ");
       return "参数 " + name + " 无法推导：" + shape.substring(0, Math.min(96, shape.length()))
-          + "；请通过 validate_test_parameters 的 values 提供实际值，IN 集合传数组，日期按 SQL 格式传入";
+          + "；请手动填写参数值 values，IN 集合传数组，日期按 SQL 格式传入";
     }
 
     public Plan(BoundSqlResult v) {
@@ -673,9 +674,13 @@ public class SqlParameterSampler {
       return jo("oracle", leftCount > 0, "gauss", rightCount > 0, "valid", leftCount > 0 && rightCount > 0);
     } finally {
       try {
-        a.rollback();
+        if (!a.getAutoCommit()) {
+          a.rollback();
+        }
       } finally {
-        z.rollback();
+        if (!z.getAutoCommit()) {
+          z.rollback();
+        }
       }
     }
   }
@@ -722,18 +727,27 @@ public class SqlParameterSampler {
 
     // Render one placeholder per foreach. MyBatis calls these __frch_<item>_<index>.
     Map<String, String> collections = new LinkedHashMap<String, String>();
+    String duplicateForeachAlias = null;
     Matcher tags = Pattern.compile("(?is)<foreach\\b[^>]*>").matcher(s(c, "oldScript"));
     while (tags.find()) {
-      Matcher attrs = Pattern.compile("\\b(collection|item)\\s*=\\s*['\"]([\\w.]+)['\"]")
+      Matcher attrs = Pattern.compile("(?i)\\b(collection|item)\\s*=\\s*['\"]([\\w.]+)['\"]")
           .matcher(tags.group());
       Map<String, String> attributes = new LinkedHashMap<String, String>();
       while (attrs.find()) {
-        attributes.put(attrs.group(1), attrs.group(2));
+        attributes.put(attrs.group(1).toLowerCase(Locale.ROOT), attrs.group(2));
       }
       String key = attributes.get("collection");
       String alias = attributes.get("item");
       if (key != null && alias != null) {
-        collections.merge(alias, key, (aName, bName) -> aName.equals(bName) ? aName : "");
+        String prev = collections.get(alias);
+        if (prev == null) {
+          collections.put(alias, key);
+        } else if (!prev.equals(key)) {
+          collections.put(alias, "");
+          if (duplicateForeachAlias == null) {
+            duplicateForeachAlias = alias;
+          }
+        }
       }
     }
     JsonObject seed = base.deepCopy();
@@ -752,19 +766,25 @@ public class SqlParameterSampler {
     }
     String reason = "";
     require(!s(c, "source").equals(s(c, "target")), "需要不同的两端数据源");
-    try (Connection a = connectionManager.connect(s(c, "source"));
-        Connection z = connectionManager.connect(s(c, "target"))) {
-      a.setReadOnly(true);
-      z.setReadOnly(true);
-      a.setAutoCommit(false);
-      z.setAutoCommit(false);
-
+    Connection[] pair =
+        SqlExecutionEngine.connectPair(
+            validateExecutor, connectionManager, s(c, "source"), s(c, "target"), false);
+    try (Connection a = pair[0];
+        Connection z = pair[1]) {
       try {
+        if (duplicateForeachAlias != null) {
+          throw new IllegalArgumentException(
+              "无法识别 foreach 元素 "
+                  + duplicateForeachAlias
+                  + "，请为每个集合使用独立 item 名并传入数组");
+        }
         Plan plan = new Plan(renderer.render(s(c, "oldScript"), seed));
         plan.mapCollections(collections);
         SqlExecutionEngine.QUERY_LIMIT.set(36);
         JsonObject sampled = SqlExecutionEngine.executeQuery(a, plan.sample, props);
-        a.rollback();
+        if (!a.getAutoCommit()) {
+          a.rollback();
+        }
         for (JsonElement row : arr(sampled, "rows")) {
           pool.putIfAbsent(
               plan.fill(row.getAsJsonArray(), arr(sampled, "columns"), base, fixed), "联合采样");
@@ -775,7 +795,9 @@ public class SqlParameterSampler {
       } catch (Exception e) {
         reason = e.getMessage();
         try {
-          a.rollback();
+          if (!a.getAutoCommit()) {
+            a.rollback();
+          }
         } catch (Exception ignored) {
         }
       } finally {
@@ -840,6 +862,7 @@ public class SqlParameterSampler {
 
       if (choices.size() > 0 && max > 1) {
         JsonObject first = obj(choices.get(0).getAsJsonObject(), "params");
+        String firstSql = renderer.render(s(c, "oldScript"), first).sql;
         for (String name : names) {
           if (choices.size() >= max || attempts++ > 20) {
             break;
@@ -850,10 +873,7 @@ public class SqlParameterSampler {
           JsonObject p = first.deepCopy();
           put(p, name, JsonNull.INSTANCE);
           try {
-            if (renderer
-                .render(s(c, "oldScript"), first)
-                .sql
-                .equals(renderer.render(s(c, "oldScript"), p).sql)) {
+            if (firstSql.equals(renderer.render(s(c, "oldScript"), p).sql)) {
               continue;
             }
             JsonObject t = validate(a, z, c, p);

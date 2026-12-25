@@ -7,7 +7,10 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 public final class McpBudgetGuard {
 
@@ -18,10 +21,32 @@ public final class McpBudgetGuard {
   // Compact Gson without pretty-printing and without serializing nulls to save 35%~45% tokens on 128k models
   public static final Gson G_MCP = new GsonBuilder().create();
 
-  private static final String[] TRIMMABLE_ARRAYS =
-      new String[] {"items", "results", "tables", "columns", "commonColumns", "referencedColumns"};
-  private static final String[] TRUNCATABLE_STRINGS =
-      new String[] {"oldScript", "newScript", "sanitizedError"};
+  private static final Set<String> TRIMMABLE_ARRAY_KEYS =
+      new HashSet<String>(
+          Arrays.asList(
+              "items",
+              "results",
+              "rows",
+              "tables",
+              "columns",
+              "commonColumns",
+              "referencedColumns",
+              "referencedCommonColumns",
+              "onlyInOracle",
+              "onlyInGauss",
+              "typeDiffs",
+              "columnMetaDiffs",
+              "candidates"));
+
+  private static final Set<String> TRUNCATABLE_STRING_KEYS =
+      new HashSet<String>(Arrays.asList("oldScript", "newScript", "sanitizedError", "error"));
+
+  private static final Set<String> PRESERVE_DATA_KEYS =
+      new HashSet<String>(Arrays.asList("params", "rows"));
+
+  private static final int INNER_ARRAY_PREFER_MIN_CHARS = 300;
+  private static final String FALLBACK_HINT =
+      "单条对象超出 128k 响应预算，请缩小查询范围或调大 maxResponseChars";
 
   private McpBudgetGuard() {}
 
@@ -34,36 +59,27 @@ public final class McpBudgetGuard {
     JsonObject working = payload.deepCopy();
     int omitted = 0;
 
-    // 1. Trim largest array tails progressively while preserving valid JSON structure
-    boolean shrunk = true;
-    while (G_MCP.toJson(working).length() > maxChars - 180 && shrunk) {
-      shrunk = false;
-      for (String key : TRIMMABLE_ARRAYS) {
-        if (working.has(key) && working.get(key).isJsonArray()) {
-          JsonArray a = working.getAsJsonArray(key);
-          if (a.size() > 1) {
-            int removeCount = Math.max(1, a.size() / 4);
-            for (int i = 0; i < removeCount && a.size() > 1; i++) {
-              a.remove(a.size() - 1);
-              omitted++;
-            }
-            shrunk = true;
-            break;
-          }
-        }
+    // 1. Recursively trim largest trimmable array tails (including nested arrays such as
+    //    tables[*].source.columns, tables[*].target.columns, rows) while keeping valid JSON.
+    while (G_MCP.toJson(working).length() > maxChars - 180) {
+      JsonArray target = findBestTrimmableArray(working);
+      if (target == null || target.size() <= 1) {
+        break;
+      }
+      int removeCount = Math.max(1, target.size() / 4);
+      int before = target.size();
+      for (int i = 0; i < removeCount && target.size() > 1; i++) {
+        target.remove(target.size() - 1);
+        omitted++;
+      }
+      if (target.size() == before) {
+        break;
       }
     }
 
-    // 2. Truncate long string fields if still over budget
+    // 2. Recursively truncate long string fields if still over budget
     if (G_MCP.toJson(working).length() > maxChars - 180) {
-      for (String key : TRUNCATABLE_STRINGS) {
-        if (working.has(key) && working.get(key).isJsonPrimitive()) {
-          String v = working.get(key).getAsString();
-          if (v.length() > 600) {
-            working.addProperty(key, v.substring(0, 600) + "...(truncated)");
-          }
-        }
-      }
+      truncateLongStrings(working, 600);
     }
 
     working.addProperty("truncated", true);
@@ -78,20 +94,138 @@ public final class McpBudgetGuard {
       return new BudgetOutcome(finalJson, true);
     }
 
-    // 3. Hard ceiling fallback — guaranteed never to exceed maxChars
-    int previewLen = Math.max(200, maxChars - 220);
-    String preview = finalJson.substring(0, Math.min(previewLen, finalJson.length()));
-    JsonObject fallback =
+    // 3. Hard ceiling fallback — binary search on actual serialized length so output is
+    //    strictly guaranteed <= maxChars regardless of JSON/Unicode escaping expansion.
+    return new BudgetOutcome(buildBoundedFallback(finalJson, maxChars), true);
+  }
+
+  private static JsonArray findBestTrimmableArray(JsonElement node) {
+    ArrayCandidate best = findBestCandidate(node, null);
+    return best == null ? null : best.array;
+  }
+
+  private static ArrayCandidate findBestCandidate(JsonElement node, String currentKey) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return null;
+    }
+    if (node.isJsonObject()) {
+      ArrayCandidate best = null;
+      for (Map.Entry<String, JsonElement> entry : node.getAsJsonObject().entrySet()) {
+        ArrayCandidate child = findBestCandidate(entry.getValue(), entry.getKey());
+        if (isBetterCandidate(child, best)) {
+          best = child;
+        }
+      }
+      return best;
+    }
+    if (node.isJsonArray()) {
+      JsonArray arr = node.getAsJsonArray();
+      ArrayCandidate bestChild = null;
+      for (JsonElement elem : arr) {
+        ArrayCandidate child = findBestCandidate(elem, null);
+        if (isBetterCandidate(child, bestChild)) {
+          bestChild = child;
+        }
+      }
+      // Prefer trimming large nested arrays (e.g. tables[*].source.columns) before dropping outer entries
+      if (bestChild != null && bestChild.serializedLength >= INNER_ARRAY_PREFER_MIN_CHARS) {
+        return bestChild;
+      }
+      if (arr.size() > 1 && currentKey != null && TRIMMABLE_ARRAY_KEYS.contains(currentKey)) {
+        return new ArrayCandidate(arr, G_MCP.toJson(arr).length());
+      }
+      return bestChild;
+    }
+    return null;
+  }
+
+  private static boolean isBetterCandidate(ArrayCandidate cand, ArrayCandidate currentBest) {
+    if (cand == null) {
+      return false;
+    }
+    if (currentBest == null) {
+      return true;
+    }
+    return cand.serializedLength > currentBest.serializedLength;
+  }
+
+  private static void truncateLongStrings(JsonElement node, int maxLen) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return;
+    }
+    if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+        JsonElement val = entry.getValue();
+        if (val != null
+            && val.isJsonPrimitive()
+            && val.getAsJsonPrimitive().isString()
+            && TRUNCATABLE_STRING_KEYS.contains(entry.getKey())) {
+          String str = val.getAsString();
+          if (str.length() > maxLen) {
+            obj.addProperty(entry.getKey(), str.substring(0, maxLen) + "...(truncated)");
+          }
+        } else {
+          truncateLongStrings(val, maxLen);
+        }
+      }
+    } else if (node.isJsonArray()) {
+      for (JsonElement elem : node.getAsJsonArray()) {
+        truncateLongStrings(elem, maxLen);
+      }
+    }
+  }
+
+  private static String buildBoundedFallback(String sourceJson, int maxChars) {
+    JsonObject base =
         jo(
             "truncated",
             true,
             "budgetChars",
             maxChars,
             "preview",
-            preview,
+            "",
             "nextHint",
-            "单条对象超出 128k 响应预算，请缩小查询范围或调大 maxResponseChars");
-    return new BudgetOutcome(G_MCP.toJson(fallback), true);
+            FALLBACK_HINT);
+    String baseJson = G_MCP.toJson(base);
+    if (baseJson.length() > maxChars) {
+      JsonObject minimal = jo("truncated", true, "budgetChars", maxChars);
+      String minJson = G_MCP.toJson(minimal);
+      if (minJson.length() <= maxChars) {
+        return minJson;
+      }
+      String bare = "{\"truncated\":true}";
+      return bare.length() <= maxChars ? bare : bare.substring(0, Math.max(0, maxChars));
+    }
+
+    int lo = 0;
+    int hi = Math.min(sourceJson.length(), maxChars);
+    String best = baseJson;
+    while (lo <= hi) {
+      int mid = (lo + hi) >>> 1;
+      int end = mid;
+      if (end > 0 && Character.isHighSurrogate(sourceJson.charAt(end - 1))) {
+        end--;
+      }
+      JsonObject candidate =
+          jo(
+              "truncated",
+              true,
+              "budgetChars",
+              maxChars,
+              "preview",
+              sourceJson.substring(0, end),
+              "nextHint",
+              FALLBACK_HINT);
+      String serialized = G_MCP.toJson(candidate);
+      if (serialized.length() <= maxChars) {
+        best = serialized;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
   }
 
   public static JsonObject stripEmptyObject(JsonObject obj) {
@@ -102,6 +236,10 @@ public final class McpBudgetGuard {
     for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
       JsonElement val = e.getValue();
       if (val == null || val.isJsonNull()) {
+        continue;
+      }
+      if (PRESERVE_DATA_KEYS.contains(e.getKey())) {
+        cleaned.add(e.getKey(), val.deepCopy());
         continue;
       }
       if (val.isJsonPrimitive()
@@ -136,6 +274,16 @@ public final class McpBudgetGuard {
 
   public static int clamp(int value, int min, int max) {
     return Math.max(min, Math.min(max, value));
+  }
+
+  private static final class ArrayCandidate {
+    final JsonArray array;
+    final int serializedLength;
+
+    ArrayCandidate(JsonArray array, int serializedLength) {
+      this.array = array;
+      this.serializedLength = serializedLength;
+    }
   }
 
   public static final class BudgetOutcome {

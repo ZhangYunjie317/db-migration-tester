@@ -4,15 +4,18 @@ import static com.dbmigration.tester.util.JsonUtil.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.dbmigration.tester.config.DataDirInitializer;
+import com.dbmigration.tester.config.MigrationProperties;
 import com.dbmigration.tester.engine.SqlExecutionEngine;
 import com.dbmigration.tester.mcp.McpBridgeService;
 import com.dbmigration.tester.report.ReportService;
 import com.dbmigration.tester.service.HttpTestService;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
+import com.dbmigration.tester.util.CryptoService;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.net.InetSocketAddress;
 import java.net.URLEncoder;
@@ -20,14 +23,24 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import org.eclipse.jgit.api.Git;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.SpringApplication;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -236,6 +249,55 @@ class PlatformIntegrationTest {
         ResponseEntity<String> indexResp = restTemplate.getForEntity(baseUrl() + "/", String.class);
         assertEquals(HttpStatus.OK, indexResp.getStatusCode());
         assertNotNull(indexResp.getBody());
+        String rootCache = indexResp.getHeaders().getCacheControl();
+        assertNotNull(rootCache, "Root index must include Cache-Control header");
+        assertTrue(rootCache.contains("no-cache"), "Root index must set no-cache: " + rootCache);
+
+        ResponseEntity<String> indexHtmlResp =
+                restTemplate.getForEntity(baseUrl() + "/index.html", String.class);
+        assertEquals(HttpStatus.OK, indexHtmlResp.getStatusCode());
+        String indexHtmlCache = indexHtmlResp.getHeaders().getCacheControl();
+        assertNotNull(indexHtmlCache);
+        assertTrue(indexHtmlCache.contains("no-cache"), "/index.html must set no-cache: " + indexHtmlCache);
+
+        Matcher assetMatcher = Pattern.compile("(/assets/[^\"'\\s>]+)").matcher(indexHtmlResp.getBody());
+        if (assetMatcher.find()) {
+            String assetPath = assetMatcher.group(1);
+            ResponseEntity<String> assetResp =
+                    restTemplate.getForEntity(baseUrl() + assetPath, String.class);
+            assertEquals(HttpStatus.OK, assetResp.getStatusCode(), "Asset fetch failed: " + assetPath);
+            String assetCache = assetResp.getHeaders().getCacheControl();
+            assertNotNull(assetCache, "/assets/** must include Cache-Control");
+            assertTrue(assetCache.contains("public"), "Expected public cache header: " + assetCache);
+            assertTrue(assetCache.contains("max-age=31536000"), "Expected 1-year max-age: " + assetCache);
+            assertTrue(assetCache.contains("immutable"), "Expected immutable directive: " + assetCache);
+        }
+
+        // 1b. GET on POST-only REST endpoint returns 405 Method Not Allowed; bad JSON field types return clear 400
+        ResponseEntity<String> methodNotAllowed =
+                restTemplate.getForEntity(baseUrl() + "/api/state", String.class);
+        assertEquals(HttpStatus.METHOD_NOT_ALLOWED, methodNotAllowed.getStatusCode());
+        assertNotNull(methodNotAllowed.getHeaders().getFirst(HttpHeaders.ALLOW));
+
+        HttpHeaders jsonHeaders = new HttpHeaders();
+        jsonHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> badIdType =
+                restTemplate.exchange(
+                        baseUrl() + "/api/record",
+                        HttpMethod.POST,
+                        new HttpEntity<String>("{\"id\":{}}", jsonHeaders),
+                        String.class);
+        assertEquals(HttpStatus.BAD_REQUEST, badIdType.getStatusCode());
+        assertTrue(s(parse(badIdType.getBody()), "error").contains("字段类型无效: id"), badIdType.getBody());
+
+        ResponseEntity<String> badPendingType =
+                restTemplate.exchange(
+                        baseUrl() + "/api/cases/query",
+                        HttpMethod.POST,
+                        new HttpEntity<String>("{\"pending\":{}}", jsonHeaders),
+                        String.class);
+        assertEquals(HttpStatus.BAD_REQUEST, badPendingType.getStatusCode());
+        assertTrue(s(parse(badPendingType.getBody()), "error").contains("字段类型无效: pending"), badPendingType.getBody());
 
         JsonObject initialState = postApi("state", new JsonObject());
         assertEquals("0.6.0", s(initialState, "version"));
@@ -263,7 +325,7 @@ class PlatformIntegrationTest {
                 IllegalArgumentException.class,
                 () -> stateService.deleteItem("drivers", "builtin-oracle-ojdbc8"));
 
-        // 2. Upload H2 driver with URI-encoded Chinese filename (open POST without token)
+        // 2. Upload H2 driver with URI-encoded Chinese filename (NO X-Trusted header required!)
         Path h2Jar = Paths.get("versions/v0.2.1-reconstructed/lib/h2-2.2.224.jar").toAbsolutePath();
         assertTrue(Files.exists(h2Jar), "Reference H2 jar missing at " + h2Jar);
         byte[] jarBytes = Files.readAllBytes(h2Jar);
@@ -271,7 +333,6 @@ class PlatformIntegrationTest {
         upHeaders.set("X-Driver-Name", URLEncoder.encode("集成测试驱动-h2.jar", "UTF-8"));
         upHeaders.set("X-Name-Encoding", "uri");
         upHeaders.set("X-Driver-Class", "org.h2.Driver");
-        upHeaders.set("X-Trusted", "true");
         ResponseEntity<String> upResp =
                 restTemplate.exchange(
                         baseUrl() + "/api/upload",
@@ -281,6 +342,18 @@ class PlatformIntegrationTest {
         assertEquals(HttpStatus.OK, upResp.getStatusCode());
         JsonObject driver = parse(upResp.getBody());
         assertEquals("集成测试驱动-h2.jar", s(driver, "name"));
+
+        // 2b. Orphan JAR cleanup when DB insert fails (driver name > 512 chars)
+        Path driversDir = tempRoot.resolve("data").resolve("drivers");
+        long jarsBeforeFailedUpload = Files.list(driversDir).count();
+        String overlongName = repeatStr("a", 520) + ".jar";
+        assertThrows(
+                RuntimeException.class,
+                () -> stateService.uploadDriver(overlongName, "org.h2.Driver", null, false, jarBytes));
+        assertEquals(
+                jarsBeforeFailedUpload,
+                Files.list(driversDir).count(),
+                "Failed driver DB insert must delete uploaded orphan JAR");
 
         // 3. Create dual H2 datasources via /api/save & verify connection + hidden password
         String oraUrl = "jdbc:h2:" + tempRoot.resolve("ora").toAbsolutePath();
@@ -457,12 +530,12 @@ class PlatformIntegrationTest {
                                     "gaussBase", mockBase,
                                     "headers", new JsonObject(),
                                     "body", "{\"a\":1}"));
-            JsonObject apiRun = postApi("apiRun", jo("id", s(apiItem, "id"), "confirm", true));
+            JsonObject apiRun = postApi("apiRun", jo("id", s(apiItem, "id")));
             assertEquals("响应一致", s(apiRun, "status"));
 
             JsonArray batchApiIds = new JsonArray();
             batchApiIds.add(s(apiItem, "id"));
-            JsonObject apiBatchResp = postApi("apiBatchRun", jo("ids", batchApiIds, "confirm", true));
+            JsonObject apiBatchResp = postApi("apiBatchRun", jo("ids", batchApiIds));
             assertEquals(1, n(apiBatchResp, "total", -1));
             assertEquals(1, n(apiBatchResp, "passed", -1));
             assertEquals(0, n(apiBatchResp, "failed", -1));
@@ -638,7 +711,7 @@ class PlatformIntegrationTest {
 
         verifyDraftWorkflow(mcpHeaders, s1, s2);
 
-        // 10. All 4 report exports
+        // 10. All 4 report exports + HTTP format validation / case-insensitive / charset
         JsonArray expIds = new JsonArray();
         expIds.add(s(passRun, "id"));
         for (String fmt : new String[] {"xlsx", "pdf", "html", "json"}) {
@@ -646,14 +719,50 @@ class PlatformIntegrationTest {
             assertTrue(bytes.length > 50, "Report too small for " + fmt);
         }
 
-        // 11. Open POST to /api/branches and /api/commits on current repo
+        HttpHeaders reportHeaders = new HttpHeaders();
+        reportHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> badFmtResp =
+                restTemplate.exchange(
+                        baseUrl() + "/api/report/csv",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(G.toJson(jo()), reportHeaders),
+                        String.class);
+        assertEquals(HttpStatus.BAD_REQUEST, badFmtResp.getStatusCode());
+        assertEquals("格式不支持", s(parse(badFmtResp.getBody()), "error"));
+
+        ResponseEntity<String> jsonReportResp =
+                restTemplate.exchange(
+                        baseUrl() + "/api/report/JSON",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(G.toJson(jo("ids", expIds)), reportHeaders),
+                        String.class);
+        assertEquals(HttpStatus.OK, jsonReportResp.getStatusCode());
+        assertEquals("application/json;charset=utf-8", jsonReportResp.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE));
+        assertEquals(
+                "attachment; filename=migration-report.json",
+                jsonReportResp.getHeaders().getFirst(HttpHeaders.CONTENT_DISPOSITION));
+
+        // 11. Open POST to /api/branches and /api/commits on a git repo (worktree-safe)
+        String gitRepoPath;
+        if (Files.isDirectory(Paths.get(".git"))) {
+            gitRepoPath = new File(".").getAbsolutePath();
+        } else {
+            Path tempRepo = tempRoot.resolve("it-git-repo");
+            Files.createDirectories(tempRepo);
+            try (Git git = Git.init().setDirectory(tempRepo.toFile()).setInitialBranch("main").call()) {
+                Files.write(tempRepo.resolve("README.md"), "test".getBytes(StandardCharsets.UTF_8));
+                git.add().addFilepattern(".").call();
+                git.commit().setAuthor("Tester", "tester@corp.local").setMessage("init").call();
+            }
+            gitRepoPath = tempRepo.toAbsolutePath().toString();
+        }
         HttpHeaders h = new HttpHeaders();
         h.setContentType(MediaType.APPLICATION_JSON);
         ResponseEntity<String> branchesResp =
                 restTemplate.exchange(
                         baseUrl() + "/api/branches",
                         HttpMethod.POST,
-                        new HttpEntity<String>(G.toJson(jo("path", new File(".").getAbsolutePath())), h),
+                        new HttpEntity<String>(G.toJson(jo("path", gitRepoPath)), h),
                         String.class);
         assertEquals(HttpStatus.OK, branchesResp.getStatusCode());
         JsonArray branches = parseElement(branchesResp.getBody()).getAsJsonArray();
@@ -663,7 +772,7 @@ class PlatformIntegrationTest {
                 restTemplate.exchange(
                         baseUrl() + "/api/commits",
                         HttpMethod.POST,
-                        new HttpEntity<String>(G.toJson(jo("path", new File(".").getAbsolutePath())), h),
+                        new HttpEntity<String>(G.toJson(jo("path", gitRepoPath)), h),
                         String.class);
         assertEquals(HttpStatus.OK, commitsResp.getStatusCode());
         JsonArray commits = parseElement(commitsResp.getBody()).getAsJsonArray();
@@ -762,5 +871,90 @@ class PlatformIntegrationTest {
             sb.append(s);
         }
         return sb.toString();
+    }
+
+    @Test
+    void cliArgsMappingCryptoPlaintextLegacyDecryptAndJsonUtilSafety() throws Exception {
+        // 1. CLI --data= & --migration.data= mapping
+        List<String> mappedData =
+                MigrationTesterApplication.translateCliArgs(
+                        new String[] {"--port=18089", "--bind=127.0.0.1", "--data=/tmp/custom data"});
+        assertTrue(mappedData.contains("--server.port=18089"));
+        assertTrue(mappedData.contains("--server.address=127.0.0.1"));
+        assertTrue(mappedData.contains("--migration.data-dir=/tmp/custom data"));
+
+        List<String> mappedLegacy =
+                MigrationTesterApplication.translateCliArgs(
+                        new String[] {"--migration.data=/var/mig-data"});
+        assertTrue(mappedLegacy.contains("--migration.data-dir=/var/mig-data"));
+        assertTrue(mappedLegacy.contains("--server.address=0.0.0.0"));
+
+        // Verify DataDirInitializer is registered exactly once via META-INF/spring.factories
+        SpringApplication probeApp = new SpringApplication(MigrationTesterApplication.class);
+        long initCount =
+                probeApp.getInitializers().stream()
+                        .filter(i -> i instanceof DataDirInitializer)
+                        .count();
+        assertEquals(1L, initCount, "DataDirInitializer must be registered exactly once");
+
+        // 2. CryptoService: plaintext write without creating local.key + legacy AES-GCM decrypt compatibility
+        Path cryptoDir = Files.createTempDirectory("dmt-crypto-test-");
+        MigrationProperties cryptoProps = new MigrationProperties();
+        cryptoProps.setDataDir(cryptoDir.toString());
+        CryptoService cs = new CryptoService(cryptoProps);
+
+        assertEquals("plain#Pass=123", cs.encrypt("plain#Pass=123"));
+        assertEquals("", cs.encrypt(null));
+        assertFalse(
+                Files.exists(cryptoDir.resolve("local.key")),
+                "CryptoService must NEVER auto-create local.key");
+        assertEquals("plain#Pass=123", cs.decrypt("plain#Pass=123"));
+        assertEquals("", cs.decrypt(null));
+        assertEquals("", cs.decrypt(""));
+
+        // Write a legacy 16-byte local.key and encrypt a password with old AES-GCM format
+        byte[] legacyKey = new byte[16];
+        new SecureRandom().nextBytes(legacyKey);
+        Files.write(cryptoDir.resolve("local.key"), legacyKey);
+
+        byte[] iv = new byte[12];
+        new SecureRandom().nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(
+                Cipher.ENCRYPT_MODE,
+                new SecretKeySpec(legacyKey, "AES"),
+                new GCMParameterSpec(128, iv));
+        byte[] enc = cipher.doFinal("LegacySecret!2026".getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(iv.length + enc.length);
+        baos.write(iv);
+        baos.write(enc);
+        String legacyCiphertext = Base64.getEncoder().encodeToString(baos.toByteArray());
+
+        assertEquals("LegacySecret!2026", cs.decrypt(legacyCiphertext));
+        // Plaintext stored after upgrade still passes through verbatim even when local.key exists
+        assertEquals("NewPlaintextPass", cs.decrypt("NewPlaintextPass"));
+        assertEquals("shortB64==", cs.decrypt("shortB64=="));
+
+        // 3. JsonUtil: disableHtmlEscaping & strict type safety
+        String serialized = G_COMPACT.toJson(jo("sql", "WHERE ID=900 AND a < 10 AND b > 1 AND c = 'x&y'"));
+        assertTrue(serialized.contains("ID=900"));
+        assertTrue(serialized.contains("a < 10"));
+        assertTrue(serialized.contains("b > 1"));
+        assertTrue(serialized.contains("'x&y'"));
+        assertFalse(serialized.contains("\\u003d"));
+        assertFalse(serialized.contains("\\u003c"));
+        assertFalse(serialized.contains("\\u003e"));
+
+        JsonObject badTypes = parse("{\"id\":{},\"flag\":[],\"num\":{}}");
+        IllegalArgumentException exS =
+                assertThrows(IllegalArgumentException.class, () -> s(badTypes, "id"));
+        assertTrue(exS.getMessage().contains("字段类型无效: id"));
+        IllegalArgumentException exB =
+                assertThrows(IllegalArgumentException.class, () -> b(badTypes, "flag"));
+        assertTrue(exB.getMessage().contains("字段类型无效: flag"));
+        IllegalArgumentException exN =
+                assertThrows(IllegalArgumentException.class, () -> n(badTypes, "num", 10));
+        assertTrue(exN.getMessage().contains("字段类型无效: num"));
+        assertThrows(IllegalArgumentException.class, () -> parse("[1,2,3]"));
     }
 }

@@ -44,7 +44,8 @@ public class JdbcConnectionManager {
 
   public static final String BUILTIN_CLASSPATH_FILE = "builtin:classpath";
   private static final Logger log = LoggerFactory.getLogger(JdbcConnectionManager.class);
-  private static final int MAX_IDLE_PER_SOURCE = 12;
+  private static final int MAX_POOL_SIZE = 16;
+  private static final int MAX_IDLE_PER_SOURCE = MAX_POOL_SIZE;
   private static final long IDLE_TTL_MS = 5L * 60L * 1000L;
   private static final long VERIFY_GRACE_MS = 30L * 1000L;
   private static final long EVICT_INTERVAL_SEC = 60L;

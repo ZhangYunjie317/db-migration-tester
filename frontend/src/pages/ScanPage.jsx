@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { prettyJson } from '../utils/jsonExact';
+import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from '../components/Badge';
 import JobList from '../components/JobList';
 
@@ -251,6 +252,7 @@ export default function ScanPage({
                 type="button"
                 className="quiet"
                 disabled={busyKey === `loadCommits:${x.id}`}
+                aria-busy={busyKey === `loadCommits:${x.id}` ? 'true' : undefined}
                 onClick={() => handleLoadCommits(x)}
               >
                 读取 Commit
@@ -367,6 +369,7 @@ export default function ScanPage({
           type="button"
           className="primary"
           disabled={busyKey === 'scan'}
+          aria-busy={busyKey === 'scan' ? 'true' : undefined}
           onClick={handleScan}
         >
           扫描所选微服务
@@ -401,6 +404,7 @@ export default function ScanPage({
             type="button"
             className="primary"
             disabled={busyKey === 'importCases'}
+            aria-busy={busyKey === 'importCases' ? 'true' : undefined}
             onClick={handleImport}
           >
             将勾选变更加入测试用例
@@ -444,13 +448,13 @@ export default function ScanPage({
                       {x.name}
                       <br />
                       <span className="muted">
-                        {x.service} · {x.path}
+                        {joinMetaParts(x.service, x.path)}
                       </span>
                     </td>
                     <td>
                       <Badge text={x.status} />
                     </td>
-                    <td>
+                    <td className="cell-actions">
                       <button
                         type="button"
                         className="quiet"
