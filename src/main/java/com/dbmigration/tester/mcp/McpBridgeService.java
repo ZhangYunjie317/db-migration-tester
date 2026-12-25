@@ -98,8 +98,8 @@ public class McpBridgeService {
   private static final String DEFAULT_GUIDE =
       "128k高效工作流："
           + "1)扫改: list_services→list_git_commits→scan_sql_changes(waitSeconds=10,autoImport=true)；"
-          + "2)排障: get_pending_cases→get_case_detail(includeMeta=true一步取表差)；"
-          + "3)取参执行: generate_test_parameters(caseIds≤20)或query_test_data(side=both)探数，"
+          + "2)排障: get_pending_cases(scope=ai)→get_case_detail(includeMeta=true一步取表差)；"
+          + "3)取参执行: 无参查询直接 run_select_tests，静态常量用 values._constants；generate_test_parameters(caseIds≤20)或query_test_data(side=both)探数，"
           + "已知参数调validate_test_parameters(runImmediately=true，支持items≤20)或run_select_tests(caseIds≤20)；"
           + "4)改写与DML: compare_ad_hoc_sql双库沙箱，run_dml_rollback(强制回滚0提交)实测DML，正式写入须create_dml_task转网页审核。";
 
@@ -2269,6 +2269,7 @@ public class McpBridgeService {
       synchronized (caseValidateLock) {
         saved.addProperty("pending", false);
         saved.addProperty("status", "参数已就绪");
+        saved.addProperty("origin", b(validRes, "bothEmpty") ? "已接受双空，未覆盖有效数据" : "DevAgent 双端验证通过");
         if (s(saved, "review").startsWith("待 DevAgent")) saved.remove("review");
         saved.remove("confirmWrite");
         saved.remove("confirmRisk");
@@ -2420,6 +2421,12 @@ public class McpBridgeService {
     if (System.nanoTime() - deadline >= 0) {
       return jo("readyToRun", false, "deferred", true, "nextHint", "时间不足，仅对未处理的编号另起小批次");
     }
+    require(!StateService.excluded(c), "用例已处理，恢复后再取参");
+    if (!StateService.needsParameters(c) && isBothSidesSelect(c)) {
+      JsonObject run = runSingleSelectCase(cid, jo());
+      return jo("draftId", cid, "readyToRun", true, "run", run,
+          "status", s(run, "status"), "nextHint", "无参查询已执行，无需再次执行");
+    }
     JsonObject gen = sqlParameterSampler.generate(c, 1, null, deadline);
     JsonArray candidates = arr(gen, "candidates");
     JsonObject row = candidates.size() > 0 ? candidates.get(0).getAsJsonObject() : new JsonObject();
@@ -2456,6 +2463,9 @@ public class McpBridgeService {
     draft.add("params", obj(row, "params").deepCopy());
     draft.addProperty("pending", false);
     draft.addProperty("status", "参数已就绪");
+    draft.addProperty("origin", s(row, "note"));
+    draft.add("trials", arr(gen, "trials"));
+    if (s(draft, "review").startsWith("待 DevAgent")) draft.remove("review");
     draft.remove("confirmWrite");
     draft.remove("confirmRisk");
     stateService.updateCaseParams(c, draft);
@@ -2577,10 +2587,7 @@ public class McpBridgeService {
       }
       require("SELECT".equals(sqlKind), "写操作请使用 create_dml_task 转交网页审核");
     }
-    if (b(c, "pending") && obj(c, "params").size() == 0
-        && !(s(c, "oldScript") + s(c, "newScript")).matches("(?is).*(#\\{|\\$\\{|[?]|<(if|when|foreach|bind)\\b).*")) {
-      c.addProperty("pending", false);
-    }
+    if (!StateService.needsParameters(c)) c.addProperty("pending", false);
     String skip = sqlExecutionEngine.skipReason(c);
     require(
         skip.isEmpty() && !b(c, "pending"),

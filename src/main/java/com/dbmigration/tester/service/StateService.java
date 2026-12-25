@@ -811,8 +811,7 @@ public class StateService {
       if (!exists) {
         String sql = s(c, "oldScript") + " " + s(c, "newScript");
         boolean incomplete = s(c, "oldScript").trim().isEmpty() || s(c, "newScript").trim().isEmpty();
-        boolean needs = sql.contains("#{") || sql.contains("${") || sql.contains("?")
-            || sql.matches("(?is).*<(if|when|foreach|bind)\\b.*");
+        boolean needs = needsParameters(c);
         c.addProperty("pending", incomplete || needs);
         c.addProperty("status", incomplete ? "待人工处理" : needs ? "待 DevAgent 补充" : "待执行");
         c.addProperty("origin", incomplete ? "缺少一侧 SQL" : sql.contains("${") ?
@@ -845,6 +844,12 @@ public class StateService {
       updateCaseParams(previous, next);
     }
     return jo("updated", ids.size(), "decision", decision);
+  }
+
+  public static boolean needsParameters(JsonObject c) {
+    String sql = s(c, "oldScript") + " " + s(c, "newScript");
+    return sql.contains("#{") || sql.contains("${") || SqlClassifier.stripCommentsAndLiterals(sql).contains("?")
+        || sql.matches("(?is).*<(if|when|foreach|bind)\\b.*");
   }
 
   public static boolean excluded(JsonObject c) {

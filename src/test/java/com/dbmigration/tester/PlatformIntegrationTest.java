@@ -206,6 +206,30 @@ class PlatformIntegrationTest {
         assertEquals(2, n(snapshot, "passed", -1), snapshot.toString());
         assertEquals(1, n(snapshot, "skipped", -1));
         assertFalse(b(stateService.getItem("cases", legacy), "pending"));
+        String auto = id(), noArgs = id();
+        String lookup = "SELECT id FROM sample_row WHERE id=#{id} AND label='A AND B'";
+        String empty = "SELECT id FROM sample_row WHERE label='NONE'";
+        taskService.importScanCases(jo("items", Arrays.asList(
+                jo("id", auto, "name", "auto", "oldScript", lookup, "newScript", lookup,
+                        "source", s(left, "id"), "target", s(right, "id"), "params", jo()),
+                jo("id", noArgs, "name", "empty", "oldScript", empty, "newScript", empty,
+                        "source", s(left, "id"), "target", s(right, "id"), "params", jo()))));
+        assertEquals("待 DevAgent 补充", s(stateService.getItem("cases", auto), "status"));
+        assertFalse(b(stateService.getItem("cases", noArgs), "pending"));
+        JsonObject autoTask = postApi("start", jo("type", "执行", "autoSample", true,
+                "ids", Arrays.asList(auto, noArgs)));
+        for (int i = 0; i < 100; i++) {
+            snapshot = obj(postApi("logs", jo("id", s(autoTask, "id"))), "task");
+            if ("完成".equals(s(snapshot, "state"))) break;
+            Thread.sleep(100);
+        }
+        assertEquals(1, n(snapshot, "passed", -1), snapshot.toString());
+        assertEquals(1, n(snapshot, "empty", -1), snapshot.toString());
+        assertEquals(7, n(obj(stateService.getItem("cases", auto), "params"), "id", -1));
+        JsonObject accepted = callMcpTool(headers, "validate_test_parameters",
+                jo("caseId", noArgs, "values", jo(), "allowEmpty", true, "runImmediately", true));
+        assertTrue(s(accepted, "diagnosis").contains("label"), accepted.toString());
+        assertEquals("空结果一致", s(obj(accepted, "run"), "status"));
         assertFalse(b(stateService.getItem("cases", cid), "pending"));
     }
 

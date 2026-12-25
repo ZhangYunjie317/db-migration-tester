@@ -978,6 +978,10 @@ public class SqlExecutionEngine {
       r = doRun(c, oldBound, newBound);
     }
     r.addProperty("type", typ);
+    if ("SELECT".equals(typ) && "测试失败".equals(s(r, "status"))) {
+      if ("Oracle".equals(s(r, "side"))) r.addProperty("status", "原 SQL 执行失败");
+      if ("GaussDB".equals(s(r, "side"))) r.addProperty("status", "迁移后 SQL 执行失败");
+    }
     boolean retry = false;
 
     if ("SELECT".equals(typ) && r.has("comparison")) {

@@ -735,7 +735,8 @@ public class TaskService {
         }
       } else {
         JsonObject runCase = c.deepCopy();
-        if (b(q, "autoSample") && b(c, "pending")) {
+        if (!StateService.needsParameters(c)) runCase.addProperty("pending", false);
+        if (b(q, "autoSample") && b(runCase, "pending")) {
           require(stateService.getItem("cases", key).equals(c), "用例已被编辑");
           JsonObject gen;
           try {
