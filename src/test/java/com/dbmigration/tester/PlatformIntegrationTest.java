@@ -759,6 +759,13 @@ class PlatformIntegrationTest {
         assertFalse(b(miss, "valid"));
         assertEquals(20, n(obj(stateService.getItem("cases", draftId1), "params"), "id", -1));
 
+        assertTrue(b(miss, "bothEmpty"));
+        JsonObject decision = callMcpTool(mcpHeaders, "mark_case_status",
+                jo("caseId", draftId1, "decision", "已忽略", "note", "demo"));
+        assertEquals(1, n(decision, "updated", 0));
+        assertEquals("已忽略", s(stateService.getItem("cases", draftId1), "review"));
+        callMcpTool(mcpHeaders, "mark_case_status", jo("caseId", draftId1, "decision", "恢复", "note", "demo"));
+        assertEquals(2, arr(stateService.getItem("cases", draftId1), "reviewHistory").size());
         // Execute batch run_select_tests with draftId1 and diffCase
         JsonArray batchCaseIds = new JsonArray();
         batchCaseIds.add(draftId1);

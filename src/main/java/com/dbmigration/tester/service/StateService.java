@@ -837,7 +837,7 @@ public class StateService {
     for (JsonElement id : ids) {
       JsonObject previous = getItem("cases", id.getAsString());
       JsonObject next = previous.deepCopy();
-      JsonArray events = arr(next, "reviewHistory");
+      JsonArray events = com.dbmigration.tester.util.JsonUtil.arr(next, "reviewHistory");
       events.add(jo("time", now(), "by", ai ? "DevAgent" : "网页", "decision", decision, "note", note));
       next.add("reviewHistory", events);
       next.addProperty("review", "恢复".equals(decision) ? "" : decision);
