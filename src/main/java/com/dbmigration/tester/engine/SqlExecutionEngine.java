@@ -968,8 +968,8 @@ public class SqlExecutionEngine {
       }
 
       String status;
-      if (x == 0 || y == 0) {
-        status = "待确认";
+      if (x != y) {
+        status = "数据差异";
       } else if (!b(d, "structureEqual")) {
         status = "结构待确认";
       } else if (x != y || !b(d, "rowsEqual")) {
@@ -977,7 +977,7 @@ public class SqlExecutionEngine {
       } else if (b(d, "truncated")) {
         status = "部分验证";
       } else {
-        status = "执行通过";
+        status = x == 0 ? "空结果一致" : "执行通过";
       }
       r.addProperty("status", status);
 
@@ -1102,7 +1102,7 @@ public class SqlExecutionEngine {
         try (Connection a = pair[0];
             Connection z = pair[1]) {
           JsonObject check = sampler.validate(a, z, c, obj(c, "params"));
-          require(b(check, "valid"), "参数未双端命中，请重新取参");
+          require(b(check, "valid") || b(check, "bothEmpty"), "参数未双端命中，请重新取参");
         }
         return "";
       } catch (Exception e) {

@@ -1110,6 +1110,7 @@ public class McpBridgeService {
             propsOf(
                 prop("caseId", "string", "用例ID", compact),
                 propObj("values", "参数键值对(日期用$type:date/timestamp/decimal)", compact),
+                propBool("allowEmpty", "明确接受双空查询并保存，默认关闭", compact),
                 propBool("saveDraft", "验证通过自动原位保存，默认true", compact),
                 propBool("runImmediately", "验证通过顺手执行SELECT，默认false", compact),
                 propObj("compareOptions", "比对选项(ignoreMidnightTime/emptyStringAsNull/numericTolerance/ignoreColumns)", compact),
@@ -2128,6 +2129,7 @@ public class McpBridgeService {
                       JsonObject itemReq = el.getAsJsonObject().deepCopy();
                       itemCid = s(itemReq, "caseId").trim();
                       require(!itemCid.isEmpty(), "缺少参数 caseId");
+                      if (!itemReq.has("allowEmpty")) itemReq.addProperty("allowEmpty", b(q, "allowEmpty"));
                       if (!itemReq.has("saveDraft")) {
                         itemReq.addProperty("saveDraft", defaultSaveDraft);
                       }
@@ -2229,6 +2231,10 @@ public class McpBridgeService {
           Connection z = pair[1]) {
         JsonObject rawValid = sqlParameterSampler.validate(a, z, testCopy, values);
         validRes = rawValid == null ? new JsonObject() : rawValid.deepCopy();
+        if (b(validRes, "bothEmpty")) {
+          validRes.addProperty("diagnosis", sqlParameterSampler.diagnoseEmpty(a, testCopy, values));
+          validRes.addProperty("valid", b(q, "allowEmpty"));
+        }
       }
     } catch (Exception e) {
       String raw = e.getMessage() != null ? e.getMessage() : e.toString();
@@ -2252,7 +2258,9 @@ public class McpBridgeService {
     boolean isValid = b(validRes, "valid");
     validRes.addProperty("readyToRun", false);
     if (!isValid) {
-      validRes.addProperty("nextHint", "未双端命中，原用例保持不变，请核对参数");
+      validRes.addProperty("nextHint", b(validRes, "bothEmpty")
+          ? "双端均为空，未覆盖有效数据，原参数保留。核对 diagnosis；接受空结果可传 allowEmpty=true"
+          : "未双端命中，原参数保留，请检查两库数据和条件");
       return validRes;
     }
 
@@ -2490,7 +2498,8 @@ public class McpBridgeService {
                     String bucket =
                         ("执行通过".equals(st) || "测试通过".equals(st))
                             ? "passed"
-                            : "数据差异".equals(st) ? "review" : "failed";
+                            : "空结果一致".equals(st) ? "empty"
+                            : st.contains("差异") || st.contains("待确认") || "部分验证".equals(st) ? "review" : "failed";
                     return new BatchCaseOutcome(bucket, runSummary);
                   } catch (IllegalArgumentException e) {
                     return new BatchCaseOutcome(
@@ -2527,9 +2536,12 @@ public class McpBridgeService {
     int review = 0;
     int failed = 0;
     int skipped = 0;
+    int empty = 0;
     for (Future<BatchCaseOutcome> f : futures) {
       BatchCaseOutcome outcome = unwrapFuture(f);
-      if ("passed".equals(outcome.bucket)) {
+      if ("empty".equals(outcome.bucket)) {
+        empty++;
+      } else if ("passed".equals(outcome.bucket)) {
         passed++;
       } else if ("review".equals(outcome.bucket)) {
         review++;
@@ -2542,17 +2554,8 @@ public class McpBridgeService {
     }
     return jo(
         "total",
-        ids.size(),
-        "passed",
-        passed,
-        "review",
-        review,
-        "failed",
-        failed,
-        "skipped",
-        skipped,
-        "results",
-        results);
+        ids.size(), "empty", empty, "passed", passed, "review", review,
+        "failed", failed, "skipped", skipped, "results", results);
   }
 
   private JsonObject runSingleSelectCase(String cid, JsonObject q) throws Exception {
@@ -2707,10 +2710,8 @@ public class McpBridgeService {
     int y = n(z, "count", 0);
 
     String status;
-    if (x == 0 && y == 0) {
-      status = "空结果待确认";
-    } else if (x == 0 || y == 0) {
-      status = "待确认";
+    if (x != y) {
+      status = "数据差异";
     } else if (!b(d, "structureEqual")) {
       status = "结构待确认";
     } else if (x != y || !b(d, "rowsEqual")) {
@@ -2718,7 +2719,7 @@ public class McpBridgeService {
     } else if (b(d, "truncated")) {
       status = "部分验证";
     } else {
-      status = "执行通过";
+      status = x == 0 ? "空结果一致" : "执行通过";
     }
 
     String diff =

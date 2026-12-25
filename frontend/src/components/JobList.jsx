@@ -37,7 +37,7 @@ export default function JobList({
         const statusSummary = [x.error, x.current].filter(Boolean).join(' · ');
         const counters =
           x.type === '执行' && x.passed !== undefined
-            ? ` 通过 ${x.passed || 0} · 待核查 ${x.review || 0} · 失败 ${x.failed || 0} · 跳过 ${x.skipped || 0}`
+            ? ` 通过 ${x.passed || 0} · 空结果一致 ${x.empty || 0} · 待补充 ${x.pending || 0} · 待核查 ${x.review || 0} · 失败 ${x.failed || 0} · 跳过 ${x.skipped || 0}`
             : x.type === '参数'
               ? ` 待补充 ${x.pending || 0}`
               : '';

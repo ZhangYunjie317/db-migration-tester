@@ -791,6 +791,41 @@ public class SqlParameterSampler {
     }
   }
 
+  // Probe only mandatory top-level literal equalities on one simple table.
+  private String fixedCondition(Connection db, String sql) {
+    try {
+      if (!"SELECT".equals(SqlClassifier.kind(sql)) || sql.contains("--") || sql.contains("/*")) return "";
+      int from = DmlVerifier.findTopLevelKeyword(sql, 0, "FROM");
+      int where = DmlVerifier.findTopLevelKeyword(sql, 0, "WHERE");
+      if (from < 0 || where <= from) return "";
+      String table = sql.substring(from + 4, where).trim();
+      String filter = sql.substring(where + 5);
+      if (!table.matches("[a-zA-Z_]\\w*(?:\\.\\w+)?(?:\\s+\\w+)?")
+          || DmlVerifier.findTopLevelKeyword(filter, 0, "OR") >= 0
+          || Pattern.compile("(?i)\\b(UNION|INTERSECT|MINUS|EXCEPT)\\b").matcher(filter).find()) return "";
+      int probes = 0;
+      for (String part : Plan.conditions(filter)) {
+        String term = part.trim();
+        if (!term.matches("[a-zA-Z_]\\w*(?:\\.\\w+)?\\s*=\\s*'[\\w -]{1,64}'")) continue;
+        if (++probes > 4) break;
+        try (java.sql.PreparedStatement st = db.prepareStatement("SELECT 1 FROM " + table + " WHERE " + term)) {
+          st.setMaxRows(1);
+          st.setQueryTimeout(2);
+          try (java.sql.ResultSet rs = st.executeQuery()) {
+            if (!rs.next()) return "源库固定条件 " + term + " 无记录，调整绑定值无法命中";
+          }
+        }
+      }
+    } catch (Exception ignored) {
+      // A failed probe is never evidence of an empty table.
+    }
+    return "";
+  }
+
+  public String diagnoseEmpty(Connection db, JsonObject c, JsonObject values) {
+    return fixedCondition(db, renderer.render(s(c, "oldScript"), values).sql);
+  }
+
   public JsonObject validate(
       final Connection a, final Connection z, JsonObject c, JsonObject p) throws Exception {
     BoundSqlResult x = renderer.render(s(c, "oldScript"), p);
@@ -872,7 +907,9 @@ public class SqlParameterSampler {
       }
       int leftCount = nx == null ? 0 : nx;
       int rightCount = ny == null ? 0 : ny;
-      return jo("oracle", leftCount > 0, "gauss", rightCount > 0, "valid", leftCount > 0 && rightCount > 0);
+      return jo("oracle", leftCount > 0, "gauss", rightCount > 0,
+          "bothEmpty", "SELECT".equals(kind) && leftCount == 0 && rightCount == 0,
+          "valid", leftCount > 0 && rightCount > 0);
     } finally {
       try {
         if (!a.getAutoCommit()) {
@@ -1005,6 +1042,14 @@ public class SqlParameterSampler {
         SqlExecutionEngine.QUERY_LIMIT.remove();
       }
 
+      if (!reason.isEmpty() && pool.isEmpty() && System.nanoTime() < deadlineNanos) {
+        try {
+          String fixedReason = diagnoseEmpty(a, c, seed);
+          if (!fixedReason.isEmpty()) reason = fixedReason;
+        } catch (RuntimeException ignored) {
+          // Preserve the original rendering failure.
+        }
+      }
       JsonObject rule = base.deepCopy();
       for (String name : names) {
         if (!has(rule, name)) {

@@ -4,7 +4,7 @@ export function getBadgeVariant(status) {
   const s = status == null ? '' : String(status);
   if (/失败|单边/.test(s)) return 'fail';
   if (/差异|待|部分/.test(s)) return 'warning';
-  if (/完成|就绪|执行通过|测试通过|响应一致|已开启/.test(s)) return 'pass';
+  if (/已确认通过|空结果一致|完成|就绪|执行通过|测试通过|响应一致|已开启/.test(s)) return 'pass';
   return '';
 }
 

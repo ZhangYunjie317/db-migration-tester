@@ -774,6 +774,8 @@ public class TaskService {
           String st = s(r, "status");
           if ("执行通过".equals(st) || "测试通过".equals(st)) {
             j.tally("passed");
+          } else if ("空结果一致".equals(st)) {
+            j.tally("empty");
           } else if (st.contains("失败")) {
             j.tally("failed");
           } else {
