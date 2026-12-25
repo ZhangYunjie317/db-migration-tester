@@ -991,7 +991,7 @@ public class SqlParameterSampler {
               plan.fill(row.getAsJsonArray(), arr(sampled, "columns"), base, fixed), "联合采样");
         }
         if (n(sampled, "count", 0) == 0) {
-          reason = "未采到目标数据";
+          reason = "源库联合采样为 0 行，请核对固定条件及关联关系，勿反复尝试同一参数";
         }
       } catch (Exception e) {
         reason = e.getMessage();
@@ -1097,7 +1097,7 @@ public class SqlParameterSampler {
                 "sampled",
                 false,
                 "note",
-                "待 AI / 人工补充 · "
+                "待 DevAgent 补充 · "
                     + (reason == null || reason.isEmpty() ? "未找到双方有效的组合，查看验证记录" : reason)));
       }
     }

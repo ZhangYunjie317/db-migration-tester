@@ -1026,7 +1026,7 @@ public class McpBridgeService {
             ruleDesc(rules, "get_pending_cases"),
             propsOf(
                 prop("service", "string", "微服务名片段", compact),
-                propEnum("scope", "pending=待补参，all=全部", Arrays.asList("pending", "all"), compact),
+                propEnum("scope", "pending=待补参，ai=待 DevAgent，all=全部", Arrays.asList("pending", "ai", "all"), compact),
                 prop("status", "string", "状态关键字", compact),
                 prop("keyword", "string", "名称或路径关键字", compact),
                 propInt("limit", "返回条数，默认20，最大50", DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, compact),
@@ -1837,7 +1837,8 @@ public class McpBridgeService {
           && !s(x, "service").toLowerCase(Locale.ROOT).contains(serviceLower)) {
         continue;
       }
-      boolean isPending = b(x, "pending") || s(x, "status").startsWith("待");
+      boolean isPending = b(x, "pending") || s(x, "status").startsWith("待 DevAgent");
+      if ("ai".equals(scope) && !s(x, "status").startsWith("待 DevAgent")) continue;
       if (!"all".equals(scope) && !isPending) {
         continue;
       }
@@ -2555,6 +2556,10 @@ public class McpBridgeService {
         throw e;
       }
       require("SELECT".equals(sqlKind), "写操作请使用 create_dml_task 转交网页审核");
+    }
+    if (b(c, "pending") && obj(c, "params").size() == 0
+        && !(s(c, "oldScript") + s(c, "newScript")).matches("(?is).*(#\\{|\\$\\{|[?]|<(if|when|foreach|bind)\\b).*")) {
+      c.addProperty("pending", false);
     }
     String skip = sqlExecutionEngine.skipReason(c);
     require(

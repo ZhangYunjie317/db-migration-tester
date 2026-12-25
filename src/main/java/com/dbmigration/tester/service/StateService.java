@@ -809,9 +809,16 @@ public class StateService {
         }
       }
       if (!exists) {
-        c.addProperty("pending", true);
+        String sql = s(c, "oldScript") + " " + s(c, "newScript");
+        boolean incomplete = s(c, "oldScript").trim().isEmpty() || s(c, "newScript").trim().isEmpty();
+        boolean needs = sql.contains("#{") || sql.contains("${") || sql.contains("?")
+            || sql.matches("(?is).*<(if|when|foreach|bind)\\b.*");
+        c.addProperty("pending", incomplete || needs);
+        c.addProperty("status", incomplete ? "待人工处理" : needs ? "待 DevAgent 补充" : "待执行");
+        c.addProperty("origin", incomplete ? "缺少一侧 SQL" : sql.contains("${") ?
+            "核对静态常量或动态片段" : needs ? "尚未取参，请先自动测试或结合业务源码反查" : "无需绑定参数");
         c.add("history", history);
-        if (history.size() > 0) {
+        if (needs && !incomplete && history.size() > 0) {
           c.add("params", history.get(history.size() - 1).deepCopy());
           c.addProperty("status", "历史参数待验证");
         }

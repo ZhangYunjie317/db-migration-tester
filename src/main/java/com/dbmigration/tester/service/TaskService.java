@@ -692,7 +692,9 @@ public class TaskService {
             if (s(saved, "group").isEmpty()) {
               saved.addProperty("group", key);
             }
-            saved.add("params", obj(candidate, "params"));
+            if (b(candidate, "sampled")) {
+              saved.add("params", obj(candidate, "params"));
+            }
             if (added > 0) {
               boolean dup = false;
               for (JsonObject old : existingInGroup) {
@@ -717,12 +719,13 @@ public class TaskService {
               j.tally("pending");
             }
             saved.addProperty("origin", s(candidate, "note"));
-            saved.addProperty("status", b(candidate, "sampled") ? "参数已就绪" : "待 AI / 人工补充");
+            saved.addProperty("status", b(candidate, "sampled") ? "参数已就绪" : "待 DevAgent 补充");
             saved.addProperty("pending", !b(candidate, "sampled"));
             saved.add("trials", arr(gen, "trials"));
             saved.addProperty("variant", added == 0 ? n(c, "variant", 1) : added + 1);
             saved.addProperty("paramJob", j.uid);
-            stateService.putCaseDirect(saved);
+            if (added == 0) stateService.updateCaseParams(c, saved);
+            else stateService.putCaseDirect(saved);
             existingInGroup.add(saved);
             added++;
           }
@@ -769,9 +772,9 @@ public class TaskService {
           }
           if (live != null && live.equals(c)) {
             live.addProperty("pending", true);
-            live.addProperty("status", "待 AI / 人工补充");
+            live.addProperty("status", "待 DevAgent 补充");
             live.addProperty("origin", errMsg);
-            stateService.putCaseDirect(live);
+            stateService.updateCaseParams(c, live);
           }
         }
       }
