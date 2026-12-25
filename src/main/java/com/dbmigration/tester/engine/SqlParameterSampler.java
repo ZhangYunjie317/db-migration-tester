@@ -341,7 +341,10 @@ public class SqlParameterSampler {
                   || rhs.matches("(?i)TO_DATE\\s*\\(\\s*\\?.+"),
               "函数表达式需要人工确认");
           if (rhs.toUpperCase(Locale.ROOT).startsWith("TO_DATE")) {
-            op = "dateText";
+            String mask = rhs.toUpperCase(Locale.ROOT);
+            require(mask.contains("'YYYYMMDD'") || mask.contains("'YYYY-MM-DD'"),
+                "TO_DATE 日期格式需明确，请按 SQL 格式提供字符串");
+            op = (mask.contains("'YYYYMMDD'") ? "compactDate:" : "isoDate:") + op;
           }
           add(col, "LIKE".equals(op) && !"?".equals(rhs) ? "substring" : op, v, offset++);
         }
@@ -515,8 +518,24 @@ public class SqlParameterSampler {
         }
         String str = v.getAsString();
         int jdbcType = i < columns.size() ? n(columns.get(i).getAsJsonObject(), "jdbcType", 0) : 0;
-        if ("dateText".equals(op)) {
-          // TO_DATE takes character input. Keep the original candidate for validation.
+        boolean compact = op.startsWith("compactDate:");
+        boolean formatted = compact || op.startsWith("isoDate:");
+        String relation = formatted ? op.substring(op.indexOf(':') + 1) : op;
+        boolean range = relation.startsWith(">") || relation.startsWith("<");
+        boolean calendarKey = name.matches("(?i).*(date|day|dt)(?:_?(min|max|from|to|start|end))?$");
+        if ((formatted || (range && calendarKey && str.matches("\\d{8}")))
+            && str.matches("\\d{8}|\\d{4}-\\d{2}-\\d{2}([ T].*)?")) {
+          LocalDate day = str.matches("\\d{8}")
+              ? LocalDate.parse(str, java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+              : LocalDate.parse(str.substring(0, 10));
+          // Probe a narrow window around a real matching row, retaining other filters.
+          if (range) {
+            day = day.plusDays(relation.startsWith(">") ? -1 : 1);
+          }
+          String text = compact || !formatted
+              ? day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE) : day.toString();
+          v = !formatted && v.getAsJsonPrimitive().isNumber()
+              ? new JsonPrimitive(Integer.parseInt(text)) : new JsonPrimitive(text);
         } else if ("=".equals(op) && jdbcType == java.sql.Types.DATE && str.length() == 10) {
           v = jo("$type", "date", "value", str);
         } else if ("=".equals(op)

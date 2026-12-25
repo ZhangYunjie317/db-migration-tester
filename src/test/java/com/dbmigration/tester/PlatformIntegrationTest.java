@@ -140,6 +140,16 @@ class PlatformIntegrationTest {
         JsonObject sampled = callMcpTool(headers, "generate_test_parameters", jo("caseId", listId));
         assertTrue(b(sampled, "readyToRun"), sampled.toString());
         assertEquals("[7]", arr(obj(stateService.getItem("cases", listId), "params"), "accList").toString());
+        JsonObject window = original.deepCopy();
+        window.remove("id");
+        String range = "SELECT row_id FROM events WHERE day_key BETWEEN #{TRS_DATE_MIN} AND #{TRS_DATE_MAX}";
+        window.addProperty("oldScript", range);
+        window.addProperty("newScript", range);
+        String windowId = s(stateService.saveItem("cases", window), "id");
+        assertTrue(b(callMcpTool(headers, "generate_test_parameters", jo("caseId", windowId)), "readyToRun"));
+        JsonObject bounds = obj(stateService.getItem("cases", windowId), "params");
+        assertEquals("20240229", s(bounds, "TRS_DATE_MIN"));
+        assertEquals("20240302", s(bounds, "TRS_DATE_MAX"));
         String nested = "SELECT a.id FROM sample_row a WHERE /* keep filters */ a.label='A AND B' "
                 + "AND EXISTS (SELECT 1 FROM events e WHERE e.row_id=a.id AND e.event_day=#{day})";
         JsonObject dated = original.deepCopy();
@@ -212,6 +222,7 @@ class PlatformIntegrationTest {
             st.execute("INSERT INTO demo.sample_row VALUES(7,'A AND B'),(9,'ignored')");
             st.execute("CREATE TABLE demo.events(row_id INT, event_day DATE)");
             st.execute("INSERT INTO demo.events VALUES (7, DATE '2022-03-04')");
+            st.execute("ALTER TABLE demo.events ADD day_key VARCHAR(8) DEFAULT '20240301'");
             st.execute("CREATE TABLE dept(id INT PRIMARY KEY, code VARCHAR(20))");
             st.execute("CREATE TABLE users(id INT PRIMARY KEY, dept_id INT, name VARCHAR(40), status INT)");
             st.execute("INSERT INTO dept VALUES(1,'D001'),(2,'D002')");
