@@ -11,6 +11,16 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class SqlClassifierAndOgnlTest {
+    @Test
+    void samplingDiagnosticIdentifiesBindWithoutValues() {
+        BoundSqlResult bound = new BoundSqlResult();
+        bound.sql = "SELECT * FROM t WHERE custom_fn(code,'private') = ?";
+        bound.names.add("accountCode");
+        String hint = assertThrows(IllegalArgumentException.class, () -> new Plan(bound)).getMessage();
+        assertTrue(hint.contains("accountCode") && hint.contains("custom_fn"));
+        assertFalse(hint.contains("private"));
+    }
+
 
     @Test
     void samplingPreservesNestedFiltersAndRejectsAmbiguousRewrites() {

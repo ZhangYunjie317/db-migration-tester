@@ -318,9 +318,9 @@ public class SqlParameterSampler {
           continue;
         }
         Matcher m = COND_PATTERN.matcher(cond.replaceAll("\\s+", " "));
-        require(m.matches(), "需辅助分析的表达式");
+        if (!m.matches()) throw new IllegalArgumentException(bindingHint(v, cond));
         String col = extractColumn(m.group(1).trim());
-        require(col != null, "需辅助分析的表达式");
+        if (col == null) throw new IllegalArgumentException(bindingHint(v, cond));
         String op = m.group(2).toUpperCase(Locale.ROOT);
         String rhs = m.group(3).trim();
 
@@ -329,7 +329,7 @@ public class SqlParameterSampler {
             addDefault(v, offset++, new JsonPrimitive(1));
             addDefault(v, offset++, new JsonPrimitive(20));
           } else {
-            require("?".equals(rhs), "函数表达式需要人工确认");
+            require("?".equals(rhs), bindingHint(v, cond));
             addDefault(v, offset++, new JsonPrimitive(20));
           }
           continue;
@@ -339,7 +339,7 @@ public class SqlParameterSampler {
           add(col, ">=", v, offset++);
           add(col, "<=", v, offset++);
         } else if ("IN".equals(op)) {
-          require(IN_PLACEHOLDERS_PATTERN.matcher(rhs).matches(), "函数表达式需要人工确认");
+          require(IN_PLACEHOLDERS_PATTERN.matcher(rhs).matches(), bindingHint(v, cond));
           int count = DmlVerifier.countPlaceholders(rhs);
           for (int k = 0; k < count; k++) {
             add(col, "=", v, offset++);
@@ -349,7 +349,7 @@ public class SqlParameterSampler {
               "?".equals(rhs)
                   || ("LIKE".equals(op) && DmlVerifier.countPlaceholders(rhs) == 1)
                   || rhs.matches("(?i)TO_DATE\\s*\\(\\s*\\?.+"),
-              "函数表达式需要人工确认");
+              bindingHint(v, cond));
           if (rhs.toUpperCase(Locale.ROOT).startsWith("TO_DATE")) {
             String mask = rhs.toUpperCase(Locale.ROOT);
             require(mask.contains("'YYYYMMDD'") || mask.contains("'YYYY-MM-DD'"),
@@ -400,15 +400,27 @@ public class SqlParameterSampler {
       }
     }
 
+    private String bindingHint(BoundSqlResult bound, String condition) {
+      String name = offset < bound.names.size() ? bound.names.get(offset) : "_args";
+      String shape = SqlClassifier.stripCommentsAndLiterals(condition)
+          .replaceAll("\\b\\d+\\b", "?").replaceAll("\\s+", " ");
+      return "参数 " + name + " 无法推导：" + shape.substring(0, Math.min(96, shape.length()))
+          + "；请通过 validate_test_parameters 的 values 提供实际值，IN 集合传数组，日期按 SQL 格式传入";
+    }
+
     public Plan(BoundSqlResult v) {
       String sql = SqlClassifier.stripComments(v.sql).trim();
       String type = SqlClassifier.kind(sql);
       require(!"INSERT".equals(type), "新增值须按业务规则提供");
       String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
       require(
-          !UNSUPPORTED_PLAN_PATTERN.matcher(stripped).find()
-              && hasSafeQuotedIdentifiersOnly(stripped),
-          "集合、注释或带引号标识符需辅助分析");
+          hasSafeQuotedIdentifiersOnly(stripped),
+          "带引号标识符超出支持范围，需根据原 SQL 手动提供 values");
+      Matcher unsupported = UNSUPPORTED_PLAN_PATTERN.matcher(stripped);
+      if (unsupported.find()) {
+        throw new IllegalArgumentException("不自动改写 " + unsupported.group()
+            + "，请按各分支的绑定参数提供 values：" + v.names);
+      }
       require(
           !Pattern.compile("(?i)\\(\\s*SELECT\\b").matcher(stripped).find()
               || "SELECT".equals(type),
