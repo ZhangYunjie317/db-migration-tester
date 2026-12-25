@@ -10,6 +10,7 @@ function buildInitialFields(caseItem, draft) {
   if (draft) return { ...draft };
   const c = caseItem || {};
   return {
+    baseVersion: c.updatedAt || '',
     name: c.name || '',
     source: c.source || '',
     target: c.target || '',
@@ -111,10 +112,14 @@ export function CaseEditor({
     ) {
       throw new Error('数值误差容忍度需填写非负数字，例如 0.0001');
     }
+    if (draft && fields.baseVersion && caseItem.updatedAt !== fields.baseVersion) {
+      throw new Error('用例已被其他操作更新，请复制当前编辑内容并放弃草稿，核对最新参数后重试');
+    }
     const unchanged = Boolean(id && !draft);
     return {
       ...(caseItem || {}),
       id,
+      expectedVersion: fields.baseVersion,
       name: fields.name.trim(),
       source: fields.source,
       target: fields.target,
@@ -700,7 +705,8 @@ export default function CasesPage({
     for (const c of pageCases) {
       if (c && c.id) {
         cache.set(c.id, {
-          name: c.name || '',
+          baseVersion: c.updatedAt || '',
+    name: c.name || '',
           isSelect: isSelectSql(c.oldScript),
         });
       }
@@ -776,7 +782,8 @@ export default function CasesPage({
       for (const c of items) {
         if (c && c.id) {
           cache.set(c.id, {
-            name: c.name || '',
+            baseVersion: c.updatedAt || '',
+    name: c.name || '',
             isSelect: isSelectSql(c.oldScript),
           });
         }

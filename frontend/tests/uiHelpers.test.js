@@ -16,6 +16,9 @@ import {
 } from '../src/utils/uiHelpers.js';
 
 test('getBadgeVariant 正确映射已开启及状态徽章语义', () => {
+  assert.equal(getBadgeVariant('空结果一致'), 'pass');
+  assert.equal(getBadgeVariant('已确认通过'), 'pass');
+  assert.equal(getBadgeVariant('待 DevAgent 补充'), 'warning');
   assert.equal(getBadgeVariant('已开启'), 'pass');
   assert.equal(getBadgeVariant('执行通过'), 'pass');
   assert.equal(getBadgeVariant('响应一致'), 'pass');
