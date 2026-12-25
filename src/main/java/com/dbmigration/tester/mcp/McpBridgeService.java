@@ -127,6 +127,7 @@ public class McpBridgeService {
     DEFAULT_TOOLS.put("manage_scan_task", "查/停/续扫描任务(status/stop/resume)");
     DEFAULT_TOOLS.put("get_scan_results", "分页查扫描候选SQL摘要");
     DEFAULT_TOOLS.put("import_scan_cases", "导入扫描结果至用例库");
+    DEFAULT_TOOLS.put("mark_case_status", "记录处理状态和原因，不修改执行结果");
     DEFAULT_TOOLS.put("get_pending_cases", "分页查待补参或全部用例摘要");
     DEFAULT_TOOLS.put("get_case_detail", "查用例详情(SQL/params/最近运行),includeMeta带表差");
     DEFAULT_TOOLS.put("get_table_metadata", "查关联表双端元数据(默认diff,refresh刷缓存)");
@@ -1020,6 +1021,12 @@ public class McpBridgeService {
             false,
             compact));
 
+    list.add(toolDef("mark_case_status", ruleDesc(rules, "mark_case_status"),
+        propsOf(prop("caseId", "string", "用例 ID", compact),
+          propEnum("decision", "处理状态", Arrays.asList("待 DevAgent 检查", "已忽略", "原 SQL 异常", "业务未使用", "恢复"), compact),
+          prop("note", "string", "处理依据", compact)),
+        Arrays.asList("caseId", "decision", "note"), false, false, false, compact));
+
     list.add(
         toolDef(
             "get_pending_cases",
@@ -1298,6 +1305,12 @@ public class McpBridgeService {
       return handleExportTestReport(q);
     }
 
+    if ("mark_case_status".equals(k)) {
+      JsonArray ids = new JsonArray();
+      ids.add(cid);
+      require(!s(q, "note").trim().isEmpty(), "请提供处理依据");
+      return stateService.reviewCases(ids, s(q, "decision"), s(q, "note"), true);
+    }
     if ("get_pending_cases".equals(k)) {
       return handleGetPendingCases(q);
     }
@@ -1837,8 +1850,9 @@ public class McpBridgeService {
           && !s(x, "service").toLowerCase(Locale.ROOT).contains(serviceLower)) {
         continue;
       }
-      boolean isPending = b(x, "pending") || s(x, "status").startsWith("待 DevAgent");
-      if ("ai".equals(scope) && !s(x, "status").startsWith("待 DevAgent")) continue;
+      boolean ai = s(x, "status").startsWith("待 DevAgent") || s(x, "review").startsWith("待 DevAgent");
+      boolean isPending = (b(x, "pending") || ai) && !StateService.excluded(x);
+      if ("ai".equals(scope) && !ai) continue;
       if (!"all".equals(scope) && !isPending) {
         continue;
       }
@@ -1926,6 +1940,8 @@ public class McpBridgeService {
     out.addProperty("path", s(c, "path"));
     out.addProperty("status", s(c, "status"));
     out.addProperty("pending", b(c, "pending"));
+    out.add("reviewHistory", arr(c, "reviewHistory"));
+    out.addProperty("review", s(c, "review"));
     out.addProperty("requirements", s(c, "origin"));
     out.add("attempts", arr(c, "trials"));
     out.addProperty("constantHint", "静态常量通过 values._constants 传入，键为全限定类名@字段；仅接受标量");
@@ -2245,6 +2261,7 @@ public class McpBridgeService {
       synchronized (caseValidateLock) {
         saved.addProperty("pending", false);
         saved.addProperty("status", "参数已就绪");
+        if (s(saved, "review").startsWith("待 DevAgent")) saved.remove("review");
         saved.remove("confirmWrite");
         saved.remove("confirmRisk");
         stateService.updateCaseParams(c, saved);

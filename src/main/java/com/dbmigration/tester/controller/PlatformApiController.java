@@ -98,6 +98,13 @@ public class PlatformApiController {
         return json(b(q, "compact") ? stateService.publicMeta() : stateService.publicState());
     }
 
+    @PostMapping("/api/cases/review")
+    public ResponseEntity<byte[]> reviewCases(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        return json(stateService.reviewCases(com.dbmigration.tester.util.JsonUtil.arr(q, "ids"),
+                s(q, "decision"), s(q, "note"), false));
+    }
+
     @PostMapping("/api/cases/delete")
     public ResponseEntity<byte[]> deleteCases(HttpServletRequest request) throws Exception {
         stateService.deleteCases(com.dbmigration.tester.util.JsonUtil.arr(parseBody(request), "ids"));

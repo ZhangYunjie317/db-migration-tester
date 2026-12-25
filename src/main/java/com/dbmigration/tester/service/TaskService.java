@@ -668,7 +668,10 @@ public class TaskService {
     j.set("current", caseName);
     int added = 0;
     try {
-      if (isParamJob) {
+      if (StateService.excluded(stateService.getItem("cases", key))) {
+        j.tally("skipped");
+        j.log(caseName + " · 已处理，恢复后可再次批量执行");
+      } else if (isParamJob) {
         JsonObject gen =
             sqlParameterSampler.generate(c, n(c, "variant", 1) > 1 ? 1 : n(q, "max", 3), null);
         JsonArray candidates = arr(gen, "candidates");

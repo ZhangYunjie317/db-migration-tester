@@ -594,20 +594,20 @@ class PlatformIntegrationTest {
                         new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 2, "method", "tools/list")), mcpHeaders),
                         String.class);
         JsonArray toolsArr = arr(obj(parse(listToolsResp.getBody()), "result"), "tools");
-        assertEquals(19, toolsArr.size());
+        assertEquals(20, toolsArr.size());
         assertTrue(toolsArr.get(0).getAsJsonObject().has("annotations"));
         int compactLen = listToolsResp.getBody().length();
 
         JsonObject fullCatSettings = postApi("mcp/settings", jo("compactCatalog", false));
         assertFalse(b(fullCatSettings, "compactCatalog"));
-        assertEquals(21, n(obj(fullCatSettings, "catalogStats"), "exposedTools", 0));
+        assertEquals(22, n(obj(fullCatSettings, "catalogStats"), "exposedTools", 0));
         ResponseEntity<String> fullToolsResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
                         HttpMethod.POST,
                         new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 21, "method", "tools/list")), mcpHeaders),
                         String.class);
-        assertEquals(21, arr(obj(parse(fullToolsResp.getBody()), "result"), "tools").size());
+        assertEquals(22, arr(obj(parse(fullToolsResp.getBody()), "result"), "tools").size());
         assertTrue(compactLen < fullToolsResp.getBody().length());
         postApi("mcp/settings", jo("compactCatalog", true));
 
@@ -908,7 +908,7 @@ class PlatformIntegrationTest {
         assertTrue(n(sysInfo, "threadCount", 0) > 0);
         assertTrue(n(obj(sysInfo, "poolSummary"), "poolCount", 0) >= 1);
         assertTrue(sysInfo.has("caches") && sysInfo.get("caches").isJsonObject());
-        assertEquals(19, n(obj(sysInfo, "caches"), "mcpCatalogTools", 0));
+        assertEquals(20, n(obj(sysInfo, "caches"), "mcpCatalogTools", 0));
         assertTrue(b(obj(sysInfo, "caches"), "mcpCompactCatalog"));
 
         JsonObject poolsSnap = postApi("system/pools", new JsonObject());

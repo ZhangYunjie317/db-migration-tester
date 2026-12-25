@@ -373,8 +373,8 @@ class McpSanitizerAndProtocolTest {
     assertTrue(b(settings, "compactCatalog"));
     assertFalse(obj(settings, "rules").has("_compactCatalog"), "Internal key must never leak into rules");
     JsonObject compactStats = obj(settings, "catalogStats");
-    assertEquals(19, n(compactStats, "exposedTools", 0));
-    assertEquals(21, n(compactStats, "totalTools", 0));
+    assertEquals(20, n(compactStats, "exposedTools", 0));
+    assertEquals(22, n(compactStats, "totalTools", 0));
     int compactCatalogChars = n(compactStats, "catalogChars", 0);
     assertTrue(compactCatalogChars > 0 && compactCatalogChars < 6000,
         "Compact catalog must be tightly compressed (>50% vs legacy ~12KB), actual chars=" + compactCatalogChars);
@@ -387,7 +387,7 @@ class McpSanitizerAndProtocolTest {
     assertEquals(HttpStatus.OK, listResp.getStatusCode());
     String compactListBody = new String(listResp.getBody(), StandardCharsets.UTF_8);
     JsonArray tools = arr(obj(parse(compactListBody), "result"), "tools");
-    assertEquals(19, tools.size());
+    assertEquals(20, tools.size());
     Set<String> compactNames = new HashSet<String>();
     JsonObject queryTool = null;
     for (int i = 0; i < tools.size(); i++) {
@@ -421,7 +421,7 @@ class McpSanitizerAndProtocolTest {
     // Switch compactCatalog=false -> all 21 tools exposed & compact shrinks size by >50%
     JsonObject fullSettings = service.getOrUpdateSettings(jo("compactCatalog", false));
     assertFalse(b(fullSettings, "compactCatalog"));
-    assertEquals(21, n(obj(fullSettings, "catalogStats"), "exposedTools", 0));
+    assertEquals(22, n(obj(fullSettings, "catalogStats"), "exposedTools", 0));
     int fullCatalogChars = n(obj(fullSettings, "catalogStats"), "catalogChars", 0);
     assertTrue(
         compactCatalogChars * 2 <= fullCatalogChars,
@@ -432,7 +432,7 @@ class McpSanitizerAndProtocolTest {
             "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/list\"}");
     JsonArray fullTools =
         arr(obj(parse(new String(fullListResp.getBody(), StandardCharsets.UTF_8)), "result"), "tools");
-    assertEquals(21, fullTools.size());
+    assertEquals(22, fullTools.size());
     // Restore default compactCatalog=true
     service.getOrUpdateSettings(jo("compactCatalog", true));
 

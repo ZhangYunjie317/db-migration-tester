@@ -829,6 +829,29 @@ public class StateService {
   }
 
   @Transactional
+  public JsonObject reviewCases(JsonArray ids, String decision, String note, boolean ai) {
+    require(ids.size() > 0 && ids.size() <= 1000, "请选择 1 至 1000 条用例");
+    require(java.util.Arrays.asList("待 DevAgent 检查", "已忽略", "原 SQL 异常", "业务未使用", "恢复").contains(decision)
+        || (!ai && "已确认通过".equals(decision)), "不支持此处理状态");
+    require(note.length() <= 500, "备注最多 500 字");
+    for (JsonElement id : ids) {
+      JsonObject previous = getItem("cases", id.getAsString());
+      JsonObject next = previous.deepCopy();
+      JsonArray events = arr(next, "reviewHistory");
+      events.add(jo("time", now(), "by", ai ? "DevAgent" : "网页", "decision", decision, "note", note));
+      next.add("reviewHistory", events);
+      next.addProperty("review", "恢复".equals(decision) ? "" : decision);
+      next.addProperty("reviewNote", note);
+      updateCaseParams(previous, next);
+    }
+    return jo("updated", ids.size(), "decision", decision);
+  }
+
+  public static boolean excluded(JsonObject c) {
+    return java.util.Arrays.asList("已忽略", "原 SQL 异常", "业务未使用", "已确认通过").contains(s(c, "review"));
+  }
+
+  @Transactional
   public void updateCaseParams(JsonObject previous, JsonObject updated) {
     String cid = s(previous, "id");
     TestCaseEntity stored = testCaseMapper.findById(cid);
@@ -947,14 +970,17 @@ public class StateService {
     int safeOffset = Math.max(0, offset);
     int safeLimit = limit <= 0 ? 50 : Math.min(limit, 1000);
 
-    if ("read".equals(cleanFilter)) {
+    if ("read".equals(cleanFilter) || "ai".equals(cleanFilter) || (cleanFilter != null && cleanFilter.startsWith("review-"))) {
       List<TestCaseEntity> candidates =
           testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, pending);
       List<String> matchedIds = new ArrayList<String>();
       List<JsonObject> matchedPayloads = new ArrayList<JsonObject>();
       for (TestCaseEntity row : candidates) {
         JsonObject parsed = parse(row.getPayloadJson());
-        if (isSelectSql(s(parsed, "oldScript"))) {
+        if ("read".equals(cleanFilter) ? isSelectSql(s(parsed, "oldScript"))
+            : "ai".equals(cleanFilter) ? !excluded(parsed) && (s(parsed, "status").startsWith("待 DevAgent")
+                || s(parsed, "review").startsWith("待 DevAgent"))
+            : cleanFilter.substring(7).equals(s(parsed, "review").toLowerCase(Locale.ROOT))) {
           matchedIds.add(row.getId());
           matchedPayloads.add(parsed);
         }

@@ -234,6 +234,10 @@ export function CaseEditor({
         <>
           <div className="row">
             <Badge text={caseItem.status || '待确认'} />
+            {caseItem.review && <span>{caseItem.review} {caseItem.reviewNote}</span>}
+            {caseItem.reviewHistory?.length > 0 && <details><summary>处理记录</summary>
+              {caseItem.reviewHistory.map((h,i) => <div key={i}>{h.time} · {h.by} · {h.decision} {h.note}</div>)}
+            </details>}
             <button
               type="button"
               className="quiet"
@@ -797,6 +801,14 @@ export default function CasesPage({
     return ids;
   };
 
+  const review = (ids, decision) => runAction('review', async () => {
+    if (ids.some(id => drafts.has(id))) throw new Error('请先保存或放弃编辑中的用例');
+    const note = window.prompt('处理 ' + ids.length + ' 条用例，备注（可选）', '');
+    if (note === null) return;
+    await api('cases/review', { ids, decision, note });
+    await onLoadCasesPage({});
+  });
+
   const handleBatchParams = () =>
     runAction('params', async () => {
       const ids = getValidatedSelectedIds();
@@ -874,7 +886,10 @@ export default function CasesPage({
             <option value="">全部状态</option>
             <option value="ready">参数已就绪</option>
             <option value="fail">失败或待确认</option>
-            <option value="pending">AI 待处理</option>
+            <option value="pending">参数待验证</option>
+            <option value="ai">待 DevAgent 处理</option>
+            {['已确认通过','已忽略','原 SQL 异常','业务未使用'].map(v =>
+              <option key={v} value={'review-' + v}>{v}</option>)}
             <option value="read">仅查询</option>
             <option value="delta">有数据差异</option>
           </select>
@@ -943,6 +958,12 @@ export default function CasesPage({
             清空
           </button>
           <span id="picked">已选 {selectedCount} 条</span>
+          <select aria-label="处理用例" value="" disabled={!!busyKey || (!selectedCount && !selectedId)}
+            onChange={e => review(selectedCount ? Array.from(selectedIds) : [selectedId], e.target.value)}>
+            <option value="">{selectedCount ? '处理勾选项' : '处理当前用例'}</option>
+            {['待 DevAgent 检查','已确认通过','已忽略','原 SQL 异常','业务未使用','恢复'].map(v =>
+              <option key={v}>{v}</option>)}
+          </select>
           <label htmlFor="cap">每条上限</label>
           <input
             type="number"
@@ -1036,7 +1057,9 @@ export default function CasesPage({
                       >
                         用例 {idx + 1}
                       </button>
-                      <Badge text={lr?.status || x.status || '待确认'} />
+                      <Badge text={x.status || '待确认'} />
+                      {x.review && <span title={x.reviewNote}><Badge text={x.review} /></span>}
+                      {lr && <small>最近执行 · {lr.status}</small>}
                       {lr?.retryId ? <small>另有复测</small> : null}
                     </div>
                   );
