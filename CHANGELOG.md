@@ -1,8 +1,8 @@
 # Changelog
 
-## 未发布
+## 0.6.0
 
-- query_test_data 需要上述独立凭据。在 DBMT_READ_POLICY 同一源库 ID 下增加 "tables":{"demo.orders":["code","kind"]}（表名小写，含 Schema），仅授权脱敏测试库只读账号。示例请求 {"caseId":"用例ID","sql":"SELECT code FROM demo.orders WHERE kind = ?","args":["active"],"limit":3}。仅支持源库关联表，最多 8 列、10 行、5 秒查询超时。禁止星号、函数、子查询和写操作。返回值为字符串，请转换后传 validate_test_parameters；无需再次 update。
+- query_test_data 需要下文所述的独立凭据。在 DBMT_READ_POLICY 同一源库 ID 下增加 "tables":{"demo.orders":["code","kind"]}（表名小写，含 Schema），仅授权脱敏测试库只读账号。示例请求 {"caseId":"用例ID","sql":"SELECT code FROM demo.orders WHERE kind = ?","args":["active"],"limit":3}。仅支持源库关联表，最多 8 列、10 行、5 秒查询超时。禁止星号、函数、子查询和写操作。返回值为字符串，请转换后传 validate_test_parameters；无需再次 update。
 
 - 受控回显默认关闭。仅在受信任的隔离测试环境设置 DBMT_READ_TOKEN（至少 32 位随机密钥）和 DBMT_READ_POLICY（例如 {"源库ID":{"cases":{"用例ID":["code","dateList"]}}}），重启后在 DevAgent 的保密请求头 X-DBMT-Read-Token 配置同一密钥。仅走回环或受保护的 HTTPS。get_case_detail 和 sample_test_data 需显式 includeValues=true，仅返回该用例获准字段。禁止把密钥放入提示词、SQL 或代码。
 

@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.5.0）
+## 核心特性与功能模块（V0.6.0）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -137,7 +137,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ---
 
-## V0.5.0 核心能力详解
+## V0.6.0 核心能力详解
 
 ### 1. 高规模深度性能架构（V0.5.0 重点升级）
 
@@ -209,7 +209,7 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ## 内置 HTTP MCP Server（内网免鉴权直连 & 128k 上下文深度优化）
 
-在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，V0.5.0 延续免鉴权设计（无强制 Bearer Token 请求头），客户端按地址直连即可使用；同时服务端继续严格禁止任何改码或直接写业务表操作。
+在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，V0.6.0 延续免鉴权设计（无强制 Bearer Token 请求头），基础工具按地址直连，受控取数和参数回显需单独授权；同时服务端继续严格禁止任何改码或直接写业务表操作。
 
 针对内网 AI 128k 上下文做了全链路优化：紧凑无空序列化（节省约 35%~45% Token）、可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）、列表分页、表元数据「差异优先（`mode=diff`）」压缩、按 caseId 原位更新、以及保留错误码且脱敏字面量/长数字/IP/URL 的诊断摘要。
 
@@ -266,8 +266,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.5.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.5.0 React 18 + Vite 5 前端源码（11 个业务模块）
+- `pom.xml`、`src/` — V0.6.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.6.0 React 18 + Vite 5 前端源码（11 个业务模块）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录
