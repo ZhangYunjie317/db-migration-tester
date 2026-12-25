@@ -3528,6 +3528,34 @@ public class McpBridgeService {
     return def == null ? name : def;
   }
 
+  private static String shortLabel(String name) {
+    switch (name) {
+      case "list_services": return "服务及库";
+      case "list_git_commits": return "提交历史";
+      case "scan_sql_changes": return "扫描变更";
+      case "manage_scan_task": return "管理扫描";
+      case "get_scan_results": return "扫描结果";
+      case "import_scan_cases": return "导入用例";
+      case "mark_case_status": return "记录处理";
+      case "get_pending_cases": return "筛选待办";
+      case "get_case_detail": return "用例详情";
+      case "get_table_metadata": return "表结构差异";
+      case "sample_test_data": return "采样";
+      case "generate_test_parameters": return "自动取参";
+      case "validate_test_parameters": return "验参与执行";
+      case "update_test_cases": return "更新草稿";
+      case "run_select_tests": return "执行查询";
+      case "compare_ad_hoc_sql": return "临时比对";
+      case "run_dml_rollback": return "写入回滚";
+      case "create_dml_task": return "写入申请";
+      case "get_test_results": return "测试历史";
+      case "analyze_failed_cases": return "失败分析";
+      case "export_test_report": return "导出报告";
+      case "query_test_data": return "只读探数";
+      default: return name;
+    }
+  }
+
   private static JsonObject toolDef(
       String name,
       String description,
@@ -3575,7 +3603,8 @@ public class McpBridgeService {
 
     JsonObject tool = new JsonObject();
     tool.addProperty("name", name);
-    tool.addProperty("description", description);
+    tool.addProperty("description", compact && description.equals(DEFAULT_TOOLS.get(name))
+        ? shortLabel(name) : description);
     if (!compact || annotations.size() > 0) {
       tool.add("annotations", annotations);
     }
