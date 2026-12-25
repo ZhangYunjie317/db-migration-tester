@@ -50,6 +50,10 @@ public interface TestCaseMapper {
 
   int update(TestCaseEntity entity);
 
+  int updateParams(@Param("id") String id, @Param("previous") String previous,
+      @Param("payload") String payload, @Param("pending") boolean pending,
+      @Param("status") String status, @Param("updatedAt") String updatedAt);
+
   int markReady(@Param("id") String id, @Param("previous") String previous,
       @Param("payload") String payload, @Param("updatedAt") String updatedAt);
 

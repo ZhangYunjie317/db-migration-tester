@@ -124,10 +124,10 @@ class PlatformIntegrationTest {
         assertTrue(b(draft, "readyToRun"), draft.toString());
         String draftId = s(draft, "draftId");
         assertFalse(draftId.isEmpty());
-        assertNotEquals(cid, draftId);
+        assertEquals(cid, draftId);
         assertEquals(7, n(obj(stateService.getItem("cases", draftId), "params"), "id", -1));
         assertEquals("执行通过", s(callMcpTool(headers, "run_select_tests", jo("caseId", draftId)), "status"));
-        assertTrue(b(stateService.getItem("cases", cid), "pending"));
+        assertFalse(b(stateService.getItem("cases", cid), "pending"));
         String nested = "SELECT a.id FROM sample_row a WHERE /* keep filters */ a.label='A AND B' "
                 + "AND EXISTS (SELECT 1 FROM events e WHERE e.row_id=a.id AND e.event_day=#{day})";
         JsonObject dated = original.deepCopy();
@@ -159,9 +159,9 @@ class PlatformIntegrationTest {
         assertTrue(b(saved, "pending"));
         assertEquals("执行通过", s(postApi("run", saved), "status"));
         assertFalse(b(stateService.getItem("cases", single), "pending"));
-        assertFalse(stateService.markValidated(originalWithDifferentParams(original)));
+        assertThrows(IllegalArgumentException.class, () -> stateService.updateCaseParams(original, original));
         JsonObject job = postApi("start", jo("type", "执行", "ids",
-                Arrays.asList(single, legacy, cid)));
+                Arrays.asList(single, legacy, missingId)));
         JsonObject snapshot = jo();
         for (int i = 0; i < 100; i++) {
             snapshot = obj(postApi("logs", jo("id", s(job, "id"))), "task");
@@ -171,7 +171,7 @@ class PlatformIntegrationTest {
         assertEquals(2, n(snapshot, "passed", -1), snapshot.toString());
         assertEquals(1, n(snapshot, "skipped", -1));
         assertFalse(b(stateService.getItem("cases", legacy), "pending"));
-        assertTrue(b(stateService.getItem("cases", cid), "pending"));
+        assertFalse(b(stateService.getItem("cases", cid), "pending"));
     }
 
     private JsonObject originalWithDifferentParams(JsonObject original) {
@@ -553,7 +553,12 @@ class PlatformIntegrationTest {
                         "validate_test_parameters",
                         jo("caseId", s(pendingCase, "id"), "values", jo("id", 20)));
         assertEquals(draftId1, s(val2, "draftId"));
-        assertEquals(caseCountBefore + 1, stateService.listItems("cases").size());
+        assertEquals(s(pendingCase, "id"), draftId1);
+        assertEquals(caseCountBefore, stateService.listItems("cases").size());
+        JsonObject miss = callMcpTool(mcpHeaders, "validate_test_parameters",
+                jo("caseId", draftId1, "values", jo("id", 99999)));
+        assertFalse(b(miss, "valid"));
+        assertEquals(20, n(obj(stateService.getItem("cases", draftId1), "params"), "id", -1));
 
         // Execute batch run_select_tests with draftId1 and diffCase
         JsonArray batchCaseIds = new JsonArray();

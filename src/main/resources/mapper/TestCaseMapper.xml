@@ -125,4 +125,9 @@
         SET pending = FALSE, status = '参数已就绪', payload_json = #{payload}, updated_at = #{updatedAt}
         WHERE id = #{id} AND payload_json = #{previous}
     </update>
+    <update id="updateParams">
+        UPDATE test_cases SET payload_json = #{payload}, pending = #{pending},
+            status = #{status}, updated_at = #{updatedAt}
+        WHERE id = #{id} AND payload_json = #{previous}
+    </update>
 </mapper>

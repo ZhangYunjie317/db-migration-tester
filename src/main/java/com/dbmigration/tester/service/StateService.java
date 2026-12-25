@@ -722,6 +722,17 @@ public class StateService {
     }
   }
 
+  @Transactional
+  public void updateCaseParams(JsonObject previous, JsonObject updated) {
+    String cid = s(previous, "id");
+    TestCaseEntity stored = testCaseMapper.findById(cid);
+    require(stored != null && cid.equals(s(updated, "id"))
+        && G_COMPACT.toJson(parse(stored.getPayloadJson())).equals(G_COMPACT.toJson(previous))
+        && testCaseMapper.updateParams(cid, stored.getPayloadJson(), G_COMPACT.toJson(updated),
+            b(updated, "pending"), s(updated, "status"), now()) == 1,
+        "用例已修改或删除，请重新获取详情");
+  }
+
   // A run may finish after someone has edited or deleted the case.
   @Transactional
   public boolean markValidated(JsonObject tested) {

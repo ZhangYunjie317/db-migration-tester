@@ -99,7 +99,7 @@ public class McpBridgeService {
         "为单个 caseId 或小批量 caseIds(≤10) 自动采样并验证参数，幂等复用草稿避免重复克隆。");
     DEFAULT_TOOLS.put(
         "validate_test_parameters",
-        "传 caseId 和 values 在双库只读验证条件（不写业务表）；默认 saveDraft=true，验证通过自动生成/更新就绪草稿并返回 draftId。");
+        "传 caseId 和 values 在双库只读验证条件（不写业务表）；默认 saveDraft=true，验证通过自动就地更新用例并返回 draftId。");
     DEFAULT_TOOLS.put(
         "update_test_cases",
         "传 caseId 和 values 幂等保存为参数草稿（不改 SQL）；可选 validate=true 一步完成双端验证。");
@@ -300,7 +300,7 @@ public class McpBridgeService {
               s(cfg, "guide")
                   + "\n已知参数用 validate_test_parameters。未知参数优先直接调用 "
                   + "generate_test_parameters（支持 caseIds），无需先采样。按 nextHint 操作，"
-                  + "用返回的 draftId 执行查询和查看历史，不重复失败请求，不绕过 MCP 调用 REST。");
+                  + "参数写回原 caseId，draftId 为同一编号。用返回的 draftId 执行查询和查看历史，不重复失败请求，不绕过 MCP 调用 REST。");
     } else if ("ping".equals(method)) {
       result = new JsonObject();
     } else if ("tools/list".equals(method)) {
@@ -643,7 +643,7 @@ public class McpBridgeService {
                 propObj(
                     "values",
                     "参数键值对；日期可用 {\"$type\":\"date\",\"value\":\"YYYY-MM-DD\"} 或 timestamp/decimal"),
-                propBool("saveDraft", "是否自动保存为幂等草稿并在通过时标记为参数已就绪，默认 true")),
+                propBool("saveDraft", "验证通过后是否更新原用例参数，默认 true")),
             Arrays.asList("caseId", "values"),
             false,
             true,
@@ -1189,28 +1189,18 @@ public class McpBridgeService {
     }
 
     boolean isValid = b(validRes, "valid");
-    if (saveDraft) {
+    validRes.addProperty("readyToRun", false);
+    if (!isValid) {
+      validRes.addProperty("nextHint", "未双端命中，原用例保持不变，请核对参数");
+    }
+    if (saveDraft && isValid) {
       synchronized (caseValidateLock) {
-        JsonObject live = stateService.getItem("cases", cid);
-        require(live.equals(c), "用例已变更，请重新获取详情");
-        boolean updateInPlace =
-            isDraftCase(live)
-                || (obj(live, "params").equals(values)
-                    && s(live, "oldScript").equals(s(c, "oldScript"))
-                    && s(live, "newScript").equals(s(c, "newScript")));
-        JsonObject saved;
-        if (updateInPlace) {
-          saved = live.deepCopy();
-          saved.add("params", values.deepCopy());
-        } else {
-          saved = prepareIdempotentDraft(c, "AI 草稿");
-          saved.add("params", values.deepCopy());
-        }
+        JsonObject saved = testCopy;
         saved.addProperty("pending", !isValid);
         saved.addProperty("status", isValid ? "参数已就绪" : "待验证");
         saved.remove("confirmWrite");
         saved.remove("confirmRisk");
-        stateService.putCaseDirect(saved);
+        stateService.updateCaseParams(c, saved);
 
         String draftId = s(saved, "id");
         validRes.addProperty("draftId", draftId);
@@ -1234,13 +1224,13 @@ public class McpBridgeService {
       copyQ.addProperty("saveDraft", true);
       return handleValidateTestParameters(cid, c, copyQ);
     }
-    JsonObject draft = prepareIdempotentDraft(c, "AI 草稿");
+    JsonObject draft = c.deepCopy();
     draft.add("params", obj(q, "values").deepCopy());
     draft.addProperty("pending", true);
     draft.addProperty("status", "待验证");
     draft.remove("confirmWrite");
     draft.remove("confirmRisk");
-    stateService.putCaseDirect(draft);
+    stateService.updateCaseParams(c, draft);
     String draftId = s(draft, "id");
     return jo(
         "draftId",
@@ -1323,13 +1313,13 @@ public class McpBridgeService {
       return result;
     }
     require(stateService.getItem("cases", cid).equals(c), "用例已变更，请重新获取详情");
-    JsonObject draft = prepareIdempotentDraft(c, "MCP 采样");
+    JsonObject draft = c.deepCopy();
     draft.add("params", obj(row, "params").deepCopy());
     draft.addProperty("pending", false);
     draft.addProperty("status", "参数已就绪");
     draft.remove("confirmWrite");
     draft.remove("confirmRisk");
-    stateService.putCaseDirect(draft);
+    stateService.updateCaseParams(c, draft);
 
     String draftId = s(draft, "id");
     return jo(
