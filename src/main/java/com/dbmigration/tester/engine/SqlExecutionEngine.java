@@ -599,18 +599,24 @@ public class SqlExecutionEngine {
       int x,
       int y,
       ResultComparator.CompareOptions opts) {
+    result.addProperty("verificationKeys", keys);
+    result.addProperty("verificationStage", "影响行数");
     if (x != y) {
       return "影响行数差异";
     }
     if (x <= 0) {
       return "零影响待确认";
     }
+    result.addProperty("verificationStage", "定位受影响记录");
     if (preA == null || preZ == null || postA == null || postZ == null) {
       return "无法定位受影响记录，待确认";
     }
     JsonObject before = resultComparator.compare(preA, preZ, false, opts);
     JsonObject after = resultComparator.compare(postA, postZ, false, opts);
     result.add("beforeComparison", before);
+    result.add("afterComparison", after);
+    result.addProperty("verificationStage", b(before, "truncated") || !b(before, "structureEqual")
+        || !b(before, "rowsEqual") ? "写入前数据核对" : "写入后数据核对");
     result.add("comparison", "DELETE".equals(kind) ? before : after);
     if (b(before, "truncated") || b(after, "truncated")) {
       return "部分验证";
@@ -621,11 +627,12 @@ public class SqlExecutionEngine {
     if (!b(before, "rowsEqual") || !b(after, "rowsEqual")) {
       return "数据差异";
     }
-    result.addProperty("verificationKeys", keys);
+    result.addProperty("verificationStage", "业务键唯一性及变更范围");
     if (!validTransition(kind, keys, preA, postA, x)
         || !validTransition(kind, keys, preZ, postZ, y)) {
       return "业务键或变更范围待确认";
     }
+    result.addProperty("verificationStage", "更新字段核验");
     if ("UPDATE".equals(kind)
         && (!dmlVerifier.updateVerified(left, preA, postA, x)
             || !dmlVerifier.updateVerified(right, preZ, postZ, y))) {
@@ -892,6 +899,7 @@ public class SqlExecutionEngine {
             else if (!b(prior, "rowsEqual") || !b(check, "rowsEqual")) status = "数据差异";
           }
           if ("测试通过".equals(status) && !"测试通过".equals(s(check, "status"))) {
+            result.addProperty("verificationStage", "自定义查询");
             status = s(check, "status");
           }
         }

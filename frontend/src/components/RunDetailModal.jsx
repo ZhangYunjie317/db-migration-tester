@@ -564,9 +564,16 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
 
       {run.oracleAffected !== undefined ? (
         <>
+          {run.verificationHint && <p>{run.verificationHint}</p>}
           {run.commitBlocked ? (
             <p className="issue">
-              已阻止提交：双库写入前后校验未通过，事务已回滚，未产生真实提交。
+              <strong>已阻止提交 · {run.verificationStage || '双库核验'} · {run.difference || run.status}</strong>
+              <br />Oracle 影响 {run.oracleAffected} 行，GaussDB 影响 {run.gaussAffected} 行。
+              {run.oracleRollbackError || run.gaussRollbackError ? '回滚异常，请立即核查两库。' : '事务已回滚。'}
+              {run.verificationStage === '影响行数' ? '请检查两侧筛选条件及命中记录。'
+                : run.verificationStage === '业务键唯一性及变更范围' ? '请指定非空、唯一且更新前后不变的业务键。'
+                : run.verificationStage === '定位受影响记录' ? '无法自动定位变更范围，请检查 SQL 谓词及业务键。'
+                : '请展开对应阶段，对照列名、字段值及结果是否被截断。'}
             </p>
           ) : null}
           {run.verificationKeys ? (
