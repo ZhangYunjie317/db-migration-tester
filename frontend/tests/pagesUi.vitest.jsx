@@ -408,43 +408,172 @@ describe('全量页面交互与组件升级测试', () => {
     expect(document.getElementById('odbname')).toHaveValue('ORCLPDB1');
   });
 
-  it('ReposPage 发现仓库后支持 Radix 复选框全选与添加所选', async () => {
+  it('ReposPage 支持筛选搜索、目录扫描弹窗防重与统一预设导入、编辑路径校验与同库冲突拦截', async () => {
     const user = userEvent.setup();
-    const onSave = vi.fn().mockResolvedValue(undefined);
-    const setDiscovered = vi.fn();
+    const onSave = vi.fn().mockResolvedValue({ repos: [] });
+    const onDelete = vi.fn().mockResolvedValue(true);
+    const setNotice = vi.fn();
+    const onNavigate = vi.fn();
+    const onOpenServiceCases = vi.fn();
 
-    renderWithConfirm(
-      <ReposPage
-        repos={[]}
-        sources={[]}
-        projectRoot="/opt/repos"
-        setProjectRoot={vi.fn()}
-        discovered={[
-          { name: 'acct-core', path: '/opt/repos/acct-core', project: 'bank' },
-          { name: 'pay-settle', path: '/opt/repos/pay-settle', project: 'bank' },
-        ]}
-        setDiscovered={setDiscovered}
-        busyKey=""
-        runAction={noopRunAction}
-        setNotice={vi.fn()}
-        onSave={onSave}
-        onDelete={vi.fn()}
-        openModal={vi.fn()}
-        closeModal={vi.fn()}
-      />,
-    );
-
-    // 默认全选：取消一项进入半选态，再点击全选恢复全部勾选并添加
-    const checkboxes = screen.getAllByRole('checkbox');
-    expect(checkboxes[0]).toHaveAttribute('data-state', 'checked');
-    await user.click(checkboxes[1]);
-    expect(checkboxes[0]).toHaveAttribute('data-state', 'indeterminate');
-    await user.click(checkboxes[0]);
-    expect(checkboxes[0]).toHaveAttribute('data-state', 'checked');
-    await user.click(screen.getByRole('button', { name: /添加所选/ }));
-    await waitFor(() => {
-      expect(onSave).toHaveBeenCalledTimes(2);
+    mockApi.mockImplementation(async (endpoint, payload) => {
+      if (endpoint === 'discover') {
+        return [
+          { name: 'acct-core', path: '/opt/repos/acct-core' },
+          { name: 'pay-settle', path: '/opt/repos/pay-settle' },
+        ];
+      }
+      if (endpoint === 'branches') {
+        return [
+          { name: 'main', ref: 'refs/heads/main', type: 'branch', current: true },
+          { name: 'release/2.0', ref: 'refs/heads/release/2.0', type: 'branch', current: false },
+          { name: 'v2.0', ref: 'refs/tags/v2.0', type: 'tag', current: false },
+        ];
+      }
+      return [];
     });
+
+    function ReposHost() {
+      const [root, setRoot] = React.useState('/opt/repos');
+      const [disc, setDisc] = React.useState([]);
+      return (
+        <ConfirmProvider>
+          <ReposPage
+            repos={[
+              {
+                id: 'r-1',
+                name: 'acct-core',
+                project: '核心账务系统',
+                path: '/opt/repos/acct-core',
+                source: 'src-ora',
+                target: 'src-gs',
+              },
+              {
+                id: 'r-2',
+                name: 'cust-svc',
+                project: '客户中心',
+                path: '/opt/repos/cust-svc',
+                source: 'src-ora',
+                target: '',
+              },
+            ]}
+            sources={[
+              {
+                id: 'src-ora',
+                name: 'Oracle-SIT',
+                role: 'source',
+                url: 'jdbc:oracle:thin:@//10.0.0.1:1521/ORCL',
+              },
+              {
+                id: 'src-gs',
+                name: 'GaussDB-UAT',
+                role: 'target',
+                url: 'jdbc:opengauss://10.0.0.2:26000/gauss',
+              },
+            ]}
+            presets={[{ id: 'p-1', scope: 'repo:r-1', params: { a: 1 } }]}
+            caseOptions={[
+              { id: 'c-1', name: 'OrderMapper.select', service: 'acct-core' },
+            ]}
+            projectRoot={root}
+            setProjectRoot={setRoot}
+            discovered={disc}
+            setDiscovered={setDisc}
+            busyKey=""
+            setNotice={setNotice}
+            onSave={onSave}
+            onDelete={onDelete}
+            onNavigate={onNavigate}
+            onOpenServiceCases={onOpenServiceCases}
+          />
+        </ConfirmProvider>
+      );
+    }
+
+    render(<ReposHost />);
+
+    // 状态分段筛选与关键词搜索
+    await user.click(screen.getByRole('radio', { name: /待绑定/ }));
+    expect(screen.queryByText('acct-core')).not.toBeInTheDocument();
+    expect(screen.getByText('cust-svc')).toBeInTheDocument();
+    await user.click(screen.getByRole('radio', { name: /全部/ }));
+
+    await user.type(document.getElementById('repoSearch'), 'acct-core');
+    expect(screen.getByText('acct-core')).toBeInTheDocument();
+    expect(screen.queryByText('cust-svc')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '清空输入' }));
+
+    // 详情弹窗：展示 Git 分支、关联资产并可跳转用例
+    await user.click(screen.getByRole('button', { name: /1 用例 · 1 预设/ }));
+    expect(screen.getByText('微服务详情与关联关系')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/路径有效 · 2 分支 \/ 1 标签/)).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole('button', { name: /查看用例/ }));
+    expect(onOpenServiceCases).toHaveBeenCalledWith('acct-core');
+
+    // 打开扫描目录批量导入弹窗 -> 自动灰显已导入项、仅选中新仓库并应用统一预设
+    await user.click(screen.getByRole('button', { name: /扫描目录导入/ }));
+    await user.click(screen.getByRole('button', { name: /开始扫描/ }));
+    await waitFor(() => {
+      expect(screen.getByText('pay-settle')).toBeInTheDocument();
+    });
+    const existCheckbox = document.getElementById('discover-repo-0');
+    const newCheckbox = document.getElementById('discover-repo-1');
+    expect(existCheckbox).toBeDisabled();
+    expect(newCheckbox).toHaveAttribute('data-state', 'checked');
+
+    await user.clear(document.getElementById('disc-preset-project'));
+    await user.type(document.getElementById('disc-preset-project'), '支付清算平台');
+    await user.click(screen.getByRole('button', { name: /导入所选 \(1\)/ }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith(
+        'repos',
+        expect.objectContaining({
+          name: 'pay-settle',
+          path: '/opt/repos/pay-settle',
+          project: '支付清算平台',
+        }),
+      );
+    });
+
+    // 手动添加弹窗：路径引号清洗 + 路径校验自动回填名称 + 一键填入双库 + 保存
+    onSave.mockClear();
+    await user.click(screen.getByRole('button', { name: /手动添加/ }));
+    await user.type(document.getElementById('rpath'), '"/opt/repos/billing-api"');
+    await user.click(screen.getByRole('button', { name: /校验仓库路径/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/有效 Git 仓库/)).toBeInTheDocument();
+    });
+    expect(document.getElementById('rpath')).toHaveValue('/opt/repos/billing-api');
+    expect(document.getElementById('rname')).toHaveValue('billing-api');
+
+    await user.click(screen.getByRole('button', { name: '一键填入' }));
+    await user.click(screen.getByRole('button', { name: '添加微服务' }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith(
+        'repos',
+        expect.objectContaining({
+          name: 'billing-api',
+          path: '/opt/repos/billing-api',
+          source: 'src-ora',
+          target: 'src-gs',
+        }),
+      );
+    });
+
+    // 删除传递安全说明与影响统计
+    const acctRow = screen.getByText('acct-core').closest('tr');
+    await user.click(within(acctRow).getByRole('button', { name: /删除/ }));
+    expect(onDelete).toHaveBeenCalledWith(
+      'repos',
+      'r-1',
+      expect.objectContaining({
+        title: '确认移除该微服务？',
+        safetyNotice: expect.stringContaining('不会删除磁盘上的本地 Git 仓库代码文件'),
+        description: expect.stringContaining('1 条 SQL 测试用例'),
+      }),
+    );
   });
 
   it('CaseEditor 使用 SwitchCard、TagInput 与自定义 ConfirmDialog 放弃修改（无 window.confirm）', async () => {
@@ -1146,25 +1275,42 @@ describe('全量页面交互与组件升级测试', () => {
     expect(screen.queryByRole('button', { name: /立即执行/ })).not.toBeInTheDocument();
   });
 
-  it('ReposPage 外部更新 discovered prop 时自动同步复选框，全部重复时给出提示', async () => {
+  it('ReposPage 外部更新 discovered 全部重复时禁用导入按钮，且支持多选批量配置三态与同库冲突拦截', async () => {
     const user = userEvent.setup();
     const setNotice = vi.fn();
-    const onSave = vi.fn().mockResolvedValue(undefined);
-    const setDiscovered = vi.fn();
+    const onSave = vi.fn().mockResolvedValue({ repos: [] });
+    const onDelete = vi.fn().mockResolvedValue(true);
 
     const baseProps = {
-      repos: [{ id: 'r-exist', name: 'acct-core', path: '/opt/repos/acct-core', project: 'bank' }],
-      sources: [],
+      repos: [
+        {
+          id: 'r-exist',
+          name: 'acct-core',
+          path: '/opt/repos/acct-core',
+          project: 'bank',
+          source: 'src-ora',
+          target: '',
+        },
+        {
+          id: 'r-2',
+          name: 'pay-core',
+          path: '/opt/repos/pay-core',
+          project: '',
+          source: '',
+          target: '',
+        },
+      ],
+      sources: [
+        { id: 'src-ora', name: 'Oracle-SIT', role: 'source', url: 'jdbc:oracle:thin:@//a:1521/orcl' },
+        { id: 'src-gs', name: 'GaussDB-UAT', role: 'target', url: 'jdbc:opengauss://b:26000/db' },
+      ],
       projectRoot: '/opt/repos',
       setProjectRoot: vi.fn(),
-      setDiscovered,
+      setDiscovered: vi.fn(),
       busyKey: '',
-      runAction: noopRunAction,
       setNotice,
       onSave,
-      onDelete: vi.fn(),
-      openModal: vi.fn(),
-      closeModal: vi.fn(),
+      onDelete,
     };
 
     const { rerender } = renderWithConfirm(
@@ -1182,16 +1328,46 @@ describe('全量页面交互与组件升级测试', () => {
       </ConfirmProvider>,
     );
 
-    const checkboxes = screen.getAllByRole('checkbox');
-    expect(checkboxes[0]).toHaveAttribute('data-state', 'checked');
-    expect(checkboxes[1]).toHaveAttribute('data-state', 'checked');
+    // 打开扫描弹窗：全部重复时已存在仓库禁用勾选，导入按钮禁用并提示均已导入
+    await user.click(screen.getByRole('button', { name: /扫描目录导入/ }));
+    expect(document.getElementById('discover-repo-0')).toBeDisabled();
+    expect(screen.getByRole('button', { name: /导入所选 \(0\)/ })).toBeDisabled();
+    expect(screen.getByText(/发现的仓库均已导入/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '取消' }));
 
-    await user.click(screen.getByRole('button', { name: /添加所选/ }));
+    // 表格多选 -> 批量设置项目与 GaussDB 目标库
+    await user.click(document.getElementById('repos-select-all'));
+    expect(screen.getByText('已选择 2 个微服务')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /批量设置项目 \/ 数据源/ }));
+    const projGroup = screen.getByRole('radiogroup', { name: '批量修改所属项目模式' });
+    await user.click(within(projGroup).getByRole('radio', { name: '统一修改' }));
+    await user.type(document.getElementById('batch-project-input'), '统一账务平台');
+
+    const tgtGroup = screen.getByRole('radiogroup', { name: '批量修改 GaussDB 目标库模式' });
+    await user.click(within(tgtGroup).getByRole('radio', { name: '统一修改' }));
+    await user.click(document.getElementById('batch-target-select'));
+    await user.click(screen.getByRole('option', { name: /GaussDB-UAT/ }));
+
+    await user.click(screen.getByRole('button', { name: /应用到 2 个微服务/ }));
     await waitFor(() => {
-      expect(onSave).not.toHaveBeenCalled();
-      expect(setNotice).toHaveBeenCalledWith(
-        expect.stringContaining('均已存在'),
-        'info',
+      expect(onSave).toHaveBeenCalledTimes(2);
+      expect(onSave).toHaveBeenCalledWith(
+        'repos',
+        expect.objectContaining({
+          id: 'r-exist',
+          project: '统一账务平台',
+          source: 'src-ora',
+          target: 'src-gs',
+        }),
+      );
+      expect(onSave).toHaveBeenCalledWith(
+        'repos',
+        expect.objectContaining({
+          id: 'r-2',
+          project: '统一账务平台',
+          target: 'src-gs',
+        }),
       );
     });
   });

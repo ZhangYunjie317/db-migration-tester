@@ -645,6 +645,7 @@ function AppContent() {
           confirmOpts.title ||
           (many ? `确认永久删除 ${removed.size} 条用例？` : '确认删除此记录？'),
         targetText: confirmOpts.targetText || '',
+        safetyNotice: confirmOpts.safetyNotice || '',
         description:
           confirmOpts.description ||
           (many
@@ -656,11 +657,22 @@ function AppContent() {
       });
       if (!ok) return false;
       let deleted = false;
-      await runAction(`delete:${type}:${id}`, async () => {
-        const nextMeta = many
-          ? await api('cases/delete', { ids: id })
-          : await api('delete', { type, id, compact: true });
-        setState(normalizeMeta(nextMeta));
+      await runAction(`delete:${type}:${many ? removed.size : id}`, async () => {
+        let nextMeta = null;
+        if (many) {
+          if (type === 'cases') {
+            nextMeta = await api('cases/delete', { ids: id });
+          } else {
+            for (const singleId of id) {
+              nextMeta = await api('delete', { type, id: singleId, compact: true });
+            }
+          }
+        } else {
+          nextMeta = await api('delete', { type, id, compact: true });
+        }
+        if (nextMeta) {
+          setState(normalizeMeta(nextMeta));
+        }
         if (type === 'cases') {
           setSelectedIds((prev) => {
             const next = new Set(prev);
@@ -959,6 +971,25 @@ function AppContent() {
     };
     navigate('cases');
   }, [navigate]);
+
+  const handleOpenServiceCases = useCallback(
+    (serviceName) => {
+      const svc = String(serviceName || '').trim();
+      setCaseFilter('');
+      setCaseSearch('');
+      setCaseService(svc);
+      setCasePage(0);
+      setPinnedCase(null);
+      caseQueryRef.current = {
+        service: svc,
+        keyword: '',
+        filter: '',
+        page: 0,
+      };
+      navigate('cases');
+    },
+    [navigate],
+  );
 
   const handleJobStop = useCallback(
     (id) =>
@@ -1345,6 +1376,8 @@ function AppContent() {
             <ReposPage
               repos={state.repos}
               sources={state.sources}
+              presets={state.presets}
+              caseOptions={state.caseOptions}
               projectRoot={projectRoot}
               setProjectRoot={setProjectRoot}
               discovered={discovered}
@@ -1354,8 +1387,8 @@ function AppContent() {
               setNotice={setNotice}
               onSave={saveItem}
               onDelete={handleDelete}
-              openModal={openModal}
-              closeModal={closeModal}
+              onNavigate={navigate}
+              onOpenServiceCases={handleOpenServiceCases}
             />
           ) : null}
 

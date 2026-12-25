@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import * as AlertDialog from '@radix-ui/react-alert-dialog';
-import { AlertTriangle, HelpCircle, Trash2 } from 'lucide-react';
+import { AlertTriangle, HelpCircle, ShieldCheck, Trash2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { Button } from './Button';
 
@@ -11,6 +11,7 @@ export function ConfirmProvider({ children }) {
     open: false,
     title: '',
     targetText: '',
+    safetyNotice: '',
     description: '',
     confirmText: '确认',
     cancelText: '取消',
@@ -53,6 +54,7 @@ export function ConfirmProvider({ children }) {
         open: true,
         title: config.title || '请确认操作',
         targetText: config.targetText || '',
+        safetyNotice: config.safetyNotice || '',
         description: config.description || '',
         confirmText: config.confirmText || '确认',
         cancelText: config.cancelText || '取消',
@@ -102,6 +104,12 @@ export function ConfirmProvider({ children }) {
                 {state.targetText ? (
                   <div className="mt-2 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all whitespace-pre-wrap">
                     {state.targetText}
+                  </div>
+                ) : null}
+                {state.safetyNotice ? (
+                  <div className="mt-2.5 rounded-[6px] border border-[#bce8e2] bg-[#eefaf8] px-2.5 py-1.5 text-xs text-[#0b5c55] flex items-start gap-1.5 leading-relaxed">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#006e68]" />
+                    <span>{state.safetyNotice}</span>
                   </div>
                 ) : null}
                 {state.description ? (
