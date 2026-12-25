@@ -307,6 +307,16 @@ public class SqlParameterSampler {
                 .matcher(SqlClassifier.stripCommentsAndLiterals(cond))
                 .find(),
             "子查询含绑定参数，需提供参数");
+        int binds = DmlVerifier.countPlaceholders(cond);
+        if (offset + binds <= v.names.size() && v.names.subList(offset, offset + binds)
+            .stream().allMatch(name -> name.startsWith("__dbmtConstant"))) {
+          keep.add(cond);
+          for (int i = 0; i < binds; i++) {
+            sample.values.add(v.values.get(offset));
+            sample.types.add(v.types.get(offset++));
+          }
+          continue;
+        }
         Matcher m = COND_PATTERN.matcher(cond.replaceAll("\\s+", " "));
         require(m.matches(), "需辅助分析的表达式");
         String col = extractColumn(m.group(1).trim());

@@ -62,12 +62,45 @@ public class MyBatisSqlRenderer {
               "new",
               "instanceof"));
 
+  private static final Pattern CONSTANT = Pattern.compile(
+      "('?)\\$\\{@([A-Za-z_][\\w.]*@[A-Za-z_]\\w*)\\}\\1");
+
+  private final JsonObject constants;
+
+  public MyBatisSqlRenderer() {
+    this(System.getenv("DBMT_SQL_CONSTANTS"));
+  }
+
+  MyBatisSqlRenderer(String config) {
+    constants = config == null || config.trim().isEmpty() ? new JsonObject()
+        : com.dbmigration.tester.util.JsonUtil.parse(config);
+  }
+
+  private String bindConstants(String script, JsonObject params) {
+    Matcher matcher = CONSTANT.matcher(script);
+    StringBuffer sql = new StringBuffer();
+    int index = 0;
+    while (matcher.find()) {
+      String key = matcher.group(2);
+      require(constants.has(key) && constants.get(key).isJsonPrimitive(),
+          "常量未配置：" + key + "，请在 DBMT_SQL_CONSTANTS 配置标量值");
+      String name = "__dbmtConstant" + index++;
+      require(!params.has(name) && !script.contains(name), "常量绑定名称冲突");
+      params.add(name, constants.get(key));
+      matcher.appendReplacement(sql, Matcher.quoteReplacement("#{" + name + "}"));
+    }
+    return matcher.appendTail(sql).toString();
+  }
+
   @SuppressWarnings("unchecked")
   public BoundSqlResult render(String script, JsonObject params) {
     require(script != null && !script.trim().isEmpty(), "缺少 SQL");
-    require(!script.contains("${"), "原样替换 ${} 需要先人工展开为可信 SQL");
-
     JsonObject safeParams = params == null ? new JsonObject() : params;
+    if (script.contains("${")) {
+      safeParams = safeParams.deepCopy();
+      script = bindConstants(script, safeParams);
+      require(!script.contains("${"), "仅支持已配置的静态常量，动态 SQL 片段需人工展开");
+    }
     BoundSqlResult b = new BoundSqlResult();
     String trimmed = script.trim();
 
