@@ -895,7 +895,7 @@ public class SqlParameterSampler {
     max = Math.min(10, Math.max(1, max));
     JsonObject fixed = stateService.getPresetDefaults(c);
     JsonObject base = fixed.deepCopy();
-    if (exclude == null
+    if (exclude == null && !b(c, "pending")
         && !s(c, "status").startsWith("历史")
         && (s(c, "origin").isEmpty() || "人工填写".equals(s(c, "origin")))) {
       merge(fixed, obj(c, "params"));
@@ -917,7 +917,7 @@ public class SqlParameterSampler {
         break;
       }
     }
-    if (complete) {
+    if (complete && (!names.isEmpty() || !base.entrySet().isEmpty())) {
       pool.put(base.deepCopy(), "当前参数 / 预设");
     }
     for (JsonElement h : arr(c, "history")) {

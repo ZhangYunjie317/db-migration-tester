@@ -964,6 +964,12 @@ export default function CasesPage({
             {['待 DevAgent 检查','已确认通过','已忽略','原 SQL 异常','业务未使用','恢复'].map(v =>
               <option key={v}>{v}</option>)}
           </select>
+          <button type="button" disabled={!!busyKey || !selectedCount}
+            title="对勾选项自动取参并执行查询，未命中交由 DevAgent。写入请使用批量执行。"
+            onClick={() => runAction('auto', async () => onLaunch({
+              type: '执行', ids: getValidatedSelectedIds(), autoSample: true,
+              confirmWrite: false, commit: false,
+            }))}>一键自动测试</button>
           <label htmlFor="cap">每条上限</label>
           <input
             type="number"

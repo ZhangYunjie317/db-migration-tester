@@ -735,9 +735,34 @@ public class TaskService {
         }
       } else {
         JsonObject runCase = c.deepCopy();
+        if (b(q, "autoSample") && b(c, "pending")) {
+          require(stateService.getItem("cases", key).equals(c), "用例已被编辑");
+          JsonObject gen;
+          try {
+            gen = sqlParameterSampler.generate(c, 1, null);
+          } catch (Exception failure) {
+            gen = jo("error", failure.getMessage());
+          }
+          JsonArray candidates = arr(gen, "candidates");
+          JsonObject first = candidates.size() == 0 ? jo() : candidates.get(0).getAsJsonObject();
+          boolean ready = b(first, "sampled");
+          runCase.add("trials", arr(gen, "trials"));
+          runCase.addProperty("origin", gen.has("error") ? s(gen, "error") : s(first, "note"));
+          runCase.addProperty("pending", !ready);
+          runCase.addProperty("status", ready ? "参数已就绪" : "待 DevAgent 补充");
+          if (ready) runCase.add("params", obj(first, "params"));
+          stateService.updateCaseParams(c, runCase);
+          if (!ready) {
+            j.tally("pending");
+            j.log(caseName + " · " + s(runCase, "origin"));
+            j.finish(key, caseName, 0);
+            persistJobThrottled(j, persistedRequestJson);
+            return;
+          }
+        }
         runCase.addProperty("batch", j.uid);
         runCase.addProperty("confirmWrite", b(q, "confirmWrite"));
-        runCase.addProperty("commit", b(q, "commit"));
+        runCase.addProperty("commit", !b(q, "autoSample") && b(q, "commit"));
         runCase.addProperty("confirmRisk", false);
         String why = sqlExecutionEngine.batchSkipReason(runCase);
         if (!why.isEmpty()) {
