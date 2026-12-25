@@ -21,6 +21,14 @@ function formatDurationMs(ms) {
   return `${ms}ms`;
 }
 
+function formatClockTime(date) {
+  if (!date) return '';
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 function roleMeta(role) {
   if (role === 'CONTROL_PLANE') return { label: '管控库', cls: 'pill-violet' };
   if (role === 'source') return { label: '源库', cls: 'pill-amber' };
@@ -112,10 +120,12 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const confirm = useConfirm();
   const [data, setData] = useState(null);
   const [sysInfo, setSysInfo] = useState(null);
+  const [lastUpdated, setLastUpdated] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [evictingId, setEvictingId] = useState('');
+  const [evictingAll, setEvictingAll] = useState(false);
   const inFlightRef = useRef(false);
   const openRef = useRef(open);
   const reqSeqRef = useRef(0);
@@ -136,6 +146,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       if (!openRef.current || seq !== reqSeqRef.current) return;
       setData(snap);
       if (info) setSysInfo(info);
+      setLastUpdated(formatClockTime(new Date()));
       setError('');
     } catch (e) {
       if (!openRef.current || seq !== reqSeqRef.current) return;
@@ -157,13 +168,19 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       reqSeqRef.current++;
       inFlightRef.current = false;
       setLoading(false);
-      return;
+      return undefined;
     }
     fetchPools(false);
+    // Lock background page scroll while drawer is open
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
   }, [open, fetchPools]);
 
   useEffect(() => {
-    if (!open || !autoRefresh) return;
+    if (!open || !autoRefresh) return undefined;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         fetchPools(true);
@@ -173,7 +190,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   }, [open, autoRefresh, fetchPools]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
     const onKeyDown = (e) => {
       if (e.key === 'Escape' && !confirmingRef.current) onClose();
     };
@@ -188,6 +205,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     try {
       ok = await confirm({
         title: `确认释放「${item.name}」连接池？`,
+        targetText: item.dbType ? `${item.name} (${item.dbType})` : item.name,
         description:
           '将关闭当前空闲连接并释放池实例，不会影响数据源配置，下次查询时将自动重建。',
         confirmText: '确认释放',
@@ -203,6 +221,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       const next = await api('system/pools/evict', { id: item.datasourceId });
       if (openRef.current) {
         setData(next);
+        setLastUpdated(formatClockTime(new Date()));
         setError('');
         api('system/info')
           .then((info) => {
@@ -224,6 +243,55 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     }
   };
 
+  const handleEvictAllIdle = async (idleActivePools) => {
+    if (!idleActivePools.length) return;
+    confirmingRef.current = true;
+    let ok = false;
+    try {
+      ok = await confirm({
+        title: `确认批量释放 ${idleActivePools.length} 个空闲业务连接池？`,
+        targetText: idleActivePools.map((p) => p.name).join('、'),
+        description:
+          '仅释放当前活跃连接为 0 的空闲池，正在执行查询的连接池不受影响，下次查询时将自动重建。',
+        confirmText: '批量释放',
+        cancelText: '取消',
+        variant: 'warning',
+      });
+    } finally {
+      confirmingRef.current = false;
+    }
+    if (!ok) return;
+    setEvictingAll(true);
+    try {
+      let latestSnap = null;
+      for (const item of idleActivePools) {
+        if (!item.datasourceId) continue;
+        latestSnap = await api('system/pools/evict', { id: item.datasourceId });
+      }
+      if (openRef.current && latestSnap) {
+        setData(latestSnap);
+        setLastUpdated(formatClockTime(new Date()));
+        setError('');
+        api('system/info')
+          .then((info) => {
+            if (openRef.current && info) setSysInfo(info);
+          })
+          .catch(() => {});
+      }
+      if (onPoolChanged) {
+        onPoolChanged();
+      } else {
+        window.dispatchEvent(new CustomEvent('dmt:pools-changed'));
+      }
+    } catch (e) {
+      if (openRef.current) {
+        setError(e?.message || '批量释放连接池失败');
+      }
+    } finally {
+      setEvictingAll(false);
+    }
+  };
+
   if (!open) return null;
 
   const sys = data?.system;
@@ -232,6 +300,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const dsList = data?.datasources || [];
   const activeDsPools = dsList.filter((d) => d.initialized);
   const idleDsPools = dsList.filter((d) => !d.initialized);
+  const evictableIdlePools = activeDsPools.filter(
+    (d) => (d.activeConnections || 0) === 0 && d.datasourceId,
+  );
   const metaCache = resolveMetadataCache(sysInfo, data);
 
   const renderPoolCard = (item, isControlPlane) => {
@@ -274,6 +345,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 variant="danger-outline"
                 size="xs"
                 loading={evictingId === item.datasourceId}
+                disabled={evictingAll}
                 onClick={() => handleEvict(item)}
               >
                 {evictingId !== item.datasourceId ? (
@@ -351,6 +423,11 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
             ) : null}
           </div>
           <div className="monitor-drawer-tools">
+            {lastUpdated ? (
+              <span className="text-xs font-mono text-[#647b8f] tabular-nums whitespace-nowrap">
+                更新于 {lastUpdated}
+              </span>
+            ) : null}
             <div className="inline-flex items-center gap-2">
               <Switch
                 id="monitor-auto-refresh"
@@ -480,7 +557,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 </div>
               </div>
 
-              {/* 运行时与性能缓存条 */}
+              {/* 运行时与性能缓存条（含悬停解释 Tooltip） */}
               {sys ? (
                 <div className="monitor-runtime-strip mon-mono">
                   <span>Java {sys.javaVersion}</span>
@@ -490,8 +567,16 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   <span title={sys.dataDirFull || ''}>
                     目录 {sys.dataDir || './migration-data'}
                   </span>
-                  <span>零 RTT 复用 {sys.zeroRttReuseCount ?? 0}</span>
-                  <span>
+                  <span
+                    className="underline decoration-dotted cursor-help"
+                    title="批量执行同源 SQL 时跳过重复连接握手与元数据查询的复用次数"
+                  >
+                    零 RTT 复用 {sys.zeroRttReuseCount ?? 0}
+                  </span>
+                  <span
+                    className="underline decoration-dotted cursor-help"
+                    title="已解析的 MyBatis XML 文件缓存与 SQL 语法树 (AST) 缓存条目数"
+                  >
                     缓存 XML:{sys.xmlCacheSize ?? 0} / AST:{sys.astCacheSize ?? 0}
                   </span>
                   {metaCache ? (
@@ -554,6 +639,17 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                     业务数据源连接池（已激活 {activeDsPools.length} / 总计{' '}
                     {dsList.length}）
                   </span>
+                  {evictableIdlePools.length > 1 ? (
+                    <Button
+                      variant="danger-outline"
+                      size="xs"
+                      loading={evictingAll}
+                      onClick={() => handleEvictAllIdle(evictableIdlePools)}
+                    >
+                      {!evictingAll ? <Unplug className="h-3 w-3" /> : null}
+                      <span>释放全部空闲池 ({evictableIdlePools.length})</span>
+                    </Button>
+                  ) : null}
                 </div>
                 {dsList.length === 0 ? (
                   <p className="muted" style={{ margin: '8px 0' }}>

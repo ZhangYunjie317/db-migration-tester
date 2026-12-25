@@ -18,12 +18,13 @@ import {
 } from 'lucide-react';
 import { api } from './api/client';
 import { prettyJson } from './utils/jsonExact';
-import { buildLatestRunMap, sortJobsDesc } from './utils/sqlHelpers';
+import { buildLatestRunMap, isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
 import DiffBox from './components/DiffBox';
 import EngineStatusCard from './components/EngineStatusCard';
 import ModalDialog from './components/ModalDialog';
 import RunDetailModal from './components/RunDetailModal';
+import TaskLogsModal from './components/TaskLogsModal';
 import { Button, Collapsible, ConfirmProvider, useConfirm } from './components/ui';
 import HomePage from './pages/HomePage';
 import DriversPage from './pages/DriversPage';
@@ -88,8 +89,14 @@ function AppContent() {
   const [mcp, setMcp] = useState(null);
 
   const [notice, setNoticeState] = useState({ msg: '', bad: false });
+  const [toasts, setToasts] = useState([]);
   const [busyKey, setBusyKey] = useState('');
-  const [modal, setModal] = useState({ open: false, content: null, error: '' });
+  const [modal, setModal] = useState({
+    open: false,
+    content: null,
+    error: '',
+    options: {},
+  });
 
   // Persistent page states across tab switches
   const [projectRoot, setProjectRoot] = useState('');
@@ -135,7 +142,11 @@ function AppContent() {
   const [runIds, setRunIds] = useState(() => new Set());
 
   const noticeRef = useRef(null);
-  const noticeTextRef = useRef('');
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef(new Map());
+  const tasksRef = useRef(tasks);
+  const caseIdsRef = useRef(new Set());
+  const openCaseRef = useRef(null);
   const pageRef = useRef(page);
   const modalOpenRef = useRef(false);
   const refreshNumRef = useRef(0);
@@ -149,8 +160,15 @@ function AppContent() {
   const runQueryRef = useRef({ batchId: '', keyword: '', page: 0 });
 
   pageRef.current = page;
+  tasksRef.current = tasks;
   modalOpenRef.current = modal.open;
   draftsRef.current = drafts;
+  caseIdsRef.current = useMemo(() => {
+    const list = Array.isArray(state.caseOptions)
+      ? state.caseOptions
+      : state.cases || [];
+    return new Set(list.map((c) => c.id));
+  }, [state.caseOptions, state.cases]);
   caseQueryRef.current = {
     service: caseService,
     keyword: caseSearch,
@@ -168,17 +186,62 @@ function AppContent() {
     [state.recentRuns],
   );
 
-  const setNotice = useCallback((msg, bad = false) => {
-    noticeTextRef.current = msg || '';
-    setNoticeState({ msg: msg || '', bad: Boolean(bad) });
+  const dismissToast = useCallback((id) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const openModal = useCallback((content) => {
-    setModal({ open: true, content, error: '' });
+  const pushToast = useCallback(
+    (msg, tone = 'info') => {
+      if (!msg) return;
+      const id = ++toastSeqRef.current;
+      setToasts((prev) => [...prev.slice(-3), { id, msg, tone }]);
+      const timer = window.setTimeout(() => {
+        dismissToast(id);
+      }, 3400);
+      toastTimersRef.current.set(id, timer);
+    },
+    [dismissToast],
+  );
+
+  useEffect(
+    () => () => {
+      for (const timer of toastTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+    },
+    [],
+  );
+
+  const setNotice = useCallback(
+    (msg, bad = false) => {
+      if (!msg) {
+        setNoticeState({ msg: '', bad: false });
+        return;
+      }
+      if (bad) {
+        setNoticeState({ msg, bad: true });
+      } else {
+        setNoticeState({ msg: '', bad: false });
+        if (msg !== '处理中，请稍候…') {
+          pushToast(msg, 'info');
+        }
+      }
+    },
+    [pushToast],
+  );
+
+  const openModal = useCallback((content, options = {}) => {
+    setModal({ open: true, content, error: '', options: options || {} });
   }, []);
 
   const closeModal = useCallback(() => {
-    setModal({ open: false, content: null, error: '' });
+    setModal({ open: false, content: null, error: '', options: {} });
   }, []);
 
   const setModalError = useCallback((error) => {
@@ -357,11 +420,7 @@ function AppContent() {
         setBusyKey(key);
       }
       try {
-        setNotice('处理中，请稍候…', false);
         await fn();
-        if (noticeTextRef.current === '处理中，请稍候…') {
-          setNotice('', false);
-        }
       } catch (e) {
         const msg = e?.message || String(e);
         setNotice(msg, true);
@@ -578,9 +637,13 @@ function AppContent() {
           <RunDetailModal
             key={runObj.id || 'run-detail'}
             run={runObj}
+            canOpenCase={Boolean(runObj.caseId && caseIdsRef.current.has(runObj.caseId))}
+            onOpenCase={(cid) => openCaseRef.current?.(cid)}
             onError={setModalError}
+            onToast={pushToast}
             onOpenRun={(nextId) => openRunDetail(nextId)}
           />,
+          { customChrome: true },
         );
       };
       if (typeof runOrId === 'string') {
@@ -592,7 +655,7 @@ function AppContent() {
         showRun(runOrId);
       }
     },
-    [openModal, setModalError, runAction],
+    [openModal, setModalError, pushToast, runAction],
   );
 
   const openSqlDiffModal = useCallback(
@@ -788,30 +851,61 @@ function AppContent() {
     [closeModal, setNotice],
   );
 
+  const handleOpenPendingCases = useCallback(() => {
+    setCaseFilter('pending');
+    setCaseSearch('');
+    setCaseService('');
+    setCasePage(0);
+    setPinnedCase(null);
+    caseQueryRef.current = {
+      service: '',
+      keyword: '',
+      filter: 'pending',
+      page: 0,
+    };
+    navigate('cases');
+  }, [navigate]);
+
+  const handleJobStop = useCallback(
+    (id) =>
+      runAction(`stop:${id}`, async () => {
+        const targetTask = (tasksRef.current || []).find((t) => t.id === id);
+        const progressDesc = targetTask?.total
+          ? `当前进度 ${targetTask.count || 0}/${targetTask.total}。`
+          : '';
+        const ok = await confirm({
+          title: '确认取消正在运行的任务？',
+          targetText: targetTask?.name || '',
+          description: `${progressDesc}取消后将在当前文件或数据库操作结束后安全停止，已完成的部分结果仍会保留。`,
+          confirmText: '确认取消任务',
+          cancelText: '继续运行',
+          variant: 'warning',
+        });
+        if (!ok) return;
+        await api('stop', { id });
+        await poll();
+        pushToast('已请求取消任务，当前步骤结束后安全停止。', 'warning');
+      }),
+    [confirm, runAction, poll, pushToast],
+  );
+
   const handleJobLogs = useCallback(
     (id) =>
       runAction(`logs:${id}`, async () => {
         const res = await api('logs', { id });
         openModal(
-          <div>
-            <h2>{res.task?.name || '任务日志'}</h2>
-            <pre>
-              {[res.task?.error, ...(res.log || [])].filter(Boolean).join('\n')}
-            </pre>
-          </div>,
+          <TaskLogsModal
+            key={`logs-${id}`}
+            taskId={id}
+            initialTask={res.task}
+            initialLog={res.log || []}
+            onStop={handleJobStop}
+            onToast={pushToast}
+          />,
+          { customChrome: true },
         );
       }),
-    [runAction, openModal],
-  );
-
-  const handleJobStop = useCallback(
-    (id) =>
-      runAction(`stop:${id}`, async () => {
-        await api('stop', { id });
-        await poll();
-        setNotice('已请求取消。当前文件或数据库操作结束后停止。', false);
-      }),
-    [runAction, poll, setNotice],
+    [runAction, openModal, handleJobStop, pushToast],
   );
 
   const handleJobResume = useCallback(
@@ -819,15 +913,18 @@ function AppContent() {
       runAction(`resume:${id}`, async () => {
         await api('resume', { id });
         await poll();
+        pushToast('已从断点恢复任务执行。', 'success');
       }),
-    [runAction, poll],
+    [runAction, poll, pushToast],
   );
 
   const handleJobDelete = useCallback(
     (id) =>
       runAction(`deleteTask:${id}`, async () => {
+        const targetTask = (tasksRef.current || []).find((t) => t.id === id);
         const ok = await confirm({
           title: '确认删除此任务记录？',
+          targetText: targetTask?.name || '',
           description: '仅清理任务记录及运行日志，不影响已导入的测试用例或历史执行报告。',
           confirmText: '确认删除',
           cancelText: '取消',
@@ -837,9 +934,9 @@ function AppContent() {
         await api('task/delete', { id });
         const nextJobs = sortJobsDesc(await api('tasks'));
         setTasks(nextJobs);
-        setNotice('任务记录已删除。', false);
+        pushToast('任务记录已删除。', 'info');
       }),
-    [confirm, runAction, setNotice],
+    [confirm, runAction, pushToast],
   );
 
   const handleJobResults = useCallback(
@@ -989,10 +1086,54 @@ function AppContent() {
     await loadMcp();
   }, [loadMcp]);
 
+  openCaseRef.current = handleOpenCase;
+
   const pageTitle = PAGES.find(([k]) => k === page)?.[1] || '工作台';
+  const activeTaskCount = useMemo(
+    () => (tasks || []).filter(isActiveTask).length,
+    [tasks],
+  );
+  const pendingCaseCount =
+    state.stats?.pendingCaseCount ??
+    (state.cases || []).filter((x) => x.pending).length;
 
   return (
     <>
+      {/* Floating Toast Container (Zero CLS) */}
+      {toasts.length > 0 ? (
+        <div
+          aria-live="polite"
+          className="fixed top-4 right-4 z-[120] flex flex-col gap-2 pointer-events-none max-w-sm w-[calc(100vw-2rem)]"
+        >
+          {toasts.map((t) => {
+            const toneCls =
+              t.tone === 'success'
+                ? 'bg-[#065f46] text-white border-[#047857]'
+                : t.tone === 'warning'
+                  ? 'bg-[#92400e] text-white border-[#b45309]'
+                  : t.tone === 'error'
+                    ? 'bg-[#991b1b] text-white border-[#b91c1c]'
+                    : 'bg-[#132a3e] text-white border-[#274763]';
+            return (
+              <div
+                key={t.id}
+                className={`toast-anim pointer-events-auto flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-[8px] border shadow-lg text-xs font-medium ${toneCls}`}
+              >
+                <span className="leading-snug break-words">{t.msg}</span>
+                <button
+                  type="button"
+                  aria-label="关闭通知"
+                  onClick={() => dismissToast(t.id)}
+                  className="ui-btn bg-transparent border-0 p-0 text-white/75 hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
       <aside>
         <div className="brand">
           <span className="logo">↔</span>
@@ -1002,17 +1143,36 @@ function AppContent() {
           </div>
         </div>
         <nav id="nav">
-          {PAGES.map(([key, label, Icon]) => (
-            <button
-              key={key}
-              type="button"
-              className={key === page ? 'active' : ''}
-              onClick={() => navigate(key)}
-            >
-              <Icon className="h-4 w-4 shrink-0 opacity-85" />
-              <span className="truncate">{label}</span>
-            </button>
-          ))}
+          {PAGES.map(([key, label, Icon]) => {
+            const badgeNum =
+              key === 'jobs'
+                ? activeTaskCount
+                : key === 'cases'
+                  ? pendingCaseCount
+                  : 0;
+            const badgeCls =
+              key === 'cases'
+                ? 'bg-amber-500/20 text-amber-300'
+                : 'bg-[#0d9488]/30 text-[#5eead4]';
+            return (
+              <button
+                key={key}
+                type="button"
+                className={key === page ? 'active' : ''}
+                onClick={() => navigate(key)}
+              >
+                <Icon className="h-4 w-4 shrink-0 opacity-85" />
+                <span className="truncate flex-1">{label}</span>
+                {badgeNum > 0 ? (
+                  <span
+                    className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-full leading-none shrink-0 ${badgeCls}`}
+                  >
+                    {badgeNum}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
         </nav>
         <div className="sider-footer">
           <EngineStatusCard />
@@ -1022,19 +1182,45 @@ function AppContent() {
       <main>
         <header>
           <div>
-            <div className="eyebrow">Oracle　→　GaussDB</div>
+            <div className="eyebrow inline-flex items-center gap-1.5">
+              <span className="px-1.5 py-0.5 rounded bg-amber-100/80 text-amber-800 font-mono text-[11px] font-semibold">
+                Oracle
+              </span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-teal-100/80 text-teal-800 font-mono text-[11px] font-semibold">
+                GaussDB
+              </span>
+            </div>
             <h1 id="title">{pageTitle}</h1>
           </div>
-          <Button
-            id="refresh"
-            variant="outline"
-            size="sm"
-            loading={busyKey === 'manual-refresh'}
-            onClick={() => runAction('manual-refresh', refresh)}
-          >
-            {busyKey !== 'manual-refresh' ? <RefreshCw className="h-3.5 w-3.5" /> : null}
-            <span>刷新数据</span>
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="mobile-monitor-btn"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent('dmt:open-monitor'))
+              }
+            >
+              <span className="w-2 h-2 rounded-full bg-[#22c55e] kpi-pulse-green" />
+              <span>监控</span>
+            </Button>
+            <Button
+              id="refresh"
+              variant="outline"
+              size="sm"
+              loading={busyKey === 'manual-refresh'}
+              onClick={() =>
+                runAction('manual-refresh', async () => {
+                  await refresh();
+                  pushToast('数据已刷新', 'success');
+                })
+              }
+            >
+              {busyKey !== 'manual-refresh' ? <RefreshCw className="h-3.5 w-3.5" /> : null}
+              <span>刷新数据</span>
+            </Button>
+          </div>
         </header>
 
         <div
@@ -1073,6 +1259,7 @@ function AppContent() {
               tasks={tasks}
               busyKey={busyKey}
               onNavigate={navigate}
+              onOpenPendingCases={handleOpenPendingCases}
               onOpenRun={openRunDetail}
               onOpenCase={handleOpenCase}
               onJobLogs={handleJobLogs}
@@ -1284,6 +1471,13 @@ function AppContent() {
         open={modal.open}
         error={modal.error}
         onClose={closeModal}
+        title={modal.options?.title}
+        headerExtra={modal.options?.headerExtra}
+        footer={modal.options?.footer}
+        customChrome={Boolean(modal.options?.customChrome)}
+        fullscreenable={modal.options?.fullscreenable ?? true}
+        bodyClassName={modal.options?.bodyClassName}
+        className={modal.options?.className}
       >
         {modal.content}
       </ModalDialog>

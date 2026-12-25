@@ -73,12 +73,15 @@ const EngineStatusCard = React.memo(function EngineStatusCard() {
       if (!document.hidden) triggerRefreshSystemInfo(false);
     };
     const onPoolsChanged = () => triggerRefreshSystemInfo(true);
+    const onOpenMonitor = () => setDrawerOpen(true);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('dmt:pools-changed', onPoolsChanged);
+    window.addEventListener('dmt:open-monitor', onOpenMonitor);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('dmt:pools-changed', onPoolsChanged);
+      window.removeEventListener('dmt:open-monitor', onOpenMonitor);
     };
   }, []);
 

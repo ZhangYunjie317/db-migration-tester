@@ -472,6 +472,13 @@ td button:not(.ui-btn) {
 .compare-table-wrap td mark {
   white-space: nowrap;
 }
+.compare-table-wrap-lines td,
+.compare-table-wrap-lines td mark {
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+  overflow-wrap: anywhere !important;
+  max-width: 380px;
+}
 #comparison table th:first-child,
 .compare-table-wrap.has-sticky-side th:first-child {
   position: sticky;
@@ -1467,4 +1474,44 @@ button.quiet.pool-evict-btn:hover:not(:disabled) {
   margin-top: 2px;
   border-top: 1px dashed #c7d8e2;
   color: #1f455c;
+}
+
+/* Workbench P0+P1+P2 Animations & Responsive Helpers */
+@keyframes kpiPulseGreen {
+  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
+  70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+@keyframes kpiPulseAmber {
+  0% { box-shadow: 0 0 0 0 rgba(217, 119, 6, 0.55); }
+  70% { box-shadow: 0 0 0 6px rgba(217, 119, 6, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(217, 119, 6, 0); }
+}
+@keyframes toastSlideIn {
+  from { opacity: 0; transform: translateY(-8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes confirmFadeScale {
+  from { opacity: 0; transform: translate(-50%, -48%) scale(0.97); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+.kpi-pulse-green {
+  animation: kpiPulseGreen 2s ease-out infinite;
+}
+.kpi-pulse-amber {
+  animation: kpiPulseAmber 2s ease-out infinite;
+}
+.toast-anim {
+  animation: toastSlideIn 0.18s ease-out forwards;
+}
+.confirm-content-anim {
+  animation: confirmFadeScale 0.15s ease-out forwards;
+}
+.mobile-monitor-btn {
+  display: none !important;
+}
+@media (max-width: 710px) {
+  .mobile-monitor-btn {
+    display: inline-flex !important;
+  }
 }

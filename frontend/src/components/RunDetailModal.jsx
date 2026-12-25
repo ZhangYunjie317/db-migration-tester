@@ -1,10 +1,24 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  ExternalLink,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { api } from '../api/client';
 import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
 import { buildClientAlignment, hasColumnMetaWarning } from '../utils/uiHelpers';
+import { cn } from '../lib/utils';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
+import { useModalChrome } from './ModalDialog';
 import { Button, Checkbox, Collapsible, Input } from './ui';
 
 function formatAnyValue(val) {
@@ -19,9 +33,44 @@ function formatAnyValue(val) {
   return String(val);
 }
 
+function getTypeBadgeClass(type) {
+  const t = String(type || '').toUpperCase();
+  if (t === 'SELECT') return 'bg-[#e0f2fe] text-[#075985]';
+  if (t === 'UPDATE') return 'bg-[#fef3c7] text-[#92400e]';
+  if (t === 'INSERT') return 'bg-[#dcfce7] text-[#166534]';
+  if (t === 'DELETE') return 'bg-[#fee2e2] text-[#991b1b]';
+  if (t === 'HTTP') return 'bg-[#ede9fe] text-[#5b21b6]';
+  return 'bg-[#eef4f7] text-[#3b556a]';
+}
+
+function tryPrettyValue(text) {
+  if (typeof text !== 'string') return String(text ?? '');
+  const trimmed = text.trim();
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      return text;
+    }
+  }
+  return text;
+}
+
 const PAGE_SIZE = 100;
 
-function TablePager({ total, start, end, page, totalPages, showAll, onPageChange, onToggleAll }) {
+function TablePager({
+  total,
+  start,
+  end,
+  page,
+  totalPages,
+  showAll,
+  onPageChange,
+  onToggleAll,
+}) {
   if (total <= PAGE_SIZE) return null;
   return (
     <div className="row pager" style={{ marginTop: 8, marginBottom: 4 }}>
@@ -61,7 +110,7 @@ function TablePager({ total, start, end, page, totalPages, showAll, onPageChange
   );
 }
 
-function RawSideTable({ data }) {
+function RawSideTable({ data, sideLabel, sideTone = 'oracle', onInspectCell }) {
   const columns = data?.columns || [];
   const rows = data?.rows || [];
   const [page, setPage] = useState(0);
@@ -80,9 +129,30 @@ function RawSideTable({ data }) {
   const visibleRows =
     showAll || total <= PAGE_SIZE ? rows : rows.slice(start, end);
 
+  const pillCls =
+    sideTone === 'gauss'
+      ? 'bg-[#d1fae5] text-[#065f46]'
+      : 'bg-[#fef3c7] text-[#92400e]';
+
   return (
-    <div>
-      <div className="table-wrap compare-table-wrap">
+    <div className="min-w-0">
+      {sideLabel ? (
+        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-t-[8px] border border-b-0 border-[#e2ebf1] bg-[#f7fafc]">
+          <span className={cn('px-2 py-0.5 rounded text-xs font-semibold', pillCls)}>
+            {sideLabel}
+          </span>
+          <span className="text-xs font-mono text-[#52687c] tabular-nums">
+            {data?.count ?? rows.length} 行
+            {typeof data?.ms === 'number' ? ` · ${data.ms} ms` : ''}
+          </span>
+        </div>
+      ) : null}
+      <div
+        className={cn(
+          'table-wrap compare-table-wrap',
+          sideLabel && 'rounded-t-none',
+        )}
+      >
         <table>
           <thead>
             <tr>
@@ -97,8 +167,20 @@ function RawSideTable({ data }) {
                 <tr key={start + rIdx}>
                   {r.map((val, cIdx) => {
                     const text = formatCellOrNull(val);
+                    const colName = columns[cIdx]?.name || `列${cIdx + 1}`;
                     return (
-                      <td key={cIdx} title={text}>
+                      <td
+                        key={cIdx}
+                        title={`${text}（点击查看完整值）`}
+                        className="cursor-pointer hover:underline"
+                        onClick={() =>
+                          onInspectCell?.({
+                            column: colName,
+                            side: sideTone === 'gauss' ? 'GaussDB' : 'Oracle',
+                            value: text,
+                          })
+                        }
+                      >
                         {text}
                       </td>
                     );
@@ -132,7 +214,14 @@ function RawSideTable({ data }) {
   );
 }
 
-function CompareTable({ oracle, gauss, aligned, onlyRows }) {
+function CompareTable({
+  oracle,
+  gauss,
+  aligned,
+  onlyRows,
+  cellWrap = false,
+  onInspectCell,
+}) {
   const [page, setPage] = useState(0);
   const [showAll, setShowAll] = useState(false);
 
@@ -151,21 +240,36 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
   if (!aligned?.pairs) {
     return (
       <>
-        {aligned?.message ? <p className="subtle">{aligned.message}</p> : null}
+        {aligned?.message ? (
+          <div className="px-3 py-2 mb-3 rounded-[7px] bg-[#fff7e0] border border-[#f4dca0] text-xs text-[#92400e]">
+            {aligned.message}
+          </div>
+        ) : null}
         <div className="split">
-          <RawSideTable data={oracle} />
-          <RawSideTable data={gauss} />
+          <RawSideTable
+            data={oracle}
+            sideLabel="Oracle（源库原始结果）"
+            sideTone="oracle"
+            onInspectCell={onInspectCell}
+          />
+          <RawSideTable
+            data={gauss}
+            sideLabel="GaussDB（目标库原始结果）"
+            sideTone="gauss"
+            onInspectCell={onInspectCell}
+          />
         </div>
       </>
     );
   }
   if (onlyRows && aligned.diffs === 0) {
     return (
-      <p className="subtle">
+      <div className="px-3.5 py-2.5 rounded-[7px] bg-[#f0fdfa] border border-[#b7e6da] text-xs text-[#0b6b5c] font-medium">
         按 {aligned.keys} 对齐后，已读取的行没有字段差异。
-      </p>
+      </div>
     );
   }
+
   const columns = oracle.columns || [];
   const total = filteredPairs.length;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -179,15 +283,34 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
 
   return (
     <>
-      <p className="muted">
-        按 {aligned.keys} 对齐 · {aligned.diffs} 行差异，仅辅助展示
-        {(oracle.truncated || gauss.truncated) && <strong> · 结果已截断，单侧缺失仅限当前样本，请加稳定排序或缩小范围</strong>}
+      <p className="muted mt-0 mb-2 text-xs">
+        按 <strong className="font-mono text-[#132a3e]">{aligned.keys}</strong>{' '}
+        对齐 ·{' '}
+        <strong className={aligned.diffs > 0 ? 'text-[#b91c1c]' : 'text-[#0b6b5c]'}>
+          {aligned.diffs} 行差异
+        </strong>
+        ，点击任意单元格可展开完整值并复制
+        {(oracle.truncated || gauss.truncated) ? (
+          <strong className="text-[#92400e]">
+            {' '}
+            · 结果已截断，单侧缺失仅限当前样本，请加稳定排序或缩小范围
+          </strong>
+        ) : null}
       </p>
-      <div className="table-wrap compare-table-wrap has-sticky-side">
+      <div
+        className={cn(
+          'table-wrap compare-table-wrap has-sticky-side',
+          cellWrap && 'compare-table-wrap-lines',
+        )}
+      >
         <table>
           <thead>
             <tr>
-              <th>业务键</th><th>字段</th><th>Oracle</th><th>GaussDB</th><th>对比</th>
+              <th>业务键</th>
+              <th>字段</th>
+              <th>Oracle（源库）</th>
+              <th>GaussDB（目标库）</th>
+              <th>对比结论</th>
             </tr>
           </thead>
           <tbody>
@@ -195,28 +318,106 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
               const left = oracle.rows[p.a];
               const right = gauss.rows[p.b];
               const row = left || right;
-              const key = String(aligned.keys).split(',').map(name => {
-                const pos = columns.findIndex(c => c.name.toLowerCase() === name.trim().toLowerCase());
-                return pos < 0 ? '' : formatCellOrNull(row[pos]);
-              }).join(' / ');
+              const key = String(aligned.keys)
+                .split(',')
+                .map((name) => {
+                  const pos = columns.findIndex(
+                    (c) => c.name.toLowerCase() === name.trim().toLowerCase(),
+                  );
+                  return pos < 0 ? '' : formatCellOrNull(row[pos]);
+                })
+                .join(' / ');
               const missing = !left || !right;
-              const indexes = onlyRows ? (missing ? [-1] : p.fields) : columns.map((_, i) => i);
+              const indexes = onlyRows
+                ? missing
+                  ? [-1]
+                  : p.fields
+                : columns.map((_, i) => i);
+
               return indexes.map((i, j) => {
                 const diff = missing || p.fields?.includes(i);
-                const value = (data, style) => {
-                  if (!data) return '缺失';
-                  if (i < 0) return <details><summary>查看整行</summary>
-                    {columns.map((c,k) => <div key={k}>{c.name} · {formatCellOrNull(data[k])}</div>)}
-                  </details>;
+                const colLabel = columns[i]?.name || '整行记录';
+
+                const renderCell = (data, sideName, style) => {
+                  if (!data) {
+                    return <span className="text-[#94a3b8] italic">缺失</span>;
+                  }
+                  if (i < 0) {
+                    const rowObj = Object.fromEntries(
+                      columns.map((c, k) => [c.name, formatCellOrNull(data[k])]),
+                    );
+                    const fullRowText = JSON.stringify(rowObj, null, 2);
+                    return (
+                      <button
+                        type="button"
+                        className="ui-btn text-xs font-mono text-[#006e68] hover:underline bg-transparent border-0 p-0 cursor-pointer"
+                        onClick={() =>
+                          onInspectCell?.({
+                            column: `${key || `#${start + index + 1}`} · 整行`,
+                            side: sideName,
+                            value: fullRowText,
+                          })
+                        }
+                      >
+                        [点击查看整行 {columns.length} 列]
+                      </button>
+                    );
+                  }
                   const text = formatCellOrNull(data[i]);
-                  return diff ? <mark className={style}>{text}</mark> : text;
+                  return (
+                    <span
+                      title={`${text}（点击查看完整值）`}
+                      className="cursor-pointer hover:underline"
+                      onClick={() =>
+                        onInspectCell?.({
+                          column: colLabel,
+                          side: sideName,
+                          value: text,
+                        })
+                      }
+                    >
+                      {diff ? <mark className={style}>{text}</mark> : text}
+                    </span>
+                  );
                 };
-                return <tr key={index + '-' + i}>
-                  {!j && <td rowSpan={indexes.length}>{key || '#' + (start + index + 1)}</td>}
-                  <td>{columns[i]?.name || '整行'}</td>
-                  <td>{value(left, 'minus')}</td><td>{value(right, 'plus')}</td>
-                  <td>{!left ? '仅目标库' : !right ? '仅源库' : diff ? '值不同' : '一致'}</td>
-                </tr>;
+
+                const statusPill = !left ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-[#e0f2fe] text-[#075985]">
+                    仅目标库
+                  </span>
+                ) : !right ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-[#fef3c7] text-[#92400e]">
+                    仅源库
+                  </span>
+                ) : diff ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-[#fee2e2] text-[#b91c1c]">
+                    值不同
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-[#e6f7f2] text-[#0b6b5c]">
+                    一致
+                  </span>
+                );
+
+                return (
+                  <tr key={`${index}-${i}`}>
+                    {!j ? (
+                      <td rowSpan={indexes.length}>
+                        {key || `#${start + index + 1}`}
+                      </td>
+                    ) : null}
+                    <td className="font-mono text-xs text-[#3b556a]">
+                      {colLabel}
+                    </td>
+                    <td className="font-mono text-xs">
+                      {renderCell(left, 'Oracle', 'minus')}
+                    </td>
+                    <td className="font-mono text-xs">
+                      {renderCell(right, 'GaussDB', 'plus')}
+                    </td>
+                    <td>{statusPill}</td>
+                  </tr>
+                );
               });
             })}
           </tbody>
@@ -247,9 +448,12 @@ function DmlCompareSection({
   comparison,
   emptyStringAsNull,
   defaultOpen,
+  onInspectCell,
 }) {
   const onlyRowsId = useId();
+  const wrapId = useId();
   const [onlyRows, setOnlyRows] = useState(true);
+  const [cellWrap, setCellWrap] = useState(false);
 
   const aligned = useMemo(
     () =>
@@ -287,6 +491,12 @@ function DmlCompareSection({
             checked={onlyRows}
             onCheckedChange={setOnlyRows}
           />
+          <Checkbox
+            id={wrapId}
+            label="单元格换行"
+            checked={cellWrap}
+            onCheckedChange={setCellWrap}
+          />
         </div>
       ) : null}
       <CompareTable
@@ -294,6 +504,8 @@ function DmlCompareSection({
         gauss={gauss}
         aligned={aligned}
         onlyRows={onlyRows}
+        cellWrap={cellWrap}
+        onInspectCell={onInspectCell}
       />
     </Collapsible>
   );
@@ -358,10 +570,18 @@ function ColumnMetaDiffsSection({ diffs }) {
               const note = d.reason || d.message || d.detail || '';
               return (
                 <tr key={idx}>
-                  <td>{colLabel}</td>
-                  <td>{formatAnyValue(oracleMeta)}</td>
-                  <td>{formatAnyValue(gaussMeta)}</td>
-                  <td>{note || '—'}</td>
+                  <td className="font-mono font-semibold">{colLabel}</td>
+                  <td className="font-mono">{formatAnyValue(oracleMeta)}</td>
+                  <td className="font-mono">{formatAnyValue(gaussMeta)}</td>
+                  <td
+                    className={
+                      /需复核|不兼容/.test(note)
+                        ? 'text-[#b45309] font-medium'
+                        : ''
+                    }
+                  >
+                    {note || '—'}
+                  </td>
                 </tr>
               );
             })}
@@ -393,13 +613,21 @@ function HttpRunSection({ run }) {
           <tbody>
             <tr>
               <td>HTTP 状态码</td>
-              <td className="cell-num">{oracle.code !== undefined ? formatCell(oracle.code) : '—'}</td>
-              <td className="cell-num">{gauss.code !== undefined ? formatCell(gauss.code) : '—'}</td>
+              <td className="cell-num">
+                {oracle.code !== undefined ? formatCell(oracle.code) : '—'}
+              </td>
+              <td className="cell-num">
+                {gauss.code !== undefined ? formatCell(gauss.code) : '—'}
+              </td>
             </tr>
             <tr>
               <td>响应耗时</td>
-              <td className="cell-num">{typeof oracle.ms === 'number' ? `${oracle.ms} ms` : '—'}</td>
-              <td className="cell-num">{typeof gauss.ms === 'number' ? `${gauss.ms} ms` : '—'}</td>
+              <td className="cell-num">
+                {typeof oracle.ms === 'number' ? `${oracle.ms} ms` : '—'}
+              </td>
+              <td className="cell-num">
+                {typeof gauss.ms === 'number' ? `${gauss.ms} ms` : '—'}
+              </td>
             </tr>
             {hasError ? (
               <tr>
@@ -450,20 +678,39 @@ function HttpRunSection({ run }) {
       ) : null}
 
       {hasBody ? (
-        <Collapsible title="响应正文对比" className="mt-3">
-          <DiffBox left={oracle.body || ''} right={gauss.body || ''} />
+        <Collapsible title="响应正文对比" defaultOpen className="mt-3">
+          <DiffBox
+            left={oracle.body || ''}
+            right={gauss.body || ''}
+            leftTitle="Oracle 响应正文"
+            rightTitle="GaussDB 响应正文"
+          />
         </Collapsible>
       ) : null}
     </>
   );
 }
 
-export default function RunDetailModal({ run, onOpenRun, onError }) {
+export default function RunDetailModal({
+  run,
+  onOpenRun,
+  onOpenCase,
+  canOpenCase = false,
+  onError,
+  onToast,
+}) {
+  const chrome = useModalChrome();
+  const wrapId = useId();
   const [aligned, setAligned] = useState(run?.alignment || null);
   const [keys, setKeys] = useState(run?.alignment?.keys || '');
   const [onlyRows, setOnlyRows] = useState(true);
+  const [cellWrap, setCellWrap] = useState(false);
   const [aligning, setAligning] = useState(false);
+  const [alignHint, setAlignHint] = useState('');
   const [showRawJson, setShowRawJson] = useState(false);
+  const [jsonCopied, setJsonCopied] = useState(false);
+  const [inspectedCell, setInspectedCell] = useState(null);
+  const [cellCopied, setCellCopied] = useState(false);
   const activeRunIdRef = useRef(run?.id);
 
   useEffect(() => {
@@ -471,12 +718,39 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
     setAligned(run?.alignment || null);
     setKeys(run?.alignment?.keys || '');
     setOnlyRows(true);
+    setCellWrap(false);
+    setAlignHint('');
     setShowRawJson(false);
+    setInspectedCell(null);
   }, [run]);
 
   const rawJsonText = useMemo(
     () => (showRawJson && run ? prettyJson(run) : ''),
     [showRawJson, run],
+  );
+
+  const handleAlign = useCallback(
+    async (overrideKeys) => {
+      if (!run?.id) return;
+      const targetId = run.id;
+      const nextKeys = overrideKeys !== undefined ? overrideKeys : keys;
+      setAligning(true);
+      try {
+        const next = await api('align', { id: targetId, keys: nextKeys });
+        if (activeRunIdRef.current !== targetId) return;
+        setAligned(next);
+        setAlignHint(
+          next?.keys
+            ? `已按「${next.keys}」重新对齐（${next.diffs ?? 0} 行差异）`
+            : '已更新对齐方式',
+        );
+      } catch (e) {
+        if (onError) onError(e.message);
+      } finally {
+        setAligning(false);
+      }
+    },
+    [run?.id, keys, onError],
   );
 
   if (!run) return null;
@@ -493,28 +767,169 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
           run.beforeComparison.status !== '测试通过')),
   );
 
-  const handleAlign = async () => {
-    const targetId = run.id;
-    setAligning(true);
-    try {
-      const next = await api('align', { id: targetId, keys });
-      if (activeRunIdRef.current !== targetId) return;
-      setAligned(next);
-    } catch (e) {
-      if (onError) onError(e.message);
-    } finally {
-      setAligning(false);
+  const oracleCols = run.oracle?.columns || [];
+  const selectedKeySet = new Set(
+    String(keys || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const toggleColumnChip = (colName) => {
+    const curList = String(keys || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const idx = curList.findIndex(
+      (c) => c.toLowerCase() === colName.toLowerCase(),
+    );
+    if (idx >= 0) curList.splice(idx, 1);
+    else curList.push(colName);
+    const nextKeys = curList.join(', ');
+    setKeys(nextKeys);
+    handleAlign(nextKeys);
+  };
+
+  const handleCopyJson = () => {
+    const text = rawJsonText || prettyJson(run);
+    if (navigator.clipboard) {
+      navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          setJsonCopied(true);
+          if (onToast) onToast('完整技术记录 JSON 已复制', 'success');
+          window.setTimeout(() => setJsonCopied(false), 1500);
+        })
+        .catch(() => {});
     }
   };
 
-  return (
-    <div>
-      <h2>{run.name}</h2>
-      <div className="row">
-        <Badge text={run.status} /> {run.difference || ''}
-      </div>
-      {err ? <p className="issue">{err}</p> : null}
-      {run.retryStatus ? (
+  const handleDownloadJson = () => {
+    const text = rawJsonText || prettyJson(run);
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `run-${run.id || 'detail'}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    if (onToast) onToast('已导出执行记录 JSON', 'success');
+  };
+
+  const handleCopyInspectedCell = () => {
+    if (!inspectedCell) return;
+    const text = tryPrettyValue(inspectedCell.value);
+    if (navigator.clipboard) {
+      navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          setCellCopied(true);
+          if (onToast) onToast('单元格完整值已复制', 'success');
+          window.setTimeout(() => setCellCopied(false), 1400);
+        })
+        .catch(() => {});
+    }
+  };
+
+  const hasRetrySwitch = Boolean(run.retryId || run.retryOf);
+  const origRunId = run.retryOf || run.id;
+  const retryRunId = run.retryId || (run.retryOf ? run.id : null);
+
+  const showSelectSummary =
+    run.type !== 'HTTP' &&
+    run.oracle?.columns &&
+    run.gauss?.columns &&
+    run.oracleAffected === undefined;
+
+  const latencyRatio =
+    showSelectSummary && run.oracle?.ms > 0 && typeof run.gauss?.ms === 'number'
+      ? (run.gauss.ms / run.oracle.ms).toFixed(1)
+      : null;
+
+  const bodyContent = (
+    <div className="space-y-4">
+      {/* Standalone header fallback when rendered outside ModalDialog */}
+      {!chrome ? (
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {run.type ? (
+              <span
+                className={cn(
+                  'px-1.5 py-0.5 rounded text-xs font-mono font-semibold',
+                  getTypeBadgeClass(run.type),
+                )}
+              >
+                {run.type}
+              </span>
+            ) : null}
+            <h2 className="m-0">{run.name}</h2>
+            <Badge text={run.status} />
+          </div>
+          {run.difference ? (
+            <div className="text-xs text-[#4b6478]">{run.difference}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {chrome?.error ? (
+        <div
+          role="alert"
+          className="px-3.5 py-2.5 rounded-[7px] border border-[#f5c2bf] bg-[#fef2f2] text-[#b91c1c] text-[13px] flex items-start gap-2 break-words"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+          <span className="min-w-0 flex-1">{chrome.error}</span>
+        </div>
+      ) : null}
+
+      {/* Top Core Summary Cards */}
+      {showSelectSummary ? (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="p-3 rounded-[8px] border border-[#e2ebf1] bg-[#fbfdfe]">
+            <div className="text-xs text-[#647b8f]">
+              返回行数（Oracle / GaussDB）
+            </div>
+            <div className="mt-1 text-base font-bold font-mono text-[#132a3e] tabular-nums">
+              {run.oracle.count} 行{' '}
+              <span className="text-[#94a3b8] font-normal">/</span>{' '}
+              {run.gauss.count} 行
+            </div>
+          </div>
+          <div className="p-3 rounded-[8px] border border-[#e2ebf1] bg-[#fbfdfe]">
+            <div className="text-xs text-[#647b8f]">双库耗时对比</div>
+            <div className="mt-1 flex items-center gap-2 flex-wrap">
+              <span className="text-base font-bold font-mono text-[#132a3e] tabular-nums">
+                {run.oracle.ms} ms{' '}
+                <span className="text-[#94a3b8] font-normal">→</span>{' '}
+                {run.gauss.ms} ms
+              </span>
+              {latencyRatio ? (
+                <span
+                  className={cn(
+                    'px-1.5 py-0.5 rounded text-xs font-mono font-semibold',
+                    Number(latencyRatio) >= 2
+                      ? 'bg-[#fff7e0] text-[#b45309]'
+                      : 'bg-[#e6f7f2] text-[#0b6b5c]',
+                  )}
+                >
+                  {latencyRatio}x
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <div className="p-3 rounded-[8px] border border-[#e2ebf1] bg-[#fbfdfe]">
+            <div className="text-xs text-[#647b8f]">比对结论</div>
+            <div className="mt-1 text-xs font-medium text-[#132a3e] leading-snug break-words">
+              {run.difference || run.status || '—'}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {err ? <p className="issue m-0 text-xs leading-relaxed">{err}</p> : null}
+
+      {run.retryStatus && !chrome ? (
         <div className="row my-2">
           <span>原记录保留 · {run.retryStatus}</span>
           {run.retryId ? (
@@ -528,7 +943,21 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
           ) : null}
         </div>
       ) : null}
-      {run.retryOf ? (
+      {run.retryStatus && chrome ? (
+        <div className="px-3 py-2 rounded-[7px] bg-[#f0fdfa] border border-[#b7e6da] text-xs text-[#0b6b5c] flex items-center justify-between gap-2 flex-wrap">
+          <span>原记录已保留 · {run.retryStatus}</span>
+          {run.retryId ? (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => onOpenRun(run.retryId)}
+            >
+              切换到替代参数复测
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {run.retryOf && !chrome ? (
         <div className="my-2">
           <Button
             variant="outline"
@@ -539,60 +968,107 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
           </Button>
         </div>
       ) : null}
-      {run.params ? (
-        <Collapsible title="本次绑定参数" className="mt-3">
-          <pre className="m-0">{prettyJson(run.params)}</pre>
-        </Collapsible>
-      ) : null}
-      {run.mode && run.type !== 'SELECT' ? <p>{run.mode}</p> : null}
-      {run.old ? (
-        <Collapsible title="查看执行 SQL 差异" className="mt-3">
-          <DiffBox left={run.old.sql} right={run.new?.sql} />
-        </Collapsible>
+
+      {run.mode && run.type !== 'SELECT' ? (
+        <p className="text-xs text-[#4b6478] m-0">{run.mode}</p>
       ) : null}
 
       {run.type === 'HTTP' ? <HttpRunSection run={run} /> : null}
 
+      {/* DML Section with Structured Commit Blocked Alert */}
       {run.oracleAffected !== undefined ? (
-        <>
-          {run.verificationHint && <p>{run.verificationHint}</p>}
+        <div className="space-y-3">
+          {run.verificationHint ? (
+            <p className="text-xs text-[#3b556a] m-0">{run.verificationHint}</p>
+          ) : null}
           {run.commitBlocked ? (
-            <p className="issue">
-              <strong>已阻止提交 · {run.verificationStage || '双库核验'} · {run.difference || run.status}</strong>
-              <br />Oracle 影响 {run.oracleAffected} 行，GaussDB 影响 {run.gaussAffected} 行。
-              {run.oracleRollbackError || run.gaussRollbackError ? '回滚异常，请立即核查两库。' : '事务已回滚。'}
-              {run.verificationStage === '影响行数' ? '请检查两侧筛选条件及命中记录。'
-                : run.verificationStage === '业务键唯一性及变更范围' ? '请指定非空、唯一且更新前后不变的业务键。'
-                : run.verificationStage === '定位受影响记录' ? '无法自动定位变更范围，请检查 SQL 谓词及业务键。'
-                : '请展开对应阶段，对照列名、字段值及结果是否被截断。'}
-            </p>
-          ) : null}
-          {run.verificationKeys ? (
-            <p className="muted">校验业务键：{run.verificationKeys}</p>
-          ) : null}
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>指标</th>
-                  <th>Oracle</th>
-                  <th>GaussDB</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>影响行数</td>
-                  <td className="cell-num">{formatCell(run.oracleAffected)}</td>
-                  <td className="cell-num">{formatCell(run.gaussAffected)}</td>
-                </tr>
-                <tr>
-                  <td>事务提交</td>
-                  <td>{run.oracleCommitted ? '是' : '否'}</td>
-                  <td>{run.gaussCommitted ? '是' : '否'}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+            <div className="rounded-[9px] border border-[#f5c6c4] bg-[#fef2f2] p-4 space-y-2.5">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <span className="text-sm font-bold text-[#991b1b]">
+                  已阻止提交 · {run.verificationStage || '双库核验'} ·{' '}
+                  {run.difference || run.status}
+                </span>
+                <span
+                  className={cn(
+                    'px-2 py-0.5 rounded-full border text-xs font-semibold',
+                    run.oracleRollbackError || run.gaussRollbackError
+                      ? 'bg-[#fee2e2] border-[#fca5a5] text-[#991b1b]'
+                      : 'bg-white border-[#f5c6c4] text-[#0b6b5c]',
+                  )}
+                >
+                  {run.oracleRollbackError || run.gaussRollbackError
+                    ? '回滚异常，请立即核查两库'
+                    : '双库事务已回滚'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
+                  <div className="text-[#647b8f]">Oracle 影响行数</div>
+                  <div className="font-bold font-mono text-[#991b1b] text-sm mt-0.5">
+                    {formatCell(run.oracleAffected)} 行
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
+                  <div className="text-[#647b8f]">GaussDB 影响行数</div>
+                  <div className="font-bold font-mono text-[#991b1b] text-sm mt-0.5">
+                    {formatCell(run.gaussAffected)} 行
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
+                  <div className="text-[#647b8f]">事务提交</div>
+                  <div className="font-semibold text-[#132a3e] mt-0.5">
+                    Oracle: {run.oracleCommitted ? '是' : '否'} / GaussDB:{' '}
+                    {run.gaussCommitted ? '是' : '否'}
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-white/85 border border-[#fbd5d5]">
+                  <div className="text-[#647b8f]">校验业务键</div>
+                  <div className="font-mono font-semibold text-[#132a3e] mt-0.5 truncate">
+                    {run.verificationKeys || '自动推导'}
+                  </div>
+                </div>
+              </div>
+              <div className="text-xs text-[#7f1d1d]">
+                排查建议：
+                {run.verificationStage === '影响行数'
+                  ? '请检查两侧筛选条件及命中记录。'
+                  : run.verificationStage === '业务键唯一性及变更范围'
+                    ? '请指定非空、唯一且更新前后不变的业务键。'
+                    : run.verificationStage === '定位受影响记录'
+                      ? '无法自动定位变更范围，请检查 SQL 谓词及业务键。'
+                      : '请展开对应阶段，对照列名、字段值及结果是否被截断。'}
+              </div>
+            </div>
+          ) : (
+            <>
+              {run.verificationKeys ? (
+                <p className="muted m-0">校验业务键：{run.verificationKeys}</p>
+              ) : null}
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>指标</th>
+                      <th>Oracle</th>
+                      <th>GaussDB</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>影响行数</td>
+                      <td className="cell-num">{formatCell(run.oracleAffected)}</td>
+                      <td className="cell-num">{formatCell(run.gaussAffected)}</td>
+                    </tr>
+                    <tr>
+                      <td>事务提交</td>
+                      <td>{run.oracleCommitted ? '是' : '否'}</td>
+                      <td>{run.gaussCommitted ? '是' : '否'}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
 
           <DmlCompareSection
             title="写入前数据对比"
@@ -604,6 +1080,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
               run.emptyStringAsNull ?? run.beforeComparison?.emptyStringAsNull,
             )}
             defaultOpen={beforeHasDiff}
+            onInspectCell={setInspectedCell}
           />
           <DmlCompareSection
             title="写入后数据对比"
@@ -615,6 +1092,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
               run.emptyStringAsNull ?? run.comparison?.emptyStringAsNull,
             )}
             defaultOpen
+            onInspectCell={setInspectedCell}
           />
           {run.customAfterOracle || run.customAfterGauss ? (
             <DmlCompareSection
@@ -627,65 +1105,133 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
                 run.emptyStringAsNull ?? run.customComparison?.emptyStringAsNull,
               )}
               defaultOpen
+              onInspectCell={setInspectedCell}
             />
           ) : null}
-        </>
+        </div>
       ) : null}
 
+      {/* SELECT Result Comparison */}
       {run.oracle?.columns && run.gauss?.columns ? (
-        <>
+        <div className="space-y-3">
           {run.comparison?.unorderedTruncated ? (
-            <p className="issue">
+            <p className="issue m-0 text-xs">
               警告：查询未包含 ORDER BY 且结果集达到最大行数截断上限，双库返回的行顺序不确定，可能产生误报差异。建议补充 ORDER BY 或缩小查询条件。
             </p>
           ) : null}
           <ColumnMetaDiffsSection diffs={run.comparison?.columnMetaDiffs} />
-          <div className="row mt-3 mb-2">
-            <h3 className="m-0">
-              {run.oracle.count} / {run.gauss.count} 行 · {run.oracle.ms} /{' '}
-              {run.gauss.ms} ms
-            </h3>
-            <Input
-              id="keys"
-              size="sm"
-              mono
-              allowClear
-              placeholder="指定键，逗号分隔"
-              value={keys}
-              onChange={(e) => setKeys(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !aligning) {
-                  handleAlign();
-                }
-              }}
-              className="w-[210px]"
-            />
-            <Button
-              variant="outline"
-              size="sm"
-              loading={aligning}
-              onClick={handleAlign}
-            >
-              {!aligning ? <RefreshCw className="h-3.5 w-3.5" /> : null}
-              <span>重新对齐</span>
-            </Button>
-            <Checkbox
-              id="onlyRows"
-              label="仅显示差异字段"
-              checked={onlyRows}
-              disabled={!aligned?.pairs}
-              onCheckedChange={setOnlyRows}
-            />
+
+          {/* Upgraded Alignment Toolbar with Column Chips */}
+          <div className="p-3 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-semibold text-[#3b556a]">
+                  对齐业务键：
+                </span>
+                <Input
+                  id="keys"
+                  size="sm"
+                  mono
+                  allowClear
+                  placeholder="指定键，逗号分隔"
+                  value={keys}
+                  onChange={(e) => setKeys(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !aligning) {
+                      handleAlign();
+                    }
+                  }}
+                  className="w-[210px]"
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={aligning}
+                  onClick={() => handleAlign()}
+                >
+                  {!aligning ? <RefreshCw className="h-3.5 w-3.5" /> : null}
+                  <span>重新对齐</span>
+                </Button>
+                {alignHint ? (
+                  <span className="text-xs text-[#0b6b5c] font-medium">
+                    {alignHint}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-3 flex-wrap">
+                <Checkbox
+                  id="onlyRows"
+                  label="仅显示差异字段"
+                  checked={onlyRows}
+                  disabled={!aligned?.pairs}
+                  onCheckedChange={setOnlyRows}
+                />
+                <Checkbox
+                  id={wrapId}
+                  label="单元格换行"
+                  checked={cellWrap}
+                  disabled={!aligned?.pairs}
+                  onCheckedChange={setCellWrap}
+                />
+              </div>
+            </div>
+
+            {oracleCols.length > 0 && oracleCols.length <= 24 ? (
+              <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                <span className="text-[#647b8f]">快捷选列：</span>
+                {oracleCols.map((col, idx) => {
+                  const colName = col.name || '';
+                  const active = selectedKeySet.has(colName.toLowerCase());
+                  return (
+                    <button
+                      key={`${colName}-${idx}`}
+                      type="button"
+                      disabled={aligning}
+                      onClick={() => toggleColumnChip(colName)}
+                      className={cn(
+                        'ui-btn px-2 py-0.5 rounded-full border font-mono text-xs transition cursor-pointer',
+                        active
+                          ? 'bg-[#006e68] text-white border-[#006e68]'
+                          : 'bg-white text-[#3b556a] border-[#cbd7e2] hover:border-[#006e68]',
+                      )}
+                    >
+                      {colName}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
           </div>
+
           <div id="comparison">
             <CompareTable
               oracle={run.oracle}
               gauss={run.gauss}
               aligned={aligned}
               onlyRows={onlyRows}
+              cellWrap={cellWrap}
+              onInspectCell={setInspectedCell}
             />
           </div>
-        </>
+        </div>
+      ) : null}
+
+      {run.old ? (
+        <Collapsible title="查看执行 SQL 差异" className="mt-3">
+          <DiffBox
+            left={run.old.sql}
+            right={run.new?.sql}
+            leftTitle="原始 SQL (Oracle)"
+            rightTitle="迁移后 SQL (GaussDB)"
+          />
+        </Collapsible>
+      ) : null}
+
+      {run.params ? (
+        <Collapsible title="本次绑定参数" className="mt-3">
+          <pre className="m-0">{prettyJson(run.params)}</pre>
+        </Collapsible>
       ) : null}
 
       <Collapsible
@@ -694,8 +1240,218 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
         onOpenChange={setShowRawJson}
         className="mt-3"
       >
-        <pre className="m-0">{showRawJson ? rawJsonText : ''}</pre>
+        <div className="space-y-2">
+          <div className="flex items-center justify-end gap-1.5">
+            <Button variant="outline" size="xs" onClick={handleCopyJson}>
+              {jsonCopied ? (
+                <Check className="h-3.5 w-3.5 text-[#0f766e]" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              <span>{jsonCopied ? '已复制' : '复制 JSON'}</span>
+            </Button>
+            <Button variant="outline" size="xs" onClick={handleDownloadJson}>
+              <Download className="h-3.5 w-3.5" />
+              <span>下载 JSON</span>
+            </Button>
+          </div>
+          <pre className="m-0">{showRawJson ? rawJsonText : ''}</pre>
+        </div>
       </Collapsible>
+
+      {/* Cell Value Inspect Popover Overlay */}
+      {inspectedCell ? (
+        <div
+          className="fixed inset-0 z-[80] bg-[#0a1c34]/35 flex items-center justify-center p-4"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setInspectedCell(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-label="单元格完整值详情"
+            className="confirm-content-anim w-[min(640px,92vw)] rounded-[10px] bg-white border border-[#cbd7e2] shadow-2xl overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-[#f7fafc] border-b border-[#e2ebf1]">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-mono text-xs font-semibold text-[#132a3e] truncate">
+                  {inspectedCell.column}
+                </span>
+                <span
+                  className={cn(
+                    'px-2 py-0.5 rounded-full text-xs font-semibold shrink-0',
+                    inspectedCell.side === 'GaussDB'
+                      ? 'bg-[#d1fae5] text-[#065f46]'
+                      : 'bg-[#fef3c7] text-[#92400e]',
+                  )}
+                >
+                  {inspectedCell.side}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={handleCopyInspectedCell}
+                >
+                  {cellCopied ? (
+                    <Check className="h-3.5 w-3.5 text-[#0f766e]" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  <span>{cellCopied ? '已复制' : '复制完整值'}</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-7 w-7 text-[#5b7184] hover:text-[#132a3e]"
+                  aria-label="关闭值详情"
+                  onClick={() => setInspectedCell(null)}
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+            <pre className="m-0 p-4 max-h-[55vh] overflow-auto bg-[#f8fafc] text-xs font-mono whitespace-pre-wrap break-all text-[#132a3e]">
+              {tryPrettyValue(inspectedCell.value)}
+            </pre>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+
+  // If rendered outside ModalDialog (e.g. standalone unit test), return body directly
+  if (!chrome) {
+    return bodyContent;
+  }
+
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      {/* Sticky Modal Header */}
+      <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-[#f7fafc] border-b border-[#dde7ef]">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          {run.type ? (
+            <span
+              className={cn(
+                'px-1.5 py-0.5 rounded text-xs font-mono font-semibold shrink-0',
+                getTypeBadgeClass(run.type),
+              )}
+            >
+              {run.type}
+            </span>
+          ) : null}
+          <h2 className="m-0 text-[15px] font-semibold text-[#132a3e] truncate max-w-[440px]">
+            {run.name}
+          </h2>
+          <Badge text={run.status} />
+          {run.time ? (
+            <span className="text-xs font-mono text-[#647b8f] tabular-nums">
+              {run.time}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {hasRetrySwitch && onOpenRun ? (
+            <div className="inline-flex rounded-[6px] bg-[#e8f0f6] p-0.5 text-xs mr-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (run.id !== origRunId) onOpenRun(origRunId);
+                }}
+                className={cn(
+                  'ui-btn px-2.5 py-1 rounded-[5px] border-0 font-medium transition cursor-pointer',
+                  run.id === origRunId
+                    ? 'bg-white text-[#132a3e] shadow-ui-xs'
+                    : 'bg-transparent text-[#52687c] hover:text-[#132a3e]',
+                )}
+              >
+                原始执行
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (retryRunId && run.id !== retryRunId) onOpenRun(retryRunId);
+                }}
+                className={cn(
+                  'ui-btn px-2.5 py-1 rounded-[5px] border-0 font-medium transition cursor-pointer',
+                  run.id === retryRunId
+                    ? 'bg-white text-[#0b6b5c] shadow-ui-xs'
+                    : 'bg-transparent text-[#52687c] hover:text-[#132a3e]',
+                )}
+              >
+                替代参数复测
+              </button>
+            </div>
+          ) : null}
+
+          {chrome.fullscreenable ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 text-[#5b7184] hover:text-[#132a3e]"
+              aria-label={chrome.fullscreen ? '还原弹窗大小' : '全屏查看'}
+              title={chrome.fullscreen ? '还原大小' : '全屏查看'}
+              onClick={chrome.toggleFullscreen}
+            >
+              {chrome.fullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-[#5b7184] hover:text-[#132a3e]"
+            aria-label="关闭弹窗"
+            onClick={chrome.onClose}
+          >
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Scrollable Body */}
+      <div id="dialog-body" className="flex-1 min-h-0 overflow-auto px-6 py-5">
+        {bodyContent}
+      </div>
+
+      {/* Sticky Footer with Direct Open Case CTA */}
+      <div className="shrink-0 flex items-center justify-between gap-2 px-6 py-3 bg-[#f7fafc] border-t border-[#dde7ef]">
+        <span className="text-xs text-[#647b8f] truncate">
+          {run.service ? (
+            <>
+              微服务：<strong className="text-[#132a3e]">{run.service}</strong>
+            </>
+          ) : (
+            run.difference || ''
+          )}
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenCase && canOpenCase && run.caseId ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => onOpenCase(run.caseId)}
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>打开用例去编辑 / 复测</span>
+            </Button>
+          ) : null}
+          <Button
+            id="close-dialog"
+            variant="outline"
+            size="sm"
+            onClick={chrome.onClose}
+          >
+            关闭
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }

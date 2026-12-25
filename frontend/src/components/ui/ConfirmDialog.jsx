@@ -10,6 +10,7 @@ export function ConfirmProvider({ children }) {
   const [state, setState] = useState({
     open: false,
     title: '',
+    targetText: '',
     description: '',
     confirmText: '确认',
     cancelText: '取消',
@@ -40,6 +41,7 @@ export function ConfirmProvider({ children }) {
       setState({
         open: true,
         title: config.title || '请确认操作',
+        targetText: config.targetText || '',
         description: config.description || '',
         confirmText: config.confirmText || '确认',
         cancelText: config.cancelText || '取消',
@@ -61,8 +63,8 @@ export function ConfirmProvider({ children }) {
         }}
       >
         <AlertDialog.Portal>
-          <AlertDialog.Overlay className="fixed inset-0 z-[90] bg-[#0a1c34]/50 backdrop-blur-[2px]" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[95] w-[min(440px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[10px] border border-[#cbd7e2] bg-white p-5 text-[#132a3e] shadow-ui-modal outline-none">
+          <AlertDialog.Overlay className="confirm-overlay-anim fixed inset-0 z-[90] bg-[#0a1c34]/50 backdrop-blur-[2px]" />
+          <AlertDialog.Content className="confirm-content-anim fixed left-1/2 top-1/2 z-[95] w-[min(450px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[10px] border border-[#cbd7e2] bg-white p-5 text-[#132a3e] shadow-ui-modal outline-none">
             <div className="flex items-start gap-3">
               <div
                 className={cn(
@@ -86,6 +88,11 @@ export function ConfirmProvider({ children }) {
                 <AlertDialog.Title className="m-0 text-[15px] font-semibold text-[#132a3e] leading-snug">
                   {state.title}
                 </AlertDialog.Title>
+                {state.targetText ? (
+                  <div className="mt-2 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all">
+                    {state.targetText}
+                  </div>
+                ) : null}
                 {state.description ? (
                   <AlertDialog.Description className="mt-1.5 mb-0 text-[13px] text-[#4f667a] leading-relaxed whitespace-pre-wrap">
                     {state.description}
@@ -104,6 +111,11 @@ export function ConfirmProvider({ children }) {
                 <Button
                   variant={isDanger ? 'danger' : 'primary'}
                   size="sm"
+                  className={
+                    isWarning
+                      ? 'bg-[#d97706] border-[#d97706] hover:bg-[#b45309] hover:border-[#b45309] text-white'
+                      : undefined
+                  }
                   onClick={() => settle(true)}
                 >
                   {state.confirmText}
