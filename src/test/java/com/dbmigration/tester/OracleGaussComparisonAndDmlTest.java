@@ -50,6 +50,7 @@ class OracleGaussComparisonAndDmlTest {
 
         JsonObject strict = cmp.compare(a, z, false, false);
         assertTrue(b(strict, "structureEqual"));
+        assertTrue(strict.getAsJsonArray("columnMetaDiffs").toString().contains("同类可比较"));
         assertFalse(b(strict, "rowsEqual"));
         assertTrue(b(strict, "emptyNullOnly"));
 

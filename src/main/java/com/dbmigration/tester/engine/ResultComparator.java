@@ -872,42 +872,35 @@ public class ResultComparator {
     boolean structure = aIndices.length == zIndices.length;
     boolean rawStructure = ac.equals(zc);
     JsonArray columnMetaDiffs = new JsonArray();
-    if (structure) {
-      for (int i = 0; i < aIndices.length; i++) {
-        JsonObject x = ac.get(aIndices[i]).getAsJsonObject();
-        JsonObject y = zc.get(zIndices[i]).getAsJsonObject();
-        int xJdbc = n(x, "jdbcType", 0);
-        int yJdbc = n(y, "jdbcType", 0);
-        if (!s(x, "name").equalsIgnoreCase(s(y, "name"))
-            || typeCategory(xJdbc) != typeCategory(yJdbc)) {
-          structure = false;
-        } else {
-          boolean typeDiff = !s(x, "type").equalsIgnoreCase(s(y, "type"));
-          boolean jdbcDiff = xJdbc != yJdbc;
-          boolean precDiff =
-              (x.has("precision") || y.has("precision"))
-                  && n(x, "precision", 0) != n(y, "precision", 0);
-          boolean scaleDiff =
-              (x.has("scale") || y.has("scale")) && n(x, "scale", 0) != n(y, "scale", 0);
-          if (typeDiff || jdbcDiff || precDiff || scaleDiff) {
-            JsonObject diff = new JsonObject();
-            diff.addProperty("column", s(x, "name"));
-            diff.addProperty("oracleType", s(x, "type"));
-            diff.addProperty("gaussType", s(y, "type"));
-            diff.addProperty("oracleJdbcType", xJdbc);
-            diff.addProperty("gaussJdbcType", yJdbc);
-            if (precDiff) {
-              diff.addProperty("oraclePrecision", n(x, "precision", 0));
-              diff.addProperty("gaussPrecision", n(y, "precision", 0));
-            }
-            if (scaleDiff) {
-              diff.addProperty("oracleScale", n(x, "scale", 0));
-              diff.addProperty("gaussScale", n(y, "scale", 0));
-            }
-            columnMetaDiffs.add(diff);
-          }
-        }
+    for (int i = 0; i < Math.max(aIndices.length, zIndices.length); i++) {
+      JsonObject x = i < aIndices.length ? ac.get(aIndices[i]).getAsJsonObject() : new JsonObject();
+      JsonObject y = i < zIndices.length ? zc.get(zIndices[i]).getAsJsonObject() : new JsonObject();
+      int xt = n(x, "jdbcType", 0), yt = n(y, "jdbcType", 0);
+      int xp = n(x, "precision", 0), yp = n(y, "precision", 0);
+      int xs = n(x, "scale", 0), ys = n(y, "scale", 0);
+      String reason;
+      if (!x.has("name") || !y.has("name") || !s(x, "name").equalsIgnoreCase(s(y, "name"))) {
+        reason = "不兼容：缺列或列名、顺序不一致";
+        structure = false;
+      } else if (typeCategory(xt) != typeCategory(yt)) {
+        reason = "不兼容：类型类别不同";
+        structure = false;
+      } else if (xp != yp || xs != ys) {
+        reason = typeCategory(xt) == 1 && xp > 0 && yp > 0 && xs >= 0 && ys >= 0
+                && (yp - ys < xp - xs || ys < xs)
+            ? "需复核：目标整数位或小数位减少" : "需复核：精度、长度或小数位有变化";
+      } else if (xt != yt || !s(x, "type").equalsIgnoreCase(s(y, "type"))) {
+        reason = "同类可比较，仍需核对取值范围";
+      } else {
+        continue;
       }
+      columnMetaDiffs.add(jo("index", i, "column", s(x, "name").equalsIgnoreCase(s(y, "name")) ? s(x, "name") : s(x, "name") + " / " + s(y, "name"),
+          "oracleType", s(x, "type"), "gaussType", s(y, "type"),
+          "oracleJdbcType", xt, "gaussJdbcType", yt, "oraclePrecision", xp,
+          "gaussPrecision", yp, "oracleScale", xs, "gaussScale", ys,
+          "oracle", x.has("name") ? s(x, "type") + "(" + xp + "," + xs + ")" : "缺列",
+          "gauss", y.has("name") ? s(y, "type") + "(" + yp + "," + ys + ")" : "缺列",
+          "reason", reason));
     }
 
     JsonArray oracleRows = arr(oracleRes, "rows");

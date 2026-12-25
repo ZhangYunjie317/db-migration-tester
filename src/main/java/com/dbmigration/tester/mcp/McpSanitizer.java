@@ -195,6 +195,15 @@ public final class McpSanitizer {
           target.addProperty("sanitizedError", sanitized);
         }
       }
+      JsonArray details = arr(obj(full, "comparison"), "columnMetaDiffs");
+      if (details.size() > 0) {
+        JsonArray first = new JsonArray();
+        for (int i = 0; i < Math.min(details.size(), 8); i++) {
+          first.add(details.get(i));
+        }
+        target.addProperty("columnDiffCount", details.size());
+        target.add("columnMetaDiffs", first);
+      }
       if (b(full, "emptyNullOnly")) {
         target.addProperty("emptyNullOnly", true);
         target.addProperty(

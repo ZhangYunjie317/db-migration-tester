@@ -171,7 +171,9 @@ public class SqlExecutionEngine {
                   "type",
                   md.getColumnTypeName(i),
                   "jdbcType",
-                  md.getColumnType(i)));
+                  md.getColumnType(i),
+                  "precision", md.getPrecision(i),
+                  "scale", md.getScale(i)));
         }
         boolean truncated = false;
         while (r.next()) {
