@@ -137,11 +137,13 @@ public class MyBatisSqlRenderer {
     int index = 0;
     while (matcher.find()) {
       String key = matcher.group(2);
-      require(constants.has(key) && constants.get(key).isJsonPrimitive(),
-          "常量未配置：" + key + "，请在 DBMT_SQL_CONSTANTS 配置标量值");
+      JsonObject local = com.dbmigration.tester.util.JsonUtil.obj(params, "_constants");
+      JsonObject source = local.has(key) ? local : constants;
+      require(source.has(key) && source.get(key).isJsonPrimitive(),
+          "常量未配置：" + key + "，请核对业务源码，在 values._constants 或 DBMT_SQL_CONSTANTS 配置标量值");
       String name = "__dbmtConstant" + index++;
       require(!params.has(name) && !script.contains(name), "常量绑定名称冲突");
-      params.add(name, constants.get(key));
+      params.add(name, source.get(key));
       matcher.appendReplacement(sql, Matcher.quoteReplacement("#{" + name + "}"));
     }
     return matcher.appendTail(sql).toString();

@@ -1925,6 +1925,9 @@ public class McpBridgeService {
     out.addProperty("path", s(c, "path"));
     out.addProperty("status", s(c, "status"));
     out.addProperty("pending", b(c, "pending"));
+    out.addProperty("requirements", s(c, "origin"));
+    out.add("attempts", arr(c, "trials"));
+    out.addProperty("constantHint", "静态常量通过 values._constants 传入，键为全限定类名@字段；仅接受标量");
     out.addProperty("origin", s(c, "origin"));
     if (!s(c, "baseCaseId").isEmpty()) {
       out.addProperty("baseCaseId", s(c, "baseCaseId"));
