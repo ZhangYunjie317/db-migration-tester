@@ -77,6 +77,24 @@ function basenameOfPath(raw) {
   return parts[parts.length - 1] || '';
 }
 
+function formatMiddlePath(raw, maxLen = 42) {
+  const s = String(raw || '').trim();
+  if (!s || s.length <= maxLen) return s;
+  const sep = s.includes('\\') ? '\\' : '/';
+  const parts = s.split(/[\\/]/).filter(Boolean);
+  if (parts.length <= 2) {
+    const keep = Math.max(10, Math.floor((maxLen - 1) / 2));
+    return `${s.slice(0, keep)}…${s.slice(-keep)}`;
+  }
+  const prefix = s.startsWith('/') ? `/${parts[0]}` : parts[0];
+  const tailTwo = `${parts[parts.length - 2]}${sep}${parts[parts.length - 1]}`;
+  const candidate = `${prefix}${sep}…${sep}${tailTwo}`;
+  if (candidate.length <= maxLen + 8) {
+    return candidate;
+  }
+  return `${prefix}${sep}…${sep}${parts[parts.length - 1]}`;
+}
+
 function parseEndpointSummary(url) {
   if (!url) return '';
   const oraSvc = url.match(
@@ -1251,67 +1269,69 @@ export default function ReposPage({
     if (onNavigate) onNavigate(nextPage);
   };
 
-  const renderBindingCell = (repo, role) => {
+  const renderCompactBindingRow = (repo, role) => {
     const isSource = role === 'source';
     const dsId = isSource ? repo.source : repo.target;
     const ds = dsId ? sourceMap.get(dsId) : null;
+    const roleTag = isSource ? '源' : '标';
+    const roleTagCls = isSource
+      ? 'inline-flex h-[18px] items-center justify-center rounded border border-[#f5d78c] bg-[#fff4d8] px-1 text-[10px] font-semibold text-[#a16207] leading-none shrink-0'
+      : 'inline-flex h-[18px] items-center justify-center rounded border border-[#b7e4dd] bg-[#e6f7f5] px-1 text-[10px] font-semibold text-[#0f766e] leading-none shrink-0';
 
     if (ds) {
       const endpoint = parseEndpointSummary(ds.url);
+      const tooltip = [
+        `${isSource ? 'Oracle 源库' : 'GaussDB 目标库'}：${ds.name}`,
+        endpoint || ds.url,
+        ds.schema ? `Schema: ${ds.schema}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
       return (
-        <div>
-          <div
-            className={
-              isSource
-                ? 'inline-flex items-center gap-1.5 rounded-[6px] border border-[#f6dc9c] bg-[#fff9eb] px-2 py-0.5 text-xs font-medium text-[#92400e] max-w-[185px]'
-                : 'inline-flex items-center gap-1.5 rounded-[6px] border border-[#bce8e2] bg-[#eefaf8] px-2 py-0.5 text-xs font-medium text-[#0b6b5c] max-w-[185px]'
-            }
-            title={ds.url || ds.name}
-          >
-            <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                isSource ? 'bg-[#d97706]' : 'bg-[#006e68]'
-              }`}
-            />
-            <span className="truncate">{ds.name}</span>
-          </div>
-          {endpoint ? (
-            <div
-              className="mt-0.5 font-mono text-[11px] text-[#738a9c] truncate max-w-[185px]"
-              title={endpoint}
-            >
-              {endpoint}
-            </div>
-          ) : null}
+        <div
+          className="flex items-center gap-1.5 min-w-0"
+          title={tooltip}
+        >
+          <span className={roleTagCls}>{roleTag}</span>
+          <span className="text-xs font-medium text-[#1e3a4f] truncate min-w-0">
+            {ds.name}
+          </span>
         </div>
       );
     }
 
     if (dsId) {
       return (
-        <button
-          type="button"
-          onClick={() => openEditorModal(repo, role)}
-          className="ui-btn inline-flex items-center gap-1 rounded-[6px] border border-[#f5c6c4] bg-[#fef1f0] hover:bg-[#fde2e0] px-2 py-1 text-xs font-medium text-[#b91c1c] cursor-pointer transition-colors"
-        >
-          <AlertCircle className="h-3 w-3 shrink-0" />
-          <span>数据源已失效 · 重选</span>
-        </button>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className={roleTagCls}>{roleTag}</span>
+          <button
+            type="button"
+            onClick={() => openEditorModal(repo, role)}
+            className="ui-btn inline-flex items-center gap-1 rounded border border-[#f5c6c4] bg-[#fef1f0] hover:bg-[#fde2e0] px-1.5 py-0.5 text-[11px] font-medium text-[#b91c1c] cursor-pointer transition-colors truncate"
+          >
+            <AlertCircle className="h-3 w-3 shrink-0" />
+            <span className="truncate">数据源已失效 · 重选</span>
+          </button>
+        </div>
       );
     }
 
     return (
-      <button
-        type="button"
-        onClick={() => openEditorModal(repo, role)}
-        className={`ui-btn inline-flex items-center gap-1 rounded-[6px] border border-dashed border-[#cbd7e2] bg-[#fafcfd] px-2 py-1 text-xs text-[#748b9e] cursor-pointer transition-colors ${
-          isSource
-            ? 'hover:border-[#d97706] hover:bg-[#fff9eb] hover:text-[#92400e]'
-            : 'hover:border-[#006e68] hover:bg-[#eefaf8] hover:text-[#006e68]'
-        }`}
-      >
-        <span>未绑定 · 去配置</span>
-      </button>
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className={roleTagCls}>{roleTag}</span>
+        <button
+          type="button"
+          onClick={() => openEditorModal(repo, role)}
+          className={`ui-btn inline-flex items-center rounded border border-dashed border-[#cbd7e2] bg-[#fafcfd] px-1.5 py-0.5 text-[11px] text-[#748b9e] cursor-pointer transition-colors truncate ${
+            isSource
+              ? 'hover:border-[#d97706] hover:bg-[#fff9eb] hover:text-[#92400e]'
+              : 'hover:border-[#006e68] hover:bg-[#eefaf8] hover:text-[#006e68]'
+          }`}
+        >
+          未绑定 · 配置
+        </button>
+      </div>
     );
   };
 
@@ -1505,12 +1525,19 @@ export default function ReposPage({
           </div>
         ) : null}
 
-        {/* 微服务列表表格 */}
+        {/* 微服务列表表格（5 列紧凑自适应 + 极窄屏右侧吸附操作列） */}
         <div className="table-wrap">
-          <table className="w-full min-w-[940px]">
+          <table className="table-fixed w-full min-w-[780px]">
+            <colgroup>
+              <col className="w-[38px]" />
+              <col className="w-[24%]" />
+              <col className="w-[27%]" />
+              <col />
+              <col className="w-[178px]" />
+            </colgroup>
             <thead>
               <tr>
-                <th className="w-10 text-center">
+                <th className="px-2 text-center">
                   <div className="flex items-center justify-center">
                     <Checkbox
                       id="repos-select-all"
@@ -1521,12 +1548,12 @@ export default function ReposPage({
                     />
                   </div>
                 </th>
-                <th className="min-w-[195px]">微服务 / 项目</th>
-                <th className="min-w-[260px]">本地 Git 仓库路径 / 状态</th>
-                <th className="min-w-[165px]">Oracle 源库</th>
-                <th className="min-w-[165px]">GaussDB 目标库</th>
-                <th className="whitespace-nowrap">关联资产</th>
-                <th className="whitespace-nowrap text-right min-w-[175px]">操作</th>
+                <th className="px-2.5">微服务 / 项目</th>
+                <th className="px-2.5">本地 Git 路径 / 状态</th>
+                <th className="px-2.5">迁移双库（Oracle → GaussDB）</th>
+                <th className="sticky right-0 z-[4] bg-[#f7fafc] px-2.5 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">
+                  操作
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -1540,13 +1567,14 @@ export default function ReposPage({
                   const probe = gitProbeMap[x.id] || null;
                   const caseCount = caseCountByService.get(x.name) || 0;
                   const repoPresets = presetsByRepoId.get(x.id) || [];
+                  const displayPath = formatMiddlePath(x.path);
 
                   return (
                     <tr
                       key={x.id}
                       className={`group${isNew ? ' row-just-added' : ''}`}
                     >
-                      <td className="text-center">
+                      <td className="px-2 text-center">
                         <div className="flex items-center justify-center">
                           <Checkbox
                             id={`repo-select-${x.id}`}
@@ -1559,8 +1587,8 @@ export default function ReposPage({
                         </div>
                       </td>
 
-                      <td>
-                        <div className="flex items-center gap-2.5 min-w-[180px]">
+                      <td className="px-2.5">
+                        <div className="flex items-center gap-2 min-w-0">
                           <span
                             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
                               ready
@@ -1570,16 +1598,19 @@ export default function ReposPage({
                           >
                             <FolderGit2 className="h-4 w-4" />
                           </span>
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div
-                              className="font-semibold text-[#132a3e] truncate max-w-[180px]"
+                              className="font-semibold text-[#132a3e] truncate"
                               title={x.name}
                             >
                               {x.name}
                             </div>
-                            <div className="mt-0.5">
+                            <div className="mt-1 flex flex-wrap items-center gap-1 min-w-0">
                               {x.project ? (
-                                <span className="inline-flex items-center rounded border border-[#d5e2ec] bg-[#f0f5f9] px-1.5 py-0.5 text-[11px] font-medium text-[#365773] leading-none">
+                                <span
+                                  className="inline-flex items-center rounded border border-[#d5e2ec] bg-[#f0f5f9] px-1.5 py-0.5 text-[11px] font-medium text-[#365773] leading-none max-w-full truncate"
+                                  title={x.project}
+                                >
                                   {x.project}
                                 </span>
                               ) : (
@@ -1587,36 +1618,52 @@ export default function ReposPage({
                                   未归类
                                 </span>
                               )}
+                              {caseCount > 0 || repoPresets.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailRepoId(x.id)}
+                                  title="点击查看关联 SQL 用例与参数预设"
+                                  className="ui-btn inline-flex items-center gap-0.5 rounded-full border border-[#bce3dd] bg-[#eefaf8] hover:bg-[#ddf4f0] px-1.5 py-0.5 text-[11px] font-medium text-[#0b6b5c] leading-none cursor-pointer transition-colors shrink-0"
+                                >
+                                  <span>
+                                    {caseCount > 0 ? `${caseCount} 用例` : ''}
+                                    {caseCount > 0 && repoPresets.length > 0
+                                      ? ' · '
+                                      : ''}
+                                    {repoPresets.length > 0
+                                      ? `${repoPresets.length} 预设`
+                                      : ''}
+                                  </span>
+                                  <ChevronRight className="h-2.5 w-2.5 shrink-0" />
+                                </button>
+                              ) : null}
                             </div>
                           </div>
                         </div>
                       </td>
 
-                      <td>
-                        <div className="flex items-center gap-1.5 max-w-[310px]">
+                      <td className="px-2.5">
+                        <div className="flex items-center gap-1 min-w-0">
                           <code
-                            className="font-mono text-[12px] text-[#1e3a4f] truncate"
+                            className="font-mono text-[12px] text-[#1e3a4f] truncate min-w-0"
                             title={x.path || ''}
                           >
-                            {x.path}
+                            {displayPath}
                           </code>
                           {x.path ? (
                             <button
                               type="button"
                               aria-label={`复制路径 ${x.path}`}
-                              title="复制路径"
+                              title={isCopied ? '已复制完整路径' : '复制完整路径'}
                               onClick={() => handleCopyPath(x)}
-                              className={`ui-btn inline-flex items-center gap-1 rounded border-0 bg-transparent px-1.5 py-0.5 text-[11px] transition-all cursor-pointer shrink-0 ${
+                              className={`ui-btn inline-flex items-center justify-center rounded border-0 bg-transparent p-1 text-[11px] transition-all cursor-pointer shrink-0 ${
                                 isCopied
                                   ? 'bg-[#e6f7f2] text-[#0b6b5c] opacity-100'
                                   : 'text-[#647b8f] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[#e8eff4] hover:text-[#132a3e]'
                               }`}
                             >
                               {isCopied ? (
-                                <>
-                                  <Check className="h-3 w-3" />
-                                  <span>已复制</span>
-                                </>
+                                <Check className="h-3.5 w-3.5" />
                               ) : (
                                 <Copy className="h-3.5 w-3.5" />
                               )}
@@ -1632,14 +1679,12 @@ export default function ReposPage({
                             </span>
                           ) : probe?.ok ? (
                             <span
-                              className="inline-flex items-center gap-1 rounded-full border border-[#bce8e2] bg-[#eefaf8] px-2 py-0.5 text-[11px] font-mono text-[#0b6b5c]"
+                              className="inline-flex items-center gap-1 rounded-full border border-[#bce8e2] bg-[#eefaf8] px-2 py-0.5 text-[11px] font-mono text-[#0b6b5c] max-w-full"
                               title={`当前分支 ${probe.current}，共 ${probe.branchCount} 个分支 / ${probe.tagCount} 个标签`}
                             >
                               <GitBranch className="h-3 w-3 shrink-0" />
-                              <span className="truncate max-w-[140px]">
-                                {probe.current}
-                              </span>
-                              <span className="text-[#5c8f88]">
+                              <span className="truncate">{probe.current}</span>
+                              <span className="text-[#5c8f88] shrink-0">
                                 · {probe.branchCount} 分支
                               </span>
                             </span>
@@ -1666,36 +1711,19 @@ export default function ReposPage({
                         </div>
                       </td>
 
-                      <td>{renderBindingCell(x, 'source')}</td>
-
-                      <td>{renderBindingCell(x, 'target')}</td>
-
-                      <td className="whitespace-nowrap">
-                        {caseCount > 0 || repoPresets.length > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => setDetailRepoId(x.id)}
-                            className="ui-btn inline-flex items-center gap-1 rounded-full border border-[#bce3dd] bg-[#eefaf8] hover:bg-[#ddf4f0] px-2.5 py-0.5 text-xs font-medium text-[#0b6b5c] cursor-pointer transition-colors"
-                          >
-                            <span>
-                              {caseCount > 0 ? `${caseCount} 用例` : ''}
-                              {caseCount > 0 && repoPresets.length > 0 ? ' · ' : ''}
-                              {repoPresets.length > 0
-                                ? `${repoPresets.length} 预设`
-                                : ''}
-                            </span>
-                            <ChevronRight className="h-3 w-3" />
-                          </button>
-                        ) : (
-                          <span className="text-xs text-[#8095a6]">暂无关联</span>
-                        )}
+                      <td className="px-2.5">
+                        <div className="space-y-1.5 min-w-0">
+                          {renderCompactBindingRow(x, 'source')}
+                          {renderCompactBindingRow(x, 'target')}
+                        </div>
                       </td>
 
-                      <td className="cell-actions text-right">
-                        <div className="inline-flex items-center justify-end gap-1.5">
+                      <td className="cell-actions sticky right-0 z-[1] bg-white group-hover:bg-[#f7fbfc] px-2.5 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.14)]">
+                        <div className="inline-flex items-center justify-end gap-1">
                           <Button
                             variant="outline"
                             size="xs"
+                            className="px-2"
                             onClick={() => setDetailRepoId(x.id)}
                           >
                             <Eye className="h-3.5 w-3.5" />
@@ -1704,6 +1732,7 @@ export default function ReposPage({
                           <Button
                             variant="outline"
                             size="xs"
+                            className="px-2"
                             onClick={() => openEditorModal(x)}
                           >
                             <Pencil className="h-3.5 w-3.5" />
@@ -1712,6 +1741,7 @@ export default function ReposPage({
                           <Button
                             variant="danger-outline"
                             size="xs"
+                            className="px-2"
                             loading={deleting}
                             onClick={() => requestDeleteRepos([x])}
                           >
@@ -1725,7 +1755,7 @@ export default function ReposPage({
                 })
               ) : (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center">
+                  <td colSpan={5} className="py-12 text-center">
                     <div className="mx-auto mb-2.5 flex h-11 w-11 items-center justify-center rounded-xl bg-[#eef4f8] text-[#5d7487]">
                       <FolderGit2 className="h-5 w-5" />
                     </div>
