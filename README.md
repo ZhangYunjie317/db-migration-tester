@@ -23,7 +23,7 @@
 | **参数配置** | 按作用域配置可复用的公共 SQL 测试参数预设，减少重复补参 |
 | **接口测试** | 基于 **Apache HttpClient**（原生支持 `PATCH`）执行单条与**批量并发 HTTP 接口回归**，支持嵌套 JSON 路径与数组通配忽略（如 `data.traceId`、`data.items[].time`）及结构化 `fieldDiffs` 差异展示，可与 SQL 用例关联联动 |
 | **结果与报告** | 通过轻量 `/api/meta` 启动与 H2 SQL 下推服务端分页（`/api/cases/query`、`/api/runs/query`）快速检索；结果详情弹窗支持**按需懒加载 JSON 与 100 行分页渲染**；提供 **DML 变更前/变更后/自定义校验可视化差异对比表**与 `align()` 行级主键对齐（同步支持 `emptyStringAsNull`）；一键导出 **HTML（支持 `includeRaw` 精简切换）/ Excel (`.xlsx`，支持超 26 列）/ PDF（O(L) 高速渲染 + 页码 + 内置中文字体）/ JSON**；支持按天数与保留条数组合清理历史记录 |
-| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），内网免鉴权直连即可使用；提供 **17 项只读/草稿工具**（禁止改码与直接写入业务表），支持紧凑序列化、单次输出字符预算护栏、工具级规则定制与耗时/截断审计 |
+| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），内网免鉴权直连即可使用；提供 **18 项只读/草稿工具**（禁止改码与直接写入业务表），支持紧凑序列化、单次输出字符预算护栏、工具级规则定制与耗时/截断审计 |
 
 ---
 
@@ -231,17 +231,17 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 > 如服务端部署在内网其他主机，将 `127.0.0.1:8080` 替换为实际的内网 IP 与端口即可，无需额外配置 `Authorization` 请求头。
 
-### 内置 17 项只读 / 草稿类工具
+### 内置 18 项只读 / 草稿类工具
 
 - **服务发现与变更扫描**：`list_services`、`scan_sql_changes`、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
 - **用例与元数据洞察**：`get_pending_cases`、`get_case_detail`、`get_table_metadata`（支持 `diff`/`referenced`/`full` 与多表/跨 Schema）、`sample_test_data`
-- **参数生成、幂等草稿与验证**：`generate_test_parameters`（支持单条/小批量）、`validate_test_parameters`（默认自动保存就绪草稿并返回 `draftId`）、`update_test_cases`
+- **参数生成、幂等草稿与验证**：`generate_test_parameters`（支持单条/小批量）、`validate_test_parameters`（默认就地更新参数并返回 `draftId`）、`update_test_cases`
 - **安全执行、诊断与报告**：`run_select_tests`（支持单条/小批量）、`create_dml_task`、`get_test_results`、`analyze_failed_cases`（按错误类别聚合 + 结构差异提示）、`export_test_report`
 
 ### 给内网 AI 的最短操作步骤
 
 1. 调用 `get_pending_cases({"service":"orders"})`。按服务名片段匹配（忽略大小写），核对完整服务名再选择用例。默认每页 20 条，按实际返回条数递增 `offset`（`limit` 最大 50）；已知 `caseId` 可直接进入下一步。
-2. 调用 `generate_test_parameters({"caseId":"用例编号"})`。平台在库内采样并用原 SQL 验证两端；`readyToRun` 为 `true` 时保留原用例并生成独立草稿，记录 `draftId` 即可，不必重复采样、更新与验证。已知参数可直接调用 `validate_test_parameters` 并传入 `values`。
+2. 调用 `generate_test_parameters({"caseId":"用例编号"})`。平台在库内采样并用原 SQL 验证两端；`readyToRun` 为 `true` 时按原 caseId 更新参数，记录 `draftId` 即可，不必重复采样、更新与验证。已知参数可直接调用 `validate_test_parameters` 并传入 `values`。
 3. 需要执行查询时，调用 `run_select_tests({"caseId":"上一步的 draftId"})`，查看运行历史也使用该编号；写操作请调用 `create_dml_task` 转交网页人工审核。
 
 失败时先查看 `nextHint` 避免循环重试；可通过 `get_case_detail({"caseId":"用例编号"})` 获取两端 Schema 配置、关联表与参数名，按需调用 `get_table_metadata`。不要通过 REST 绕过 MCP 执行任意探测语句；采样值留在平台内部，工具仅返回摘要。
@@ -300,3 +300,5 @@ foreach 标量集合按数组采样，用真实命中的一行生成单元素数
 采样失败提示区分集合运算、带引号标识符和无法反推的条件，展示绑定名及去除字面值的表达式。请按提示提供 values，避免相同请求反复重试。
 
 受控回显默认关闭。仅在受信任的隔离测试环境设置 DBMT_READ_TOKEN（至少 32 位随机密钥）和 DBMT_READ_POLICY（例如 {"源库ID":{"cases":{"用例ID":["code","dateList"]}}}），重启后在 DevAgent 的保密请求头 X-DBMT-Read-Token 配置同一密钥。仅走回环或受保护的 HTTPS。get_case_detail 和 sample_test_data 需显式 includeValues=true，仅返回该用例获准字段。禁止把密钥放入提示词、SQL 或代码。
+
+query_test_data 需要上述独立凭据。在 DBMT_READ_POLICY 同一源库 ID 下增加 "tables":{"demo.orders":["code","kind"]}（表名小写，含 Schema），仅授权脱敏测试库只读账号。示例请求 {"caseId":"用例ID","sql":"SELECT code FROM demo.orders WHERE kind = ?","args":["active"],"limit":3}。仅支持源库关联表，最多 8 列、10 行、5 秒查询超时。禁止星号、函数、子查询和写操作。返回值为字符串，请转换后传 validate_test_parameters；无需再次 update。

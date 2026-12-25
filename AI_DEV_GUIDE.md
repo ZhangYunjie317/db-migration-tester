@@ -43,7 +43,7 @@ db-migration-tester/
 │   │   ├── controller/               # PlatformApiController (/api/**)、McpController (/mcp)、GlobalExceptionHandler
 │   │   ├── service/                  # StateService、JdbcConnectionManager、TaskService、HttpTestService、LegacyStateMigrator
 │   │   ├── engine/                   # GitScanEngine、CallIndex、MyBatisSqlRenderer、SqlClassifier、SqlParameterSampler、SqlExecutionEngine、DmlVerifier、ResultComparator
-│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector（17 项只读/草稿工具）
+│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector（18 项只读/草稿工具）
 │   │   ├── report/                   # ReportService（HTML / XLSX / PDF / JSON 报告导出）
 │   │   ├── mapper/ & model/          # MyBatis Mapper 接口与实体类
 │   │   └── util/                     # CryptoService (AES-GCM)、JsonUtil

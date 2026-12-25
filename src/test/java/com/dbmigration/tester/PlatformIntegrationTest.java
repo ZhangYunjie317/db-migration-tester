@@ -511,7 +511,7 @@ class PlatformIntegrationTest {
                 restTemplate.exchange(baseUrl() + "/mcp", HttpMethod.DELETE, new HttpEntity<String>(mcpHeaders), String.class);
         assertEquals(HttpStatus.OK, delMcpResp.getStatusCode());
 
-        // 9c. tools/list returns 17 tools with annotations and enum schemas
+        // 9c. tools/list returns 18 tools with annotations and enum schemas
         ResponseEntity<String> listToolsResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
@@ -519,7 +519,7 @@ class PlatformIntegrationTest {
                         new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 2, "method", "tools/list")), mcpHeaders),
                         String.class);
         JsonArray toolsArr = arr(obj(parse(listToolsResp.getBody()), "result"), "tools");
-        assertEquals(17, toolsArr.size());
+        assertEquals(18, toolsArr.size());
         assertTrue(toolsArr.get(0).getAsJsonObject().has("annotations"));
 
         // 9d. get_pending_cases pagination + get_case_detail + get_table_metadata(mode=diff)

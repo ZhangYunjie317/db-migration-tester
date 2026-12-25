@@ -76,6 +76,9 @@ public class McpBridgeService {
   private static final Map<String, String> DEFAULT_TOOLS = new LinkedHashMap<String, String>();
 
   static {
+    DEFAULT_TOOLS.put("query_test_data",
+        "受控源库取数，需专用凭据。仅 SELECT 列 FROM schema.table WHERE 列 = ?，支持 AND、IS NOT NULL。"
+        + "args 按顺序绑定，输出为字符串，最多 10 行。按需转换后传 validate_test_parameters，禁止在对话复述真实值。");
     DEFAULT_TOOLS.put(
         "list_services", "分页列出平台已配置的微服务名与数据源绑定状态（不含本机路径），供 scan_sql_changes 等使用。");
     DEFAULT_TOOLS.put(
@@ -733,6 +736,12 @@ public class McpBridgeService {
             true,
             false));
 
+    list.add(toolDef("query_test_data", ruleDesc(rules, "query_test_data"),
+        propsOf(prop("caseId", "string", "已保存用例编号"),
+            prop("sql", "string", "仅允许已授权单表 SELECT，指定 schema 和字段"),
+            propStrArray("args", "依次绑定的条件值，可省略"),
+            propInt("limit", "最多返回 10 行，默认 3 行", 3, 10)),
+        Arrays.asList("caseId", "sql"), true, true, false));
     return jo("tools", list);
   }
 
@@ -797,6 +806,10 @@ public class McpBridgeService {
 
     require(!cid.isEmpty(), "缺少参数 caseId");
     JsonObject c = stateService.getItem("cases", cid).deepCopy();
+
+    if ("query_test_data".equals(k)) {
+      return McpProbe.query(jdbcConnectionManager, c, readAccess.authorize(credential, c), q);
+    }
 
     if ("get_table_metadata".equals(k)) {
       return metadataInspector.handleGetTableMetadata(c, q);
