@@ -2915,7 +2915,7 @@ public class McpBridgeService {
     String newKind = SqlClassifier.kind(newBound.sql);
     require(
         isDmlKind(oldKind) && isDmlKind(newKind),
-        "run_dml_rollback 仅支持 INSERT/UPDATE/DELETE 用例，查询请使用 run_select_tests");
+        "run_dml_rollback 仅支持 INSERT/UPDATE/DELETE/MERGE 用例，查询请使用 run_select_tests");
     require(oldKind.equals(newKind), "两端 DML 操作类型不同");
     myBatisSqlRenderer.checkRequired(oldBound, newBound);
 
@@ -2932,7 +2932,7 @@ public class McpBridgeService {
   }
 
   private static boolean isDmlKind(String kind) {
-    return "INSERT".equals(kind) || "UPDATE".equals(kind) || "DELETE".equals(kind);
+    return "INSERT".equals(kind) || "UPDATE".equals(kind) || "DELETE".equals(kind) || "MERGE".equals(kind);
   }
 
   private JsonObject compactDmlRollbackSummary(
@@ -2947,6 +2947,7 @@ public class McpBridgeService {
       out.addProperty("name", s(run, "name"));
     }
     out.addProperty("type", dmlKind);
+    out.addProperty("verificationHint", s(run, "verificationHint"));
     out.addProperty("mode", "回滚");
     String status = s(run, "status");
     String diff = s(run, "difference");

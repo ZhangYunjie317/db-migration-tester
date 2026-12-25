@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
 public final class SqlClassifier {
 
   private static final Pattern STMT_PATTERN =
-      Pattern.compile("(?i)^(SELECT|INSERT|UPDATE|DELETE)\\b");
+      Pattern.compile("(?i)^(SELECT|INSERT|UPDATE|DELETE|MERGE)\\b");
   private static final Pattern WITH_CTE_PATTERN = Pattern.compile("(?i)^WITH\\b");
   private static final Pattern CTE_WRITE_PATTERN =
       Pattern.compile("(?i)\\b(INSERT|UPDATE|DELETE|MERGE)\\b");
@@ -89,7 +89,7 @@ public final class SqlClassifier {
   }
 
   /**
-   * 识别单条 SQL 语句类型（SELECT / INSERT / UPDATE / DELETE），并校验安全边界。
+   * 识别单条 SQL 语句类型（SELECT / INSERT / UPDATE / DELETE / MERGE），并校验安全边界。
    */
   public static String kind(String sql) {
     require(sql != null && !sql.trim().isEmpty(), "缺少 SQL");
@@ -102,11 +102,11 @@ public final class SqlClassifier {
       require(
           !CTE_WRITE_PATTERN.matcher(stripped).find()
               && SELECT_KEYWORD_PATTERN.matcher(stripped).find(),
-          "仅允许单条 SELECT / INSERT / UPDATE / DELETE（只读 WITH ... SELECT 禁止包含写入操作）");
+          "仅允许单条 SELECT / INSERT / UPDATE / DELETE / MERGE（只读 WITH ... SELECT 禁止包含写入操作）");
       k = "SELECT";
     } else {
       Matcher m = STMT_PATTERN.matcher(stripped);
-      require(m.find(), "仅允许单条 SELECT / INSERT / UPDATE / DELETE（CTE 等需人工处理）");
+      require(m.find(), "仅允许单条 SELECT / INSERT / UPDATE / DELETE / MERGE（CTE 等需人工处理）");
       k = m.group(1).toUpperCase(Locale.ROOT);
     }
 

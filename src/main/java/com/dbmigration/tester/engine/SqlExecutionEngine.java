@@ -680,6 +680,7 @@ public class SqlExecutionEngine {
 
     boolean write = !"SELECT".equals(k);
     boolean commit = b(req, "commit");
+    require(!commit || !"MERGE".equals(k), "MERGE 仅支持回滚测试，请取消真实写入");
 
     JsonObject result =
         jo(
@@ -770,8 +771,8 @@ public class SqlExecutionEngine {
         result.addProperty("status", s(d, "status"));
       } else {
         // Custom checks supplement the actual affected rows, never replace them.
-        final BoundSqlResult va = dmlVerifier.verifyBound(old);
-        final BoundSqlResult vz = dmlVerifier.verifyBound(ne);
+        final BoundSqlResult va = "MERGE".equals(k) ? null : dmlVerifier.verifyBound(old);
+        final BoundSqlResult vz = "MERGE".equals(k) ? null : dmlVerifier.verifyBound(ne);
         final boolean custom = !s(c, "oldVerify").isEmpty() || !s(c, "newVerify").isEmpty();
         final BoundSqlResult extraA = custom ? verificationQuery(c, "oldVerify", params) : null;
         final BoundSqlResult extraZ = custom ? verificationQuery(c, "newVerify", params) : null;
@@ -872,6 +873,10 @@ public class SqlExecutionEngine {
         }
         String status =
             verifyChanges(result, k, keys, old, ne, preA, preZ, postA, postZ, x, y, opts);
+        if ("MERGE".equals(k) && x == y && x > 0) {
+          status = "部分验证";
+          result.addProperty("verificationHint", "MERGE 仅核对影响行数，建议补充两端自定义核验查询");
+        }
         if (custom) {
           JsonObject extraLeft = postOut.oracle[1];
           JsonObject extraRight = postOut.gauss[1];
@@ -879,6 +884,13 @@ public class SqlExecutionEngine {
           result.add("customAfterGauss", extraRight);
           JsonObject check = resultComparator.compare(extraLeft, extraRight, false, opts);
           result.add("customComparison", check);
+          if ("MERGE".equals(k) && x == y && x > 0) {
+            JsonObject prior = resultComparator.compare(preOut.oracle[1], preOut.gauss[1], false, opts);
+            result.add("customBeforeComparison", prior);
+            result.addProperty("verificationHint", "已核对影响行数与自定义查询，无法证明完整变更范围");
+            if (!b(prior, "structureEqual") || !b(check, "structureEqual")) status = "结构差异";
+            else if (!b(prior, "rowsEqual") || !b(check, "rowsEqual")) status = "数据差异";
+          }
           if ("测试通过".equals(status) && !"测试通过".equals(s(check, "status"))) {
             status = s(check, "status");
           }

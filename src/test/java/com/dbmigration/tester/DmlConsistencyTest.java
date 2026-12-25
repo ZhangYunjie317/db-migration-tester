@@ -77,6 +77,19 @@ class DmlConsistencyTest {
   }
 
   @Test
+  void mergeOnlyRollsBack() throws Exception {
+    String sql = "MERGE INTO t a USING (SELECT 1 AS k) b ON a.id=b.k WHEN MATCHED THEN UPDATE SET v=7";
+    JsonObject q = request(sql, sql);
+    assertThrows(IllegalArgumentException.class, () -> engine.doRun(q));
+    q.addProperty("commit", false);
+    JsonObject r = engine.doRun(q);
+    assertEquals("部分验证", s(r, "status"), r.toString());
+    assertEquals(1, n(r, "oracleAffected", -1));
+    check(left, 2, 0);
+    check(right, 2, 0);
+  }
+
+  @Test
   void differentInsertValues() throws Exception {
     blocked(request("INSERT INTO t(id,v) VALUES(#{id},10)",
         "INSERT INTO t(id,v) VALUES(#{id},20)"), "数据差异");

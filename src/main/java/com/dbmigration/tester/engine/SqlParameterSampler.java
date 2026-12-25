@@ -583,6 +583,7 @@ public class SqlParameterSampler {
     public Plan(BoundSqlResult v) {
       String sql = SqlClassifier.stripComments(v.sql).trim();
       String type = SqlClassifier.kind(sql);
+      require(!"MERGE".equals(type), "MERGE 请核对关联条件并使用回滚测试");
       require(!"INSERT".equals(type), "新增值须按业务规则提供");
       String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
       require(
