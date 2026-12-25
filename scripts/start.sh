@@ -5,7 +5,20 @@ cd "$(dirname "$0")"
 PORT="${PORT:-8080}"
 DATA_DIR="${DATA_DIR:-$(pwd)/migration-data}"
 JAVA_OPTS="${JAVA_OPTS:--Xms256m -Xmx1024m}"
-JAR_FILE="$(pwd)/db-migration-tester.jar"
+if [ -z "${JAR_FILE:-}" ]; then
+  if [ -f "$(pwd)/db-migration-tester-0.7.0.jar" ]; then
+    JAR_FILE="$(pwd)/db-migration-tester-0.7.0.jar"
+  else
+    JAR_FILE="$(ls -1r "$(pwd)"/db-migration-tester-*.jar 2>/dev/null | head -n 1 || true)"
+    if [ -z "$JAR_FILE" ]; then
+      if [ -f "$(pwd)/db-migration-tester.jar" ]; then
+        JAR_FILE="$(pwd)/db-migration-tester.jar"
+      else
+        JAR_FILE="$(pwd)/db-migration-tester-0.7.0.jar"
+      fi
+    fi
+  fi
+fi
 PID_FILE="$(pwd)/app.pid"
 OUT_LOG="$(pwd)/app.log"
 

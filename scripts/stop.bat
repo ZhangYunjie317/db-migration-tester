@@ -15,7 +15,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  for ($i = 0; $i -lt 16; $i++) { if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { return }; Start-Sleep -Milliseconds 250 }; " ^
   "  Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue " ^
   "}; " ^
-  "$allJarProcs = @(Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*db-migration-tester.jar*' }); " ^
+  "$allJarProcs = @(Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'db-migration-tester(?:-[^\s\x22''/\\]+)?\.jar' }); " ^
   "$listenPids = @(); " ^
   "try { $listenPids = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) } catch {}; " ^
   "if (-not $listenPids -or $listenPids.Count -eq 0) { " ^

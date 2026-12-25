@@ -120,7 +120,7 @@
     </dependencies>
 
     <build>
-        <finalName>db-migration-tester</finalName>
+        <finalName>${project.artifactId}-${project.version}</finalName>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

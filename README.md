@@ -80,7 +80,7 @@ mvn clean package
 ```
 
 打包完成后，`target/` 目录会自动产出完整部署包：
-- `target/db-migration-tester.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
+- `target/db-migration-tester-0.7.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
 - `target/start.bat` / `target/stop.bat` — Windows 一键双击启停脚本
 - `target/start.sh` / `target/stop.sh` — Linux / macOS 一键启停脚本
 
@@ -92,7 +92,7 @@ mvn clean package
 
 ### 方式一：一键脚本启停（推荐）
 
-将 `target/` 目录下的 `db-migration-tester.jar` 与对应平台的启停脚本放在同一目录即可使用：
+将 `target/` 目录下的 `db-migration-tester-0.7.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
 
 - **Windows 本地使用**：
   - 双击 `start.bat`：后台启动服务、等待端口就绪并自动打开浏览器访问 `http://127.0.0.1:8080`；
@@ -116,10 +116,10 @@ mvn clean package
 
 ```bash
 # 直接启动（默认 0.0.0.0:8080）
-java -jar target/db-migration-tester.jar --port=8080 --data=/data/migration-data
+java -jar target/db-migration-tester-0.7.0.jar --port=8080 --data=/data/migration-data
 
 # 仅限本机访问（可选）
-java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
+java -jar target/db-migration-tester-0.7.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
 ```
 
 ### 常用启动参数与配置项
