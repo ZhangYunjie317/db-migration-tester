@@ -181,55 +181,44 @@ function CompareTable({ oracle, gauss, aligned, onlyRows }) {
     <>
       <p className="muted">
         按 {aligned.keys} 对齐 · {aligned.diffs} 行差异，仅辅助展示
+        {(oracle.truncated || gauss.truncated) && <strong> · 结果已截断，单侧缺失仅限当前样本，请加稳定排序或缩小范围</strong>}
       </p>
       <div className="table-wrap compare-table-wrap has-sticky-side">
         <table>
           <thead>
             <tr>
-              <th>侧别</th>
-              {columns.map((c, idx) => (
-                <th key={idx}>{c.name}</th>
-              ))}
+              <th>业务键</th><th>字段</th><th>Oracle</th><th>GaussDB</th><th>对比</th>
             </tr>
           </thead>
           <tbody>
-            {visiblePairs.length ? (
-              visiblePairs.flatMap((p, pIdx) =>
-                [oracle, gauss].map((sideData, n) => {
-                  const rowIndex = n ? p.b : p.a;
-                  return (
-                    <tr key={`${start + pIdx}-${n}`}>
-                      <td>{n ? 'GaussDB' : 'Oracle'}</td>
-                      {columns.map((_, colIdx) => {
-                        const val =
-                          rowIndex < 0
-                            ? '缺失'
-                            : formatCellOrNull(sideData.rows[rowIndex]?.[colIdx]);
-                        const isDiff =
-                          (p.fields && p.fields.includes(colIdx)) ||
-                          p.a < 0 ||
-                          p.b < 0;
-                        return (
-                          <td key={colIdx} title={val}>
-                            {isDiff ? (
-                              <mark className={n ? 'plus' : 'minus'}>{val}</mark>
-                            ) : (
-                              val
-                            )}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                }),
-              )
-            ) : (
-              <tr>
-                <td colSpan={columns.length + 1} className="muted">
-                  暂无记录
-                </td>
-              </tr>
-            )}
+            {visiblePairs.map((p, index) => {
+              const left = oracle.rows[p.a];
+              const right = gauss.rows[p.b];
+              const row = left || right;
+              const key = String(aligned.keys).split(',').map(name => {
+                const pos = columns.findIndex(c => c.name.toLowerCase() === name.trim().toLowerCase());
+                return pos < 0 ? '' : formatCellOrNull(row[pos]);
+              }).join(' / ');
+              const missing = !left || !right;
+              const indexes = onlyRows ? (missing ? [-1] : p.fields) : columns.map((_, i) => i);
+              return indexes.map((i, j) => {
+                const diff = missing || p.fields?.includes(i);
+                const value = (data, style) => {
+                  if (!data) return '缺失';
+                  if (i < 0) return <details><summary>查看整行</summary>
+                    {columns.map((c,k) => <div key={k}>{c.name} · {formatCellOrNull(data[k])}</div>)}
+                  </details>;
+                  const text = formatCellOrNull(data[i]);
+                  return diff ? <mark className={style}>{text}</mark> : text;
+                };
+                return <tr key={index + '-' + i}>
+                  {!j && <td rowSpan={indexes.length}>{key || '#' + (start + index + 1)}</td>}
+                  <td>{columns[i]?.name || '整行'}</td>
+                  <td>{value(left, 'minus')}</td><td>{value(right, 'plus')}</td>
+                  <td>{!left ? '仅目标库' : !right ? '仅源库' : diff ? '值不同' : '一致'}</td>
+                </tr>;
+              });
+            })}
           </tbody>
         </table>
       </div>
@@ -259,7 +248,7 @@ function DmlCompareSection({
   emptyStringAsNull,
   defaultOpen,
 }) {
-  const [onlyRows, setOnlyRows] = useState(false);
+  const [onlyRows, setOnlyRows] = useState(true);
 
   const aligned = useMemo(
     () =>
@@ -291,7 +280,7 @@ function DmlCompareSection({
               checked={onlyRows}
               onChange={(e) => setOnlyRows(e.target.checked)}
             />
-            仅看差异行
+            仅显示差异字段
           </label>
         </div>
       ) : null}
@@ -470,7 +459,7 @@ function HttpRunSection({ run }) {
 export default function RunDetailModal({ run, onOpenRun, onError }) {
   const [aligned, setAligned] = useState(run?.alignment || null);
   const [keys, setKeys] = useState(run?.alignment?.keys || '');
-  const [onlyRows, setOnlyRows] = useState(false);
+  const [onlyRows, setOnlyRows] = useState(true);
   const [aligning, setAligning] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
   const activeRunIdRef = useRef(run?.id);
@@ -479,7 +468,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
     activeRunIdRef.current = run?.id;
     setAligned(run?.alignment || null);
     setKeys(run?.alignment?.keys || '');
-    setOnlyRows(false);
+    setOnlyRows(true);
     setShowRawJson(false);
   }, [run]);
 
@@ -677,7 +666,7 @@ export default function RunDetailModal({ run, onOpenRun, onError }) {
                 disabled={!aligned?.pairs}
                 onChange={(e) => setOnlyRows(e.target.checked)}
               />{' '}
-              仅看差异行
+              仅显示差异字段
             </label>
           </div>
           <div id="comparison">
