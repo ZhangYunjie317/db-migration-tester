@@ -7,20 +7,29 @@ import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
 import static com.dbmigration.tester.util.JsonUtil.obj;
 import static com.dbmigration.tester.util.JsonUtil.parse;
+import static com.dbmigration.tester.util.JsonUtil.parseElement;
 import static com.dbmigration.tester.util.JsonUtil.s;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.dbmigration.tester.config.MigrationProperties;
 import com.dbmigration.tester.controller.McpController;
+import com.dbmigration.tester.engine.GitScanEngine;
 import com.dbmigration.tester.engine.MyBatisSqlRenderer;
+import com.dbmigration.tester.engine.ResultComparator;
 import com.dbmigration.tester.engine.SqlExecutionEngine;
 import com.dbmigration.tester.engine.SqlParameterSampler;
 import com.dbmigration.tester.mapper.McpConfigMapper;
@@ -38,9 +47,15 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpHeaders;
@@ -351,23 +366,42 @@ class McpSanitizerAndProtocolTest {
     assertEquals(HttpStatus.OK, pingResp.getStatusCode());
     assertTrue(parse(new String(pingResp.getBody(), StandardCharsets.UTF_8)).has("result"));
 
-    // tools/list & M-09 query_test_data schema check
+    // tools/list: default compactCatalog=true exposes 19 core tools (hides sample_test_data & update_test_cases)
+    // and shrinks JSON size significantly; compactCatalog=false exposes all 21 tools.
+    assertTrue(b(settings, "compactCatalog"));
+    assertFalse(obj(settings, "rules").has("_compactCatalog"), "Internal key must never leak into rules");
+    JsonObject compactStats = obj(settings, "catalogStats");
+    assertEquals(19, n(compactStats, "exposedTools", 0));
+    assertEquals(21, n(compactStats, "totalTools", 0));
+    int compactCatalogChars = n(compactStats, "catalogChars", 0);
+    assertTrue(compactCatalogChars > 0 && compactCatalogChars < 6000,
+        "Compact catalog must be tightly compressed (>50% vs legacy ~12KB), actual chars=" + compactCatalogChars);
+    assertTrue(n(compactStats, "approxTokens", 0) > 0);
+
     ResponseEntity<byte[]> listResp =
         service.handleMcp(
             new MockHttpServletRequest("POST", "/mcp"),
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}");
     assertEquals(HttpStatus.OK, listResp.getStatusCode());
-    JsonArray tools =
-        arr(obj(parse(new String(listResp.getBody(), StandardCharsets.UTF_8)), "result"), "tools");
-    assertEquals(18, tools.size());
+    String compactListBody = new String(listResp.getBody(), StandardCharsets.UTF_8);
+    JsonArray tools = arr(obj(parse(compactListBody), "result"), "tools");
+    assertEquals(19, tools.size());
+    Set<String> compactNames = new HashSet<String>();
     JsonObject queryTool = null;
     for (int i = 0; i < tools.size(); i++) {
       JsonObject t = tools.get(i).getAsJsonObject();
-      if ("query_test_data".equals(s(t, "name"))) {
+      String name = s(t, "name");
+      compactNames.add(name);
+      if ("query_test_data".equals(name)) {
         queryTool = t;
-        break;
       }
     }
+    assertFalse(compactNames.contains("sample_test_data"));
+    assertFalse(compactNames.contains("update_test_cases"));
+    assertTrue(compactNames.contains("compare_ad_hoc_sql"));
+    assertTrue(compactNames.contains("run_dml_rollback"));
+    assertTrue(compactNames.contains("list_git_commits"));
+
     assertNotNull(queryTool);
     JsonObject querySchema = obj(queryTool, "inputSchema");
     JsonObject queryProps = obj(querySchema, "properties");
@@ -381,6 +415,24 @@ class McpSanitizerAndProtocolTest {
     assertTrue(argTypes.toString().contains("boolean"));
     assertTrue(argTypes.toString().contains("null"));
     assertEquals("[\"sql\"]", arr(querySchema, "required").toString());
+
+    // Switch compactCatalog=false -> all 21 tools exposed & compact shrinks size by >50%
+    JsonObject fullSettings = service.getOrUpdateSettings(jo("compactCatalog", false));
+    assertFalse(b(fullSettings, "compactCatalog"));
+    assertEquals(21, n(obj(fullSettings, "catalogStats"), "exposedTools", 0));
+    int fullCatalogChars = n(obj(fullSettings, "catalogStats"), "catalogChars", 0);
+    assertTrue(
+        compactCatalogChars * 2 <= fullCatalogChars,
+        "Compact catalog (" + compactCatalogChars + ") must shrink >=50% vs full (" + fullCatalogChars + ")");
+    ResponseEntity<byte[]> fullListResp =
+        service.handleMcp(
+            new MockHttpServletRequest("POST", "/mcp"),
+            "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/list\"}");
+    JsonArray fullTools =
+        arr(obj(parse(new String(fullListResp.getBody(), StandardCharsets.UTF_8)), "result"), "tools");
+    assertEquals(21, fullTools.size());
+    // Restore default compactCatalog=true
+    service.getOrUpdateSettings(jo("compactCatalog", true));
 
     // Notification (no id) -> 202 ACCEPTED
     ResponseEntity<byte[]> notifResp =
@@ -467,6 +519,8 @@ class McpSanitizerAndProtocolTest {
     JsonObject svcItem = arr(svcPage, "items").get(0).getAsJsonObject();
     assertEquals("D:/repos/order-svc", s(svcItem, "path"));
     assertEquals("src-1", s(svcItem, "sourceId"));
+    assertFalse(svcItem.has("hasSource"), "Redundant hasSource should be omitted");
+    assertFalse(svcItem.has("hasTarget"), "Redundant hasTarget should be omitted");
 
     // A2: get_case_detail returns full real params & path by default (and accepts includeValues)
     JsonObject selectCase =
@@ -490,6 +544,7 @@ class McpSanitizerAndProtocolTest {
     assertEquals("src/main/resources/mapper/OrderMapper.xml", s(detailDefault, "path"));
     assertEquals("6222021234567890", s(obj(detailDefault, "params"), "acctNo"));
     assertTrue(obj(detailDefault, "params").has("tag"));
+    assertFalse(detailDefault.has("configuredParamKeys"), "Redundant configuredParamKeys should be omitted");
     JsonObject detailCompat =
         callToolExpectOk(service, "get_case_detail", jo("caseId", "case-1", "includeValues", true));
     assertEquals("6222021234567890", s(obj(detailCompat, "params"), "acctNo"));
@@ -615,7 +670,12 @@ class McpSanitizerAndProtocolTest {
                 "sql", "SELECT * FROM probe_rpc_t WHERE id = ?",
                 "args", Collections.singletonList(42)));
     assertEquals(1, n(rpcProbeOk, "count", 0));
-    assertEquals("intranet-ok", s(arr(rpcProbeOk, "rows").get(0).getAsJsonObject(), "LABEL"));
+    com.google.gson.JsonElement firstRowEl = arr(rpcProbeOk, "rows").get(0);
+    if (firstRowEl.isJsonObject()) {
+      assertEquals("intranet-ok", s(firstRowEl.getAsJsonObject(), "LABEL"));
+    } else {
+      assertEquals("intranet-ok", firstRowEl.getAsJsonArray().get(1).getAsString());
+    }
 
     JsonObject rpcProbeErr =
         callToolExpectError(
@@ -625,6 +685,482 @@ class McpSanitizerAndProtocolTest {
     assertTrue(
         s(rpcProbeErr, "error").toUpperCase().contains("MISSING_TBL_404"),
         "query_test_data must surface real DB error over JSON-RPC: " + rpcProbeErr);
+    service.shutdown();
+  }
+
+  @Test
+  void concurrentBatchesZeroRttValidationAndDebouncedAuditWorkCorrectly() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    McpBridgeService service = fx.service;
+    try {
+      // 1. Concurrent run_select_tests preserves input order, forwards compareOptions, allows 20 cases
+      CountDownLatch runLatch = new CountDownLatch(3);
+      for (int i = 1; i <= 3; i++) {
+        String cid = "sel-" + i;
+        JsonObject c =
+            jo(
+                "id", cid,
+                "name", "case-" + i,
+                "source", "src-1",
+                "target", "tgt-1",
+                "oldScript", "SELECT id FROM users WHERE id = #{id}",
+                "newScript", "SELECT id FROM users WHERE id = #{id}",
+                "params", jo("id", i),
+                "status", "参数已就绪",
+                "pending", false);
+        when(fx.stateService.getItem("cases", cid)).thenReturn(c);
+      }
+      when(fx.sqlEngine.skipReason(any())).thenReturn("");
+      when(fx.sqlEngine.execute(any()))
+          .thenAnswer(
+              inv -> {
+                JsonObject arg = inv.getArgument(0);
+                runLatch.countDown();
+                assertTrue(
+                    runLatch.await(5, TimeUnit.SECONDS),
+                    "run_select_tests batch must run cases concurrently");
+                // Verify compareOptions forwarded on execution request
+                assertTrue(b(arg, "emptyStringAsNull"));
+                assertTrue(b(arg, "ignoreMidnightTime"));
+                assertEquals("0.01", s(arg, "numericTolerance"));
+                assertEquals(1, arr(arg, "ignoreColumns").size());
+                String cid = s(arg, "id");
+                return jo(
+                    "id", "run-" + cid,
+                    "caseId", cid,
+                    "status", "sel-2".equals(cid) ? "数据差异" : "执行通过",
+                    "difference", "sel-2".equals(cid) ? "字段值或顺序差异" : "一致");
+              });
+
+      JsonObject batchRun =
+          callToolExpectOk(
+              service,
+              "run_select_tests",
+              jo(
+                  "caseIds", Arrays.asList("sel-3", "sel-1", "sel-2"),
+                  "compareOptions",
+                      jo(
+                          "emptyStringAsNull", true,
+                          "ignoreMidnightTime", true,
+                          "numericTolerance", "0.01",
+                          "ignoreColumns", Collections.singletonList("UPDATED_AT"))));
+      assertEquals(3, n(batchRun, "total", 0));
+      assertEquals(2, n(batchRun, "passed", 0));
+      assertEquals(1, n(batchRun, "review", 0));
+      JsonArray runResults = arr(batchRun, "results");
+      assertEquals("sel-3", s(runResults.get(0).getAsJsonObject(), "caseId"));
+      assertEquals("sel-1", s(runResults.get(1).getAsJsonObject(), "caseId"));
+      assertEquals("sel-2", s(runResults.get(2).getAsJsonObject(), "caseId"));
+
+      // Exceeding 20 cases in batch is rejected
+      List<String> tooMany = new ArrayList<String>();
+      for (int i = 0; i < 21; i++) {
+        tooMany.add("c-" + i);
+      }
+      JsonObject tooManyErr =
+          callToolExpectError(service, "run_select_tests", jo("caseIds", tooMany));
+      assertTrue(s(tooManyErr, "error").contains("20"));
+
+      // 2. Concurrent generate_test_parameters runs on mcpSamplePool and preserves input order
+      CountDownLatch sampleLatch = new CountDownLatch(3);
+      when(fx.sampler.generate(any(), eq(1), any(), anyLong()))
+          .thenAnswer(
+              inv -> {
+                JsonObject c = inv.getArgument(0);
+                sampleLatch.countDown();
+                assertTrue(
+                    sampleLatch.await(5, TimeUnit.SECONDS),
+                    "generate_test_parameters batch must sample concurrently");
+                return jo(
+                    "names", Collections.singletonList("id"),
+                    "candidates",
+                        Collections.singletonList(
+                            jo("sampled", true, "params", jo("id", 7), "note", "命中")));
+              });
+      JsonObject batchGen =
+          callToolExpectOk(
+              service, "generate_test_parameters", jo("caseIds", Arrays.asList("sel-2", "sel-3", "sel-1")));
+      assertEquals(3, n(batchGen, "total", 0));
+      assertEquals(3, n(batchGen, "readyCount", 0));
+      JsonArray genResults = arr(batchGen, "results");
+      assertEquals("sel-2", s(genResults.get(0).getAsJsonObject(), "caseId"));
+      assertEquals("sel-3", s(genResults.get(1).getAsJsonObject(), "caseId"));
+      assertEquals("sel-1", s(genResults.get(2).getAsJsonObject(), "caseId"));
+
+      // 3. validate_test_parameters: parallel dual connect, zero setReadOnly/setAutoCommit(false),
+      //    batch items + runImmediately=true, AND connection closed on partial connect failure!
+      Connection mockSrc = mock(Connection.class);
+      Connection mockTgt = mock(Connection.class);
+      CountDownLatch connLatch = new CountDownLatch(2);
+      when(fx.jdbcManager.connect("src-1"))
+          .thenAnswer(
+              inv -> {
+                connLatch.countDown();
+                assertTrue(connLatch.await(5, TimeUnit.SECONDS), "Dual connect must run in parallel");
+                return mockSrc;
+              });
+      when(fx.jdbcManager.connect("tgt-1"))
+          .thenAnswer(
+              inv -> {
+                connLatch.countDown();
+                assertTrue(connLatch.await(5, TimeUnit.SECONDS), "Dual connect must run in parallel");
+                return mockTgt;
+              });
+      when(fx.sampler.validate(any(), any(), any(), any()))
+          .thenAnswer(inv -> jo("valid", true, "oracle", true, "gauss", true));
+      doReturn(jo("id", "run-imm", "caseId", "sel-1", "status", "执行通过", "difference", "一致"))
+          .when(fx.sqlEngine)
+          .execute(any());
+
+      JsonObject valImm =
+          callToolExpectOk(
+              service,
+              "validate_test_parameters",
+              jo(
+                  "caseId", "sel-1",
+                  "values", jo("id", 10),
+                  "saveDraft", true,
+                  "runImmediately", true));
+      assertTrue(b(valImm, "valid"));
+      assertTrue(b(valImm, "readyToRun"));
+      assertEquals("执行通过", s(obj(valImm, "run"), "status"));
+      verify(mockSrc, never()).setReadOnly(true);
+      verify(mockSrc, never()).setAutoCommit(false);
+      verify(mockTgt, never()).setReadOnly(true);
+      verify(mockTgt, never()).setAutoCommit(false);
+      verify(mockSrc, atLeastOnce()).close();
+      verify(mockTgt, atLeastOnce()).close();
+
+      // Batch validate_test_parameters(items)
+      when(fx.jdbcManager.connect("src-1")).thenReturn(mock(Connection.class));
+      when(fx.jdbcManager.connect("tgt-1")).thenReturn(mock(Connection.class));
+      JsonObject batchVal =
+          callToolExpectOk(
+              service,
+              "validate_test_parameters",
+              jo(
+                  "items",
+                  Arrays.asList(
+                      jo("caseId", "sel-1", "values", jo("id", 1), "runImmediately", true),
+                      jo("caseId", "sel-2", "values", jo("id", 2), "saveDraft", false))));
+      assertEquals(2, n(batchVal, "total", 0));
+      assertEquals(2, n(batchVal, "validCount", 0));
+      assertEquals(1, n(batchVal, "readyCount", 0));
+      assertEquals("执行通过", s(obj(arr(batchVal, "results").get(0).getAsJsonObject(), "run"), "status"));
+
+      // Partial connect failure closes already-opened connection without leak
+      Connection openedSrc = mock(Connection.class);
+      when(fx.jdbcManager.connect("src-1")).thenReturn(openedSrc);
+      when(fx.jdbcManager.connect("tgt-1")).thenThrow(new RuntimeException("target refused"));
+      JsonObject failConn =
+          callToolExpectOk(
+              service, "validate_test_parameters", jo("caseId", "sel-1", "values", jo("id", 1)));
+      assertFalse(b(failConn, "valid"));
+      assertTrue(s(failConn, "sanitizedError").contains("target refused"));
+      verify(openedSrc, times(1)).close();
+
+      // 4. Debounced audit: in-memory ring immediately visible, H2 flush happens on shutdown
+      JsonObject settingsNow = service.getOrUpdateSettings(null);
+      assertTrue(arr(settingsNow, "audit").size() >= 4, "Audit entries must appear immediately in memory");
+      service.flushAuditNow();
+      verify(fx.configMapper, atLeastOnce()).updateAudit(eq(1), anyString());
+    } finally {
+      service.shutdown();
+    }
+  }
+
+  @Test
+  void pendingCasesSlicesBeforeParsingAndJsonRpcBatchRunsConcurrently() throws Exception {
+    MyBatisSqlRenderer spyRenderer = spy(new MyBatisSqlRenderer());
+    ServiceFixture fx = createFixture(true, spyRenderer);
+    McpBridgeService service = fx.service;
+    try {
+      // 1. Slice-before-parse: 120 matching cases, limit=5 offset=10 -> extractParamNames called ONLY 5 times!
+      List<JsonObject> manyCases = new ArrayList<JsonObject>(120);
+      for (int i = 0; i < 120; i++) {
+        manyCases.add(
+            jo(
+                "id", "p-" + i,
+                "name", "case-" + i,
+                "service", "billing-svc",
+                "path", "mapper/B" + i + ".xml",
+                "oldScript", "SELECT id FROM orders WHERE acct = #{acct_" + i + "}",
+                "newScript", "SELECT id FROM orders WHERE acct = #{acct_" + i + "}",
+                "status", "待验证",
+                "pending", true));
+      }
+      when(fx.stateService.listItems("cases")).thenReturn(manyCases);
+      JsonObject page =
+          callToolExpectOk(
+              service, "get_pending_cases", jo("service", "billing", "offset", 10, "limit", 5));
+      assertEquals(120, n(page, "total", 0));
+      assertEquals(5, arr(page, "items").size());
+      assertTrue(b(page, "hasMore"));
+      verify(spyRenderer, times(5)).extractParamNames(anyString());
+
+      // 2. JSON-RPC 2.0 Batch Array: empty -> -32600, all-notifications -> 202, mixed -> ordered array, concurrent!
+      assertJsonRpcError(service, "[]", -32600);
+
+      ResponseEntity<byte[]> allNotif =
+          service.handleMcp(
+              new MockHttpServletRequest("POST", "/mcp"),
+              "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}]");
+      assertEquals(HttpStatus.ACCEPTED, allNotif.getStatusCode());
+
+      // Batch > 20 -> -32600
+      JsonArray overLimit = new JsonArray();
+      for (int i = 0; i < 21; i++) {
+        overLimit.add(jo("jsonrpc", "2.0", "id", i, "method", "ping"));
+      }
+      assertJsonRpcError(service, overLimit.toString(), -32600);
+
+      // Mixed batch: ping(1), notification, invalid non-object, tools/call(3), ping(4) -> 4 responses in order
+      String mixedBatch =
+          "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},"
+              + "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},"
+              + "123,"
+              + "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_pending_cases\",\"arguments\":{\"limit\":1}}},"
+              + "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}]";
+      ResponseEntity<byte[]> batchResp =
+          service.handleMcp(new MockHttpServletRequest("POST", "/mcp"), mixedBatch);
+      assertEquals(HttpStatus.OK, batchResp.getStatusCode());
+      JsonArray respArr =
+          parseElement(new String(batchResp.getBody(), StandardCharsets.UTF_8)).getAsJsonArray();
+      assertEquals(4, respArr.size());
+      assertEquals(1, n(respArr.get(0).getAsJsonObject(), "id", 0));
+      assertEquals(-32600, n(obj(respArr.get(1).getAsJsonObject(), "error"), "code", 0));
+      assertEquals(3, n(respArr.get(2).getAsJsonObject(), "id", 0));
+      assertEquals(4, n(respArr.get(3).getAsJsonObject(), "id", 0));
+    } finally {
+      service.shutdown();
+    }
+  }
+
+  @Test
+  void upgradedCaseDetailScanWaitAndThreeNewToolsWorkInUnitTests() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    McpBridgeService service = fx.service;
+    try {
+      // 1. get_case_detail(includeMeta=true) handles metadata error gracefully without breaking main detail
+      JsonObject detailCase =
+          jo(
+              "id", "c-meta",
+              "name", "meta-case",
+              "service", "acct-svc",
+              "source", "src-err",
+              "target", "tgt-err",
+              "oldScript", "SELECT id FROM users WHERE id = #{id}",
+              "newScript", "SELECT id FROM users WHERE id = #{id}",
+              "params", jo("id", 1),
+              "status", "参数已就绪",
+              "pending", false);
+      when(fx.stateService.getItem("cases", "c-meta")).thenReturn(detailCase);
+      when(fx.stateService.getItem("sources", "src-err")).thenReturn(jo("id", "src-err", "schema", "S1"));
+      when(fx.stateService.getItem("sources", "tgt-err")).thenReturn(jo("id", "tgt-err", "schema", "T1"));
+      when(fx.jdbcManager.connect("src-err")).thenThrow(new RuntimeException("connection timeout"));
+
+      JsonObject detailWithMetaErr =
+          callToolExpectOk(service, "get_case_detail", jo("caseId", "c-meta", "includeMeta", true));
+      assertEquals("c-meta", s(detailWithMetaErr, "caseId"));
+      assertTrue(s(detailWithMetaErr, "tableMetadataError").contains("connection timeout"));
+
+      // 2. scan_sql_changes(waitSeconds, autoImport=true) polls until 完成, attaches scanSummary & auto-imports
+      when(fx.stateService.listItems("repos"))
+          .thenReturn(
+              Collections.singletonList(
+                  jo("id", "repo-1", "name", "acct-svc", "path", "/repos/acct-svc")));
+      when(fx.taskService.startTask(eq("扫描"), any()))
+          .thenReturn(jo("id", "scan-1", "name", "扫描", "type", "扫描", "state", "运行中"));
+      AtomicInteger pollCount = new AtomicInteger(0);
+      when(fx.taskService.getLogs("scan-1"))
+          .thenAnswer(
+              inv -> {
+                String st = pollCount.incrementAndGet() >= 2 ? "完成" : "运行中";
+                return jo(
+                    "task",
+                    jo("id", "scan-1", "name", "扫描", "type", "扫描", "state", st, "found", 2));
+              });
+      when(fx.taskService.getScanResults("scan-1"))
+          .thenReturn(
+              jo(
+                  "changes", Collections.singletonList(jo("path", "OrderMapper.xml")),
+                  "cases",
+                      Arrays.asList(
+                          jo(
+                              "id", "sc-1",
+                              "name", "findOrder",
+                              "service", "acct-svc",
+                              "path", "OrderMapper.xml",
+                              "oldScript", "SELECT * FROM orders WHERE id=#{id}",
+                              "newScript", "SELECT * FROM orders WHERE id=#{id}"),
+                          jo(
+                              "id", "sc-2",
+                              "name", "updateOrder",
+                              "service", "acct-svc",
+                              "path", "OrderMapper.xml",
+                              "oldScript", "UPDATE orders SET st=1 WHERE id=#{id}",
+                              "newScript", "UPDATE orders SET st=1 WHERE id=#{id}"))));
+
+      JsonObject scanRes =
+          callToolExpectOk(
+              service,
+              "scan_sql_changes",
+              jo(
+                  "service", "acct-svc",
+                  "before", "1111111",
+                  "after", "2222222",
+                  "waitSeconds", 3,
+                  "autoImport", true));
+      assertEquals("完成", s(scanRes, "state"));
+      assertEquals(2, n(obj(scanRes, "scanSummary"), "totalCases", 0));
+      assertEquals(1, n(obj(scanRes, "scanSummary"), "totalChanges", 0));
+      assertEquals(2, n(scanRes, "importedCount", 0));
+      assertEquals(2, arr(scanRes, "importedCaseIds").size());
+      verify(fx.taskService, times(1)).importScanCases(any());
+
+      // 3. list_git_commits returns branches + commits with shortId & parent
+      when(fx.gitScanEngine.branches("/repos/acct-svc"))
+          .thenReturn(
+              arr(
+                  jo(
+                      "b",
+                      Arrays.asList(
+                          jo("name", "main", "type", "branch", "current", true),
+                          jo("name", "v1.0", "type", "tag", "current", false))),
+                  "b"));
+      when(fx.gitScanEngine.commits("/repos/acct-svc", "main"))
+          .thenReturn(
+              arr(
+                  jo(
+                      "c",
+                      Arrays.asList(
+                          jo(
+                              "id", "abcdef1234567890",
+                              "parent", "1234567890abcdef",
+                              "message", "refactor sql",
+                              "time", "Fri Dec 25 10:00:00 CST 2026"))),
+                  "c"));
+      JsonObject gitRes =
+          callToolExpectOk(
+              service, "list_git_commits", jo("service", "acct-svc", "ref", "main", "limit", 5));
+      assertEquals("acct-svc", s(gitRes, "service"));
+      assertEquals(2, arr(gitRes, "branches").size());
+      assertEquals(1, arr(gitRes, "commits").size());
+      JsonObject firstCommit = arr(gitRes, "commits").get(0).getAsJsonObject();
+      assertEquals("abcdef12", s(firstCommit, "shortId"));
+      assertEquals("1234567890abcdef", s(firstCommit, "parent"));
+
+      // 4. compare_ad_hoc_sql rejects DML, runs SELECT in memory via doRun (never execute/persistRun),
+      //    returns diffSamples, and supports saveNewScript=true
+      JsonObject dmlAdHocErr =
+          callToolExpectError(
+              service,
+              "compare_ad_hoc_sql",
+              jo(
+                  "sourceId", "src-1",
+                  "targetId", "tgt-1",
+                  "oldScript", "UPDATE users SET name='a' WHERE id=1",
+                  "newScript", "UPDATE users SET name='a' WHERE id=1"));
+      assertTrue(s(dmlAdHocErr, "error").contains("SELECT"));
+
+      JsonObject adHocRun =
+          jo(
+              "oracle",
+                  jo(
+                      "columns",
+                          Arrays.asList(
+                              jo("name", "ID", "type", "INT", "jdbcType", 4, "precision", 10, "scale", 0),
+                              jo("name", "NAME", "type", "VARCHAR", "jdbcType", 12, "precision", 40, "scale", 0)),
+                      "rows", Collections.singletonList(Arrays.asList(1, "Alice")),
+                      "count", 1,
+                      "ms", 5L),
+              "gauss",
+                  jo(
+                      "columns",
+                          Arrays.asList(
+                              jo("name", "ID", "type", "INT", "jdbcType", 4, "precision", 10, "scale", 0),
+                              jo("name", "NAME", "type", "VARCHAR", "jdbcType", 12, "precision", 40, "scale", 0)),
+                      "rows", Collections.singletonList(Arrays.asList(1, "Alicia")),
+                      "count", 1,
+                      "ms", 7L),
+              "comparison",
+                  jo(
+                      "structureEqual", true,
+                      "rawStructureEqual", true,
+                      "rowsEqual", false,
+                      "rawRowsEqual", false,
+                      "countEqual", true,
+                      "truncated", false,
+                      "status", "数据差异",
+                      "columnMetaDiffs", Collections.emptyList()));
+      when(fx.sqlEngine.doRun(any())).thenReturn(adHocRun);
+
+      JsonObject adHocRes =
+          callToolExpectOk(
+              service,
+              "compare_ad_hoc_sql",
+              jo(
+                  "caseId", "c-meta",
+                  "newScript", "SELECT id, UPPER(name) AS name FROM users WHERE id = #{id}",
+                  "saveNewScript", true));
+      assertEquals("数据差异", s(adHocRes, "status"));
+      assertEquals(1, n(adHocRes, "oracleCount", 0));
+      assertEquals(1, n(adHocRes, "gaussCount", 0));
+      assertEquals(1, arr(adHocRes, "diffSamples").size());
+      assertTrue(b(adHocRes, "savedNewScript"));
+      verify(fx.sqlEngine, never()).execute(any());
+      verify(fx.stateService, times(1)).updateCaseParams(any(), any());
+
+      // 5. run_dml_rollback enforces commit=false ALWAYS (even if caller passes commit=true) and rejects SELECT
+      JsonObject selRollbackErr =
+          callToolExpectError(service, "run_dml_rollback", jo("caseId", "c-meta"));
+      assertTrue(s(selRollbackErr, "error").contains("INSERT/UPDATE/DELETE"));
+
+      JsonObject dmlCase =
+          jo(
+              "id", "dml-rb-1",
+              "name", "update-status",
+              "source", "src-1",
+              "target", "tgt-1",
+              "oldScript", "UPDATE users SET status = #{st} WHERE id = #{id}",
+              "newScript", "UPDATE users SET status = #{st} WHERE id = #{id}",
+              "params", jo("st", 1, "id", 10),
+              "commit", true);
+      when(fx.stateService.getItem("cases", "dml-rb-1")).thenReturn(dmlCase);
+      ArgumentCaptor<JsonObject> dmlReqCap = ArgumentCaptor.forClass(JsonObject.class);
+      when(fx.sqlEngine.doRun(dmlReqCap.capture()))
+          .thenReturn(
+              jo(
+                  "name", "update-status",
+                  "mode", "回滚",
+                  "status", "测试通过",
+                  "difference", "一致",
+                  "oracleAffected", 1,
+                  "gaussAffected", 1,
+                  "oracleCommitted", false,
+                  "gaussCommitted", false,
+                  "beforeComparison", jo("status", "测试通过", "structureEqual", true, "rowsEqual", true, "countEqual", true),
+                  "comparison", jo("status", "测试通过", "structureEqual", true, "rowsEqual", true, "countEqual", true)));
+
+      JsonObject rbRes =
+          callToolExpectOk(
+              service,
+              "run_dml_rollback",
+              jo("caseId", "dml-rb-1", "values", jo("st", 2, "id", 10), "commit", true));
+      assertFalse(b(dmlReqCap.getValue(), "commit"), "run_dml_rollback MUST hard-code commit=false");
+      assertFalse(b(dmlReqCap.getValue(), "confirmWrite"));
+      assertEquals(2, n(obj(dmlReqCap.getValue(), "params"), "st", -1));
+      assertEquals("回滚", s(rbRes, "mode"));
+      assertEquals("测试通过", s(rbRes, "status"));
+      assertEquals(1, n(rbRes, "oracleAffected", 0));
+      assertEquals(1, n(rbRes, "gaussAffected", 0));
+      assertFalse(b(rbRes, "oracleCommitted"));
+      assertFalse(b(rbRes, "gaussCommitted"));
+      assertTrue(rbRes.has("beforeComparison"));
+      assertTrue(rbRes.has("afterComparison"));
+    } finally {
+      service.shutdown();
+    }
   }
 
   private static void assertJsonRpcError(McpBridgeService service, String body, int expectedCode)
@@ -674,6 +1210,10 @@ class McpSanitizerAndProtocolTest {
   }
 
   private ServiceFixture createFixture(boolean enabled) {
+    return createFixture(enabled, new MyBatisSqlRenderer());
+  }
+
+  private ServiceFixture createFixture(boolean enabled, MyBatisSqlRenderer renderer) {
     MigrationProperties props = new MigrationProperties();
     props.setVersion("0.4.0");
 
@@ -689,6 +1229,7 @@ class McpSanitizerAndProtocolTest {
     JdbcConnectionManager jdbcManager = mock(JdbcConnectionManager.class);
     SqlExecutionEngine sqlEngine = mock(SqlExecutionEngine.class);
     SqlParameterSampler sampler = mock(SqlParameterSampler.class);
+    GitScanEngine gitScanEngine = mock(GitScanEngine.class);
 
     McpBridgeService service =
         new McpBridgeService(
@@ -700,9 +1241,20 @@ class McpSanitizerAndProtocolTest {
             jdbcManager,
             sqlEngine,
             sampler,
-            new MyBatisSqlRenderer());
+            renderer,
+            new ResultComparator(),
+            gitScanEngine);
     return new ServiceFixture(
-        props, configMapper, stateService, taskService, reportService, jdbcManager, sqlEngine, sampler, service);
+        props,
+        configMapper,
+        stateService,
+        taskService,
+        reportService,
+        jdbcManager,
+        sqlEngine,
+        sampler,
+        gitScanEngine,
+        service);
   }
 
   private static final class ServiceFixture {
@@ -714,6 +1266,7 @@ class McpSanitizerAndProtocolTest {
     final JdbcConnectionManager jdbcManager;
     final SqlExecutionEngine sqlEngine;
     final SqlParameterSampler sampler;
+    final GitScanEngine gitScanEngine;
     final McpBridgeService service;
 
     ServiceFixture(
@@ -725,6 +1278,7 @@ class McpSanitizerAndProtocolTest {
         JdbcConnectionManager jdbcManager,
         SqlExecutionEngine sqlEngine,
         SqlParameterSampler sampler,
+        GitScanEngine gitScanEngine,
         McpBridgeService service) {
       this.props = props;
       this.configMapper = configMapper;
@@ -734,6 +1288,7 @@ class McpSanitizerAndProtocolTest {
       this.jdbcManager = jdbcManager;
       this.sqlEngine = sqlEngine;
       this.sampler = sampler;
+      this.gitScanEngine = gitScanEngine;
       this.service = service;
     }
   }

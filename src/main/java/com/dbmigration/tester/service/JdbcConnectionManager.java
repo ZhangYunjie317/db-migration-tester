@@ -203,6 +203,13 @@ public class JdbcConnectionManager {
     return deque == null ? 0 : deque.size();
   }
 
+  public long getSourceEpoch(String sourceId) {
+    if (sourceId == null) {
+      return 0L;
+    }
+    return getOrCreateEpoch(sourceId).get();
+  }
+
   public long getZeroRttReuseCount() {
     return zeroRttReuseCount.get();
   }

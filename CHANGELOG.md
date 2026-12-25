@@ -2,6 +2,20 @@
 
 ## 0.6.0
 
+- **MCP 128k 极致体验与高并发性能全面升级**：
+  - **新增 3 大高阶核心工具（工具总数增至 21 项）**：
+    - `compare_ad_hoc_sql`：AI 改写 SQL 实时双库比对沙箱（纯内存运行不污染 `runs` 历史，支持复用 `caseId` 仅传改写 `newScript`，可选 `saveNewScript=true` 写回用例）；
+    - `run_dml_rollback`：强制 `commit=false` 双库并发纯回滚实测 DML（返回影响行数、变更前后差异摘要且绝不提交写库）；
+    - `list_git_commits`：查询服务分支/Tag 与提交历史，打通按提交自动扫描测试闭环。
+  - **128k 精简工具目录（`compactCatalog`）与 Token 极限压缩**：
+    - 新增 `compactCatalog` 精简目录模式（默认开启，MCP 页面提供勾选开关并实时展示当前暴露工具数/估算 Token 与表元数据缓存指标）：默认向 AI 隐藏重叠旧入口节省约 **55%~60%** 每轮 System Prompt 目录 Token，老工具名 `tools/call` 仍 100% 向下兼容；
+    - `McpBudgetGuard` 全面启用 **`G_MCP` 禁用 HTML 转义**（消除 `\u003c`/`\u003d` 节省约 25%~40% SQL Token）并重构大响应预算裁剪为估算收敛算法，消除 $O(N^2)$ 反复整树序列化；
+    - `query_test_data` 默认返回紧凑二维数组（`format="compact"`，省 45%~60% Token，`format="objects"` 兼容）并新增 `side="both"` 双端并发探查；
+    - 数据差异自动直出前 5 条 `diffSamples` 差异列摘要并修复列结构差异提示（正确读取 `columns`），执行失败直出渲染后 `renderedSql` 与 `bindValues`。
+  - **多轮合一参数、并发批量与表元数据 5 分钟 TTL 缓存**：
+    - 多轮合一升级：`get_case_detail(includeMeta=true)`（3 轮合 1 轮）、`scan_sql_changes(waitSeconds, autoImport=true)`（5 轮合 1 轮）、`validate_test_parameters(items, runImmediately=true)`（批量验证通过直接执行，2 轮合 1 轮）；
+    - MCP 专用并发池与协议加速：`run_select_tests` 升级 **8 路并发**（支持 `compareOptions` 覆盖）、`generate_test_parameters` 升级 **6 路并发**、单批上限扩至 **20 条**；`validate_test_parameters` 双库并行建连且消除只读多余 RTT；支持 **JSON-RPC 2.0 Batch Array** 并发数组请求；`get_pending_cases` 先切片分页再解析正则；配置改用无锁 `volatile` 快照，审计改用异步防抖落盘；
+    - 表元数据新增 **5 分钟 TTL 进程级缓存**（按数据源 epoch 自动失效，支持 `refresh=true` 穿透）、双库并行建连与 Oracle/openGauss 批量字典 SQL 加速，完整保留数值精度与小数位；系统资源监控抽屉同步新增 MCP 表元数据缓存条目与命中次数展示。
 - **纯内网零鉴权与去脱敏精简**：
   - 彻底移除 `McpReadAccess`（`DBMT_READ_TOKEN` / `DBMT_READ_POLICY` 白名单）与 `McpSanitizer` 数据掩码，MCP 错误与诊断直出原始完整信息；`get_case_detail`、`sample_test_data`、`list_services` 直接返回真实参数、样本与仓库路径；`query_test_data` 放开任意只读 `SELECT` / `WITH` 查询（支持 `SELECT *`、函数、子查询及 `side="source"|"target"`，默认 20 行、上限 200 行）。
   - 移除 MCP 废弃 `token`、JDBC URL 脱敏、驱动上传「确认可信」与 HTTP 接口「确认写入」勾选；数据源密码改为明文落库并自动无感兼容读取历史 `local.key` AES-GCM 密文；DML 保留默认回滚优先并精简冗余二次确认。

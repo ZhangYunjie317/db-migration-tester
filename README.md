@@ -23,7 +23,7 @@
 | **参数配置** | 按作用域配置可复用的公共 SQL 测试参数预设，减少重复补参 |
 | **接口测试** | 基于 **Apache HttpClient**（原生支持 `PATCH`）执行单条与**批量并发 HTTP 接口回归**，支持嵌套 JSON 路径与数组通配忽略（如 `data.traceId`、`data.items[].time`）及结构化 `fieldDiffs` 差异展示，可与 SQL 用例关联联动 |
 | **结果与报告** | 通过轻量 `/api/meta` 启动与 H2 SQL 下推服务端分页（`/api/cases/query`、`/api/runs/query`）快速检索；结果详情弹窗支持**按需懒加载 JSON 与 100 行分页渲染**；提供 **DML 变更前/变更后/自定义校验可视化差异对比表**与 `align()` 行级主键对齐（同步支持 `emptyStringAsNull`）；一键导出 **HTML（支持 `includeRaw` 精简切换）/ Excel (`.xlsx`，支持超 26 列）/ PDF（O(L) 高速渲染 + 页码 + 内置中文字体）/ JSON**；支持按天数与保留条数组合清理历史记录 |
-| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），纯内网零鉴权无脱敏直连即可使用；提供 **18 项工具**（含自由只读 `query_test_data`），支持紧凑序列化、单次输出字符预算护栏、工具级规则定制与耗时/截断审计 |
+| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），纯内网零鉴权无脱敏直连，支持 **Batch Array 并发**；内置 **21 项工具**，默认启用 **128k 精简目录**（`compactCatalog`，省约 55%~60% 目录 Token 且旧入口全兼容）、8/6 路并发批量执行/采样（上限 20）、`compare_ad_hoc_sql` 实时双库改写沙箱、`run_dml_rollback` 纯回滚实测、`list_git_commits`、`query_test_data` 紧凑二维数组与 `side="both"`、表元数据 5 分钟 TTL 缓存、差异直出 `diffSamples` 与 `G_MCP` 禁 HTML 转义 |
 
 ---
 
@@ -209,9 +209,14 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 ## 内置 HTTP MCP Server（纯内网零鉴权无脱敏直连 & 128k 上下文深度优化）
 
-在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，全工具免鉴权直连、不做数据/错误脱敏，可直接回显参数与采样值并自由执行只读 `query_test_data` 查询（支持查源库或目标库），同时继续禁止直接执行 DML 写库（写操作统一经 `create_dml_task` 转交网页核对）。
+在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25` 及 **JSON-RPC 2.0 Batch Array** 并发数组请求，单批最多 20 条子请求）。针对纯内网自用场景，全工具免鉴权直连、不做数据/错误脱敏，可直接回显参数与采样值并自由执行只读 `query_test_data` 查询（支持 `side="source"|"target"|"both"`），同时继续严禁直接提交 DML 写库（`run_dml_rollback` 硬编码纯回滚实测，正式写库仍需经 `create_dml_task` 转交网页人工审核）。
 
-针对内网 AI 128k 上下文做了全链路优化：紧凑无空序列化（节省约 35%~45% Token）、可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）、列表分页、表元数据「差异优先（`mode=diff`）」压缩、按 caseId 原位更新、以及保留错误码且脱敏字面量/长数字/IP/URL 的诊断摘要。
+面向内网 128k 上下文 AI 的全链路性能与 Token 优化：
+- **128k 精简工具目录（`compactCatalog`，默认开启）**：向 AI 隐藏重叠旧入口（`sample_test_data`、`update_test_cases`）并高密度压缩工具说明，每轮节省约 **55%~60%** System Prompt 工具目录 Token；`tools/call` 仍 **100% 向下兼容全部 21 项工具名与旧参数**，网页端可一键切换并实时查看当前目录工具数/估算 Token 与表元数据缓存命中指标。
+- **`G_MCP` 禁用 HTML 转义 + 紧凑序列化 + 智能预算裁剪**：消除 SQL 中的 `\u003c`/`\u003d`/`\u003e` 转义膨胀（立省 **25%~40%** SQL Token），配合可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）与估算收敛裁剪算法避免超大响应撑爆上下文。
+- **并发编排与无锁架构**：内置 8 路并发执行池与 6 路并发采样池（批量上限提至 **20 条**）；`validate_test_parameters` 改为双库并行建连且零多余 RTT；`get_pending_cases` 先分页切片再解析正则；配置采用无锁 `volatile` 快照读取，审计采用异步防抖落盘 H2。
+- **表元数据 5 分钟 TTL 缓存与批量字典 SQL**：双库并行建连 + Oracle/openGauss 批量字典 SQL（支持 `refresh=true` 穿透缓存，按数据源 epoch 自动失效，精准保留 `NUMBER(p,s)`/`numeric(p,s)` 精度与小数位），并在 MCP 页面与左下角系统资源监控抽屉实时展示缓存条目与命中次数。
+- **差异与报错诊断直出**：数据差异自动直出前 5 条 `diffSamples` 核心差异列与修复后的列结构提示，执行失败直出 MyBatis 渲染后 `renderedSql` 与 `bindValues`，让 AI 一步定位根因。
 
 ### 内网直连客户端配置示例
 
@@ -231,20 +236,21 @@ java -jar target/db-migration-tester.jar --port=8080 --bind=127.0.0.1 --data=/da
 
 > 如服务端部署在内网其他主机，将 `127.0.0.1:8080` 替换为实际的内网 IP 与端口即可，无需额外配置 `Authorization` 请求头。
 
-### 内置 18 项只读 / 草稿类工具
+### 内置 21 项工具（默认 128k 精简目录，全量向下兼容）
 
-- **服务发现与变更扫描**：`list_services`、`scan_sql_changes`、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
-- **用例与元数据洞察**：`get_pending_cases`、`get_case_detail`、`get_table_metadata`（支持 `diff`/`referenced`/`full` 与多表/跨 Schema）、`sample_test_data`
-- **参数生成、原位更新与验证**：`generate_test_parameters`（支持单条/小批量）、`validate_test_parameters`（默认就地更新参数并返回 `draftId`）、`update_test_cases`
-- **安全执行、诊断与报告**：`run_select_tests`（支持单条/小批量）、`create_dml_task`、`get_test_results`、`analyze_failed_cases`（按错误类别聚合 + 结构差异提示）、`export_test_report`
+- **服务发现与变更扫描**：`list_services`、`list_git_commits`（列出分支/Tag 与提交历史，打通按提交自动扫测闭环）、`scan_sql_changes`（新增 `waitSeconds` 同步等待与 `autoImport=true` 自动导入，5 轮合 1 轮）、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
+- **用例洞察、元数据缓存与自由探查**：`get_pending_cases`（先切片分页再解析）、`get_case_detail`（新增 `includeMeta=true` 一步附带表结构差异，3 轮合 1 轮）、`get_table_metadata`（5 分钟 TTL 缓存 + 批量字典 SQL + `diff`/`referenced`/`full` + `refresh=true`）、`query_test_data`（默认 `format="compact"` 紧凑二维数组省 45%~60% Token，`format="objects"` 兼容；支持 `side="source"|"target"|"both"` 双端并发探查）、`sample_test_data`（兼容旧入口，精简目录默认隐藏）
+- **并发参数生成与批量验证**：`generate_test_parameters`（6 路并发采样，单批上限 20 条）、`validate_test_parameters`（零多余 RTT 并行建连，支持批量 `items` 上限 20 条与 `runImmediately=true` 验证通过直接执行，2 轮合 1 轮）、`update_test_cases`（兼容旧入口，精简目录默认隐藏）
+- **双库执行、改写沙箱、纯回滚实测与报告**：`run_select_tests`（8 路并发执行，单批上限 20 条，支持 `compareOptions` 临时覆盖，直出 `diffSamples` 与 `renderedSql`）、`compare_ad_hoc_sql`（实时双库改写 SQL 沙箱，纯内存不落历史，支持复用 `caseId` 仅传新 `newScript`，可选 `saveNewScript=true` 写回）、`run_dml_rollback`（强制 `commit=false` 双库并发纯回滚实测 DML，返回前后对比摘要，绝不提交写库）、`create_dml_task`（登记写库任务转交网页审核）、`get_test_results`、`analyze_failed_cases`、`export_test_report`
 
 ### 给内网 AI 的最短操作步骤
 
-1. 调用 `get_pending_cases({"service":"orders"})`。按服务名片段匹配（忽略大小写），核对完整服务名再选择用例。默认每页 20 条，按实际返回条数递增 `offset`（`limit` 最大 50）；已知 `caseId` 可直接进入下一步。
-2. 调用 `generate_test_parameters({"caseId":"用例编号"})`。平台在库内采样并用原 SQL 验证两端；`readyToRun` 为 `true` 时按原 caseId 更新参数，记录 `draftId` 即可，不必重复采样、更新与验证。已知参数可直接调用 `validate_test_parameters` 并传入 `values`。
-3. 需要执行查询时，调用 `run_select_tests({"caseId":"上一步的 draftId"})`，查看运行历史也使用该编号；写操作请调用 `create_dml_task` 转交网页人工审核。
+1. **按提交一键扫测（可选）**：调用 `list_git_commits({"service":"orders"})` 获取提交区间，直接调用 `scan_sql_changes({"service":"orders","before":"...","after":"...","waitSeconds":10,"autoImport":true})` 一步完成扫描并导入用例（5 轮合 1 轮）。
+2. **定位用例与表差异**：调用 `get_pending_cases({"service":"orders"})` 分页定位，或对单条用例调用 `get_case_detail({"caseId":"用例编号","includeMeta":true})` 一次拿齐 SQL、参数、源码路径与双端表结构差异（3 轮合 1 轮）。
+3. **并发取参或批量验证一步执行**：批量自动采样可传 `generate_test_parameters({"caseIds":[...]})`（6 路并发，上限 20 条）；已知参数或用 `query_test_data(..., side="both")` 探出数据后，直接调用 `validate_test_parameters({"caseId":"...","values":{...},"runImmediately":true})`（或批量 `items`）一步完成验证、原位保存并执行比对（2 轮合 1 轮）。
+4. **改写验证与 DML 纯回滚实测**：调优/改写目标库 SQL 时调用 `compare_ad_hoc_sql({"caseId":"...","newScript":"..."})` 零污染实时比对双端结果与 `diffSamples`；DML 用例先用 `run_dml_rollback({"caseId":"..."})` 安全回滚实测双端影响行数与前后差异，确需落库再调用 `create_dml_task` 转交网页人工审核。
 
-失败时先查看 `nextHint` 避免循环重试；可通过 `get_case_detail({"caseId":"用例编号"})` 获取两端 Schema 配置、关联表与参数名，按需调用 `get_table_metadata`。不要通过 REST 绕过 MCP 执行任意探测语句；采样值留在平台内部，工具仅返回摘要。
+失败时优先查看 `renderedSql`、`diffSamples` 与 `nextHint` 避免循环重试；常规只读探查与验证请统一经 MCP 工具执行，无需绕过 MCP 直调 REST 接口。
 
 ---
 
@@ -305,4 +311,4 @@ foreach 标量集合按数组采样，用真实命中的一行生成单元素数
 
 采样失败提示区分集合运算、带引号标识符和无法反推的条件，展示绑定名及去除字面值的表达式。请按提示提供 values，避免相同请求反复重试。
 
-`query_test_data` 免凭据零白名单直连，支持任意单条只读 `SELECT` / `WITH ... SELECT` 查询（支持 `SELECT *`、函数、子查询、字面量及 `side="source"|"target"` 查源库或目标库，默认最多 20 行、上限 200 行，禁止分号多语句与写操作）。`get_case_detail` 与 `sample_test_data` 默认直接返回完整真实参数值与采样结果，报错信息完整透出不做掩码脱敏，便于纯内网快速排障。
+`query_test_data` 免凭据零白名单直连，支持任意单条只读 `SELECT` / `WITH ... SELECT` 查询（支持 `SELECT *`、函数、子查询、字面量及 `side="source"|"target"|"both"` 查单库或双库并发对比，默认 `format="compact"` 紧凑二维数组并兼容 `format="objects"`，默认最多 20 行、上限 200 行，禁止分号多语句与写操作）。`get_case_detail` 与 `sample_test_data` 默认直接返回完整真实参数值与采样结果，报错信息完整透出并附带渲染后 `renderedSql` 与差异行 `diffSamples`，便于纯内网快速排障；实时改写验证推荐使用 `compare_ad_hoc_sql`，DML 安全实测推荐使用强制纯回滚的 `run_dml_rollback`。

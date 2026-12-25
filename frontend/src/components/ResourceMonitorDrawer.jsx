@@ -61,8 +61,54 @@ function PoolBar({ item }) {
   );
 }
 
+function resolveMetadataCache(info, data) {
+  const candidates = [
+    info?.caches,
+    data?.caches,
+    data?.system?.caches,
+    data?.system,
+    info,
+  ];
+  let entries;
+  let hits;
+  for (const src of candidates) {
+    if (!src || typeof src !== 'object') continue;
+    if (
+      entries === undefined &&
+      typeof src.metadataCacheEntries === 'number' &&
+      Number.isFinite(src.metadataCacheEntries)
+    ) {
+      entries = src.metadataCacheEntries;
+    }
+    if (
+      hits === undefined &&
+      typeof src.metadataCacheHits === 'number' &&
+      Number.isFinite(src.metadataCacheHits)
+    ) {
+      hits = src.metadataCacheHits;
+    }
+  }
+  if (entries === undefined && hits === undefined) {
+    const metaObj =
+      info?.metadataCache ||
+      data?.metadataCache ||
+      data?.system?.metadataCache;
+    if (metaObj && typeof metaObj === 'object') {
+      if (typeof metaObj.size === 'number' && Number.isFinite(metaObj.size)) {
+        entries = metaObj.size;
+      }
+      if (typeof metaObj.hits === 'number' && Number.isFinite(metaObj.hits)) {
+        hits = metaObj.hits;
+      }
+    }
+  }
+  if (entries === undefined && hits === undefined) return null;
+  return { entries, hits };
+}
+
 export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) {
   const [data, setData] = useState(null);
+  const [sysInfo, setSysInfo] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -79,9 +125,13 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     const seq = ++reqSeqRef.current;
     if (!silent) setLoading(true);
     try {
-      const snap = await api('system/pools');
+      const [snap, info] = await Promise.all([
+        api('system/pools'),
+        api('system/info').catch(() => null),
+      ]);
       if (!openRef.current || seq !== reqSeqRef.current) return;
       setData(snap);
+      if (info) setSysInfo(info);
       setError('');
     } catch (e) {
       if (!openRef.current || seq !== reqSeqRef.current) return;
@@ -142,6 +192,11 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       if (openRef.current) {
         setData(next);
         setError('');
+        api('system/info')
+          .then((info) => {
+            if (openRef.current && info) setSysInfo(info);
+          })
+          .catch(() => {});
       }
       if (onPoolChanged) {
         onPoolChanged();
@@ -165,6 +220,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const dsList = data?.datasources || [];
   const activeDsPools = dsList.filter((d) => d.initialized);
   const idleDsPools = dsList.filter((d) => !d.initialized);
+  const metaCache = resolveMetadataCache(sysInfo, data);
 
   const renderPoolCard = (item, isControlPlane) => {
     const rm = roleMeta(item.role);
@@ -413,6 +469,22 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   <span>
                     缓存 XML:{sys.xmlCacheSize ?? 0} / AST:{sys.astCacheSize ?? 0}
                   </span>
+                  {metaCache ? (
+                    <div className="monitor-runtime-cache-row">
+                      <span>MCP 表元数据缓存</span>
+                      <span>
+                        {metaCache.entries != null
+                          ? `${metaCache.entries} 条`
+                          : null}
+                        {metaCache.entries != null && metaCache.hits != null
+                          ? ' · '
+                          : null}
+                        {metaCache.hits != null
+                          ? `命中 ${metaCache.hits} 次`
+                          : null}
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 

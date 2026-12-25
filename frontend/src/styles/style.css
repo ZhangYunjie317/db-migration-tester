@@ -1316,3 +1316,75 @@ button.quiet.pool-evict-btn:hover:not(:disabled) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* MCP 128k Compact Catalog Toggle & Metric Pills */
+.mcp-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.mcp-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  background: #eef4f7;
+  color: #1f455c;
+  border: 1px solid #d5e2ea;
+  white-space: nowrap;
+}
+.mcp-cap-list {
+  margin: 8px 0 12px;
+  padding: 10px 14px;
+  border: 1px solid #dce7f0;
+  border-radius: 8px;
+  background: #f7fafc;
+  font-size: 12px;
+  color: #2b475c;
+}
+.mcp-cap-list ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.mcp-cap-list li {
+  margin: 3px 0;
+}
+.mcp-toggle-box {
+  margin: 12px 0 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fbfc;
+}
+.mcp-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+}
+.mcp-toggle-desc {
+  margin: 4px 0 0 22px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.monitor-runtime-cache-row {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed #c7d8e2;
+  color: #1f455c;
+}

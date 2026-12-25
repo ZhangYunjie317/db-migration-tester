@@ -18,8 +18,8 @@ public final class McpBudgetGuard {
   public static final int MIN_RESPONSE_CHARS = 2000;
   public static final int MAX_RESPONSE_CHARS = 60000;
 
-  // Compact Gson without pretty-printing and without serializing nulls to save 35%~45% tokens on 128k models
-  public static final Gson G_MCP = new GsonBuilder().create();
+  // Compact Gson without pretty-printing, without HTML escaping (<, >, =, &), and without nulls
+  public static final Gson G_MCP = new GsonBuilder().disableHtmlEscaping().create();
 
   private static final Set<String> TRIMMABLE_ARRAY_KEYS =
       new HashSet<String>(
@@ -36,15 +36,29 @@ public final class McpBudgetGuard {
               "onlyInGauss",
               "typeDiffs",
               "columnMetaDiffs",
-              "candidates"));
+              "candidates",
+              "diffSamples",
+              "beforeDiffSamples",
+              "afterDiffSamples",
+              "commits"));
 
   private static final Set<String> TRUNCATABLE_STRING_KEYS =
-      new HashSet<String>(Arrays.asList("oldScript", "newScript", "sanitizedError", "error"));
+      new HashSet<String>(
+          Arrays.asList("oldScript", "newScript", "sanitizedError", "error", "renderedSql"));
 
   private static final Set<String> PRESERVE_DATA_KEYS =
-      new HashSet<String>(Arrays.asList("params", "rows"));
+      new HashSet<String>(
+          Arrays.asList(
+              "params",
+              "rows",
+              "columns",
+              "diffSamples",
+              "beforeDiffSamples",
+              "afterDiffSamples",
+              "bindValues"));
 
   private static final int INNER_ARRAY_PREFER_MIN_CHARS = 300;
+  private static final int MAX_TRIM_ROUNDS = 32;
   private static final String FALLBACK_HINT =
       "单条对象超出 128k 响应预算，请缩小查询范围或调大 maxResponseChars";
 
@@ -58,16 +72,25 @@ public final class McpBudgetGuard {
 
     JsonObject working = payload.deepCopy();
     int omitted = 0;
+    int targetBudget = Math.max(0, maxChars - 180);
+    int currentLen = serialized.length();
 
-    // 1. Recursively trim largest trimmable array tails (including nested arrays such as
-    //    tables[*].source.columns, tables[*].target.columns, rows) while keeping valid JSON.
-    while (G_MCP.toJson(working).length() > maxChars - 180) {
-      JsonArray target = findBestTrimmableArray(working);
-      if (target == null || target.size() <= 1) {
+    // 1. Recursively trim largest trimmable array tails using overage / avg-element-length
+    //    estimation so large payloads converge in 1~3 rounds instead of O(N^2) serializations.
+    int rounds = 0;
+    while (currentLen > targetBudget && rounds < MAX_TRIM_ROUNDS) {
+      rounds++;
+      ArrayCandidate best = findBestCandidate(working, null);
+      if (best == null || best.array.size() <= 1) {
         break;
       }
-      int removeCount = Math.max(1, target.size() / 4);
-      int before = target.size();
+      JsonArray target = best.array;
+      int size = target.size();
+      int overage = currentLen - targetBudget;
+      int avgElemLen = Math.max(1, best.serializedLength / size);
+      int estimatedRemove = (overage + avgElemLen - 1) / avgElemLen;
+      int removeCount = Math.max(1, Math.min(size - 1, estimatedRemove));
+      int before = size;
       for (int i = 0; i < removeCount && target.size() > 1; i++) {
         target.remove(target.size() - 1);
         omitted++;
@@ -75,10 +98,11 @@ public final class McpBudgetGuard {
       if (target.size() == before) {
         break;
       }
+      currentLen = G_MCP.toJson(working).length();
     }
 
     // 2. Recursively truncate long string fields if still over budget
-    if (G_MCP.toJson(working).length() > maxChars - 180) {
+    if (currentLen > targetBudget) {
       truncateLongStrings(working, 600);
     }
 
@@ -97,11 +121,6 @@ public final class McpBudgetGuard {
     // 3. Hard ceiling fallback — binary search on actual serialized length so output is
     //    strictly guaranteed <= maxChars regardless of JSON/Unicode escaping expansion.
     return new BudgetOutcome(buildBoundedFallback(finalJson, maxChars), true);
-  }
-
-  private static JsonArray findBestTrimmableArray(JsonElement node) {
-    ArrayCandidate best = findBestCandidate(node, null);
-    return best == null ? null : best.array;
   }
 
   private static ArrayCandidate findBestCandidate(JsonElement node, String currentKey) {

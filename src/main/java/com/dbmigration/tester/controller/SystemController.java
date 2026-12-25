@@ -11,6 +11,7 @@ import com.dbmigration.tester.config.MigrationProperties;
 import com.dbmigration.tester.engine.CallIndex;
 import com.dbmigration.tester.engine.GitScanEngine;
 import com.dbmigration.tester.mapper.DataSourceMapper;
+import com.dbmigration.tester.mcp.McpBridgeService;
 import com.dbmigration.tester.model.DataSourceEntity;
 import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.google.gson.JsonArray;
@@ -32,6 +33,7 @@ import java.util.Locale;
 import java.util.Map;
 import javax.servlet.http.HttpServletRequest;
 import javax.sql.DataSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -51,16 +53,28 @@ public class SystemController {
   private final JdbcConnectionManager jdbcConnectionManager;
   private final DataSourceMapper dataSourceMapper;
   private final MigrationProperties properties;
+  private final McpBridgeService mcpBridgeService;
 
   public SystemController(
       DataSource controlDataSource,
       JdbcConnectionManager jdbcConnectionManager,
       DataSourceMapper dataSourceMapper,
       MigrationProperties properties) {
+    this(controlDataSource, jdbcConnectionManager, dataSourceMapper, properties, null);
+  }
+
+  @Autowired
+  public SystemController(
+      DataSource controlDataSource,
+      JdbcConnectionManager jdbcConnectionManager,
+      DataSourceMapper dataSourceMapper,
+      MigrationProperties properties,
+      McpBridgeService mcpBridgeService) {
     this.controlDataSource = controlDataSource;
     this.jdbcConnectionManager = jdbcConnectionManager;
     this.dataSourceMapper = dataSourceMapper;
     this.properties = properties;
+    this.mcpBridgeService = mcpBridgeService;
   }
 
   @RequestMapping(
@@ -115,9 +129,40 @@ public class SystemController {
     Path rootPath = properties.getRootPath();
     out.addProperty("dataDir", formatRelativePath(rootPath, "./migration-data"));
     out.addProperty("dataDirFull", rootPath.toAbsolutePath().normalize().toString().replace('\\', '/'));
+    int xmlCacheSize = GitScanEngine.xmlCacheSize();
+    int astCacheSize = CallIndex.astCacheSize();
     out.addProperty("zeroRttReuseCount", jdbcConnectionManager.getZeroRttReuseCount());
-    out.addProperty("xmlCacheSize", GitScanEngine.xmlCacheSize());
-    out.addProperty("astCacheSize", CallIndex.astCacheSize());
+    out.addProperty("xmlCacheSize", xmlCacheSize);
+    out.addProperty("astCacheSize", astCacheSize);
+
+    JsonObject caches = new JsonObject();
+    caches.addProperty("xmlCacheSize", xmlCacheSize);
+    caches.addProperty("astCacheSize", astCacheSize);
+    if (mcpBridgeService != null) {
+      JsonObject mcpStats = mcpBridgeService.getRuntimeStats();
+      if (mcpStats != null) {
+        if (mcpStats.has("catalogTools")) {
+          caches.add("mcpCatalogTools", mcpStats.get("catalogTools"));
+        }
+        if (mcpStats.has("compactCatalog")) {
+          caches.add("mcpCompactCatalog", mcpStats.get("compactCatalog"));
+        }
+        if (mcpStats.has("metadataCacheEntries")) {
+          caches.add("metadataCacheEntries", mcpStats.get("metadataCacheEntries"));
+        }
+        if (mcpStats.has("metadataCacheHits")) {
+          caches.add("metadataCacheHits", mcpStats.get("metadataCacheHits"));
+        }
+        if (mcpStats.has("metadataCacheMisses")) {
+          caches.add("metadataCacheMisses", mcpStats.get("metadataCacheMisses"));
+        }
+        if (mcpStats.has("metadataCacheHitRate")) {
+          caches.add("metadataCacheHitRate", mcpStats.get("metadataCacheHitRate"));
+        }
+        out.add("mcp", mcpStats);
+      }
+    }
+    out.add("caches", caches);
     return out;
   }
 

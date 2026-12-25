@@ -18,7 +18,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public class McpController {
 
-    private static final int MAX_MCP_BODY_BYTES = 1024 * 1024;
+    private static final int MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
     private static final String JSON_CONTENT_TYPE = "application/json;charset=utf-8";
 
     private final McpBridgeService mcpBridgeService;
@@ -31,6 +31,12 @@ public class McpController {
     public ResponseEntity<?> handleMcp(HttpServletRequest request) {
         String body = "";
         if ("POST".equalsIgnoreCase(request.getMethod())) {
+            if (request.getContentLengthLong() > MAX_MCP_BODY_BYTES) {
+                return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                        .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
+                        .body(
+                                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request body too large\"}}");
+            }
             try {
                 body = readBodyUtf8(request.getInputStream(), MAX_MCP_BODY_BYTES);
             } catch (IOException e) {

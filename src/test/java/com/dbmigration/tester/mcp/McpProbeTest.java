@@ -10,16 +10,19 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class McpProbeTest {
 
   @Test
-  void blocksWriteStatementsMultiStatementsAndLockingReads() {
+  void blocksWriteStatementsMultiStatementsLockingReadsAndBadParams() {
     JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
     JsonObject c = jo("source", "src-1", "target", "tgt-1", "oldScript", "SELECT code FROM demo.t");
 
@@ -39,31 +42,54 @@ class McpProbeTest {
           "Must reject unsafe SQL: " + sql);
     }
 
-    // Invalid side, mismatched args count, non-scalar arg
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> McpProbe.query(manager, c, jo("sql", "SELECT 1", "side", "invalid")));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            McpProbe.query(
-                manager, c, jo("sql", "SELECT * FROM demo.t WHERE code = ?", "args", Collections.emptyList())));
+    // Also block unsafe targetSql when side="both"
     assertThrows(
         IllegalArgumentException.class,
         () ->
             McpProbe.query(
                 manager,
                 c,
-                jo("sql", "SELECT * FROM demo.t WHERE code = ?", "args", Collections.singletonList(jo("nested", 1)))));
+                jo("side", "both", "sql", "SELECT 1", "targetSql", "DELETE FROM demo.t")));
+
+    // Invalid side, invalid format, mismatched args count, non-scalar arg, missing target for both
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> McpProbe.query(manager, c, jo("sql", "SELECT 1", "side", "invalid")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> McpProbe.query(manager, c, jo("sql", "SELECT 1", "format", "xml")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            McpProbe.query(
+                manager,
+                c,
+                jo("sql", "SELECT * FROM demo.t WHERE code = ?", "args", Collections.emptyList())));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            McpProbe.query(
+                manager,
+                c,
+                jo(
+                    "sql",
+                    "SELECT * FROM demo.t WHERE code = ?",
+                    "args",
+                    Collections.singletonList(jo("nested", 1)))));
     assertThrows(
         IllegalArgumentException.class,
         () -> McpProbe.query(manager, new JsonObject(), jo("sql", "SELECT 1")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            McpProbe.query(
+                manager, (JsonObject) null, jo("side", "both", "sourceId", "src-1", "sql", "SELECT 1")));
 
     verifyNoInteractions(manager);
   }
 
   @Test
-  void supportsFreeSelectWithFunctionsSubqueriesLiteralsClobSourceTargetAndSourceId() throws Exception {
+  void supportsCompact2DRowsObjectsFormatFetchSizeMsAndReadOnlyQueries() throws Exception {
     JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
     String srcUrl = "jdbc:h2:mem:probe_src_" + id() + ";DB_CLOSE_DELAY=-1";
     String tgtUrl = "jdbc:h2:mem:probe_tgt_" + id() + ";DB_CLOSE_DELAY=-1";
@@ -97,19 +123,44 @@ class McpProbeTest {
 
     JsonObject c = jo("source", "src-1", "target", "tgt-1", "oldScript", "SELECT id FROM demo.other");
 
-    // 1. SELECT * on unrelated table with >8 columns, CLOB >256 chars, OR, literal, no args
-    JsonObject starRes =
+    // 1. Default format="compact": returns 2D array rows: [[v1, v2, ...], ...] + ms
+    JsonObject starCompact =
         McpProbe.query(
             manager,
             c,
             jo("sql", "SELECT * FROM demo.t WHERE code = '007' OR kind = 'paused' ORDER BY id"));
-    assertEquals("src-1", s(starRes, "sourceId"));
-    assertEquals("source", s(starRes, "side"));
-    assertEquals(2, n(starRes, "count", 0));
-    assertEquals(10, arr(starRes, "columns").size());
-    JsonObject firstRow = arr(starRes, "rows").get(0).getAsJsonObject();
-    assertEquals(longClob, s(firstRow, "NOTE"));
-    assertTrue(b(firstRow, "FLAG"));
+    assertEquals("src-1", s(starCompact, "sourceId"));
+    assertEquals("source", s(starCompact, "side"));
+    assertEquals("compact", s(starCompact, "format"));
+    assertTrue(starCompact.has("ms") && n(starCompact, "ms", -1) >= 0);
+    assertEquals(2, n(starCompact, "count", 0));
+    JsonArray cols = arr(starCompact, "columns");
+    assertEquals(10, cols.size());
+    JsonArray firstCompactRow = arr(starCompact, "rows").get(0).getAsJsonArray();
+    assertEquals(10, firstCompactRow.size());
+    assertEquals(1, firstCompactRow.get(0).getAsInt());
+    assertEquals("007", firstCompactRow.get(1).getAsString());
+    assertTrue(firstCompactRow.get(3).getAsBoolean());
+    assertEquals(longClob, firstCompactRow.get(4).getAsString());
+
+    // 1b. Explicit format="objects": returns legacy object array and compact saves tokens vs objects
+    JsonObject starObjects =
+        McpProbe.query(
+            manager,
+            c,
+            jo(
+                "sql",
+                "SELECT * FROM demo.t WHERE code = '007' OR kind = 'paused' ORDER BY id",
+                "format",
+                "objects"));
+    assertEquals("objects", s(starObjects, "format"));
+    JsonObject firstObjRow = arr(starObjects, "rows").get(0).getAsJsonObject();
+    assertEquals(longClob, s(firstObjRow, "NOTE"));
+    assertTrue(b(firstObjRow, "FLAG"));
+    assertTrue(
+        McpBudgetGuard.G_MCP.toJson(arr(starCompact, "rows")).length()
+            < McpBudgetGuard.G_MCP.toJson(arr(starObjects, "rows")).length(),
+        "Compact 2D rows must be smaller than objects format");
 
     // 2. Functions, aliases, subquery, CTE (WITH ... SELECT), mixed scalar args (string, number, boolean, null)
     JsonArray mixedArgs = new JsonArray();
@@ -132,10 +183,10 @@ class McpProbeTest {
                 "args",
                 mixedArgs));
     assertEquals(1, n(cteRes, "count", 0));
-    JsonObject aggRow = arr(cteRes, "rows").get(0).getAsJsonObject();
-    assertEquals("007", s(aggRow, "UP_CODE"));
-    assertEquals(1, n(aggRow, "CNT", 0));
-    assertEquals("?", s(aggRow, "LITERAL_Q"));
+    JsonArray aggRow = arr(cteRes, "rows").get(0).getAsJsonArray();
+    assertEquals("007", aggRow.get(0).getAsString());
+    assertEquals(1, aggRow.get(1).getAsInt());
+    assertEquals("?", aggRow.get(2).getAsString());
 
     // 3. Query target DB directly via caseId + side="target"
     JsonObject targetRes =
@@ -144,22 +195,29 @@ class McpProbeTest {
     assertEquals("tgt-1", s(targetRes, "sourceId"));
     assertEquals("target", s(targetRes, "side"));
     assertEquals(1, n(targetRes, "count", 0));
-    assertEquals("gauss-row", s(arr(targetRes, "rows").get(0).getAsJsonObject(), "LABEL"));
+    assertEquals("gauss-row", arr(targetRes, "rows").get(0).getAsJsonArray().get(1).getAsString());
 
-    // 4. Query directly via sourceId without caseId
+    // 4. Query directly via sourceId without caseId (with format="objects")
     JsonObject directRes =
         McpProbe.query(
             manager,
             (JsonObject) null,
-            jo("sourceId", "tgt-1", "sql", "SELECT label FROM mig.target_tbl WHERE id = ?", "args", Collections.singletonList(99)));
+            jo(
+                "sourceId",
+                "tgt-1",
+                "format",
+                "objects",
+                "sql",
+                "SELECT label FROM mig.target_tbl WHERE id = ?",
+                "args",
+                Collections.singletonList(99)));
     assertEquals("tgt-1", s(directRes, "sourceId"));
     assertEquals(1, n(directRes, "count", 0));
     assertEquals("gauss-row", s(arr(directRes, "rows").get(0).getAsJsonObject(), "LABEL"));
 
     // 5. Limit capping and truncated flag
     JsonObject limited =
-        McpProbe.query(
-            manager, c, jo("sql", "SELECT id FROM demo.t ORDER BY id", "limit", 1));
+        McpProbe.query(manager, c, jo("sql", "SELECT id FROM demo.t ORDER BY id", "limit", 1));
     assertEquals(1, n(limited, "count", 0));
     assertTrue(b(limited, "truncated"));
 
@@ -172,15 +230,148 @@ class McpProbeTest {
         sqlEx.getMessage().toUpperCase().contains("NO_SUCH_TABLE_XYZ"),
         "Real SQLException message must be preserved: " + sqlEx.getMessage());
 
-    // 7. Uses default autoCommit=true without setAutoCommit(false) or rollback RTT
-    Connection spyCon = spy(DriverManager.getConnection(srcUrl));
+    // 7. Uses default autoCommit=true, no rollback RTT, and explicitly calls ps.setFetchSize(limit + 1)
+    Connection realCon = DriverManager.getConnection(srcUrl);
+    Connection spyCon = spy(realCon);
+    final PreparedStatement[] capturedPs = new PreparedStatement[1];
+    doAnswer(
+            inv -> {
+              PreparedStatement ps = spy((PreparedStatement) inv.callRealMethod());
+              capturedPs[0] = ps;
+              return ps;
+            })
+        .when(spyCon)
+        .prepareStatement(anyString());
     when(manager.connect("src-spy")).thenReturn(spyCon);
+
     JsonObject spyRes =
-        McpProbe.query(manager, "src-spy", jo("sql", "SELECT COUNT(*) AS c FROM demo.t"));
+        McpProbe.query(
+            manager, "src-spy", jo("sql", "SELECT COUNT(*) AS c FROM demo.t", "limit", 15));
     assertEquals(1, n(spyRes, "count", 0));
     verify(spyCon, never()).setAutoCommit(false);
     verify(spyCon, never()).setReadOnly(true);
     verify(spyCon, never()).rollback();
+    assertNotNull(capturedPs[0]);
+    verify(capturedPs[0]).setFetchSize(16);
+  }
+
+  @Test
+  void supportsSideBothConcurrentQueryCustomTargetSqlAndPartialFailureIsolation() throws Exception {
+    JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
+    String srcUrl = "jdbc:h2:mem:probe_both_src_" + id() + ";DB_CLOSE_DELAY=-1";
+    String tgtUrl = "jdbc:h2:mem:probe_both_tgt_" + id() + ";DB_CLOSE_DELAY=-1";
+
+    try (Connection c1 = DriverManager.getConnection(srcUrl);
+        Statement st = c1.createStatement()) {
+      st.execute("CREATE SCHEMA ora_s");
+      st.execute("CREATE TABLE ora_s.acct(id INT, bal DECIMAL(12,2), tag VARCHAR(20))");
+      st.execute("INSERT INTO ora_s.acct VALUES (1, 100.50, 'vip'), (2, 200.00, '')");
+    }
+    try (Connection c2 = DriverManager.getConnection(tgtUrl);
+        Statement st = c2.createStatement()) {
+      st.execute("CREATE SCHEMA gau_s");
+      st.execute("CREATE TABLE gau_s.acct_new(id INT, bal DECIMAL(12,2), tag VARCHAR(20))");
+      st.execute("INSERT INTO gau_s.acct_new VALUES (1, 100.50, 'vip'), (2, 200.00, NULL)");
+    }
+
+    CountDownLatch bothEntered = new CountDownLatch(2);
+    when(manager.connect("src-both"))
+        .thenAnswer(
+            inv -> {
+              bothEntered.countDown();
+              assertTrue(
+                  bothEntered.await(5, TimeUnit.SECONDS),
+                  "side=both must execute source and target concurrently");
+              return DriverManager.getConnection(srcUrl);
+            });
+    when(manager.connect("tgt-both"))
+        .thenAnswer(
+            inv -> {
+              bothEntered.countDown();
+              assertTrue(
+                  bothEntered.await(5, TimeUnit.SECONDS),
+                  "side=both must execute source and target concurrently");
+              return DriverManager.getConnection(tgtUrl);
+            });
+
+    // 1. Concurrent side="both" using case + custom targetSql + reused args (compact 2D rows)
+    JsonObject testCase = jo("source", "src-both", "target", "tgt-both");
+    JsonObject bothRes =
+        McpProbe.query(
+            manager,
+            testCase,
+            jo(
+                "side",
+                "both",
+                "sql",
+                "SELECT id, bal, tag FROM ora_s.acct WHERE id >= ? ORDER BY id",
+                "args",
+                Collections.singletonList(1),
+                "targetSql",
+                "SELECT id, bal, tag FROM gau_s.acct_new WHERE id >= ? ORDER BY id"));
+    assertEquals("both", s(bothRes, "side"));
+    assertEquals("compact", s(bothRes, "format"));
+    JsonObject srcSide = obj(bothRes, "source");
+    JsonObject tgtSide = obj(bothRes, "target");
+    assertEquals("src-both", s(srcSide, "sourceId"));
+    assertEquals("tgt-both", s(tgtSide, "sourceId"));
+    assertEquals(2, n(srcSide, "count", 0));
+    assertEquals(2, n(tgtSide, "count", 0));
+    assertTrue(srcSide.has("ms") && tgtSide.has("ms"));
+    assertEquals("", arr(srcSide, "rows").get(1).getAsJsonArray().get(2).getAsString());
+    assertTrue(arr(tgtSide, "rows").get(1).getAsJsonArray().get(2).isJsonNull());
+
+    // 2. Direct sourceId + targetId without caseId, with separate targetArgs and format="objects"
+    when(manager.connect("src-direct")).thenAnswer(inv -> DriverManager.getConnection(srcUrl));
+    when(manager.connect("tgt-direct")).thenAnswer(inv -> DriverManager.getConnection(tgtUrl));
+    JsonObject directBoth =
+        McpProbe.query(
+            manager,
+            (JsonObject) null,
+            jo(
+                "side",
+                "both",
+                "sourceId",
+                "src-direct",
+                "targetId",
+                "tgt-direct",
+                "format",
+                "objects",
+                "sql",
+                "SELECT id, tag FROM ora_s.acct WHERE id = ?",
+                "args",
+                Collections.singletonList(1),
+                "targetSql",
+                "SELECT id, tag FROM gau_s.acct_new WHERE id = ?",
+                "targetArgs",
+                Collections.singletonList(2)));
+    assertEquals("objects", s(directBoth, "format"));
+    assertEquals(1, n(arr(obj(directBoth, "source"), "rows").get(0).getAsJsonObject(), "ID", 0));
+    assertEquals(2, n(arr(obj(directBoth, "target"), "rows").get(0).getAsJsonObject(), "ID", 0));
+
+    // 3. Partial failure isolation: target errors out, source rows are STILL preserved!
+    JsonObject partialErr =
+        McpProbe.query(
+            manager,
+            (JsonObject) null,
+            jo(
+                "side",
+                "both",
+                "sourceId",
+                "src-direct",
+                "targetId",
+                "tgt-direct",
+                "sql",
+                "SELECT id, tag FROM ora_s.acct ORDER BY id",
+                "targetSql",
+                "SELECT id, tag FROM gau_s.nonexistent_table_999"));
+    assertEquals("both", s(partialErr, "side"));
+    JsonObject okSrc = obj(partialErr, "source");
+    JsonObject failedTgt = obj(partialErr, "target");
+    assertFalse(okSrc.has("error"));
+    assertEquals(2, n(okSrc, "count", 0));
+    assertTrue(failedTgt.has("error"));
+    assertTrue(s(failedTgt, "error").toUpperCase().contains("NONEXISTENT_TABLE_999"));
   }
 
   private static String repeat(char ch, int count) {

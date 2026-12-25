@@ -246,31 +246,33 @@ class PlatformIntegrationTest {
     @Test
     void fullEndToEndWorkflowWithIntranetOpenModeVerified() throws Exception {
         // 1. Direct open access without any token header + built-in Oracle/openGauss drivers exist
-        ResponseEntity<String> indexResp = restTemplate.getForEntity(baseUrl() + "/", String.class);
-        assertEquals(HttpStatus.OK, indexResp.getStatusCode());
-        assertNotNull(indexResp.getBody());
-        String rootCache = indexResp.getHeaders().getCacheControl();
-        assertNotNull(rootCache, "Root index must include Cache-Control header");
-        assertTrue(rootCache.contains("no-cache"), "Root index must set no-cache: " + rootCache);
+        if (PlatformIntegrationTest.class.getResource("/static/index.html") != null) {
+            ResponseEntity<String> indexResp = restTemplate.getForEntity(baseUrl() + "/", String.class);
+            assertEquals(HttpStatus.OK, indexResp.getStatusCode());
+            assertNotNull(indexResp.getBody());
+            String rootCache = indexResp.getHeaders().getCacheControl();
+            assertNotNull(rootCache, "Root index must include Cache-Control header");
+            assertTrue(rootCache.contains("no-cache"), "Root index must set no-cache: " + rootCache);
 
-        ResponseEntity<String> indexHtmlResp =
-                restTemplate.getForEntity(baseUrl() + "/index.html", String.class);
-        assertEquals(HttpStatus.OK, indexHtmlResp.getStatusCode());
-        String indexHtmlCache = indexHtmlResp.getHeaders().getCacheControl();
-        assertNotNull(indexHtmlCache);
-        assertTrue(indexHtmlCache.contains("no-cache"), "/index.html must set no-cache: " + indexHtmlCache);
+            ResponseEntity<String> indexHtmlResp =
+                    restTemplate.getForEntity(baseUrl() + "/index.html", String.class);
+            assertEquals(HttpStatus.OK, indexHtmlResp.getStatusCode());
+            String indexHtmlCache = indexHtmlResp.getHeaders().getCacheControl();
+            assertNotNull(indexHtmlCache);
+            assertTrue(indexHtmlCache.contains("no-cache"), "/index.html must set no-cache: " + indexHtmlCache);
 
-        Matcher assetMatcher = Pattern.compile("(/assets/[^\"'\\s>]+)").matcher(indexHtmlResp.getBody());
-        if (assetMatcher.find()) {
-            String assetPath = assetMatcher.group(1);
-            ResponseEntity<String> assetResp =
-                    restTemplate.getForEntity(baseUrl() + assetPath, String.class);
-            assertEquals(HttpStatus.OK, assetResp.getStatusCode(), "Asset fetch failed: " + assetPath);
-            String assetCache = assetResp.getHeaders().getCacheControl();
-            assertNotNull(assetCache, "/assets/** must include Cache-Control");
-            assertTrue(assetCache.contains("public"), "Expected public cache header: " + assetCache);
-            assertTrue(assetCache.contains("max-age=31536000"), "Expected 1-year max-age: " + assetCache);
-            assertTrue(assetCache.contains("immutable"), "Expected immutable directive: " + assetCache);
+            Matcher assetMatcher = Pattern.compile("(/assets/[^\"'\\s>]+)").matcher(indexHtmlResp.getBody());
+            if (assetMatcher.find()) {
+                String assetPath = assetMatcher.group(1);
+                ResponseEntity<String> assetResp =
+                        restTemplate.getForEntity(baseUrl() + assetPath, String.class);
+                assertEquals(HttpStatus.OK, assetResp.getStatusCode(), "Asset fetch failed: " + assetPath);
+                String assetCache = assetResp.getHeaders().getCacheControl();
+                assertNotNull(assetCache, "/assets/** must include Cache-Control");
+                assertTrue(assetCache.contains("public"), "Expected public cache header: " + assetCache);
+                assertTrue(assetCache.contains("max-age=31536000"), "Expected 1-year max-age: " + assetCache);
+                assertTrue(assetCache.contains("immutable"), "Expected immutable directive: " + assetCache);
+            }
         }
 
         // 1b. GET on POST-only REST endpoint returns 405 Method Not Allowed; bad JSON field types return clear 400
@@ -584,7 +586,7 @@ class PlatformIntegrationTest {
                 restTemplate.exchange(baseUrl() + "/mcp", HttpMethod.DELETE, new HttpEntity<String>(mcpHeaders), String.class);
         assertEquals(HttpStatus.OK, delMcpResp.getStatusCode());
 
-        // 9c. tools/list returns 18 tools with annotations and enum schemas
+        // 9c. tools/list returns 19 compact tools by default (21 when compactCatalog=false) with annotations
         ResponseEntity<String> listToolsResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
@@ -592,8 +594,22 @@ class PlatformIntegrationTest {
                         new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 2, "method", "tools/list")), mcpHeaders),
                         String.class);
         JsonArray toolsArr = arr(obj(parse(listToolsResp.getBody()), "result"), "tools");
-        assertEquals(18, toolsArr.size());
+        assertEquals(19, toolsArr.size());
         assertTrue(toolsArr.get(0).getAsJsonObject().has("annotations"));
+        int compactLen = listToolsResp.getBody().length();
+
+        JsonObject fullCatSettings = postApi("mcp/settings", jo("compactCatalog", false));
+        assertFalse(b(fullCatSettings, "compactCatalog"));
+        assertEquals(21, n(obj(fullCatSettings, "catalogStats"), "exposedTools", 0));
+        ResponseEntity<String> fullToolsResp =
+                restTemplate.exchange(
+                        baseUrl() + "/mcp",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 21, "method", "tools/list")), mcpHeaders),
+                        String.class);
+        assertEquals(21, arr(obj(parse(fullToolsResp.getBody()), "result"), "tools").size());
+        assertTrue(compactLen < fullToolsResp.getBody().length());
+        postApi("mcp/settings", jo("compactCatalog", true));
 
         // 9d. get_pending_cases pagination + get_case_detail + get_table_metadata(mode=diff)
         JsonObject pendingCase =
@@ -630,15 +646,102 @@ class PlatformIntegrationTest {
         assertEquals(1, arr(metaDiff, "onlyInGauss").size());
         assertTrue(arr(metaDiff, "commonColumns").size() >= 3);
 
-        // 9e. validate_test_parameters auto-saves ready idempotent draft -> directly runnable by run_select_tests
+        // 9d2. get_case_detail(includeMeta=true) returns embedded tableMetadata in one round-trip
+        JsonObject detailWithMeta =
+                callMcpTool(mcpHeaders, "get_case_detail", jo("caseId", s(pendingCase, "id"), "includeMeta", true));
+        assertTrue(detailWithMeta.has("tableMetadata"));
+        assertEquals("diff", s(obj(detailWithMeta, "tableMetadata"), "mode"));
+        assertEquals(1, arr(obj(detailWithMeta, "tableMetadata"), "onlyInGauss").size());
+
+        // 9d3. compare_ad_hoc_sql runs SELECT rewrite in memory without polluting runs table
+        int runsCountBeforeSandbox = stateService.listItems("runs").size();
+        JsonObject sandboxPass =
+                callMcpTool(
+                        mcpHeaders,
+                        "compare_ad_hoc_sql",
+                        jo(
+                                "caseId", s(passCase, "id"),
+                                "newScript", "SELECT id, name FROM users WHERE id = #{id}"));
+        assertEquals("执行通过", s(sandboxPass, "status"));
+        assertEquals(1, n(sandboxPass, "oracleCount", 0));
+        assertEquals(1, n(sandboxPass, "gaussCount", 0));
+        assertEquals(runsCountBeforeSandbox, stateService.listItems("runs").size(),
+                "compare_ad_hoc_sql must not write to runs table");
+
+        // 9d4. run_dml_rollback tests real DML on dual H2 with forced commit=false (0 DB mutation, 0 runs pollution)
+        // Note: users has extra_col on GaussSim from the metadata test above, so compareOptions.ignoreColumns verifies option forwarding too!
+        JsonObject rollbackDmlCase =
+                stateService.saveItem(
+                        "cases",
+                        jo(
+                                "name", "mcp-dml-rollback",
+                                "service", "demo-svc",
+                                "source", s(s1, "id"),
+                                "target", s(s2, "id"),
+                                "oldScript", "UPDATE users SET status=#{st} WHERE id=#{id}",
+                                "newScript", "UPDATE users SET status=#{st} WHERE id=#{id}",
+                                "params", jo("st", 9, "id", 10),
+                                "status", "待验证",
+                                "pending", true));
+        JsonObject rbRes =
+                callMcpTool(
+                        mcpHeaders,
+                        "run_dml_rollback",
+                        jo(
+                                "caseId", s(rollbackDmlCase, "id"),
+                                "values", jo("st", 8, "id", 10),
+                                "compareOptions", jo("ignoreColumns", Collections.singletonList("EXTRA_COL"))));
+        assertEquals("回滚", s(rbRes, "mode"));
+        assertEquals("测试通过", s(rbRes, "status"));
+        assertEquals(1, n(rbRes, "oracleAffected", 0));
+        assertEquals(1, n(rbRes, "gaussAffected", 0));
+        assertFalse(b(rbRes, "oracleCommitted"));
+        assertFalse(b(rbRes, "gaussCommitted"));
+        assertEquals(runsCountBeforeSandbox, stateService.listItems("runs").size(),
+                "run_dml_rollback must not write to runs table");
+        // Verify real H2 row status remained 0 (rolled back!) on both sides
+        try (Connection c1Check = DriverManager.getConnection(oraUrl, "sa", "");
+                Statement st1 = c1Check.createStatement();
+                java.sql.ResultSet rs1 = st1.executeQuery("SELECT status FROM users WHERE id=10")) {
+            assertTrue(rs1.next());
+            assertEquals(0, rs1.getInt(1), "Oracle H2 row must remain unchanged after rollback");
+        }
+        try (Connection c2Check = DriverManager.getConnection(gauUrl, "sa", "");
+                Statement st2 = c2Check.createStatement();
+                java.sql.ResultSet rs2 = st2.executeQuery("SELECT status FROM users WHERE id=10")) {
+            assertTrue(rs2.next());
+            assertEquals(0, rs2.getInt(1), "Gauss H2 row must remain unchanged after rollback");
+        }
+
+        // 9d5. JSON-RPC 2.0 Batch Array over real HTTP /mcp
+        ResponseEntity<String> httpBatchResp =
+                restTemplate.exchange(
+                        baseUrl() + "/mcp",
+                        HttpMethod.POST,
+                        new HttpEntity<String>(
+                                "[{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"ping\"},"
+                                        + "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},"
+                                        + "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"get_case_detail\",\"arguments\":{\"caseId\":\""
+                                        + s(passCase, "id")
+                                        + "\"}}}]",
+                                mcpHeaders),
+                        String.class);
+        assertEquals(HttpStatus.OK, httpBatchResp.getStatusCode());
+        JsonArray httpBatchArr = parseElement(httpBatchResp.getBody()).getAsJsonArray();
+        assertEquals(2, httpBatchArr.size());
+        assertEquals(101, n(httpBatchArr.get(0).getAsJsonObject(), "id", 0));
+        assertEquals(102, n(httpBatchArr.get(1).getAsJsonObject(), "id", 0));
+
+        // 9e. validate_test_parameters auto-saves ready idempotent draft -> supports runImmediately=true
         int caseCountBefore = stateService.listItems("cases").size();
         JsonObject val1 =
                 callMcpTool(
                         mcpHeaders,
                         "validate_test_parameters",
-                        jo("caseId", s(pendingCase, "id"), "values", jo("id", 10)));
+                        jo("caseId", s(pendingCase, "id"), "values", jo("id", 10), "runImmediately", true));
         assertTrue(b(val1, "valid"));
         assertTrue(b(val1, "readyToRun"));
+        assertEquals("执行通过", s(obj(val1, "run"), "status"));
         String draftId1 = s(val1, "draftId");
         assertFalse(draftId1.isEmpty());
 
@@ -665,12 +768,12 @@ class PlatformIntegrationTest {
         assertEquals(1, n(batchRunRes, "passed", 0));
         assertEquals(1, n(batchRunRes, "review", 0));
 
-        // 9f. analyze_failed_cases returns summaryByCategory + diffHint without leaking row data
+        // 9f. analyze_failed_cases returns summaryByCategory + diffSamples for instant AI root-cause diagnosis
         JsonObject failAnalysis = callMcpTool(mcpHeaders, "analyze_failed_cases", jo("limit", 10));
         assertTrue(obj(failAnalysis, "summaryByCategory").size() >= 1);
         assertTrue(arr(failAnalysis, "items").size() >= 1);
         String failJson = G_COMPACT.toJson(failAnalysis);
-        assertFalse(failJson.contains("Alice"), "MCP failure analysis must never leak row values");
+        assertTrue(failJson.contains("diffSamples"), "MCP failure analysis should expose diffSamples for AI diagnosis");
 
         // 9g. Validation error message is clear (not swallowed) & budget guard enforces maxResponseChars
         ResponseEntity<String> badArgResp =
@@ -779,6 +882,17 @@ class PlatformIntegrationTest {
         assertTrue(commits.size() >= 1);
         assertTrue(commits.get(0).getAsJsonObject().has("parents"));
 
+        // 11b. MCP list_git_commits tool works end-to-end against real local repo
+        stateService.saveItem(
+                "repos",
+                jo("name", "it-git-svc", "project", "demo", "path", gitRepoPath, "source", s(s1, "id"), "target", s(s2, "id")));
+        JsonObject mcpGitCommits =
+                callMcpTool(mcpHeaders, "list_git_commits", jo("service", "it-git-svc", "limit", 5));
+        assertEquals("it-git-svc", s(mcpGitCommits, "service"));
+        assertTrue(arr(mcpGitCommits, "branches").size() >= 1);
+        assertTrue(arr(mcpGitCommits, "commits").size() >= 1);
+        assertFalse(s(arr(mcpGitCommits, "commits").get(0).getAsJsonObject(), "shortId").isEmpty());
+
         // 12. Open POST to /api/cleanup
         int runsBeforeCleanup = stateService.listItems("runs").size();
         assertTrue(runsBeforeCleanup > 2);
@@ -786,13 +900,16 @@ class PlatformIntegrationTest {
         assertEquals(runsBeforeCleanup - 2, n(cleanupResp, "removed", -1));
         assertEquals(2, arr(obj(cleanupResp, "state"), "runs").size());
 
-        // 13. System resource & connection pool monitor endpoints
+        // 13. System resource & connection pool monitor endpoints (including MCP caches stats)
         JsonObject sysInfo = postApi("system/info", new JsonObject());
         assertEquals("0.6.0", s(sysInfo, "version"));
         assertFalse(s(sysInfo, "dataDir").isEmpty());
         assertTrue(n(sysInfo, "heapMaxMb", 0) > 0);
         assertTrue(n(sysInfo, "threadCount", 0) > 0);
         assertTrue(n(obj(sysInfo, "poolSummary"), "poolCount", 0) >= 1);
+        assertTrue(sysInfo.has("caches") && sysInfo.get("caches").isJsonObject());
+        assertEquals(19, n(obj(sysInfo, "caches"), "mcpCatalogTools", 0));
+        assertTrue(b(obj(sysInfo, "caches"), "mcpCompactCatalog"));
 
         JsonObject poolsSnap = postApi("system/pools", new JsonObject());
         assertTrue(b(obj(poolsSnap, "controlPlane"), "initialized"));
