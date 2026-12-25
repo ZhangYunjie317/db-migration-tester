@@ -59,6 +59,9 @@ public class McpBridgeService {
   private static final int MAX_PAGE_LIMIT = 50;
   private static final int MAX_BATCH_CASES = 10;
 
+  private final McpReadAccess readAccess = new McpReadAccess(
+      System.getenv("DBMT_READ_TOKEN"), System.getenv("DBMT_READ_POLICY"));
+
   private static final String DEFAULT_GUIDE =
       "面向128k上下文渐进式排障：先用list_services/get_pending_cases分页定位，再用get_case_detail获取SQL与路径，"
           + "用get_table_metadata(mode=diff)看表结构差异。补参推荐validate_test_parameters(自动保存就绪草稿)后直接run_select_tests。"
@@ -319,7 +322,7 @@ public class McpBridgeService {
                 MAX_RESPONSE_CHARS);
         JsonObject content;
         try {
-          content = callTool(k, obj(args, "arguments"));
+          content = callTool(k, obj(args, "arguments"), req.getHeader("X-DBMT-Read-Token"));
         } catch (IllegalArgumentException e) {
           failed = true;
           content =
@@ -588,6 +591,7 @@ public class McpBridgeService {
             ruleDesc(rules, "get_case_detail"),
             propsOf(
                 prop("caseId", "string", "用例 ID"),
+                propBool("includeValues", "仅授权测试用例可返回白名单参数，默认关闭"),
                 propBool("includeSql", "是否返回 oldScript/newScript，默认 true"),
                 propInt("maxSqlChars", "单侧 SQL 最大字符数，默认3000，最大8000", 3000, 8000)),
             Collections.singletonList("caseId"),
@@ -616,7 +620,8 @@ public class McpBridgeService {
         toolDef(
             "sample_test_data",
             ruleDesc(rules, "sample_test_data"),
-            propsOf(prop("caseId", "string", "已保存的查询用例 ID")),
+            propsOf(prop("caseId", "string", "已保存的查询用例 ID"),
+                propBool("includeValues", "仅授权测试用例可返回命中的白名单参数，默认关闭")),
             Collections.singletonList("caseId"),
             true,
             true,
@@ -731,7 +736,7 @@ public class McpBridgeService {
     return jo("tools", list);
   }
 
-  private JsonObject callTool(String k, JsonObject q) throws Exception {
+  private JsonObject callTool(String k, JsonObject q, String credential) throws Exception {
     require(DEFAULT_TOOLS.containsKey(k), "工具不存在: " + k);
     String cid = s(q, "caseId");
 
@@ -773,7 +778,13 @@ public class McpBridgeService {
 
     if ("get_case_detail".equals(k)) {
       require(!cid.isEmpty(), "缺少参数 caseId");
-      return handleGetCaseDetail(cid, q);
+      JsonObject detail = handleGetCaseDetail(cid, q);
+      if (b(q, "includeValues")) {
+        JsonObject item = stateService.getItem("cases", cid);
+        detail.add("values", readAccess.filter(readAccess.authorize(credential, item),
+            item, obj(item, "params")));
+      }
+      return detail;
     }
 
     if ("generate_test_parameters".equals(k)) {
@@ -804,7 +815,7 @@ public class McpBridgeService {
     }
 
     // sample_test_data
-    return handleSampleTestData(c);
+    return handleSampleTestData(c, b(q, "includeValues") ? readAccess.authorize(credential, c) : null);
   }
 
   private JsonObject handleScanSqlChanges(JsonObject q) throws Exception {
@@ -894,11 +905,11 @@ public class McpBridgeService {
         "已登记 DML 写入申请，请通知用户在网页「SQL 测试」页面审核并手动执行。");
   }
 
-  private JsonObject handleSampleTestData(JsonObject c) throws Exception {
+  private JsonObject handleSampleTestData(JsonObject c, JsonObject policy) throws Exception {
     JsonObject gen = sqlParameterSampler.generate(c, 1, null);
     JsonArray candidates = arr(gen, "candidates");
     JsonObject row = candidates.size() > 0 ? candidates.get(0).getAsJsonObject() : new JsonObject();
-    return jo(
+    JsonObject summary = jo(
         "hit",
         b(row, "sampled"),
         "paramNames",
@@ -911,6 +922,10 @@ public class McpBridgeService {
         b(row, "sampled")
             ? "采样命中，如需创建可执行草稿请调用 generate_test_parameters"
             : "采样未命中，请用 get_case_detail 结合本地 DTO/枚举推导参数后调 validate_test_parameters");
+    if (policy != null && b(row, "sampled")) {
+      summary.add("values", readAccess.filter(policy, c, obj(row, "params")));
+    }
+    return summary;
   }
 
   private JsonObject handleListServices(JsonObject q) {

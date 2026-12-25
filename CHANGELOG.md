@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 受控回显默认关闭。仅在受信任的隔离测试环境设置 DBMT_READ_TOKEN（至少 32 位随机密钥）和 DBMT_READ_POLICY（例如 {"源库ID":{"cases":{"用例ID":["code","dateList"]}}}），重启后在 DevAgent 的保密请求头 X-DBMT-Read-Token 配置同一密钥。仅走回环或受保护的 HTTPS。get_case_detail 和 sample_test_data 需显式 includeValues=true，仅返回该用例获准字段。禁止把密钥放入提示词、SQL 或代码。
+
 - 采样失败提示区分集合运算、带引号标识符和无法反推的条件，展示绑定名及去除字面值的表达式。请按提示提供 values，避免相同请求反复重试。
 
 - 静态值引用 ${@example.Kind@OPEN} 可由管理员通过环境变量 DBMT_SQL_CONSTANTS 配置 JSON 映射（如 {"example.Kind@OPEN":"A"}）。重启生效，仅绑定标量值，不执行表达式或替换表名。
