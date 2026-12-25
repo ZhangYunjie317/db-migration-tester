@@ -186,7 +186,7 @@ export default function ReposPage({
       setDiscovered(list);
       setCheckedIdx(new Set(list.map((_, i) => i)));
       if (!list.length) {
-        setNotice('该目录下未发现 Git 仓库，请核对路径。', true);
+        setNotice('该目录下未发现 Git 仓库，请核对路径。', 'warn');
       }
     });
 

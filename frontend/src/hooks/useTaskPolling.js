@@ -17,6 +17,7 @@ export default function useTaskPolling({
   setNotice,
 }) {
   const pollingRef = useRef(false);
+  const unreachableRef = useRef(false);
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
 
@@ -28,6 +29,10 @@ export default function useTaskPolling({
     try {
       const prevTasks = tasksRef.current || [];
       const nextJobs = sortJobsDesc(await api('tasks'));
+      if (unreachableRef.current) {
+        unreachableRef.current = false;
+        setNotice('', { clearKey: 'service-unreachable' });
+      }
       const prevKey = buildTasksSnapshotKey(prevTasks);
       const nextKey = buildTasksSnapshotKey(nextJobs);
 
@@ -54,7 +59,13 @@ export default function useTaskPolling({
         }
       }
     } catch {
-      setNotice('无法连接服务，请检查 JAR 是否运行。', true);
+      unreachableRef.current = true;
+      setNotice('无法连接服务，请检查 JAR 是否运行。', {
+        tone: 'error',
+        title: '服务连接异常',
+        sticky: true,
+        key: 'service-unreachable',
+      });
     } finally {
       pollingRef.current = false;
     }

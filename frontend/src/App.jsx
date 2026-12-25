@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
   ClipboardCheck,
   Cpu,
   Database,
@@ -9,20 +8,20 @@ import {
   GitCompareArrows,
   Globe,
   HardDrive,
-  Info,
   LayoutDashboard,
   ListChecks,
   RefreshCw,
   SlidersHorizontal,
-  X,
 } from 'lucide-react';
 import { api } from './api/client';
 import { prettyJson } from './utils/jsonExact';
+import { enqueueNotice, inferNoticeMeta } from './utils/noticeClassifier';
 import { buildLatestRunMap, isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
 import DiffBox from './components/DiffBox';
 import EngineStatusCard from './components/EngineStatusCard';
 import ModalDialog from './components/ModalDialog';
+import NoticeToastStack from './components/NoticeToastStack';
 import RunDetailModal from './components/RunDetailModal';
 import TaskLogsModal from './components/TaskLogsModal';
 import { Button, Collapsible, ConfirmProvider, useConfirm } from './components/ui';
@@ -88,8 +87,7 @@ function AppContent() {
   const [tasks, setTasks] = useState([]);
   const [mcp, setMcp] = useState(null);
 
-  const [notice, setNoticeState] = useState({ msg: '', bad: false });
-  const [toasts, setToasts] = useState([]);
+  const [notices, setNotices] = useState([]);
   const [busyKey, setBusyKey] = useState('');
   const [modal, setModal] = useState({
     open: false,
@@ -141,9 +139,7 @@ function AppContent() {
   const [runPage, setRunPage] = useState(0);
   const [runIds, setRunIds] = useState(() => new Set());
 
-  const noticeRef = useRef(null);
-  const toastSeqRef = useRef(0);
-  const toastTimersRef = useRef(new Map());
+  const noticeSeqRef = useRef(0);
   const tasksRef = useRef(tasks);
   const caseIdsRef = useRef(new Set());
   const openCaseRef = useRef(null);
@@ -186,54 +182,65 @@ function AppContent() {
     [state.recentRuns],
   );
 
-  const dismissToast = useCallback((id) => {
-    const timer = toastTimersRef.current.get(id);
-    if (timer) {
-      window.clearTimeout(timer);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const dismissNotice = useCallback((id) => {
+    setNotices((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const dismissNoticeByKey = useCallback((key) => {
+    if (!key) return;
+    setNotices((prev) => prev.filter((item) => item.key !== key));
+  }, []);
+
+  const pushNotice = useCallback((msg, options = {}) => {
+    const cleanText = String(msg ?? '').trim();
+    if (!cleanText || cleanText === '处理中，请稍候…') return;
+    const normalizedOptions =
+      typeof options === 'string'
+        ? { tone: options }
+        : options === true
+          ? { tone: 'error' }
+          : options && typeof options === 'object'
+            ? options
+            : {};
+    const meta = inferNoticeMeta(cleanText, normalizedOptions);
+    const now = Date.now();
+    setNotices((prev) =>
+      enqueueNotice(
+        prev,
+        {
+          id: ++noticeSeqRef.current,
+          key: normalizedOptions.key || '',
+          ...meta,
+          createdAt: now,
+          updatedAt: now,
+        },
+        3,
+      ),
+    );
   }, []);
 
   const pushToast = useCallback(
-    (msg, tone = 'info') => {
-      if (!msg) return;
-      const id = ++toastSeqRef.current;
-      setToasts((prev) => [...prev.slice(-3), { id, msg, tone }]);
-      const timer = window.setTimeout(() => {
-        dismissToast(id);
-      }, 3400);
-      toastTimersRef.current.set(id, timer);
+    (msg, toneOrOptions) => {
+      pushNotice(msg, toneOrOptions);
     },
-    [dismissToast],
-  );
-
-  useEffect(
-    () => () => {
-      for (const timer of toastTimersRef.current.values()) {
-        window.clearTimeout(timer);
-      }
-      toastTimersRef.current.clear();
-    },
-    [],
+    [pushNotice],
   );
 
   const setNotice = useCallback(
-    (msg, badOrTone = false) => {
+    (msg, badOrToneOrOptions = false) => {
       if (!msg) {
-        setNoticeState({ msg: '', bad: false });
+        if (
+          badOrToneOrOptions &&
+          typeof badOrToneOrOptions === 'object' &&
+          badOrToneOrOptions.clearKey
+        ) {
+          dismissNoticeByKey(badOrToneOrOptions.clearKey);
+        }
         return;
       }
-      if (badOrTone === true || badOrTone === 'error') {
-        setNoticeState({ msg, bad: true });
-      } else {
-        setNoticeState({ msg: '', bad: false });
-        if (msg !== '处理中，请稍候…') {
-          pushToast(msg, badOrTone === 'success' ? 'success' : 'info');
-        }
-      }
+      pushNotice(msg, badOrToneOrOptions);
     },
-    [pushToast],
+    [pushNotice, dismissNoticeByKey],
   );
 
   const openModal = useCallback((content, options = {}) => {
@@ -247,15 +254,6 @@ function AppContent() {
   const setModalError = useCallback((error) => {
     setModal((prev) => ({ ...prev, error: error || '' }));
   }, []);
-
-  // Scroll error notice into view if above viewport
-  useEffect(() => {
-    if (notice.bad && notice.msg && !modal.open && noticeRef.current) {
-      if (noticeRef.current.getBoundingClientRect().bottom < 0) {
-        noticeRef.current.scrollIntoView({ block: 'start' });
-      }
-    }
-  }, [notice, modal.open]);
 
   // Warn user before leaving if unsaved case drafts exist
   useEffect(() => {
@@ -423,9 +421,10 @@ function AppContent() {
         await fn();
       } catch (e) {
         const msg = e?.message || String(e);
-        setNotice(msg, true);
         if (modalOpenRef.current) {
           setModalError(msg);
+        } else {
+          setNotice(msg, 'error');
         }
       } finally {
         if (key) {
@@ -461,8 +460,12 @@ function AppContent() {
       running = true;
       try {
         await loadCasesPage({ quiet: true });
+        setNotice('', { clearKey: 'cases-sync-warn' });
       } catch (e) {
-        setNotice('用例同步失败，稍后自动重试', true);
+        setNotice('用例同步失败，稍后自动重试', {
+          tone: 'warn',
+          key: 'cases-sync-warn',
+        });
       } finally {
         running = false;
       }
@@ -1026,7 +1029,11 @@ function AppContent() {
         } catch (err) {
           setNotice(
             `数据库已执行，但用例保存失败，切勿直接重试。${err.message}`,
-            true,
+            {
+              tone: 'error',
+              title: '保存失败 · 请勿直接重试',
+              sticky: true,
+            },
           );
           openRunDetail(result);
           return;
@@ -1111,40 +1118,7 @@ function AppContent() {
 
   return (
     <>
-      {/* Floating Toast Container (Zero CLS) */}
-      {toasts.length > 0 ? (
-        <div
-          aria-live="polite"
-          className="fixed top-4 right-4 z-[120] flex flex-col gap-2 pointer-events-none max-w-sm w-[calc(100vw-2rem)]"
-        >
-          {toasts.map((t) => {
-            const toneCls =
-              t.tone === 'success'
-                ? 'bg-[#065f46] text-white border-[#047857]'
-                : t.tone === 'warning'
-                  ? 'bg-[#92400e] text-white border-[#b45309]'
-                  : t.tone === 'error'
-                    ? 'bg-[#991b1b] text-white border-[#b91c1c]'
-                    : 'bg-[#132a3e] text-white border-[#274763]';
-            return (
-              <div
-                key={t.id}
-                className={`toast-anim pointer-events-auto flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-[8px] border shadow-lg text-xs font-medium ${toneCls}`}
-              >
-                <span className="leading-snug break-words">{t.msg}</span>
-                <button
-                  type="button"
-                  aria-label="关闭通知"
-                  onClick={() => dismissToast(t.id)}
-                  className="ui-btn bg-transparent border-0 p-0 text-white/75 hover:text-white cursor-pointer shrink-0"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
+      <NoticeToastStack notices={notices} onDismiss={dismissNotice} />
 
       <aside>
         <div className="brand">
@@ -1234,35 +1208,6 @@ function AppContent() {
             </Button>
           </div>
         </header>
-
-        <div
-          id="notice"
-          ref={noticeRef}
-          role="status"
-          className={notice.bad ? 'error' : ''}
-        >
-          {notice.msg ? (
-            <>
-              <span className="flex items-start gap-2 min-w-0 flex-1">
-                {notice.bad ? (
-                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#dc2626]" />
-                ) : (
-                  <Info className="h-4 w-4 shrink-0 mt-0.5 text-[#0f766e]" />
-                )}
-                <span className="min-w-0 break-words">{notice.msg}</span>
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6 shrink-0 text-current opacity-70 hover:opacity-100"
-                aria-label="关闭提示"
-                onClick={() => setNotice('', false)}
-              >
-                <X className="h-3.5 w-3.5" />
-              </Button>
-            </>
-          ) : null}
-        </div>
 
         <section id="content">
           {page === 'home' ? (

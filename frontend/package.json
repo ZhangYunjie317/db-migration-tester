@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test tests/jsonExact.test.js tests/sqlHelpers.test.js tests/uiHelpers.test.js && vitest run",
-    "test:unit": "node --test tests/jsonExact.test.js tests/sqlHelpers.test.js tests/uiHelpers.test.js",
+    "test": "node --test tests/jsonExact.test.js tests/sqlHelpers.test.js tests/uiHelpers.test.js tests/noticeClassifier.test.js && vitest run",
+    "test:unit": "node --test tests/jsonExact.test.js tests/sqlHelpers.test.js tests/uiHelpers.test.js tests/noticeClassifier.test.js",
     "test:ui": "vitest run",
     "preview": "vite preview"
   },

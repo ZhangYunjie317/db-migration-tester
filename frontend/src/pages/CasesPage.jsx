@@ -1373,7 +1373,7 @@ export default function CasesPage({
               disabled={!selectedCount || Boolean(busyKey)}
               onClick={() => {
                 if (Array.from(selectedIds).some((id) => drafts.has(id))) {
-                  setNotice('选中用例含未保存修改，请先保存或放弃修改', true);
+                  setNotice('选中用例含未保存修改，请先保存或放弃修改', 'warn');
                   return;
                 }
                 onDeleteCase(Array.from(selectedIds));

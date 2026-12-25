@@ -1,0 +1,298 @@
+/* 主内容区顶部居中 · 云隙毛玻璃 + 轻重分层双轨全局通知（参考 billDraftSimulator 方案 C） */
+
+.notice-toast-viewport {
+  --notice-left-offset: 210px;
+  position: fixed;
+  top: 16px;
+  left: var(--notice-left-offset);
+  right: 0;
+  z-index: 10200;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px;
+  transition: left 180ms ease;
+}
+
+@media (max-width: 1150px) and (min-width: 711px) {
+  .notice-toast-viewport {
+    --notice-left-offset: 188px;
+  }
+}
+
+@media (max-width: 710px) {
+  .notice-toast-viewport {
+    --notice-left-offset: 0px;
+    top: 12px;
+    padding: 0 12px;
+  }
+}
+
+@keyframes noticeToastIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-12px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes noticeToastOut {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.96);
+  }
+}
+
+@keyframes noticeProgressShrink {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.notice-toast-item {
+  --nt-accent: #1e5aa8;
+  --nt-soft-bg: #e8f2ff;
+  --nt-border: rgba(191, 213, 238, 0.9);
+  --nt-bg: rgba(255, 255, 255, 0.94);
+
+  position: relative;
+  overflow: hidden;
+  pointer-events: auto;
+  background: var(--nt-bg);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--nt-border);
+  box-shadow:
+    0 14px 36px rgba(15, 27, 44, 0.14),
+    0 3px 10px rgba(30, 90, 168, 0.08);
+  color: #172033;
+  animation: noticeToastIn 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.notice-toast-item.is-closing {
+  animation: noticeToastOut 170ms ease-in forwards;
+  pointer-events: none;
+}
+
+/* 四色语义令牌 */
+.notice-toast-item.tone-success {
+  --nt-accent: #0f766e;
+  --nt-soft-bg: #e6f7f5;
+  --nt-border: rgba(134, 206, 196, 0.85);
+}
+
+.notice-toast-item.tone-info {
+  --nt-accent: #1e5aa8;
+  --nt-soft-bg: #e8f2ff;
+  --nt-border: rgba(182, 209, 240, 0.9);
+}
+
+.notice-toast-item.tone-warn {
+  --nt-accent: #b45309;
+  --nt-soft-bg: #fef3db;
+  --nt-border: rgba(228, 190, 118, 0.85);
+  --nt-bg: rgba(255, 253, 247, 0.96);
+}
+
+.notice-toast-item.tone-error {
+  --nt-accent: #b43432;
+  --nt-soft-bg: #fdeaea;
+  --nt-border: rgba(224, 152, 152, 0.82);
+  --nt-bg: rgba(255, 251, 251, 0.96);
+}
+
+/* 轨一：轻反馈单行毛玻璃胶囊 */
+.notice-toast-item.variant-pill {
+  max-width: min(560px, 100%);
+  border-radius: 999px;
+  padding: 8px 12px 9px 11px;
+}
+
+.notice-toast-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.notice-toast-pill-text {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: #172033;
+  word-break: break-word;
+}
+
+/* 轨二：重要回执 / 警告 / 报错结构化通知卡 */
+.notice-toast-item.variant-card {
+  width: min(540px, 100%);
+  border-radius: 13px;
+  border-left: 4px solid var(--nt-accent);
+  padding: 10px 13px 12px 13px;
+}
+
+.notice-toast-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.notice-toast-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.notice-toast-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--nt-accent);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.notice-toast-sticky-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--nt-soft-bg);
+  color: var(--nt-accent);
+  flex-shrink: 0;
+  line-height: 1.4;
+}
+
+.notice-toast-card-body {
+  padding-left: 30px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #2b384e;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.notice-toast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--nt-soft-bg);
+  color: var(--nt-accent);
+  flex-shrink: 0;
+}
+
+.notice-toast-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.notice-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.notice-toast-action-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #d5e2f0;
+  background: rgba(255, 255, 255, 0.92);
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.notice-toast-action-btn:hover {
+  border-color: #1e5aa8;
+  color: #1e5aa8;
+  background: #f0f7ff;
+}
+
+.notice-toast-action-btn.is-copied {
+  border-color: #0f766e;
+  color: #0f766e;
+  background: #ecfaf8;
+}
+
+.notice-toast-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.notice-toast-close-btn:hover {
+  background: rgba(15, 27, 44, 0.08);
+  color: #0f172a;
+}
+
+.notice-toast-close-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* 底部细倒计时进度条，悬停暂停 */
+.notice-toast-progress {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  background: var(--nt-accent);
+  opacity: 0.55;
+  transform-origin: left center;
+  animation-name: noticeProgressShrink;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+.notice-toast-item.variant-pill .notice-toast-progress {
+  left: 14px;
+  right: 14px;
+  height: 2px;
+  border-radius: 999px;
+}
+
+.notice-toast-item.is-paused .notice-toast-progress,
+.notice-toast-item:hover .notice-toast-progress {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notice-toast-item,
+  .notice-toast-item.is-closing {
+    animation-duration: 1ms;
+  }
+}

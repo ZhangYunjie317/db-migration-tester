@@ -75,7 +75,16 @@ export default function ModalDialog({
           id="dialog"
           ref={setPortalEl}
           aria-describedby={undefined}
-          onInteractOutside={closable ? undefined : (e) => e.preventDefault()}
+          onInteractOutside={(e) => {
+            if (!closable || e.target?.closest?.('.notice-toast-viewport')) {
+              e.preventDefault();
+            }
+          }}
+          onPointerDownOutside={(e) => {
+            if (!closable || e.target?.closest?.('.notice-toast-viewport')) {
+              e.preventDefault();
+            }
+          }}
           onEscapeKeyDown={closable ? undefined : (e) => e.preventDefault()}
           className={cn(
             'fixed z-[55] flex flex-col border border-[#cbd7e2] bg-white text-[#132a3e] shadow-ui-modal overflow-hidden outline-none transition-[width,height,border-radius] duration-150',
