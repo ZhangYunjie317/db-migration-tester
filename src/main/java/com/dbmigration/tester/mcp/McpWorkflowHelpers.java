@@ -1724,12 +1724,17 @@ public final class McpWorkflowHelpers {
           boolean isH2 = prod.equals("h2") || url.startsWith("jdbc:h2:");
 
           String oracleStmtId = null;
+          String oracleExplainBody = null;
+          String oraclePlanTable = "SYS.PLAN_TABLE$";
           String explainSql;
           if (isOracle) {
             oracleStmtId = "DMT_" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
-            String oracleExplainBody = replacePlaceholdersForOracleExplain(cleanSql);
+            oracleExplainBody = replacePlaceholdersForOracleExplain(cleanSql);
             explainSql =
-                "EXPLAIN PLAN SET STATEMENT_ID = '" + oracleStmtId + "' FOR " + oracleExplainBody;
+                "EXPLAIN PLAN SET STATEMENT_ID = '"
+                    + oracleStmtId
+                    + "' INTO SYS.PLAN_TABLE$ FOR "
+                    + oracleExplainBody;
           } else if (isPgGauss) {
             explainSql = "EXPLAIN (COSTS true) " + cleanSql;
           } else {
@@ -1767,21 +1772,37 @@ public final class McpWorkflowHelpers {
             }
 
             if (isOracle) {
-              // Oracle EXPLAIN PLAN treats :p1..:pN inside the explained query as symbolic bind
-              // placeholders and does NOT accept JDBC parameter bindings on the EXPLAIN statement.
-              try (PreparedStatement ps = con.prepareStatement(explainSql)) {
-                ps.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
-                guard.bindStatement(ps);
-                if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
-                  return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+              // Oracle EXPLAIN PLAN treats :p1..:pN as symbolic bind placeholders.
+              // Must execute via plain Statement (NOT PreparedStatement), otherwise ojdbc8
+              // parses :p1 as a JDBC bind variable and throws ORA-17041.
+              // Prefer SYS.PLAN_TABLE$ (built-in GTT granted to PUBLIC since 10g) so
+              // ALTER SESSION SET CURRENT_SCHEMA cannot split EXPLAIN vs DBMS_XPLAN across
+              // an outdated user-schema PLAN_TABLE; fall back to PLAN_TABLE on ORA-00942/01031.
+              try {
+                executeOracleExplainStatement(con, explainSql, guard);
+              } catch (Exception firstErr) {
+                if (isOraclePlanTableAccessError(firstErr) && !guard.isCancelled()) {
+                  oraclePlanTable = "PLAN_TABLE";
+                  String fallbackExplainSql =
+                      "EXPLAIN PLAN SET STATEMENT_ID = '"
+                          + oracleStmtId
+                          + "' FOR "
+                          + oracleExplainBody;
+                  require(
+                      SqlClassifier.isSafeExplain(fallbackExplainSql),
+                      "安全拦截：EXPLAIN 语句未通过只读安全校验");
+                  executeOracleExplainStatement(con, fallbackExplainSql, guard);
+                } else {
+                  throw firstErr;
                 }
-                ps.execute();
-              } finally {
-                guard.clearStatement(null);
               }
+              String displayTableArg =
+                  "SYS.PLAN_TABLE$".equals(oraclePlanTable) ? "'SYS.PLAN_TABLE$'" : "NULL";
               try (PreparedStatement disp =
                   con.prepareStatement(
-                      "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, ?, 'TYPICAL'))")) {
+                      "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY("
+                          + displayTableArg
+                          + ", ?, 'TYPICAL'))")) {
                 guard.bindStatement(disp);
                 if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
                   return new ExplainOutcome(null, "EXPLAIN 执行被中断");
@@ -1793,6 +1814,10 @@ public final class McpWorkflowHelpers {
                 }
               } finally {
                 guard.clearStatement(null);
+              }
+              if (planLines.size() == 1
+                  && planLines.get(0).getAsString().startsWith("Error: cannot fetch plan")) {
+                return new ExplainOutcome(null, planLines.get(0).getAsString());
               }
             } else {
               try {
@@ -1830,7 +1855,8 @@ public final class McpWorkflowHelpers {
             boolean poisoned = JdbcConnectionManager.isPoisoned(con);
             if (isOracle && oracleStmtId != null && !poisoned && !guard.isCancelled()) {
               try (PreparedStatement del =
-                  con.prepareStatement("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = ?")) {
+                  con.prepareStatement(
+                      "DELETE FROM " + oraclePlanTable + " WHERE STATEMENT_ID = ?")) {
                 del.setQueryTimeout(5);
                 del.setString(1, oracleStmtId);
                 del.executeUpdate();
@@ -1909,6 +1935,38 @@ public final class McpWorkflowHelpers {
     } finally {
       guard.clearStatement(null);
     }
+  }
+
+  private static void executeOracleExplainStatement(
+      Connection con, String explainSql, JdbcExecutionGuard guard) throws Exception {
+    try (Statement st = con.createStatement()) {
+      st.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
+      guard.bindStatement(st);
+      if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+        throw new InterruptedException("EXPLAIN 执行被中断");
+      }
+      st.execute(explainSql);
+    } finally {
+      guard.clearStatement(null);
+    }
+  }
+
+  private static boolean isOraclePlanTableAccessError(Throwable t) {
+    Throwable cur = t;
+    while (cur != null) {
+      if (cur instanceof java.sql.SQLException) {
+        int code = ((java.sql.SQLException) cur).getErrorCode();
+        if (code == 942 || code == 1031) {
+          return true;
+        }
+      }
+      String msg = cur.getMessage();
+      if (msg != null && (msg.contains("ORA-00942") || msg.contains("ORA-01031"))) {
+        return true;
+      }
+      cur = cur.getCause();
+    }
+    return false;
   }
 
   private static boolean isPgIndeterminateParamTypeError(Throwable t) {

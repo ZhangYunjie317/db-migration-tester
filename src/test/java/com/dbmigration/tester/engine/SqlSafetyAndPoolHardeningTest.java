@@ -614,11 +614,11 @@ public class SqlSafetyAndPoolHardeningTest {
     assertTrue(unknownSvc.getMessage().contains("order-svc"), unknownSvc.getMessage());
     assertTrue(unknownSvc.getMessage().contains("pay-svc"), unknownSvc.getMessage());
 
-    // 2. Oracle EXPLAIN uses unique STATEMENT_ID + DBMS_XPLAN.DISPLAY(NULL, ?, 'TYPICAL') + cleanup
+    // 2. Oracle EXPLAIN uses unique STATEMENT_ID + Statement + SYS.PLAN_TABLE$ + cleanup
     JdbcConnectionManager oraMgr = mock(JdbcConnectionManager.class);
     Connection oraConn = mock(Connection.class);
     DatabaseMetaData oraMd = mock(DatabaseMetaData.class);
-    PreparedStatement explainPs = mock(PreparedStatement.class);
+    Statement explainStmt = mock(Statement.class);
     PreparedStatement displayPs = mock(PreparedStatement.class);
     PreparedStatement deletePs = mock(PreparedStatement.class);
     ResultSet planRs = mock(ResultSet.class);
@@ -633,18 +633,26 @@ public class SqlSafetyAndPoolHardeningTest {
     AtomicReference<String> capturedDisplayStmtId = new AtomicReference<String>();
     AtomicReference<String> capturedDeleteStmtId = new AtomicReference<String>();
 
-    when(oraConn.prepareStatement(anyString()))
+    when(oraConn.createStatement()).thenReturn(explainStmt);
+    when(explainStmt.execute(anyString()))
         .thenAnswer(
             inv -> {
               String sql = inv.getArgument(0);
               if (sql.startsWith("EXPLAIN PLAN")) {
                 capturedExplainSql.set(sql);
-                return explainPs;
+                return false;
               }
-              if (sql.contains("DBMS_XPLAN.DISPLAY(NULL, ?, 'TYPICAL')")) {
+              throw new AssertionError("Unexpected Statement SQL: " + sql);
+            });
+
+    when(oraConn.prepareStatement(anyString()))
+        .thenAnswer(
+            inv -> {
+              String sql = inv.getArgument(0);
+              if (sql.contains("DBMS_XPLAN.DISPLAY('SYS.PLAN_TABLE$', ?, 'TYPICAL')")) {
                 return displayPs;
               }
-              if (sql.contains("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = ?")) {
+              if (sql.contains("DELETE FROM SYS.PLAN_TABLE$ WHERE STATEMENT_ID = ?")) {
                 return deletePs;
               }
               throw new AssertionError("Unexpected SQL: " + sql);

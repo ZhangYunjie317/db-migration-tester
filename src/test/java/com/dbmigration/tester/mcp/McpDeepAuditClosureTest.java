@@ -37,6 +37,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -169,7 +170,16 @@ class McpDeepAuditClosureTest {
     assertTrue(rewritten.contains("-- comment ?"), "Line comment ? must stay untouched");
     assertTrue(rewritten.contains("/* block ? */"), "Block comment ? must stay untouched");
 
-    // 2b. Mock Oracle connection: assert EXPLAIN PLAN uses :p1/:p2 and NEVER calls setObject/setNull
+    // 2a-2. SqlClassifier allowlists ONLY SYS.PLAN_TABLE$ / PLAN_TABLE in EXPLAIN PLAN INTO
+    assertTrue(
+        com.dbmigration.tester.engine.SqlClassifier.isSafeExplain(
+            "EXPLAIN PLAN SET STATEMENT_ID = 'DMT_1' INTO SYS.PLAN_TABLE$ FOR SELECT 1 FROM DUAL"));
+    assertFalse(
+        com.dbmigration.tester.engine.SqlClassifier.isSafeExplain(
+            "EXPLAIN PLAN SET STATEMENT_ID = 'DMT_1' INTO EVIL_TABLE FOR SELECT 1 FROM DUAL"));
+
+    // 2b. Mock Oracle connection: assert EXPLAIN PLAN executes via plain Statement (never
+    // PreparedStatement, avoiding ojdbc8 ORA-17041 on :p1) and targets SYS.PLAN_TABLE$
     Connection oraCon = mock(Connection.class);
     DatabaseMetaData oraMd = mock(DatabaseMetaData.class);
     when(oraCon.getMetaData()).thenReturn(oraMd);
@@ -178,7 +188,17 @@ class McpDeepAuditClosureTest {
     when(oraCon.getAutoCommit()).thenReturn(true);
 
     AtomicReference<String> capturedExplainSql = new AtomicReference<String>();
-    PreparedStatement explainPs = mock(PreparedStatement.class);
+    AtomicReference<String> capturedDisplaySql = new AtomicReference<String>();
+    AtomicReference<String> capturedDeleteSql = new AtomicReference<String>();
+    Statement explainStmt = mock(Statement.class);
+    when(explainStmt.execute(anyString()))
+        .thenAnswer(
+            inv -> {
+              capturedExplainSql.set(inv.getArgument(0));
+              return false;
+            });
+    when(oraCon.createStatement()).thenReturn(explainStmt);
+
     PreparedStatement displayPs = mock(PreparedStatement.class);
     PreparedStatement deletePs = mock(PreparedStatement.class);
     ResultSet displayRs = mock(ResultSet.class);
@@ -191,12 +211,13 @@ class McpDeepAuditClosureTest {
             inv -> {
               String sSql = inv.getArgument(0);
               if (sSql.startsWith("EXPLAIN PLAN")) {
-                capturedExplainSql.set(sSql);
-                return explainPs;
+                throw new AssertionError("Oracle EXPLAIN PLAN must use Statement, not PreparedStatement");
               }
               if (sSql.contains("DBMS_XPLAN.DISPLAY")) {
+                capturedDisplaySql.set(sSql);
                 return displayPs;
               }
+              capturedDeleteSql.set(sSql);
               return deletePs;
             });
 
@@ -223,14 +244,75 @@ class McpDeepAuditClosureTest {
     String executedExplain = capturedExplainSql.get();
     assertNotNull(executedExplain);
     assertTrue(
+        executedExplain.contains("INTO SYS.PLAN_TABLE$ FOR "),
+        "Oracle EXPLAIN PLAN must target SYS.PLAN_TABLE$: " + executedExplain);
+    assertTrue(
         executedExplain.contains("WHERE id = :p1 AND status = :p2"),
         "Oracle EXPLAIN PLAN must rewrite ? to :p1/:p2: " + executedExplain);
     assertFalse(
         executedExplain.contains(";"),
         "Trailing semicolon before comment must be stripped: " + executedExplain);
-    verify(explainPs, never()).setObject(anyInt(), any());
-    verify(explainPs, never()).setNull(anyInt(), anyInt());
-    verify(explainPs, times(1)).execute();
+    assertTrue(
+        capturedDisplaySql.get() != null
+            && capturedDisplaySql.get().contains("DBMS_XPLAN.DISPLAY('SYS.PLAN_TABLE$'"),
+        "DBMS_XPLAN.DISPLAY must read from SYS.PLAN_TABLE$: " + capturedDisplaySql.get());
+    assertTrue(
+        capturedDeleteSql.get() != null && capturedDeleteSql.get().contains("SYS.PLAN_TABLE$"),
+        "Cleanup must delete from SYS.PLAN_TABLE$: " + capturedDeleteSql.get());
+    verify(explainStmt, times(1)).execute(anyString());
+
+    // 2b-2. Oracle EXPLAIN falls back to unqualified PLAN_TABLE when SYS.PLAN_TABLE$ raises ORA-00942
+    Connection oraFbCon = mock(Connection.class);
+    when(oraFbCon.getMetaData()).thenReturn(oraMd);
+    when(oraFbCon.getAutoCommit()).thenReturn(true);
+    List<String> fbExplainSqls = new ArrayList<String>();
+    Statement fbStmt = mock(Statement.class);
+    when(fbStmt.execute(anyString()))
+        .thenAnswer(
+            inv -> {
+              String sSql = inv.getArgument(0);
+              fbExplainSqls.add(sSql);
+              if (sSql.contains("SYS.PLAN_TABLE$")) {
+                throw new SQLException("ORA-00942: table or view does not exist", "42000", 942);
+              }
+              return false;
+            });
+    when(oraFbCon.createStatement()).thenReturn(fbStmt);
+    AtomicReference<String> fbDisplaySql = new AtomicReference<String>();
+    ResultSet fbDisplayRs = mock(ResultSet.class);
+    when(fbDisplayRs.next()).thenReturn(true, false);
+    when(fbDisplayRs.getString(1)).thenReturn("| 0 | SELECT STATEMENT | | 1 | 1 |");
+    PreparedStatement fbDisplayPs = mock(PreparedStatement.class);
+    when(fbDisplayPs.executeQuery()).thenReturn(fbDisplayRs);
+    when(oraFbCon.prepareStatement(anyString()))
+        .thenAnswer(
+            inv -> {
+              String sSql = inv.getArgument(0);
+              if (sSql.contains("DBMS_XPLAN.DISPLAY")) {
+                fbDisplaySql.set(sSql);
+                return fbDisplayPs;
+              }
+              return deletePs;
+            });
+    when(connMgr.connect("ora-fb")).thenReturn(oraFbCon);
+    JsonObject fbRes =
+        McpWorkflowHelpers.renderAndExplain(
+            new MyBatisSqlRenderer(),
+            connMgr,
+            null,
+            null,
+            jo(
+                "sourceId", "ora-fb",
+                "side", "source",
+                "oldScript", "SELECT 1 FROM DUAL",
+                "explain", true,
+                "includeCompatParams", false));
+    assertFalse(fbRes.has("oracleExplainError"), "Oracle fallback explain must succeed: " + fbRes);
+    assertEquals(2, fbExplainSqls.size(), "Must retry once on ORA-00942");
+    assertFalse(fbExplainSqls.get(1).contains("SYS.PLAN_TABLE$"));
+    assertTrue(
+        fbDisplaySql.get() != null && fbDisplaySql.get().contains("DBMS_XPLAN.DISPLAY(NULL"),
+        "Fallback must call DBMS_XPLAN.DISPLAY(NULL, ...): " + fbDisplaySql.get());
 
     // 2c. Mock PG/GaussDB connection: 42P18 indeterminate parameter type retries with Types.VARCHAR null bind
     Connection pgCon = mock(Connection.class);

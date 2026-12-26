@@ -42,7 +42,9 @@ public final class SqlClassifier {
   private static final Pattern EXPLAIN_UNSAFE_OPTION_PATTERN =
       Pattern.compile("(?i)\\b(?:ANALY[ZS]E|PERFORMANCE)\\b");
   private static final Pattern EXPLAIN_PLAN_FOR_PATTERN =
-      Pattern.compile("(?i)^EXPLAIN\\s+PLAN(?:\\s+SET\\s+STATEMENT_ID\\s*=\\s*'[^']*')?\\s+FOR\\b");
+      Pattern.compile(
+          "(?i)^EXPLAIN\\s+PLAN(?:\\s+SET\\s+STATEMENT_ID\\s*=\\s*'[^']*')?"
+              + "(?:\\s+INTO\\s+(?:SYS\\.PLAN_TABLE\\$|PLAN_TABLE))?\\s+FOR\\b");
   private static final Pattern EXPLAIN_LEADING_UNSAFE_PATTERN =
       Pattern.compile("(?i)^(?:ANALY[ZS]E|PERFORMANCE)\\b");
   private static final Pattern SUSPICIOUS_POST_ESCAPE_PATTERN =
