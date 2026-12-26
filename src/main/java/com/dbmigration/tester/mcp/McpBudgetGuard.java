@@ -54,8 +54,7 @@ public final class McpBudgetGuard {
               "run_select_tests",
               "run_dml_rollback",
               "validate_test_parameters",
-              "generate_test_parameters",
-              "run_api_tests"));
+              "generate_test_parameters"));
 
   // Top-level paginated / batch arrays trimmed outer-first in Tier 2A
   private static final Set<String> OUTER_PAGE_ARRAY_KEYS =
@@ -87,7 +86,11 @@ public final class McpBudgetGuard {
               "commits",
               "clusters",
               "indexes",
-              "logs"));
+              "logs",
+              "plan",
+              "bindValues",
+              "services",
+              "sources"));
 
   // Arrays whose string cells may be truncated in Tier 3 if still over budget
   private static final Set<String> CELL_TRUNCATE_ARRAY_KEYS =
@@ -103,7 +106,15 @@ public final class McpBudgetGuard {
 
   private static final Set<String> SQL_STRING_KEYS =
       new HashSet<String>(
-          Arrays.asList("oldScript", "newScript", "renderedSql", "sql", "targetSql", "sqlDiff"));
+          Arrays.asList(
+              "oldScript",
+              "newScript",
+              "renderedSql",
+              "renderedOldSql",
+              "renderedNewSql",
+              "sql",
+              "targetSql",
+              "sqlDiff"));
 
   private static final Set<String> ERROR_STRING_KEYS =
       new HashSet<String>(Arrays.asList("sanitizedError", "error"));
@@ -176,6 +187,7 @@ public final class McpBudgetGuard {
         "category",
         "difference",
         "total",
+        "totalCommits",
         "returnedCount",
         "offset",
         "limit",
@@ -662,13 +674,23 @@ public final class McpBudgetGuard {
             allowPagination = working.has("offset") || working.has("hasMore");
           } else if ("results".equals(pageKey)) {
             allowPagination = hasExplicitPagination;
+          } else if ("commits".equals(pageKey)) {
+            allowPagination =
+                hasExplicitPagination || working.has("total") || working.has("totalCommits");
           } else {
             allowPagination = hasExplicitPagination || working.has("total");
           }
           if (allowPagination) {
             int offset = getIntOrDefault(working, "offset", 0);
             int origSize = trimRecords.get(pageKey).before;
-            int total = getIntOrDefault(working, "total", offset + origSize);
+            int fallbackTotal =
+                ("commits".equals(pageKey) && working.has("totalCommits"))
+                    ? getIntOrDefault(working, "totalCommits", offset + origSize)
+                    : (offset + origSize);
+            int total =
+                working.has("total")
+                    ? getIntOrDefault(working, "total", fallbackTotal)
+                    : fallbackTotal;
             if (total < offset + origSize) {
               total = offset + origSize;
             }
@@ -777,8 +799,7 @@ public final class McpBudgetGuard {
     if ("run_select_tests".equals(tool)
         || "validate_test_parameters".equals(tool)
         || "generate_test_parameters".equals(tool)
-        || "run_dml_rollback".equals(tool)
-        || "run_api_tests".equals(tool)) {
+        || "run_dml_rollback".equals(tool)) {
       return "已按预算裁剪，可传 onlyNonPass=true 或减少 caseIds 数量";
     }
     if ("query_test_data".equals(tool)) {

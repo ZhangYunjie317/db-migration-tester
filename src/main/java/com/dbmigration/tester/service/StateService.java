@@ -1327,6 +1327,21 @@ public class StateService {
       String kind,
       int offset,
       int limit) {
+    return queryCasesForMcp(service, scope, status, keyword, kind, null, offset, limit);
+  }
+
+  /**
+   * 供 MCP get_pending_cases 复用的下推过滤分页查询（支持 hasParams 单遍过滤，消除上层分块扫描）。
+   */
+  public JsonObject queryCasesForMcp(
+      String service,
+      String scope,
+      String status,
+      String keyword,
+      String kind,
+      Boolean hasParams,
+      int offset,
+      int limit) {
     String cleanService = trimToNull(service);
     String cleanScope = trimToNull(scope);
     String normalizedScope = cleanScope == null ? "pending" : cleanScope.toLowerCase(Locale.ROOT);
@@ -1337,8 +1352,8 @@ public class StateService {
     int safeOffset = Math.max(0, offset);
     int safeLimit = limit <= 0 ? 20 : Math.min(limit, 1000);
 
-    // scope=all 且无 kind 过滤时直接 SQL 层 COUNT + LIMIT/OFFSET 分页（零多余 CLOB 解析）
-    if ("all".equals(normalizedScope) && normalizedKind == null) {
+    // scope=all 且无 kind/hasParams 过滤时直接 SQL 层 COUNT + LIMIT/OFFSET 分页（零多余 CLOB 解析）
+    if ("all".equals(normalizedScope) && normalizedKind == null && hasParams == null) {
       int total = testCaseMapper.countCases(cleanService, cleanStatus, cleanKeyword, null);
       JsonArray items = new JsonArray();
       if (total > 0 && safeOffset < total) {
@@ -1360,7 +1375,7 @@ public class StateService {
       return buildPage(total, safeOffset, safeLimit, items);
     }
 
-    // 其余条件先通过 SQL 下推 service/status/keyword/(pending) 缩小候选集，再按最新倒序过滤并切片
+    // 其余条件先通过 SQL 下推 service/status/keyword/(pending) 缩小候选集，再按最新倒序单遍过滤并切片
     Boolean sqlPending = "ready".equals(normalizedScope) ? Boolean.FALSE : null;
     List<TestCaseEntity> candidates =
         testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, sqlPending);
@@ -1391,10 +1406,26 @@ public class StateService {
           continue;
         }
       }
+      if (Boolean.TRUE.equals(hasParams)) {
+        int pIdx = payload.indexOf("\"params\":");
+        if (pIdx < 0) {
+          continue;
+        }
+        if (payload.indexOf("\"params\":", pIdx + 9) < 0
+            && (payload.startsWith("{}", pIdx + 9) || payload.startsWith("null", pIdx + 9))) {
+          continue;
+        }
+      }
 
       JsonObject parsed = parse(payload);
       if (!matchesMcpScope(parsed, normalizedScope)) {
         continue;
+      }
+      if (hasParams != null) {
+        boolean caseHasParams = obj(parsed, "params").size() > 0;
+        if (caseHasParams != hasParams.booleanValue()) {
+          continue;
+        }
       }
       if (normalizedKind != null) {
         String caseKind = classifyCaseSqlKind(s(parsed, "oldScript"), s(parsed, "newScript"));

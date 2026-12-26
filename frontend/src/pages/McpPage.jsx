@@ -82,6 +82,7 @@ import {
   formatPct128k,
   formatRelativeTime,
   getNextBudgetStep,
+  getSoftFailHint,
   getToolSafety,
   normalizeAuditStatus,
   normalizeDisabledList,
@@ -393,7 +394,9 @@ function McpPage({
       try {
         await Promise.all([
           onRefreshMcp
-            ? onRefreshMcp({ includeSchemas: false }).catch(() => null)
+            ? onRefreshMcp({ includeSchemas: false, includeAudit: false }).catch(
+                () => null,
+              )
             : Promise.resolve(null),
           auditFetcher
             ? loadServerAudit({ silent: true }).catch(() => null)
@@ -1667,7 +1670,7 @@ function McpPage({
     runAction('mcpAuditRefresh', async () => {
       const results = await Promise.allSettled([
         onRefreshMcp
-          ? onRefreshMcp({ includeSchemas: false })
+          ? onRefreshMcp({ includeSchemas: false, includeAudit: false })
           : Promise.resolve(),
         auditFetcher
           ? loadServerAudit({ throwOnError: true })
@@ -2994,6 +2997,33 @@ function McpPage({
                 </div>
               ) : null}
 
+              {auditSummary.softFailCount > 0 ? (
+                <div className="rounded-[9px] border border-[#f4dca0] bg-[#fffdf5] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-[#d97706]" />
+                    <span>
+                      近期调用存在{' '}
+                      <strong>{auditSummary.softFailCount} 次</strong>{' '}
+                      业务软失败（如批量校验未通过、参数采样未命中、EXPLAIN 报错或单侧/内嵌元数据降级），点击任意记录可查看完整诊断详情。
+                    </span>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    className="border-[#f4dca0] bg-white text-[#9a5b00] hover:bg-[#fef3c7] shrink-0"
+                    onClick={() =>
+                      handleAuditFilterChange(
+                        auditFilter === 'soft_fail' ? 'all' : 'soft_fail',
+                      )
+                    }
+                  >
+                    {auditFilter === 'soft_fail'
+                      ? '查看全部记录'
+                      : '筛选软失败记录 →'}
+                  </Button>
+                </div>
+              ) : null}
+
               {/* Per-Tool Aggregate Diagnostic Board */}
               {auditByToolList.length > 0 ? (
                 <div className="rounded-[10px] border border-[#dce6ee] bg-white overflow-hidden">
@@ -3087,6 +3117,7 @@ function McpPage({
                                         ? 'bg-[#fff7e0] text-[#9a5b00] border border-[#f4dca0] font-semibold'
                                         : 'bg-[#f1f5f9] text-[#647b8f]',
                                     )}
+                                    title="业务软失败（如批量校验未通过、采样未命中、EXPLAIN 报错或元数据降级报错）"
                                   >
                                     软失败 {softC}
                                   </span>
@@ -3383,18 +3414,56 @@ function McpPage({
                                   {st === 'ok' ? (
                                     <span className="badge pass">成功</span>
                                   ) : st === 'soft_fail' ? (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#fff7e0] text-[#9a5b00] border border-[#f4dca0]">
+                                    <span
+                                      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#fff7e0] text-[#9a5b00] border border-[#f4dca0]"
+                                      title="业务软失败（如批量校验未通过、采样未命中、EXPLAIN 报错或元数据降级报错）"
+                                    >
                                       软失败
                                     </span>
                                   ) : (
                                     <span className="badge fail">失败</span>
                                   )}
                                   {x.errorCode ? (
-                                    <code className="text-[11px] mon-mono px-1.5 py-0.5 rounded bg-[#fef1f0] text-[#b91c1c] border border-[#f5c6c4]">
+                                    <code
+                                      className={cn(
+                                        'text-[11px] mon-mono px-1.5 py-0.5 rounded border',
+                                        st === 'soft_fail'
+                                          ? 'bg-[#fffbeb] text-[#9a5b00] border-[#f4dca0]'
+                                          : 'bg-[#fef1f0] text-[#b91c1c] border-[#f5c6c4]',
+                                      )}
+                                    >
                                       {x.errorCode}
                                     </code>
                                   ) : null}
+                                  {x.errorCategory ? (
+                                    <span
+                                      className={cn(
+                                        'text-[10.5px] px-1.5 py-0.5 rounded border',
+                                        st === 'soft_fail'
+                                          ? 'bg-[#fff7e0] text-[#92400e] border-[#f4dca0]'
+                                          : 'bg-[#fef1f0] text-[#991b1b] border-[#f5c6c4]',
+                                      )}
+                                    >
+                                      {x.errorCategory}
+                                    </span>
+                                  ) : null}
                                 </div>
+                                {st !== 'ok' ? (
+                                  <div
+                                    className={cn(
+                                      'text-[11px] truncate max-w-[260px] mt-0.5',
+                                      st === 'soft_fail'
+                                        ? 'text-[#92400e]'
+                                        : 'text-[#b91c1c]',
+                                    )}
+                                    title={x.error || getSoftFailHint(x)}
+                                  >
+                                    {x.error ||
+                                      (st === 'soft_fail'
+                                        ? getSoftFailHint(x)
+                                        : '')}
+                                  </div>
+                                ) : null}
                               </td>
                               <td
                                 className={cn(

@@ -879,6 +879,15 @@ public class SqlExecutionEngine {
    * 严格 DML 回滚测试入口：共享引擎全局写锁、强制回滚（commit=false）且强制 UPDATE/DELETE 包含 WHERE 条件。
    */
   public JsonObject runDmlRollbackStrict(JsonObject req) throws Exception {
+    return runDmlRollbackStrict(req, null, null);
+  }
+
+  /**
+   * 严格 DML 回滚测试入口（支持复用预渲染 BoundSqlResult，避免双重 MyBatis XML + OGNL 渲染）。
+   */
+  public JsonObject runDmlRollbackStrict(
+      JsonObject req, final BoundSqlResult preRenderedOld, final BoundSqlResult preRenderedNew)
+      throws Exception {
     require(req != null, "缺少请求参数");
     final JsonObject strictReq = req.deepCopy();
     strictReq.addProperty("commit", false);
@@ -887,7 +896,7 @@ public class SqlExecutionEngine {
         new Callable<JsonObject>() {
           @Override
           public JsonObject call() throws Exception {
-            return doRun(strictReq);
+            return doRun(strictReq, preRenderedOld, preRenderedNew);
           }
         });
   }

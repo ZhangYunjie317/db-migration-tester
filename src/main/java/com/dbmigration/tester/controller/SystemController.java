@@ -38,6 +38,7 @@ import javax.sql.DataSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
+import org.springframework.lang.Nullable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
@@ -66,7 +67,6 @@ public class SystemController {
     this(controlDataSource, jdbcConnectionManager, dataSourceMapper, properties, null, null);
   }
 
-  @Autowired(required = false)
   public SystemController(
       DataSource controlDataSource,
       JdbcConnectionManager jdbcConnectionManager,
@@ -76,14 +76,14 @@ public class SystemController {
     this(controlDataSource, jdbcConnectionManager, dataSourceMapper, properties, mcpBridgeService, null);
   }
 
-  @Autowired(required = false)
+  @Autowired
   public SystemController(
       DataSource controlDataSource,
       JdbcConnectionManager jdbcConnectionManager,
       DataSourceMapper dataSourceMapper,
       MigrationProperties properties,
-      McpBridgeService mcpBridgeService,
-      McpMetadataInspector metadataInspector) {
+      @Nullable McpBridgeService mcpBridgeService,
+      @Nullable McpMetadataInspector metadataInspector) {
     this.controlDataSource = controlDataSource;
     this.jdbcConnectionManager = jdbcConnectionManager;
     this.dataSourceMapper = dataSourceMapper;
@@ -120,6 +120,8 @@ public class SystemController {
     jdbcConnectionManager.evictSource(sourceId);
     if (metadataInspector != null) {
       metadataInspector.evictSource(sourceId);
+    } else if (mcpBridgeService != null) {
+      mcpBridgeService.evictMetadataSource(sourceId);
     }
     return json(buildConnectionPoolsSnapshot());
   }

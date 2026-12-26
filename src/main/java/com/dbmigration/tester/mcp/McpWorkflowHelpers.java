@@ -66,6 +66,8 @@ public final class McpWorkflowHelpers {
   private static final String TRUNCATED_SUFFIX = "...(truncated)";
 
   private static final int MAX_ANALYZE_FULL_RUNS = 500;
+  private static final int MAX_ANALYZE_SCAN_RUNS_FILTERED = 1500;
+  private static final int ANALYZE_FULL_RUN_BATCH_SIZE = 50;
   private static final int DEFAULT_ANALYZE_LIMIT = 20;
   private static final int MAX_ANALYZE_LIMIT = 200;
   private static final int MAX_CLUSTER_SAMPLES = 3;
@@ -79,9 +81,44 @@ public final class McpWorkflowHelpers {
   private static final int MAX_EXPLAIN_LINE_CHARS = 200;
   private static final int EXPLAIN_QUERY_TIMEOUT_SEC = 15;
   private static final long EXPLAIN_PARALLEL_TIMEOUT_MS = (EXPLAIN_QUERY_TIMEOUT_SEC + 10L) * 1000L;
-  private static final ExecutorService EXPLAIN_EXECUTOR = createExplainExecutor();
+  private static final Object EXPLAIN_EXECUTOR_LOCK = new Object();
+  private static volatile ThreadPoolExecutor explainExecutor;
 
-  private static ExecutorService createExplainExecutor() {
+  private static ThreadPoolExecutor getExplainExecutor() {
+    ThreadPoolExecutor pool = explainExecutor;
+    if (pool != null && !pool.isShutdown()) {
+      return pool;
+    }
+    synchronized (EXPLAIN_EXECUTOR_LOCK) {
+      pool = explainExecutor;
+      if (pool == null || pool.isShutdown()) {
+        pool = createExplainExecutor();
+        explainExecutor = pool;
+      }
+      return pool;
+    }
+  }
+
+  public static void shutdown() {
+    ThreadPoolExecutor pool;
+    synchronized (EXPLAIN_EXECUTOR_LOCK) {
+      pool = explainExecutor;
+      explainExecutor = null;
+    }
+    if (pool != null) {
+      pool.shutdown();
+      try {
+        if (!pool.awaitTermination(2L, TimeUnit.SECONDS)) {
+          pool.shutdownNow();
+        }
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        pool.shutdownNow();
+      }
+    }
+  }
+
+  private static ThreadPoolExecutor createExplainExecutor() {
     final AtomicInteger seq = new AtomicInteger(1);
     ThreadPoolExecutor pool =
         new ThreadPoolExecutor(
@@ -577,84 +614,114 @@ public final class McpWorkflowHelpers {
       if (isPassStatus(status) && rawErr.isEmpty() && McpSanitizer.isPassDifference(diff)) {
         continue;
       }
+      if (!sideLower.isEmpty()) {
+        String summarySide = extractSummaryKnownSide(run);
+        if (!summarySide.isEmpty() && !matchesFailedSide(summarySide, sideLower)) {
+          continue;
+        }
+      }
       matchedFailed.add(run);
     }
 
-    int analyzeCap = Math.min(matchedFailed.size(), MAX_ANALYZE_FULL_RUNS);
-    List<String> matchedIds = new ArrayList<String>(analyzeCap);
-    for (int i = 0; i < analyzeCap; i++) {
-      String rid = s(matchedFailed.get(i), "id").trim();
-      if (!rid.isEmpty()) {
-        matchedIds.add(rid);
-      }
-    }
-
-    Map<String, JsonObject> fullRunMap = Collections.emptyMap();
-    if (stateService != null && !matchedIds.isEmpty()) {
-      Map<String, JsonObject> loaded = stateService.getFullRunMapByIds(matchedIds);
-      if (loaded != null) {
-        fullRunMap = loaded;
-      }
-    }
+    boolean hasDetailedFilter =
+        !catLower.isEmpty()
+            || !codeUpper.isEmpty()
+            || !sideLower.isEmpty()
+            || !tableUpper.isEmpty()
+            || !kwLower.isEmpty();
+    int maxScanCap = hasDetailedFilter ? MAX_ANALYZE_SCAN_RUNS_FILTERED : MAX_ANALYZE_FULL_RUNS;
+    int scanLimit = Math.min(matchedFailed.size(), maxScanCap);
 
     Map<String, Integer> categoryCounts = new LinkedHashMap<String, Integer>();
-    List<EnrichedFailure> enrichedList = new ArrayList<EnrichedFailure>(analyzeCap);
+    List<EnrichedFailure> enrichedList =
+        new ArrayList<EnrichedFailure>(Math.min(scanLimit, MAX_ANALYZE_FULL_RUNS));
 
-    for (int i = 0; i < analyzeCap; i++) {
-      JsonObject summary = matchedFailed.get(i);
-      String rid = s(summary, "id").trim();
-      JsonObject fullRun = rid.isEmpty() ? null : fullRunMap.get(rid);
-      JsonObject detailSource = (fullRun != null && fullRun.size() > 0) ? fullRun : summary;
-
-      JsonObject compact = McpSanitizer.compactWithFullRun(summary, fullRun, true);
-      String category = s(compact, "category").trim();
-      if (category.isEmpty()) {
-        category = "其他异常";
-        compact.addProperty("category", category);
-      }
-
-      String failedSide = s(compact, "failedSide").trim();
-      if (failedSide.isEmpty() && !s(detailSource, "side").trim().isEmpty()) {
-        failedSide = s(detailSource, "side").trim();
-        compact.addProperty("failedSide", failedSide);
-      }
-
-      String sanitizedError = s(compact, "sanitizedError").trim();
-      String errorCode = s(compact, "errorCode").trim();
-      if (errorCode.isEmpty() && !sanitizedError.isEmpty()) {
-        errorCode = McpSanitizer.extractErrorCode(sanitizedError);
-        if (!errorCode.isEmpty()) {
-          compact.addProperty("errorCode", errorCode);
+    int scannedCount = 0;
+    for (int batchStart = 0;
+        batchStart < scanLimit && enrichedList.size() < MAX_ANALYZE_FULL_RUNS;
+        batchStart += ANALYZE_FULL_RUN_BATCH_SIZE) {
+      int batchEnd = Math.min(batchStart + ANALYZE_FULL_RUN_BATCH_SIZE, scanLimit);
+      List<String> batchIds = new ArrayList<String>(batchEnd - batchStart);
+      for (int i = batchStart; i < batchEnd; i++) {
+        String rid = s(matchedFailed.get(i), "id").trim();
+        if (!rid.isEmpty()) {
+          batchIds.add(rid);
         }
       }
-      String fingerprint =
-          sanitizedError.isEmpty() ? "" : McpSanitizer.normalizeErrorFingerprint(sanitizedError);
-      String diffSubtype = resolveDiffSubtype(compact, detailSource);
-      List<String> tables = extractTablesFromRun(detailSource);
 
-      if (!catLower.isEmpty() && !category.toLowerCase(Locale.ROOT).contains(catLower)) {
-        continue;
-      }
-      if (!codeUpper.isEmpty() && !errorCode.toUpperCase(Locale.ROOT).contains(codeUpper)) {
-        continue;
-      }
-      if (!sideLower.isEmpty() && !matchesFailedSide(failedSide, sideLower)) {
-        continue;
-      }
-      if (!tableUpper.isEmpty() && !matchesTableFilter(tables, tableUpper)) {
-        continue;
-      }
-      if (!kwLower.isEmpty()
-          && !matchesKeywordFilter(compact, sanitizedError, errorCode, category, tables, kwLower)) {
-        continue;
+      Map<String, JsonObject> fullRunMap = Collections.emptyMap();
+      if (stateService != null && !batchIds.isEmpty()) {
+        Map<String, JsonObject> loaded = stateService.getFullRunMapByIds(batchIds);
+        if (loaded != null) {
+          fullRunMap = loaded;
+        }
       }
 
-      Integer prevCount = categoryCounts.get(category);
-      categoryCounts.put(
-          category, prevCount == null ? Integer.valueOf(1) : Integer.valueOf(prevCount.intValue() + 1));
-      enrichedList.add(
-          new EnrichedFailure(
-              compact, category, failedSide, errorCode, sanitizedError, fingerprint, diffSubtype, tables));
+      for (int i = batchStart; i < batchEnd && enrichedList.size() < MAX_ANALYZE_FULL_RUNS; i++) {
+        scannedCount++;
+        JsonObject summary = matchedFailed.get(i);
+        String rid = s(summary, "id").trim();
+        JsonObject fullRun = rid.isEmpty() ? null : fullRunMap.get(rid);
+        JsonObject detailSource = (fullRun != null && fullRun.size() > 0) ? fullRun : summary;
+
+        JsonObject compact = McpSanitizer.compactWithFullRun(summary, fullRun, true);
+        String category = s(compact, "category").trim();
+        if (category.isEmpty()) {
+          category = "其他异常";
+          compact.addProperty("category", category);
+        }
+
+        String failedSide = s(compact, "failedSide").trim();
+        if (failedSide.isEmpty() && !s(detailSource, "side").trim().isEmpty()) {
+          failedSide = s(detailSource, "side").trim();
+          compact.addProperty("failedSide", failedSide);
+        }
+
+        String sanitizedError = s(compact, "sanitizedError").trim();
+        String errorCode = s(compact, "errorCode").trim();
+        if (errorCode.isEmpty() && !sanitizedError.isEmpty()) {
+          errorCode = McpSanitizer.extractErrorCode(sanitizedError);
+          if (!errorCode.isEmpty()) {
+            compact.addProperty("errorCode", errorCode);
+          }
+        }
+        String fingerprint =
+            sanitizedError.isEmpty() ? "" : McpSanitizer.normalizeErrorFingerprint(sanitizedError);
+        String diffSubtype = resolveDiffSubtype(compact, detailSource);
+        List<String> tables = extractTablesFromRun(detailSource);
+
+        if (!catLower.isEmpty() && !category.toLowerCase(Locale.ROOT).contains(catLower)) {
+          continue;
+        }
+        if (!codeUpper.isEmpty() && !errorCode.toUpperCase(Locale.ROOT).contains(codeUpper)) {
+          continue;
+        }
+        if (!sideLower.isEmpty() && !matchesFailedSide(failedSide, sideLower)) {
+          continue;
+        }
+        if (!tableUpper.isEmpty() && !matchesTableFilter(tables, tableUpper)) {
+          continue;
+        }
+        if (!kwLower.isEmpty()
+            && !matchesKeywordFilter(compact, sanitizedError, errorCode, category, tables, kwLower)) {
+          continue;
+        }
+
+        Integer prevCount = categoryCounts.get(category);
+        categoryCounts.put(
+            category,
+            prevCount == null ? Integer.valueOf(1) : Integer.valueOf(prevCount.intValue() + 1));
+        enrichedList.add(
+            new EnrichedFailure(
+                compact,
+                category,
+                failedSide,
+                errorCode,
+                sanitizedError,
+                fingerprint,
+                diffSubtype,
+                tables));
+      }
     }
 
     Map<String, ClusterAccumulator> clusterMap = new LinkedHashMap<String, ClusterAccumulator>();
@@ -702,8 +769,8 @@ public final class McpWorkflowHelpers {
     out.addProperty("totalFailed", enrichedList.size());
     out.addProperty("clusterCount", sortedClusters.size());
     out.add("summaryByCategory", summaryByCategory);
-    if (matchedFailed.size() > analyzeCap) {
-      out.addProperty("analyzedCap", analyzeCap);
+    if (matchedFailed.size() > scannedCount) {
+      out.addProperty("analyzedCap", scannedCount);
       out.addProperty("rawFailedCount", matchedFailed.size());
     }
 
@@ -821,6 +888,31 @@ public final class McpWorkflowHelpers {
       return Collections.emptyList();
     }
     return McpMetadataInspector.extractTables(oldSql, newSql);
+  }
+
+  private static String extractSummaryKnownSide(JsonObject run) {
+    if (run == null) {
+      return "";
+    }
+    String explicit = s(run, "failedSide").trim();
+    if (!explicit.isEmpty()) {
+      return explicit;
+    }
+    String side = s(run, "side").trim();
+    if (!side.isEmpty()) {
+      return side;
+    }
+    String brief = s(run, "brief").trim();
+    if (brief.startsWith("Oracle · ")) {
+      return "Oracle";
+    }
+    if (brief.startsWith("GaussDB · ")) {
+      return "GaussDB";
+    }
+    if (brief.startsWith("Oracle / GaussDB · ")) {
+      return "Oracle / GaussDB";
+    }
+    return "";
   }
 
   private static boolean matchesFailedSide(String failedSide, String filterLower) {
@@ -1233,23 +1325,25 @@ public final class McpWorkflowHelpers {
     }
     if (runSrcCompat) {
       srcCompatFuture =
-          EXPLAIN_EXECUTOR.submit(
-              new Callable<JsonObject>() {
-                @Override
-                public JsonObject call() {
-                  return metadataInspector.inspectCompatParams(fSourceId);
-                }
-              });
+          getExplainExecutor()
+              .submit(
+                  new Callable<JsonObject>() {
+                    @Override
+                    public JsonObject call() {
+                      return metadataInspector.inspectCompatParams(fSourceId);
+                    }
+                  });
     }
     if (runTgtCompat) {
       tgtCompatFuture =
-          EXPLAIN_EXECUTOR.submit(
-              new Callable<JsonObject>() {
-                @Override
-                public JsonObject call() {
-                  return metadataInspector.inspectCompatParams(fTargetId);
-                }
-              });
+          getExplainExecutor()
+              .submit(
+                  new Callable<JsonObject>() {
+                    @Override
+                    public JsonObject call() {
+                      return metadataInspector.inspectCompatParams(fTargetId);
+                    }
+                  });
     }
 
     if (oraExplainTask != null) {
@@ -1327,18 +1421,19 @@ public final class McpWorkflowHelpers {
     final AtomicReference<Connection> activeConnRef = new AtomicReference<Connection>();
     final AtomicBoolean done = new AtomicBoolean(false);
     Future<ExplainOutcome> future =
-        EXPLAIN_EXECUTOR.submit(
-            new Callable<ExplainOutcome>() {
-              @Override
-              public ExplainOutcome call() {
-                try {
-                  return executeReadOnlyExplain(
-                      connManager, renderer, sourceId, bound, activeStmtRef, activeConnRef);
-                } finally {
-                  done.set(true);
-                }
-              }
-            });
+        getExplainExecutor()
+            .submit(
+                new Callable<ExplainOutcome>() {
+                  @Override
+                  public ExplainOutcome call() {
+                    try {
+                      return executeReadOnlyExplain(
+                          connManager, renderer, sourceId, bound, activeStmtRef, activeConnRef);
+                    } finally {
+                      done.set(true);
+                    }
+                  }
+                });
     return new ExplainTaskHandle(future, activeStmtRef, activeConnRef, done);
   }
 

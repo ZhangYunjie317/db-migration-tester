@@ -367,10 +367,19 @@ public class PlatformApiController {
 
     @GetMapping("/api/mcp/settings")
     public ResponseEntity<byte[]> getMcpSettings(
-            @RequestParam(value = "includeSchemas", required = false) Boolean includeSchemas)
+            @RequestParam(value = "includeSchemas", required = false) Boolean includeSchemas,
+            @RequestParam(value = "includeAudit", required = false) Boolean includeAudit)
             throws Exception {
-        JsonObject q =
-                includeSchemas != null ? jo("includeSchemas", includeSchemas.booleanValue()) : null;
+        JsonObject q = null;
+        if (includeSchemas != null || includeAudit != null) {
+            q = new JsonObject();
+            if (includeSchemas != null) {
+                q.addProperty("includeSchemas", includeSchemas.booleanValue());
+            }
+            if (includeAudit != null) {
+                q.addProperty("includeAudit", includeAudit.booleanValue());
+            }
+        }
         return json(mcpBridgeService.getOrUpdateSettings(q));
     }
 
@@ -380,6 +389,10 @@ public class PlatformApiController {
         String incParam = request.getParameter("includeSchemas");
         if (!q.has("includeSchemas") && incParam != null && !incParam.trim().isEmpty()) {
             q.addProperty("includeSchemas", Boolean.parseBoolean(incParam.trim()));
+        }
+        String incAuditParam = request.getParameter("includeAudit");
+        if (!q.has("includeAudit") && incAuditParam != null && !incAuditParam.trim().isEmpty()) {
+            q.addProperty("includeAudit", Boolean.parseBoolean(incAuditParam.trim()));
         }
         return json(mcpBridgeService.getOrUpdateSettings(q));
     }

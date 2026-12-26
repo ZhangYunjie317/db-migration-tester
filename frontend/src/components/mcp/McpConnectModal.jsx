@@ -8,6 +8,7 @@ import {
   PROBE_TIMEOUT_MS,
   buildClientSnippet,
   estimateTokens,
+  formatMcpProbeHttpError,
   getHeaderSafe,
   parseJsonResponseSafe,
 } from './mcpUtils';
@@ -170,22 +171,19 @@ const McpConnectModal = React.memo(function McpConnectModal({
             ? (await initResp.text()).trim()
             : '';
         if (seq !== probeSeqRef.current) return;
-        const errMsg =
-          status === 404
-            ? 'MCP 服务当前已停用（HTTP 404 Disabled），请先启用服务后再探测。'
-            : `HTTP ${status}${text ? `：${text}` : ''}`;
+        const httpErr = formatMcpProbeHttpError(status, text);
         steps.push({
           id: 'init',
           label: '① initialize',
           ok: false,
           ms: s1Ms,
-          detail: status === 404 ? 'HTTP 404' : `HTTP ${status || '网络异常'}`,
+          detail: httpErr.detail,
         });
         pushProgress({
           ok: false,
           status,
           ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errMsg,
+          error: httpErr.error,
         });
         return;
       }
@@ -379,19 +377,30 @@ const McpConnectModal = React.memo(function McpConnectModal({
       const s2Ms = Math.max(1, Math.round(performance.now() - s2Start));
       const notifStatus = notifResp?.status || 0;
       if (!notifResp || notifStatus >= 400) {
-        const errStr = `notifications/initialized 返回 HTTP ${notifStatus}（期望 202 Accepted）`;
+        const notifText =
+          notifStatus === 403 && typeof notifResp?.text === 'function'
+            ? (await notifResp.text()).trim()
+            : '';
+        if (seq !== probeSeqRef.current) return;
+        const httpErr =
+          notifStatus === 403
+            ? formatMcpProbeHttpError(403, notifText)
+            : {
+                detail: `HTTP ${notifStatus}`,
+                error: `notifications/initialized 返回 HTTP ${notifStatus}（期望 202 Accepted）`,
+              };
         steps.push({
           id: 'initialized',
           label: '② notifications/initialized',
           ok: false,
           ms: s2Ms,
-          detail: `HTTP ${notifStatus}`,
+          detail: httpErr.detail,
         });
         pushProgress({
           ok: false,
           status: notifStatus,
           ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
+          error: httpErr.error,
         });
         return;
       }
@@ -428,19 +437,31 @@ const McpConnectModal = React.memo(function McpConnectModal({
       if (seq !== probeSeqRef.current) return;
       const s3Ms = Math.max(1, Math.round(performance.now() - s3Start));
       if (!listResp || !listResp.ok) {
-        const errStr = `tools/list 返回 HTTP ${listResp?.status || 0}`;
+        const listStatus = listResp?.status || 0;
+        const listText =
+          listStatus === 403 && typeof listResp?.text === 'function'
+            ? (await listResp.text()).trim()
+            : '';
+        if (seq !== probeSeqRef.current) return;
+        const httpErr =
+          listStatus === 403
+            ? formatMcpProbeHttpError(403, listText)
+            : {
+                detail: `HTTP ${listStatus}`,
+                error: `tools/list 返回 HTTP ${listStatus}`,
+              };
         steps.push({
           id: 'list',
           label: '③ tools/list',
           ok: false,
           ms: s3Ms,
-          detail: `HTTP ${listResp?.status || 0}`,
+          detail: httpErr.detail,
         });
         pushProgress({
           ok: false,
-          status: listResp?.status || 0,
+          status: listStatus,
           ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
+          error: httpErr.error,
         });
         return;
       }
@@ -564,13 +585,26 @@ const McpConnectModal = React.memo(function McpConnectModal({
             });
           }
         } else {
-          pingError = `ping 返回 HTTP ${pingResp?.status || 0}`;
+          const pingStatus = pingResp?.status || 0;
+          const pingText =
+            pingStatus === 403 && typeof pingResp?.text === 'function'
+              ? (await pingResp.text()).trim()
+              : '';
+          if (seq !== probeSeqRef.current) return;
+          const httpErr =
+            pingStatus === 403
+              ? formatMcpProbeHttpError(403, pingText)
+              : {
+                  detail: `HTTP ${pingStatus}`,
+                  error: `ping 返回 HTTP ${pingStatus}`,
+                };
+          pingError = httpErr.error;
           steps.push({
             id: 'ping',
             label: '④ ping',
             ok: false,
             ms: elapsed4,
-            detail: `HTTP ${pingResp?.status || 0}`,
+            detail: httpErr.detail,
           });
         }
       } catch (pingErr) {

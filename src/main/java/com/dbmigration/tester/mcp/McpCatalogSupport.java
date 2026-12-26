@@ -353,7 +353,7 @@ public final class McpCatalogSupport {
                       "metaMode",
                       "默认referenced",
                       Arrays.asList("referenced", "diff", "none")),
-                  propBool("includeMeta", "附带关联表元数据(默认true,false跳过)", compact),
+                  propBoolDefaultTrue("includeMeta", "附带关联表元数据(默认true,false跳过)", compact),
                   propBool("refreshMeta", "穿透缓存刷新元数据", compact),
                   propBool("includeAttempts", "是否返回历史采样尝试(默认false)", compact),
                   propBool("includeReviewHistory", "是否返回审核历史(默认false)", compact),
@@ -381,7 +381,7 @@ public final class McpCatalogSupport {
                       "diff|referenced|full",
                       Arrays.asList("diff", "referenced", "full"),
                       compact),
-                  propBool("onlyIncompatible", "仅展示不兼容/缩窄差异(默认true)", compact),
+                  propBoolDefaultTrue("onlyIncompatible", "仅展示不兼容/缩窄差异(默认true)", compact),
                   propBool("includeComments", "是否包含列注释", compact),
                   propBool("refresh", "强制穿透缓存刷新", compact)),
               Collections.<String>emptyList(),
@@ -414,9 +414,9 @@ public final class McpCatalogSupport {
               propsOf(
                   prop("caseId", "string", "用例ID", compact),
                   propObjKeepDesc("values", "键值对象(支持{$type:'date|timestamp|decimal',value:'...'})"),
-                  propBool("validate", "双库验证,false仅存草稿(默认true)", compact),
+                  propBoolDefaultTrue("validate", "双库验证,false仅存草稿(默认true)", compact),
                   propBool("allowEmpty", "接受双空结果并保存(默认false)", compact),
-                  propBool("saveDraft", "通过自动原位保存(默认true)", compact),
+                  propBoolDefaultTrue("saveDraft", "通过自动原位保存(默认true)", compact),
                   propBool("runImmediately", "通过顺手执行SELECT(默认false)", compact),
                   prop("expectedVersion", "string", "乐观锁版本号(updatedAt)", compact),
                   propCompareOptions(compact),
@@ -585,7 +585,7 @@ public final class McpCatalogSupport {
                   prop("caseId", "string", "按用例ID过滤", compact),
                   prop("service", "string", "按微服务名过滤", compact),
                   prop("batchId", "string", "按批次ID过滤", compact),
-                  propBool("latestPerCase", "每用例仅看最新执行(默认true)", compact),
+                  propBoolDefaultTrue("latestPerCase", "每用例仅看最新执行(默认true)", compact),
                   propEnumKeepDesc(
                       "view", "默认clusters聚因", Arrays.asList("clusters", "items")),
                   prop("category", "string", "按归类过滤", compact),
@@ -1066,6 +1066,15 @@ public final class McpCatalogSupport {
   private static Map.Entry<String, JsonObject> propBool(
       String name, String desc, boolean compact) {
     JsonObject o = jo("type", "boolean");
+    if (!compact && desc != null && !desc.isEmpty()) {
+      o.addProperty("description", desc);
+    }
+    return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(name, o);
+  }
+
+  private static Map.Entry<String, JsonObject> propBoolDefaultTrue(
+      String name, String desc, boolean compact) {
+    JsonObject o = jo("type", "boolean", "default", true);
     if (!compact && desc != null && !desc.isEmpty()) {
       o.addProperty("description", desc);
     }

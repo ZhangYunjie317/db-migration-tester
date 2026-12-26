@@ -48,8 +48,10 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.annotation.PreDestroy;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
@@ -59,7 +61,10 @@ import net.sf.jsqlparser.statement.select.WithItem;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
 
+@Component
 public class McpMetadataInspector {
 
   private static final Logger log = LoggerFactory.getLogger(McpMetadataInspector.class);
@@ -73,6 +78,7 @@ public class McpMetadataInspector {
   private static final int POOL_MAX_THREADS = 16;
   private static final int POOL_QUEUE_CAPACITY = 64;
   private static final long FUTURE_GET_TIMEOUT_SEC = 25L;
+  private static final long PARTIAL_DEGRADE_GRACE_MS = 1500L;
   private static final long DEFAULT_CACHE_TTL_MS = 5L * 60L * 1000L;
   private static final long NEGATIVE_CACHE_TTL_MS = 30L * 1000L;
   private static final int MIN_CONFIG_TTL_SECONDS = 30;
@@ -228,11 +234,17 @@ public class McpMetadataInspector {
   private final ConcurrentHashMap<String, String> lastSeenEpochBySource =
       new ConcurrentHashMap<String, String>();
   private volatile long removedEpochFloor = 0L;
+  private static final ThreadLocal<SideCancelContext> ACTIVE_CANCEL_CTX =
+      new ThreadLocal<SideCancelContext>();
+
   private final AtomicLong cacheHits = new AtomicLong(0L);
   private final AtomicLong cacheMisses = new AtomicLong(0L);
+  private final ThreadLocal<int[]> callCacheCounters = new ThreadLocal<int[]>();
+  private final ThreadLocal<Boolean> lastCallCacheHit = new ThreadLocal<Boolean>();
   private final AtomicBoolean evicting = new AtomicBoolean(false);
   private final ThreadPoolExecutor metaExecutor = createMetaExecutor();
 
+  @Autowired
   public McpMetadataInspector(JdbcConnectionManager jdbcConnectionManager) {
     this(jdbcConnectionManager, DEFAULT_CACHE_TTL_MS, DEFAULT_MAX_CACHE_ENTRIES);
   }
@@ -271,8 +283,43 @@ public class McpMetadataInspector {
     return pool;
   }
 
+  @PreDestroy
   public void shutdown() {
     metaExecutor.shutdownNow();
+  }
+
+  /**
+   * 消费当前线程最近一次 handleGetTableMetadata 调用的缓存命中状态（true=全部命中，false=发生回源，null=未触发查询）。
+   */
+  public Boolean consumeLastCallCacheHit() {
+    Boolean hit = lastCallCacheHit.get();
+    lastCallCacheHit.remove();
+    return hit;
+  }
+
+  private void recordCacheHit(AtomicInteger callHits) {
+    cacheHits.incrementAndGet();
+    if (callHits != null) {
+      callHits.incrementAndGet();
+    }
+    int[] local = callCacheCounters.get();
+    if (local != null && local.length >= 2) {
+      local[0]++;
+    }
+  }
+
+  private void recordCacheMisses(int count, AtomicInteger callMisses) {
+    if (count <= 0) {
+      return;
+    }
+    cacheMisses.addAndGet(count);
+    if (callMisses != null) {
+      callMisses.addAndGet(count);
+    }
+    int[] local = callCacheCounters.get();
+    if (local != null && local.length >= 2) {
+      local[1] += count;
+    }
   }
 
   public int getCacheTtlSeconds() {
@@ -764,6 +811,7 @@ public class McpMetadataInspector {
   }
 
   public JsonObject handleGetTableMetadata(JsonObject c, JsonObject q) throws Exception {
+    lastCallCacheHit.remove();
     JsonObject query = q == null ? new JsonObject() : q;
     boolean hasCase = c != null && c.size() > 0;
 
@@ -807,6 +855,7 @@ public class McpMetadataInspector {
       rawRequested.add(singleTable);
     }
 
+    boolean allowExtraTables = b(query, "allowExtraTables");
     if (rawRequested.isEmpty()) {
       for (int i = 0; i < alignedAll.size() && i < MAX_META_TABLES; i++) {
         requestedPairs.add(alignedAll.get(i));
@@ -827,11 +876,20 @@ public class McpMetadataInspector {
                               + "\"?(?![\\w$])")
                       .matcher(combinedSql)
                       .find();
-          require(referenced, "仅支持查询当前用例关联表: " + tbl);
-          if (!addedKeys.add(key)) {
-            continue;
+          if (referenced) {
+            if (!addedKeys.add(key)) {
+              continue;
+            }
+            requestedPairs.add(resolveRequestedPair(tbl, key, matched));
+          } else {
+            require(allowExtraTables, "仅支持查询当前用例关联表: " + tbl);
+            TableRequest parsed = parseTableRequest(tbl);
+            String dedupKey = parsed.schemaCachePart() + "." + parsed.tableCachePart();
+            if (!addedKeys.add(dedupKey)) {
+              continue;
+            }
+            requestedPairs.add(new TablePair(key, tbl, tbl, tbl));
           }
-          requestedPairs.add(resolveRequestedPair(tbl, key, matched));
         } else {
           TableRequest parsed = parseTableRequest(tbl);
           String dedupKey = parsed.schemaCachePart() + "." + parsed.tableCachePart();
@@ -873,6 +931,12 @@ public class McpMetadataInspector {
 
     final String finalSourceId = sourceId;
     final String finalTargetId = targetId;
+    final boolean dualSide = !finalSourceId.isEmpty() && !finalTargetId.isEmpty();
+
+    final AtomicInteger callHits = new AtomicInteger(0);
+    final AtomicInteger callMisses = new AtomicInteger(0);
+    final SideCancelContext srcCancelCtx = new SideCancelContext();
+    final SideCancelContext tgtCancelCtx = new SideCancelContext();
 
     final BlockingQueue<SideLoadOutcome> completedSides =
         new LinkedBlockingQueue<SideLoadOutcome>(2);
@@ -887,12 +951,23 @@ public class McpMetadataInspector {
                 new Runnable() {
                   @Override
                   public void run() {
+                    ACTIVE_CANCEL_CTX.set(srcCancelCtx);
                     try {
                       completedSides.offer(
                           new SideLoadOutcome(
-                              true, loadSideTables(finalSourceId, srcSpecs, refresh), null));
+                              true,
+                              loadSideTables(
+                                  finalSourceId,
+                                  srcSpecs,
+                                  refresh,
+                                  includeComments,
+                                  callHits,
+                                  callMisses),
+                              null));
                     } catch (Throwable t) {
                       completedSides.offer(new SideLoadOutcome(true, null, t));
+                    } finally {
+                      ACTIVE_CANCEL_CTX.remove();
                     }
                   }
                 });
@@ -904,12 +979,23 @@ public class McpMetadataInspector {
                 new Runnable() {
                   @Override
                   public void run() {
+                    ACTIVE_CANCEL_CTX.set(tgtCancelCtx);
                     try {
                       completedSides.offer(
                           new SideLoadOutcome(
-                              false, loadSideTables(finalTargetId, tgtSpecs, refresh), null));
+                              false,
+                              loadSideTables(
+                                  finalTargetId,
+                                  tgtSpecs,
+                                  refresh,
+                                  includeComments,
+                                  callHits,
+                                  callMisses),
+                              null));
                     } catch (Throwable t) {
                       completedSides.offer(new SideLoadOutcome(false, null, t));
+                    } finally {
+                      ACTIVE_CANCEL_CTX.remove();
                     }
                   }
                 });
@@ -917,14 +1003,17 @@ public class McpMetadataInspector {
     } catch (RuntimeException submitEx) {
       if (srcFuture != null) {
         srcFuture.cancel(true);
+        srcCancelCtx.cancelAndPoison();
       }
       if (tgtFuture != null) {
         tgtFuture.cancel(true);
+        tgtCancelCtx.cancelAndPoison();
       }
       throw submitEx;
     }
 
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(FUTURE_GET_TIMEOUT_SEC);
+    long siblingGraceDeadlineNanos = 0L;
     Map<String, TableMeta> srcMap = Collections.emptyMap();
     Map<String, TableMeta> tgtMap = Collections.emptyMap();
     Throwable srcErr = null;
@@ -933,33 +1022,43 @@ public class McpMetadataInspector {
     boolean tgtDone = finalTargetId.isEmpty();
 
     for (int received = 0; received < pendingSides; received++) {
-      long remainMs =
-          Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-      SideLoadOutcome outcome;
-      try {
-        outcome = completedSides.poll(remainMs, TimeUnit.MILLISECONDS);
-      } catch (InterruptedException ie) {
-        if (srcFuture != null) {
-          srcFuture.cancel(true);
+      long effectiveDeadline =
+          siblingGraceDeadlineNanos > 0L
+              ? Math.min(deadlineNanos, siblingGraceDeadlineNanos)
+              : deadlineNanos;
+      long remainMs = TimeUnit.NANOSECONDS.toMillis(effectiveDeadline - System.nanoTime());
+      SideLoadOutcome outcome = null;
+      if (remainMs > 0L) {
+        try {
+          outcome = completedSides.poll(remainMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+          if (srcFuture != null && !srcDone) {
+            srcFuture.cancel(true);
+            srcCancelCtx.cancelAndPoison();
+          }
+          if (tgtFuture != null && !tgtDone) {
+            tgtFuture.cancel(true);
+            tgtCancelCtx.cancelAndPoison();
+          }
+          Thread.currentThread().interrupt();
+          if (!srcDone) {
+            srcErr = ie;
+          }
+          if (!tgtDone) {
+            tgtErr = ie;
+          }
+          break;
         }
-        if (tgtFuture != null) {
-          tgtFuture.cancel(true);
-        }
-        Thread.currentThread().interrupt();
-        if (!srcDone) {
-          srcErr = ie;
-        } else {
-          tgtErr = ie;
-        }
-        break;
       }
       if (outcome == null) {
         if (srcFuture != null && !srcDone) {
           srcFuture.cancel(true);
+          srcCancelCtx.cancelAndPoison();
           srcErr = new RuntimeException("源库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
         }
         if (tgtFuture != null && !tgtDone) {
           tgtFuture.cancel(true);
+          tgtCancelCtx.cancelAndPoison();
           tgtErr = new RuntimeException("目标库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
         }
         break;
@@ -979,40 +1078,49 @@ public class McpMetadataInspector {
           tgtMap = outcome.tables;
         }
       }
-      // Fail-fast: if one side already failed, cancel the still-running sibling immediately
-      if (srcErr != null || tgtErr != null) {
-        SideLoadOutcome alreadyDone = completedSides.poll();
-        if (alreadyDone != null && alreadyDone.error != null) {
-          if (alreadyDone.isSource) {
-            srcErr = alreadyDone.error;
-          } else {
-            tgtErr = alreadyDone.error;
-          }
-        }
-        if (srcFuture != null && !srcDone) {
-          srcFuture.cancel(true);
-        }
-        if (tgtFuture != null && !tgtDone) {
-          tgtFuture.cancel(true);
-        }
-        break;
+      // If one side failed while the other is still running in dual-side mode, grant a short grace window
+      // so healthy peers complete cleanly for partial degradation while hung peers still fail fast.
+      if (dualSide && (srcErr != null || tgtErr != null) && !(srcDone && tgtDone)) {
+        siblingGraceDeadlineNanos =
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PARTIAL_DEGRADE_GRACE_MS);
       }
     }
 
+    int totalCallHits = callHits.get();
+    int totalCallMisses = callMisses.get();
+    if (totalCallHits > 0 && totalCallMisses == 0) {
+      lastCallCacheHit.set(Boolean.TRUE);
+    } else if (totalCallMisses > 0) {
+      lastCallCacheHit.set(Boolean.FALSE);
+    }
+
+    boolean partialMetadata = false;
+    String oracleError = null;
+    String gaussError = null;
+
     if (srcErr != null || tgtErr != null) {
-      if (srcErr != null && tgtErr != null) {
+      if (dualSide && (srcErr == null || tgtErr == null)) {
+        partialMetadata = true;
+        if (srcErr != null) {
+          oracleError = sanitizeThrowableMessage(srcErr);
+        }
+        if (tgtErr != null) {
+          gaussError = sanitizeThrowableMessage(tgtErr);
+        }
+      } else if (srcErr != null && tgtErr != null) {
         throw new RuntimeException(
             "源库元数据查询失败: " + srcErr.getMessage() + " | 目标库元数据查询失败: " + tgtErr.getMessage(),
             srcErr);
+      } else {
+        Throwable single = srcErr != null ? srcErr : tgtErr;
+        if (single instanceof Exception) {
+          throw (Exception) single;
+        }
+        if (single instanceof Error) {
+          throw (Error) single;
+        }
+        throw new RuntimeException(single);
       }
-      Throwable single = srcErr != null ? srcErr : tgtErr;
-      if (single instanceof Exception) {
-        throw (Exception) single;
-      }
-      if (single instanceof Error) {
-        throw (Error) single;
-      }
-      throw new RuntimeException(single);
     }
 
     Set<String> sqlTokens = extractUpperIdentifiers(combinedSql);
@@ -1042,12 +1150,34 @@ public class McpMetadataInspector {
       tableResults.add(formatted);
     }
 
+    JsonObject out;
     if (requestedPairs.size() == 1 && !query.has("tables")) {
-      JsonObject single = tableResults.get(0).getAsJsonObject();
-      single.addProperty("mode", mode);
-      return single;
+      out = tableResults.get(0).getAsJsonObject();
+      out.addProperty("mode", mode);
+    } else {
+      out = jo("mode", mode, "tables", tableResults);
     }
-    return jo("mode", mode, "tables", tableResults);
+    if (partialMetadata) {
+      out.addProperty("partialMetadata", true);
+      if (oracleError != null) {
+        out.addProperty("oracleError", oracleError);
+      }
+      if (gaussError != null) {
+        out.addProperty("gaussError", gaussError);
+      }
+    }
+    return out;
+  }
+
+  private static String sanitizeThrowableMessage(Throwable t) {
+    if (t == null) {
+      return "未知元数据查询错误";
+    }
+    String raw = t.getMessage() != null && !t.getMessage().trim().isEmpty()
+        ? t.getMessage()
+        : t.toString();
+    String sanitized = McpSanitizer.sanitizeError(raw);
+    return sanitized.isEmpty() ? "元数据查询失败" : sanitized;
   }
 
   private String effectiveEpochKey(String sourceId) {
@@ -1082,6 +1212,17 @@ public class McpMetadataInspector {
 
   private Map<String, TableMeta> loadSideTables(
       String sourceId, List<String> tableSpecs, boolean refresh) throws Exception {
+    return loadSideTables(sourceId, tableSpecs, refresh, false, null, null);
+  }
+
+  private Map<String, TableMeta> loadSideTables(
+      String sourceId,
+      List<String> tableSpecs,
+      boolean refresh,
+      boolean includeComments,
+      AtomicInteger callHits,
+      AtomicInteger callMisses)
+      throws Exception {
     String epochKey = effectiveEpochKey(sourceId);
     trackAndPurgeEpochChange(sourceId, epochKey);
     String schemaEpochKey = sourceId + "|" + epochKey;
@@ -1106,9 +1247,9 @@ public class McpMetadataInspector {
           req.resolvedSchemaKey = resolvedSchemaPart;
           String cacheKey =
               buildCacheKeyWithEpoch(sourceId, epochKey, resolvedSchemaPart, req.tableCachePart());
-          TableMeta hit = getCachedMeta(cacheKey);
+          TableMeta hit = getCachedMeta(cacheKey, includeComments);
           if (hit != null) {
-            cacheHits.incrementAndGet();
+            recordCacheHit(callHits);
             results.put(req.spec, hit);
             continue;
           }
@@ -1132,7 +1273,8 @@ public class McpMetadataInspector {
               ? req.schemaCachePart()
               : (cachedDefaultSchema != null ? cachedDefaultSchema : UNQUALIFIED_GROUP_KEY);
       String flightKey =
-          buildFlightKey(sourceId, epochKey, scopeForFlight, req.tableCachePart(), refresh);
+          buildFlightKey(
+              sourceId, epochKey, scopeForFlight, req.tableCachePart(), refresh, includeComments);
 
       SingleFlightTask newTask = new SingleFlightTask();
       FutureTask<TableMeta> existing = inFlight.putIfAbsent(flightKey, newTask);
@@ -1146,7 +1288,16 @@ public class McpMetadataInspector {
     // Execute owned flights FIRST and complete all owned FutureTasks BEFORE waiting on joinedFlights
     // (guarantees zero deadlock even if concurrent callers request overlapping tables in opposite orders)
     if (!ownedFlights.isEmpty()) {
-      executeOwnedFlights(sourceId, epochKey, schemaEpochKey, refresh, ownedFlights, results);
+      executeOwnedFlights(
+          sourceId,
+          epochKey,
+          schemaEpochKey,
+          refresh,
+          includeComments,
+          callHits,
+          callMisses,
+          ownedFlights,
+          results);
     }
 
     // Wait on joined Single-Flight tasks
@@ -1162,7 +1313,7 @@ public class McpMetadataInspector {
           if (meta == null) {
             meta = new TableMeta();
           }
-          cacheHits.incrementAndGet();
+          recordCacheHit(callHits);
           results.put(req.spec, meta);
         } catch (TimeoutException te) {
           throw new RuntimeException(
@@ -1191,6 +1342,9 @@ public class McpMetadataInspector {
       String epochKey,
       String schemaEpochKey,
       boolean refresh,
+      boolean includeComments,
+      AtomicInteger callHits,
+      AtomicInteger callMisses,
       Map<TableRequest, OwnedFlight> ownedFlights,
       Map<String, TableMeta> results)
       throws Exception {
@@ -1207,9 +1361,9 @@ public class McpMetadataInspector {
             req.resolvedSchemaKey = schemaPart;
             String cacheKey =
                 buildCacheKeyWithEpoch(sourceId, epochKey, schemaPart, req.tableCachePart());
-            TableMeta hit = getCachedMeta(cacheKey);
+            TableMeta hit = getCachedMeta(cacheKey, includeComments);
             if (hit != null) {
-              cacheHits.incrementAndGet();
+              recordCacheHit(callHits);
               results.put(req.spec, hit);
               completeOwnedFlight(flight, hit);
               continue;
@@ -1225,166 +1379,187 @@ public class McpMetadataInspector {
         return;
       }
 
+      SideCancelContext cancelCtx = ACTIVE_CANCEL_CTX.get();
       try (Connection con = jdbcConnectionManager.connect(sourceId)) {
-        DatabaseMetaData md = con.getMetaData();
-        String product =
-            md.getDatabaseProductName() == null
-                ? ""
-                : md.getDatabaseProductName().toLowerCase(Locale.ROOT);
-
-        List<TableRequest> unresolved = new ArrayList<TableRequest>();
-        List<TableRequest> misses = new ArrayList<TableRequest>();
-        for (TableRequest req : toQuery) {
-          if (req.explicitSchema == null) {
-            unresolved.add(req);
-          } else {
-            req.resolvedSchemaKey = req.schemaCachePart();
-            misses.add(req);
+        if (cancelCtx != null) {
+          cancelCtx.setConnection(con);
+          if (cancelCtx.isCancelled() || Thread.currentThread().isInterrupted()) {
+            JdbcConnectionManager.markPoisoned(con);
+            throw new InterruptedException("元数据查询已取消");
           }
         }
+        try {
+          DatabaseMetaData md = con.getMetaData();
+          String product =
+              md.getDatabaseProductName() == null
+                  ? ""
+                  : md.getDatabaseProductName().toLowerCase(Locale.ROOT);
 
-        String defaultSchemaLower = "";
-        if (!unresolved.isEmpty()) {
-          String defaultSchema = safeGetSchema(con, product);
-          defaultSchemaLower = defaultSchema.toLowerCase(Locale.ROOT);
-          // Alias unresolved flights under resolved defaultSchema BEFORE publishing defaultSchemaCache
-          // so concurrent callers after cold-start schema discovery join the exact same in-flight query.
-          for (TableRequest req : unresolved) {
-            OwnedFlight flight = ownedFlights.get(req);
-            if (flight != null) {
-              String resolvedFlightKey =
-                  buildFlightKey(
-                      sourceId, epochKey, defaultSchemaLower, req.tableCachePart(), refresh);
-              if (!resolvedFlightKey.equals(flight.key)
-                  && inFlight.putIfAbsent(resolvedFlightKey, flight.task) == null) {
-                flight.aliasKey = resolvedFlightKey;
-              }
-            }
-          }
-          putCachedDefaultSchema(schemaEpochKey, defaultSchemaLower);
-          for (TableRequest req : unresolved) {
-            req.resolvedSchemaKey = defaultSchemaLower;
-            if (!refresh) {
-              String cacheKey =
-                  buildCacheKeyWithEpoch(
-                      sourceId, epochKey, defaultSchemaLower, req.tableCachePart());
-              TableMeta hit = getCachedMeta(cacheKey);
-              if (hit != null) {
-                cacheHits.incrementAndGet();
-                results.put(req.spec, hit);
-                completeOwnedFlight(ownedFlights.get(req), hit);
-                continue;
-              }
-            }
-            misses.add(req);
-          }
-        }
-
-        if (misses.isEmpty()) {
-          return;
-        }
-
-        cacheMisses.addAndGet(misses.size());
-
-        // Group misses by explicit schema (exact group) vs unqualified default group
-        Map<String, List<TableRequest>> byGroup = new LinkedHashMap<String, List<TableRequest>>();
-        for (TableRequest req : misses) {
-          String gKey =
-              req.explicitSchema != null ? req.schemaCachePart() : UNQUALIFIED_GROUP_KEY;
-          List<TableRequest> group = byGroup.get(gKey);
-          if (group == null) {
-            group = new ArrayList<TableRequest>();
-            byGroup.put(gKey, group);
-          }
-          group.add(req);
-        }
-
-        boolean isOracle = product.contains("oracle");
-        boolean isPgOrGauss = product.contains("postgre") || product.contains("gauss");
-
-        for (Map.Entry<String, List<TableRequest>> entry : byGroup.entrySet()) {
-          String gKey = entry.getKey();
-          List<TableRequest> group = entry.getValue();
-          boolean isUnqualifiedGroup = UNQUALIFIED_GROUP_KEY.equals(gKey);
-          TableRequest sample = group.get(0);
-          String explicitSchema = isUnqualifiedGroup ? null : sample.explicitSchema;
-          boolean schemaQuoted = !isUnqualifiedGroup && sample.schemaQuoted;
-
-          Map<String, TableMeta> loaded = null;
-          boolean batchSucceeded = false;
-
-          if (isOracle) {
-            try {
-              loaded =
-                  batchLoadOracle(
-                      con,
-                      explicitSchema,
-                      schemaQuoted,
-                      isUnqualifiedGroup ? defaultSchemaLower : null,
-                      group,
-                      0);
-              batchSucceeded = true;
-            } catch (Exception e) {
-              log.debug(
-                  "Oracle batch dictionary query failed, falling back to JDBC metadata: {}",
-                  e.getMessage());
-              loaded = null;
-            }
-          } else if (isPgOrGauss) {
-            try {
-              loaded =
-                  batchLoadPostgresOrGauss(
-                      con, explicitSchema, schemaQuoted, defaultSchemaLower, group);
-              batchSucceeded = true;
-            } catch (Exception e) {
-              log.debug(
-                  "PostgreSQL/openGauss batch dictionary query failed, falling back to JDBC metadata: {}",
-                  e.getMessage());
-              loaded = null;
-            }
-          }
-
-          for (TableRequest req : group) {
-            TableMeta meta = loaded == null ? null : loaded.get(req.lookupKey());
-            if (!batchSucceeded && (meta == null || meta.columns.isEmpty())) {
-              meta = loadTableMeta(con, req.spec);
-            }
-            if (meta == null) {
-              meta = new TableMeta();
-            }
-            boolean isEmptyNotFound = meta.columns.isEmpty() && !meta.resolvedFromSynonym;
-            if (isEmptyNotFound) {
-              meta.notFound = true;
-            }
-
-            results.put(req.spec, meta);
-
-            String primarySchemaPart =
-                req.resolvedSchemaKey == null ? "" : req.resolvedSchemaKey;
-            String cacheKey =
-                buildCacheKeyWithEpoch(sourceId, epochKey, primarySchemaPart, req.tableCachePart());
-            if (isEmptyNotFound) {
-              long negTtl = Math.min(NEGATIVE_CACHE_TTL_MS, cacheTtlMs);
-              putCachedMeta(cacheKey, meta, negTtl, true);
+          List<TableRequest> unresolved = new ArrayList<TableRequest>();
+          List<TableRequest> misses = new ArrayList<TableRequest>();
+          for (TableRequest req : toQuery) {
+            if (req.explicitSchema == null) {
+              unresolved.add(req);
             } else {
-              putCachedMeta(cacheKey, meta, cacheTtlMs, false);
-              // Populate resolved schema alias ONLY for non-synonym search_path hits
-              // (synonym APP.EMP -> HR.EMPLOYEES_V2 must NEVER poison HR.EMP!)
-              if (req.explicitSchema == null
-                  && !meta.resolvedFromSynonym
-                  && meta.resolvedSchema != null
-                  && !meta.resolvedSchema.isEmpty()) {
-                String resolvedLower = meta.resolvedSchema.toLowerCase(Locale.ROOT);
-                if (!resolvedLower.equals(primarySchemaPart)) {
-                  String altKey =
-                      buildCacheKeyWithEpoch(
-                          sourceId, epochKey, resolvedLower, req.tableCachePart());
-                  putCachedMeta(altKey, meta, cacheTtlMs, false);
+              req.resolvedSchemaKey = req.schemaCachePart();
+              misses.add(req);
+            }
+          }
+
+          String defaultSchemaLower = "";
+          if (!unresolved.isEmpty()) {
+            String defaultSchema = safeGetSchema(con, product);
+            defaultSchemaLower = defaultSchema.toLowerCase(Locale.ROOT);
+            // Alias unresolved flights under resolved defaultSchema BEFORE publishing defaultSchemaCache
+            // so concurrent callers after cold-start schema discovery join the exact same in-flight query.
+            for (TableRequest req : unresolved) {
+              OwnedFlight flight = ownedFlights.get(req);
+              if (flight != null) {
+                String resolvedFlightKey =
+                    buildFlightKey(
+                        sourceId,
+                        epochKey,
+                        defaultSchemaLower,
+                        req.tableCachePart(),
+                        refresh,
+                        includeComments);
+                if (!resolvedFlightKey.equals(flight.key)
+                    && inFlight.putIfAbsent(resolvedFlightKey, flight.task) == null) {
+                  flight.aliasKey = resolvedFlightKey;
                 }
               }
             }
+            putCachedDefaultSchema(schemaEpochKey, defaultSchemaLower);
+            for (TableRequest req : unresolved) {
+              req.resolvedSchemaKey = defaultSchemaLower;
+              if (!refresh) {
+                String cacheKey =
+                    buildCacheKeyWithEpoch(
+                        sourceId, epochKey, defaultSchemaLower, req.tableCachePart());
+                TableMeta hit = getCachedMeta(cacheKey, includeComments);
+                if (hit != null) {
+                  recordCacheHit(callHits);
+                  results.put(req.spec, hit);
+                  completeOwnedFlight(ownedFlights.get(req), hit);
+                  continue;
+                }
+              }
+              misses.add(req);
+            }
+          }
 
-            completeOwnedFlight(ownedFlights.get(req), meta);
+          if (misses.isEmpty()) {
+            return;
+          }
+
+          recordCacheMisses(misses.size(), callMisses);
+
+          // Group misses by explicit schema (exact group) vs unqualified default group
+          Map<String, List<TableRequest>> byGroup = new LinkedHashMap<String, List<TableRequest>>();
+          for (TableRequest req : misses) {
+            String gKey =
+                req.explicitSchema != null ? req.schemaCachePart() : UNQUALIFIED_GROUP_KEY;
+            List<TableRequest> group = byGroup.get(gKey);
+            if (group == null) {
+              group = new ArrayList<TableRequest>();
+              byGroup.put(gKey, group);
+            }
+            group.add(req);
+          }
+
+          boolean isOracle = product.contains("oracle");
+          boolean isPgOrGauss = product.contains("postgre") || product.contains("gauss");
+
+          for (Map.Entry<String, List<TableRequest>> entry : byGroup.entrySet()) {
+            String gKey = entry.getKey();
+            List<TableRequest> group = entry.getValue();
+            boolean isUnqualifiedGroup = UNQUALIFIED_GROUP_KEY.equals(gKey);
+            TableRequest sample = group.get(0);
+            String explicitSchema = isUnqualifiedGroup ? null : sample.explicitSchema;
+            boolean schemaQuoted = !isUnqualifiedGroup && sample.schemaQuoted;
+
+            Map<String, TableMeta> loaded = null;
+            boolean batchSucceeded = false;
+
+            if (isOracle) {
+              try {
+                loaded =
+                    batchLoadOracle(
+                        con,
+                        explicitSchema,
+                        schemaQuoted,
+                        isUnqualifiedGroup ? defaultSchemaLower : null,
+                        group,
+                        0,
+                        includeComments);
+                batchSucceeded = true;
+              } catch (Exception e) {
+                log.debug(
+                    "Oracle batch dictionary query failed, falling back to JDBC metadata: {}",
+                    e.getMessage());
+                loaded = null;
+              }
+            } else if (isPgOrGauss) {
+              try {
+                loaded =
+                    batchLoadPostgresOrGauss(
+                        con, explicitSchema, schemaQuoted, defaultSchemaLower, group);
+                batchSucceeded = true;
+              } catch (Exception e) {
+                log.debug(
+                    "PostgreSQL/openGauss batch dictionary query failed, falling back to JDBC metadata: {}",
+                    e.getMessage());
+                loaded = null;
+              }
+            }
+
+            for (TableRequest req : group) {
+              TableMeta meta = loaded == null ? null : loaded.get(req.lookupKey());
+              if (!batchSucceeded && (meta == null || meta.columns.isEmpty())) {
+                meta = loadTableMeta(con, req.spec);
+              }
+              if (meta == null) {
+                meta = new TableMeta();
+              }
+              boolean isEmptyNotFound = meta.columns.isEmpty() && !meta.resolvedFromSynonym;
+              if (isEmptyNotFound) {
+                meta.notFound = true;
+              }
+
+              results.put(req.spec, meta);
+
+              String primarySchemaPart =
+                  req.resolvedSchemaKey == null ? "" : req.resolvedSchemaKey;
+              String cacheKey =
+                  buildCacheKeyWithEpoch(
+                      sourceId, epochKey, primarySchemaPart, req.tableCachePart());
+              if (isEmptyNotFound) {
+                long negTtl = Math.min(NEGATIVE_CACHE_TTL_MS, cacheTtlMs);
+                putCachedMeta(cacheKey, meta, negTtl, true);
+              } else {
+                putCachedMeta(cacheKey, meta, cacheTtlMs, false);
+                // Populate resolved schema alias ONLY for non-synonym search_path hits
+                // (synonym APP.EMP -> HR.EMPLOYEES_V2 must NEVER poison HR.EMP!)
+                if (req.explicitSchema == null
+                    && !meta.resolvedFromSynonym
+                    && meta.resolvedSchema != null
+                    && !meta.resolvedSchema.isEmpty()) {
+                  String resolvedLower = meta.resolvedSchema.toLowerCase(Locale.ROOT);
+                  if (!resolvedLower.equals(primarySchemaPart)) {
+                    String altKey =
+                        buildCacheKeyWithEpoch(
+                            sourceId, epochKey, resolvedLower, req.tableCachePart());
+                    putCachedMeta(altKey, meta, cacheTtlMs, false);
+                  }
+                }
+              }
+
+              completeOwnedFlight(ownedFlights.get(req), meta);
+            }
+          }
+        } finally {
+          if (cancelCtx != null) {
+            cancelCtx.clearConnection();
           }
         }
       }
@@ -1441,7 +1616,8 @@ public class McpMetadataInspector {
       boolean schemaQuoted,
       String defaultSchemaLower,
       List<TableRequest> group,
-      int synonymDepth)
+      int synonymDepth,
+      boolean includeComments)
       throws Exception {
     Map<String, TableMeta> out = new LinkedHashMap<String, TableMeta>();
     if (group.isEmpty()) {
@@ -1472,104 +1648,133 @@ public class McpMetadataInspector {
       }
     }
 
-    // Query #1: Columns + comments + nullability + char semantics + table type + num_rows + default (LONG last!)
-    String colSql =
-        "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.CHAR_LENGTH, "
-            + "c.DATA_PRECISION, c.DATA_SCALE, cc.COMMENTS, "
-            + "c.NULLABLE, c.CHAR_USED, t.NUM_ROWS, "
-            + "CASE WHEN mv.MVIEW_NAME IS NOT NULL THEN 'MATERIALIZED VIEW' ELSE tc.TABLE_TYPE END AS TABLE_TYPE, "
-            + "tc.COMMENTS AS TABLE_COMMENTS, "
-            + "c.DATA_DEFAULT "
-            + "FROM ALL_TAB_COLUMNS c "
-            + "LEFT JOIN ALL_COL_COMMENTS cc "
-            + "ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME "
-            + "LEFT JOIN ALL_TABLES t "
-            + "ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME "
-            + "LEFT JOIN ALL_TAB_COMMENTS tc "
-            + "ON tc.OWNER = c.OWNER AND tc.TABLE_NAME = c.TABLE_NAME "
-            + "LEFT JOIN ALL_MVIEWS mv "
-            + "ON mv.OWNER = c.OWNER AND mv.MVIEW_NAME = c.TABLE_NAME "
-            + "WHERE c.OWNER = "
-            + ownerExpr
-            + " AND c.TABLE_NAME IN ("
-            + placeholders
-            + ") "
-            + "ORDER BY c.TABLE_NAME, c.COLUMN_ID";
+    // Query #1: Never SELECT LONG column c.DATA_DEFAULT in the main query (preserves ojdbc8 fetchSize=200 prefetch).
+    // When includeComments=false, skip ALL_COL_COMMENTS / ALL_TAB_COMMENTS / ALL_MVIEWS joins.
+    String colSql;
+    if (includeComments) {
+      colSql =
+          "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.CHAR_LENGTH, "
+              + "c.DATA_PRECISION, c.DATA_SCALE, cc.COMMENTS, "
+              + "c.NULLABLE, c.CHAR_USED, t.NUM_ROWS, "
+              + "CASE WHEN mv.MVIEW_NAME IS NOT NULL THEN 'MATERIALIZED VIEW' ELSE tc.TABLE_TYPE END AS TABLE_TYPE, "
+              + "tc.COMMENTS AS TABLE_COMMENTS, "
+              + "c.DEFAULT_LENGTH "
+              + "FROM ALL_TAB_COLUMNS c "
+              + "LEFT JOIN ALL_COL_COMMENTS cc "
+              + "ON cc.OWNER = c.OWNER AND cc.TABLE_NAME = c.TABLE_NAME AND cc.COLUMN_NAME = c.COLUMN_NAME "
+              + "LEFT JOIN ALL_TABLES t "
+              + "ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME "
+              + "LEFT JOIN ALL_TAB_COMMENTS tc "
+              + "ON tc.OWNER = c.OWNER AND tc.TABLE_NAME = c.TABLE_NAME "
+              + "LEFT JOIN ALL_MVIEWS mv "
+              + "ON mv.OWNER = c.OWNER AND mv.MVIEW_NAME = c.TABLE_NAME "
+              + "WHERE c.OWNER = "
+              + ownerExpr
+              + " AND c.TABLE_NAME IN ("
+              + placeholders
+              + ") "
+              + "ORDER BY c.TABLE_NAME, c.COLUMN_ID";
+    } else {
+      colSql =
+          "SELECT c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.DATA_LENGTH, c.CHAR_LENGTH, "
+              + "c.DATA_PRECISION, c.DATA_SCALE, NULL AS COMMENTS, "
+              + "c.NULLABLE, c.CHAR_USED, t.NUM_ROWS, "
+              + "CASE WHEN t.TABLE_NAME IS NOT NULL THEN 'TABLE' ELSE NULL END AS TABLE_TYPE, "
+              + "NULL AS TABLE_COMMENTS, "
+              + "c.DEFAULT_LENGTH "
+              + "FROM ALL_TAB_COLUMNS c "
+              + "LEFT JOIN ALL_TABLES t "
+              + "ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME "
+              + "WHERE c.OWNER = "
+              + ownerExpr
+              + " AND c.TABLE_NAME IN ("
+              + placeholders
+              + ") "
+              + "ORDER BY c.TABLE_NAME, c.COLUMN_ID";
+    }
 
     Map<String, TableMeta> metaByRawTbl = new LinkedHashMap<String, TableMeta>();
+    Set<String> tablesWithDefaults = new LinkedHashSet<String>();
     try (PreparedStatement ps = con.prepareStatement(colSql)) {
       applyDictStatementOptions(ps);
-      int idx = 1;
-      if (hasOwnerParam) {
-        ps.setString(idx++, ownerParam);
-      }
-      for (String tblName : queryTableNames) {
-        ps.setString(idx++, tblName);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String tbl = rs.getString(1);
-          if (tbl == null || tbl.isEmpty()) {
-            continue;
-          }
-          String colName = rs.getString(2);
-          String dataType = rs.getString(3);
-          int dataLen = getNullableInt(rs, 4, 0);
-          int charLen = getNullableInt(rs, 5, 0);
-          Integer precision = getNullableInteger(rs, 6);
-          Integer scale = getNullableInteger(rs, 7);
-          String remarks = rs.getString(8);
-          String nullableFlag = safeGetString(rs, 9);
-          String charUsed = safeGetString(rs, 10);
-          Long numRows = getNullableLong(rs, 11);
-          String tableType = safeGetString(rs, 12);
-          String tableComment = safeGetString(rs, 13);
-          String dataDefault = safeGetString(rs, 14);
-
-          if (colName == null || colName.isEmpty()) {
-            continue;
-          }
-
-          TableMeta meta = metaByRawTbl.get(tbl);
-          if (meta == null) {
-            meta = new TableMeta();
-            if (hasOwnerParam) {
-              meta.resolvedSchema = ownerParam;
-            }
-            metaByRawTbl.put(tbl, meta);
-          }
-          if (meta.tableType.isEmpty() && tableType != null && !tableType.trim().isEmpty()) {
-            meta.tableType = tableType.trim().toUpperCase(Locale.ROOT);
-          }
-          if (meta.estimatedRows == null && numRows != null && numRows.longValue() >= 0L) {
-            meta.estimatedRows = numRows;
-          }
-          if (meta.tableComment.isEmpty()
-              && tableComment != null
-              && !tableComment.trim().isEmpty()) {
-            meta.tableComment = tableComment.trim();
-          }
-
-          meta.totalColumns++;
-          if (meta.columns.size() >= MAX_META_COLUMNS) {
-            continue;
-          }
-
-          Boolean nullable = null;
-          if (nullableFlag != null && !nullableFlag.trim().isEmpty()) {
-            nullable = Boolean.valueOf(!"N".equalsIgnoreCase(nullableFlag.trim()));
-          }
-          String normalizedCharUsed =
-              charUsed == null ? "" : charUsed.trim().toUpperCase(Locale.ROOT);
-          String formattedType =
-              formatOracleType(dataType, dataLen, charLen, precision, scale, normalizedCharUsed);
-          String formattedDefault = normalizeDefaultSnippet(dataDefault);
-
-          meta.columns.put(
-              colName.toUpperCase(Locale.ROOT),
-              new ColMeta(
-                  colName, formattedType, remarks, nullable, formattedDefault, normalizedCharUsed));
+      try {
+        int idx = 1;
+        if (hasOwnerParam) {
+          ps.setString(idx++, ownerParam);
         }
+        for (String tblName : queryTableNames) {
+          ps.setString(idx++, tblName);
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String tbl = rs.getString(1);
+            if (tbl == null || tbl.isEmpty()) {
+              continue;
+            }
+            String colName = rs.getString(2);
+            String dataType = rs.getString(3);
+            int dataLen = getNullableInt(rs, 4, 0);
+            int charLen = getNullableInt(rs, 5, 0);
+            Integer precision = getNullableInteger(rs, 6);
+            Integer scale = getNullableInteger(rs, 7);
+            String remarks = includeComments ? rs.getString(8) : null;
+            String nullableFlag = safeGetString(rs, 9);
+            String charUsed = safeGetString(rs, 10);
+            Long numRows = getNullableLong(rs, 11);
+            String tableType = safeGetString(rs, 12);
+            String tableComment = includeComments ? safeGetString(rs, 13) : null;
+            int defaultLen = getNullableInt(rs, 14, 0);
+
+            if (colName == null || colName.isEmpty()) {
+              continue;
+            }
+
+            TableMeta meta = metaByRawTbl.get(tbl);
+            if (meta == null) {
+              meta = new TableMeta();
+              meta.commentsLoaded = includeComments;
+              if (hasOwnerParam) {
+                meta.resolvedSchema = ownerParam;
+              }
+              metaByRawTbl.put(tbl, meta);
+            }
+            if (meta.tableType.isEmpty() && tableType != null && !tableType.trim().isEmpty()) {
+              meta.tableType = tableType.trim().toUpperCase(Locale.ROOT);
+            }
+            if (meta.estimatedRows == null && numRows != null && numRows.longValue() >= 0L) {
+              meta.estimatedRows = numRows;
+            }
+            if (meta.tableComment.isEmpty()
+                && tableComment != null
+                && !tableComment.trim().isEmpty()) {
+              meta.tableComment = tableComment.trim();
+            }
+
+            meta.totalColumns++;
+            if (meta.columns.size() >= MAX_META_COLUMNS) {
+              continue;
+            }
+
+            if (defaultLen > 0) {
+              tablesWithDefaults.add(tbl);
+            }
+
+            Boolean nullable = null;
+            if (nullableFlag != null && !nullableFlag.trim().isEmpty()) {
+              nullable = Boolean.valueOf(!"N".equalsIgnoreCase(nullableFlag.trim()));
+            }
+            String normalizedCharUsed =
+                charUsed == null ? "" : charUsed.trim().toUpperCase(Locale.ROOT);
+            String formattedType =
+                formatOracleType(dataType, dataLen, charLen, precision, scale, normalizedCharUsed);
+
+            meta.columns.put(
+                colName.toUpperCase(Locale.ROOT),
+                new ColMeta(colName, formattedType, remarks, nullable, "", normalizedCharUsed));
+          }
+        }
+      } finally {
+        clearActiveStatement(ps);
       }
     }
 
@@ -1587,6 +1792,70 @@ public class McpMetadataInspector {
         for (TableRequest req : matchedReqs) {
           out.put(req.lookupKey(), meta);
         }
+      }
+    }
+
+    // Query #1b: Fetch LONG DATA_DEFAULT ONLY for tables that actually have DEFAULT_LENGTH > 0
+    if (!tablesWithDefaults.isEmpty()) {
+      List<String> defTables = new ArrayList<String>(tablesWithDefaults);
+      String defSql =
+          "SELECT TABLE_NAME, COLUMN_NAME, DATA_DEFAULT "
+              + "FROM ALL_TAB_COLUMNS "
+              + "WHERE OWNER = "
+              + ownerExpr
+              + " AND TABLE_NAME IN ("
+              + buildPlaceholders(defTables.size())
+              + ") "
+              + "AND DEFAULT_LENGTH IS NOT NULL";
+      try (PreparedStatement ps = con.prepareStatement(defSql)) {
+        applyDictStatementOptions(ps);
+        try {
+          int idx = 1;
+          if (hasOwnerParam) {
+            ps.setString(idx++, ownerParam);
+          }
+          for (String tblName : defTables) {
+            ps.setString(idx++, tblName);
+          }
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              String tbl = rs.getString(1);
+              String colName = rs.getString(2);
+              String dataDefault = safeGetString(rs, 3);
+              if (tbl == null || colName == null || dataDefault == null) {
+                continue;
+              }
+              String formattedDefault = normalizeDefaultSnippet(dataDefault);
+              if (formattedDefault.isEmpty()) {
+                continue;
+              }
+              TableMeta meta = metaByRawTbl.get(tbl);
+              if (meta == null) {
+                meta = foundByLowerTbl.get(tbl.toLowerCase(Locale.ROOT));
+              }
+              if (meta == null) {
+                continue;
+              }
+              String colKey = colName.toUpperCase(Locale.ROOT);
+              ColMeta existing = meta.columns.get(colKey);
+              if (existing != null) {
+                meta.columns.put(
+                    colKey,
+                    new ColMeta(
+                        existing.name,
+                        existing.type,
+                        existing.comment,
+                        existing.nullable,
+                        formattedDefault,
+                        existing.charUsed));
+              }
+            }
+          }
+        } finally {
+          clearActiveStatement(ps);
+        }
+      } catch (Exception e) {
+        log.debug("Oracle DATA_DEFAULT supplemental lookup skipped: {}", e.getMessage());
       }
     }
 
@@ -1629,68 +1898,72 @@ public class McpMetadataInspector {
 
       try (PreparedStatement ps = con.prepareStatement(pkAndIdxSql)) {
         applyDictStatementOptions(ps);
-        int idx = 1;
-        // Branch 1: PK
-        if (hasOwnerParam) {
-          ps.setString(idx++, ownerParam);
-          ps.setString(idx++, ownerParam);
-        }
-        for (String tblName : foundNames) {
-          ps.setString(idx++, tblName);
-        }
-        // Branch 2: Indexes
-        if (hasOwnerParam) {
-          ps.setString(idx++, ownerParam);
-          ps.setString(idx++, ownerParam);
-        }
-        for (String tblName : foundNames) {
-          ps.setString(idx++, tblName);
-        }
+        try {
+          int idx = 1;
+          // Branch 1: PK
+          if (hasOwnerParam) {
+            ps.setString(idx++, ownerParam);
+            ps.setString(idx++, ownerParam);
+          }
+          for (String tblName : foundNames) {
+            ps.setString(idx++, tblName);
+          }
+          // Branch 2: Indexes
+          if (hasOwnerParam) {
+            ps.setString(idx++, ownerParam);
+            ps.setString(idx++, ownerParam);
+          }
+          for (String tblName : foundNames) {
+            ps.setString(idx++, tblName);
+          }
 
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            String tbl = rs.getString(1);
-            String col = rs.getString(2);
-            if (tbl == null || col == null) {
-              continue;
-            }
-            String rowKind = safeGetString(rs, 3);
-            String objName = safeGetString(rs, 4);
-            String uniqueness = safeGetString(rs, 5);
-
-            TableMeta meta = metaByRawTbl.get(tbl);
-            if (meta == null) {
-              meta = foundByLowerTbl.get(tbl.toLowerCase(Locale.ROOT));
-            }
-            if (meta == null) {
-              continue;
-            }
-
-            if (rowKind == null || "P".equalsIgnoreCase(rowKind.trim())) {
-              if (!meta.primaryKeys.contains(col)) {
-                meta.primaryKeys.add(col);
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              String tbl = rs.getString(1);
+              String col = rs.getString(2);
+              if (tbl == null || col == null) {
+                continue;
               }
-            } else if ("I".equalsIgnoreCase(rowKind.trim())
-                && objName != null
-                && !objName.trim().isEmpty()) {
-              Map<String, IndexBuilder> byIdx = idxBuilders.get(meta);
-              if (byIdx == null) {
-                byIdx = new LinkedHashMap<String, IndexBuilder>();
-                idxBuilders.put(meta, byIdx);
+              String rowKind = safeGetString(rs, 3);
+              String objName = safeGetString(rs, 4);
+              String uniqueness = safeGetString(rs, 5);
+
+              TableMeta meta = metaByRawTbl.get(tbl);
+              if (meta == null) {
+                meta = foundByLowerTbl.get(tbl.toLowerCase(Locale.ROOT));
               }
-              IndexBuilder ib = byIdx.get(objName);
-              if (ib == null) {
-                if (byIdx.size() >= MAX_META_INDEXES) {
-                  continue;
+              if (meta == null) {
+                continue;
+              }
+
+              if (rowKind == null || "P".equalsIgnoreCase(rowKind.trim())) {
+                if (!meta.primaryKeys.contains(col)) {
+                  meta.primaryKeys.add(col);
                 }
-                ib = new IndexBuilder(objName, "UNIQUE".equalsIgnoreCase(uniqueness));
-                byIdx.put(objName, ib);
-              }
-              if (!ib.columns.contains(col)) {
-                ib.columns.add(col);
+              } else if ("I".equalsIgnoreCase(rowKind.trim())
+                  && objName != null
+                  && !objName.trim().isEmpty()) {
+                Map<String, IndexBuilder> byIdx = idxBuilders.get(meta);
+                if (byIdx == null) {
+                  byIdx = new LinkedHashMap<String, IndexBuilder>();
+                  idxBuilders.put(meta, byIdx);
+                }
+                IndexBuilder ib = byIdx.get(objName);
+                if (ib == null) {
+                  if (byIdx.size() >= MAX_META_INDEXES) {
+                    continue;
+                  }
+                  ib = new IndexBuilder(objName, "UNIQUE".equalsIgnoreCase(uniqueness));
+                  byIdx.put(objName, ib);
+                }
+                if (!ib.columns.contains(col)) {
+                  ib.columns.add(col);
+                }
               }
             }
           }
+        } finally {
+          clearActiveStatement(ps);
         }
       }
 
@@ -1713,7 +1986,14 @@ public class McpMetadataInspector {
     }
     if (!missingReqs.isEmpty() && synonymDepth < MAX_SYNONYM_DEPTH) {
       resolveOracleSynonyms(
-          con, explicitSchema, ownerParam, hasOwnerParam, missingReqs, out, synonymDepth);
+          con,
+          explicitSchema,
+          ownerParam,
+          hasOwnerParam,
+          missingReqs,
+          out,
+          synonymDepth,
+          includeComments);
     }
 
     return out;
@@ -1726,7 +2006,8 @@ public class McpMetadataInspector {
       boolean hasOwnerParam,
       List<TableRequest> missingReqs,
       Map<String, TableMeta> out,
-      int synonymDepth) {
+      int synonymDepth,
+      boolean includeComments) {
     boolean allowPublic = explicitSchema == null || explicitSchema.isEmpty();
     String ownerExpr = hasOwnerParam ? "?" : "SYS_CONTEXT('USERENV','CURRENT_SCHEMA')";
     String placeholders = buildPlaceholders(missingReqs.size());
@@ -1742,38 +2023,43 @@ public class McpMetadataInspector {
     Map<String, OracleSynonymInfo> bestBySynName = new LinkedHashMap<String, OracleSynonymInfo>();
     try (PreparedStatement ps = con.prepareStatement(synSql)) {
       applyDictStatementOptions(ps);
-      int idx = 1;
-      if (hasOwnerParam) {
-        ps.setString(idx++, ownerParam);
-      }
-      for (TableRequest req : missingReqs) {
-        ps.setString(idx++, req.tableQuoted ? req.rawTable : req.rawTable.toUpperCase(Locale.ROOT));
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String synOwner = rs.getString(1);
-          String synName = rs.getString(2);
-          String tblOwner = rs.getString(3);
-          String tblName = rs.getString(4);
-          String dbLink = rs.getString(5);
-          if (synName == null || tblName == null || tblName.trim().isEmpty()) {
-            continue;
-          }
-          boolean isPublic = "PUBLIC".equalsIgnoreCase(synOwner);
-          OracleSynonymInfo existing = bestBySynName.get(synName);
-          // Prefer private schema synonym over PUBLIC synonym
-          if (existing == null || (existing.isPublic && !isPublic)) {
-            bestBySynName.put(
-                synName,
-                new OracleSynonymInfo(
-                    synOwner,
-                    synName,
-                    tblOwner == null ? "" : tblOwner.trim(),
-                    tblName.trim(),
-                    dbLink == null ? "" : dbLink.trim(),
-                    isPublic));
+      try {
+        int idx = 1;
+        if (hasOwnerParam) {
+          ps.setString(idx++, ownerParam);
+        }
+        for (TableRequest req : missingReqs) {
+          ps.setString(
+              idx++, req.tableQuoted ? req.rawTable : req.rawTable.toUpperCase(Locale.ROOT));
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String synOwner = rs.getString(1);
+            String synName = rs.getString(2);
+            String tblOwner = rs.getString(3);
+            String tblName = rs.getString(4);
+            String dbLink = rs.getString(5);
+            if (synName == null || tblName == null || tblName.trim().isEmpty()) {
+              continue;
+            }
+            boolean isPublic = "PUBLIC".equalsIgnoreCase(synOwner);
+            OracleSynonymInfo existing = bestBySynName.get(synName);
+            // Prefer private schema synonym over PUBLIC synonym
+            if (existing == null || (existing.isPublic && !isPublic)) {
+              bestBySynName.put(
+                  synName,
+                  new OracleSynonymInfo(
+                      synOwner,
+                      synName,
+                      tblOwner == null ? "" : tblOwner.trim(),
+                      tblName.trim(),
+                      dbLink == null ? "" : dbLink.trim(),
+                      isPublic));
+            }
           }
         }
+      } finally {
+        clearActiveStatement(ps);
       }
     } catch (Exception e) {
       log.debug("Oracle ALL_SYNONYMS lookup skipped: {}", e.getMessage());
@@ -1832,7 +2118,8 @@ public class McpMetadataInspector {
       }
       try {
         Map<String, TableMeta> resolved =
-            batchLoadOracle(con, targetOwner, true, null, targetReqs, synonymDepth + 1);
+            batchLoadOracle(
+                con, targetOwner, true, null, targetReqs, synonymDepth + 1, includeComments);
         for (SynonymTargetLink link : links) {
           TableMeta targetMeta = resolved.get(link.targetReq.lookupKey());
           if (targetMeta != null) {
@@ -1944,106 +2231,110 @@ public class McpMetadataInspector {
 
     try (PreparedStatement ps = con.prepareStatement(colSql)) {
       applyDictStatementOptions(ps);
-      int idx = 1;
-      if (hasExplicitSchema) {
-        ps.setString(idx++, schemaParam);
-      }
-      for (String tblName : queryTableNames) {
-        ps.setString(idx++, tblName);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String tbl = rs.getString(1);
-          if (tbl == null || tbl.isEmpty()) {
-            continue;
-          }
-          String colName = rs.getString(2);
-          if (colName == null || colName.isEmpty()) {
-            continue;
-          }
-          String udtName = rs.getString(3);
-          String formattedTypeOrDataType = rs.getString(4);
-          int legacyCharLen = getNullableInt(rs, 5, 0);
-          int legacyNumPrec = getNullableInt(rs, 6, 0);
-          int legacyNumScale = getNullableInt(rs, 7, 0);
-          String remarks = rs.getString(8);
-          Boolean isNullable = getNullableBoolean(rs, 9);
-          String colDefault = safeGetString(rs, 10);
-          String relkind = safeGetString(rs, 11);
-          Long estRows = getNullableLong(rs, 12);
-          String schemaName = safeGetString(rs, 13);
-          String tableComment = safeGetString(rs, 14);
-          String searchPathCsv = safeGetString(rs, 15);
+      try {
+        int idx = 1;
+        if (hasExplicitSchema) {
+          ps.setString(idx++, schemaParam);
+        }
+        for (String tblName : queryTableNames) {
+          ps.setString(idx++, tblName);
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String tbl = rs.getString(1);
+            if (tbl == null || tbl.isEmpty()) {
+              continue;
+            }
+            String colName = rs.getString(2);
+            if (colName == null || colName.isEmpty()) {
+              continue;
+            }
+            String udtName = rs.getString(3);
+            String formattedTypeOrDataType = rs.getString(4);
+            int legacyCharLen = getNullableInt(rs, 5, 0);
+            int legacyNumPrec = getNullableInt(rs, 6, 0);
+            int legacyNumScale = getNullableInt(rs, 7, 0);
+            String remarks = rs.getString(8);
+            Boolean isNullable = getNullableBoolean(rs, 9);
+            String colDefault = safeGetString(rs, 10);
+            String relkind = safeGetString(rs, 11);
+            Long estRows = getNullableLong(rs, 12);
+            String schemaName = safeGetString(rs, 13);
+            String tableComment = safeGetString(rs, 14);
+            String searchPathCsv = safeGetString(rs, 15);
 
-          if (searchPathRanks.isEmpty() && searchPathCsv != null && !searchPathCsv.trim().isEmpty()) {
-            String[] spParts = searchPathCsv.split(",");
-            for (int r = 0; r < spParts.length; r++) {
-              String sp = spParts[r].trim();
-              if (!sp.isEmpty() && !searchPathRanks.containsKey(sp)) {
-                searchPathRanks.put(sp, Integer.valueOf(r));
+            if (searchPathRanks.isEmpty() && searchPathCsv != null && !searchPathCsv.trim().isEmpty()) {
+              String[] spParts = searchPathCsv.split(",");
+              for (int r = 0; r < spParts.length; r++) {
+                String sp = spParts[r].trim();
+                if (!sp.isEmpty() && !searchPathRanks.containsKey(sp)) {
+                  searchPathRanks.put(sp, Integer.valueOf(r));
+                }
               }
             }
-          }
 
-          boolean isPgCatalogRow = (relkind != null || schemaName != null);
-          if (!isPgCatalogRow) {
-            legacyMockMode = true;
-          }
-          String effectiveSchema =
-              schemaName != null
-                  ? schemaName
-                  : (hasExplicitSchema
-                      ? schemaParam
-                      : (defaultSchemaLower == null ? "" : defaultSchemaLower));
-
-          Map<String, TableMeta> tablesInSchema = bySchemaAndTable.get(effectiveSchema);
-          if (tablesInSchema == null) {
-            tablesInSchema = new LinkedHashMap<String, TableMeta>();
-            bySchemaAndTable.put(effectiveSchema, tablesInSchema);
-          }
-          TableMeta meta = tablesInSchema.get(tbl);
-          if (meta == null) {
-            meta = new TableMeta();
-            meta.resolvedSchema = effectiveSchema;
-            if (relkind != null) {
-              meta.tableType = mapPgRelkind(relkind);
+            boolean isPgCatalogRow = (relkind != null || schemaName != null);
+            if (!isPgCatalogRow) {
+              legacyMockMode = true;
             }
-            if (estRows != null && estRows.longValue() >= 0L) {
-              meta.estimatedRows = estRows;
+            String effectiveSchema =
+                schemaName != null
+                    ? schemaName
+                    : (hasExplicitSchema
+                        ? schemaParam
+                        : (defaultSchemaLower == null ? "" : defaultSchemaLower));
+
+            Map<String, TableMeta> tablesInSchema = bySchemaAndTable.get(effectiveSchema);
+            if (tablesInSchema == null) {
+              tablesInSchema = new LinkedHashMap<String, TableMeta>();
+              bySchemaAndTable.put(effectiveSchema, tablesInSchema);
             }
-            if (tableComment != null && !tableComment.trim().isEmpty()) {
-              meta.tableComment = tableComment.trim();
+            TableMeta meta = tablesInSchema.get(tbl);
+            if (meta == null) {
+              meta = new TableMeta();
+              meta.resolvedSchema = effectiveSchema;
+              if (relkind != null) {
+                meta.tableType = mapPgRelkind(relkind);
+              }
+              if (estRows != null && estRows.longValue() >= 0L) {
+                meta.estimatedRows = estRows;
+              }
+              if (tableComment != null && !tableComment.trim().isEmpty()) {
+                meta.tableComment = tableComment.trim();
+              }
+              tablesInSchema.put(tbl, meta);
             }
-            tablesInSchema.put(tbl, meta);
-          }
 
-          meta.totalColumns++;
-          if (meta.columns.size() >= MAX_META_COLUMNS) {
-            continue;
-          }
+            meta.totalColumns++;
+            if (meta.columns.size() >= MAX_META_COLUMNS) {
+              continue;
+            }
 
-          String finalType;
-          if (isPgCatalogRow && formattedTypeOrDataType != null && !formattedTypeOrDataType.trim().isEmpty()) {
-            finalType = formattedTypeOrDataType.trim();
-          } else {
-            String effectiveType =
-                (udtName != null && !udtName.trim().isEmpty()) ? udtName : formattedTypeOrDataType;
-            String upperType =
-                effectiveType == null ? "" : effectiveType.trim().toUpperCase(Locale.ROOT);
-            int size =
-                (upperType.contains("NUMBER")
-                        || upperType.contains("NUMERIC")
-                        || upperType.contains("DECIMAL"))
-                    ? legacyNumPrec
-                    : legacyCharLen;
-            finalType = formatTypeWithSize(effectiveType, size, legacyNumScale);
-          }
+            String finalType;
+            if (isPgCatalogRow && formattedTypeOrDataType != null && !formattedTypeOrDataType.trim().isEmpty()) {
+              finalType = formattedTypeOrDataType.trim();
+            } else {
+              String effectiveType =
+                  (udtName != null && !udtName.trim().isEmpty()) ? udtName : formattedTypeOrDataType;
+              String upperType =
+                  effectiveType == null ? "" : effectiveType.trim().toUpperCase(Locale.ROOT);
+              int size =
+                  (upperType.contains("NUMBER")
+                          || upperType.contains("NUMERIC")
+                          || upperType.contains("DECIMAL"))
+                      ? legacyNumPrec
+                      : legacyCharLen;
+              finalType = formatTypeWithSize(effectiveType, size, legacyNumScale);
+            }
 
-          String formattedDefault = normalizeDefaultSnippet(colDefault);
-          meta.columns.put(
-              colName.toUpperCase(Locale.ROOT),
-              new ColMeta(colName, finalType, remarks, isNullable, formattedDefault, ""));
+            String formattedDefault = normalizeDefaultSnippet(colDefault);
+            meta.columns.put(
+                colName.toUpperCase(Locale.ROOT),
+                new ColMeta(colName, finalType, remarks, isNullable, formattedDefault, ""));
+          }
         }
+      } finally {
+        clearActiveStatement(ps);
       }
     }
 
@@ -2118,70 +2409,74 @@ public class McpMetadataInspector {
 
       try (PreparedStatement ps = con.prepareStatement(pkAndIdxSql)) {
         applyDictStatementOptions(ps);
-        int idx = 1;
-        if (filterByMatchedSchemas) {
-          for (String sch : matchedSchemas) {
-            ps.setString(idx++, sch);
+        try {
+          int idx = 1;
+          if (filterByMatchedSchemas) {
+            for (String sch : matchedSchemas) {
+              ps.setString(idx++, sch);
+            }
+          } else if (hasExplicitSchema) {
+            ps.setString(idx++, schemaParam);
           }
-        } else if (hasExplicitSchema) {
-          ps.setString(idx++, schemaParam);
-        }
-        for (String tbl : matchedTables) {
-          ps.setString(idx++, tbl);
-        }
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            String tbl = rs.getString(1);
-            String col = rs.getString(2);
-            int attnum = rs.getInt(3);
-            String indkeyText = rs.getString(4);
-            Boolean isPrimaryObj = getNullableBoolean(rs, 5);
-            Boolean isUniqueObj = getNullableBoolean(rs, 6);
-            String indexName = safeGetString(rs, 7);
-            String schemaName = safeGetString(rs, 8);
-            if (tbl == null || col == null) {
-              continue;
-            }
-            TableMeta meta = winningByExactTable.get(tbl);
-            if (meta == null) {
-              meta = winningByLowerTable.get(tbl.toLowerCase(Locale.ROOT));
-            }
-            if (meta == null) {
-              continue;
-            }
-            if (!legacyMockMode
-                && schemaName != null
-                && !schemaName.isEmpty()
-                && meta.resolvedSchema != null
-                && !meta.resolvedSchema.isEmpty()
-                && !meta.resolvedSchema.equals(schemaName)) {
-              continue;
-            }
+          for (String tbl : matchedTables) {
+            ps.setString(idx++, tbl);
+          }
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              String tbl = rs.getString(1);
+              String col = rs.getString(2);
+              int attnum = rs.getInt(3);
+              String indkeyText = rs.getString(4);
+              Boolean isPrimaryObj = getNullableBoolean(rs, 5);
+              Boolean isUniqueObj = getNullableBoolean(rs, 6);
+              String indexName = safeGetString(rs, 7);
+              String schemaName = safeGetString(rs, 8);
+              if (tbl == null || col == null) {
+                continue;
+              }
+              TableMeta meta = winningByExactTable.get(tbl);
+              if (meta == null) {
+                meta = winningByLowerTable.get(tbl.toLowerCase(Locale.ROOT));
+              }
+              if (meta == null) {
+                continue;
+              }
+              if (!legacyMockMode
+                  && schemaName != null
+                  && !schemaName.isEmpty()
+                  && meta.resolvedSchema != null
+                  && !meta.resolvedSchema.isEmpty()
+                  && !meta.resolvedSchema.equals(schemaName)) {
+                continue;
+              }
 
-            boolean isPrimary =
-                isPrimaryObj != null ? isPrimaryObj.booleanValue() : (indexName == null);
-            boolean isUnique =
-                isUniqueObj != null ? isUniqueObj.booleanValue() : isPrimary;
-            String collectorKey =
-                isPrimary
-                    ? "__PRIMARY__"
-                    : (indexName == null || indexName.isEmpty() ? "__IDX__" : indexName);
+              boolean isPrimary =
+                  isPrimaryObj != null ? isPrimaryObj.booleanValue() : (indexName == null);
+              boolean isUnique =
+                  isUniqueObj != null ? isUniqueObj.booleanValue() : isPrimary;
+              String collectorKey =
+                  isPrimary
+                      ? "__PRIMARY__"
+                      : (indexName == null || indexName.isEmpty() ? "__IDX__" : indexName);
 
-            Map<String, PgIndexCollector> byIndex = collectors.get(meta);
-            if (byIndex == null) {
-              byIndex = new LinkedHashMap<String, PgIndexCollector>();
-              collectors.put(meta, byIndex);
-            }
-            PgIndexCollector collector = byIndex.get(collectorKey);
-            if (collector == null) {
-              collector = new PgIndexCollector(indexName == null ? "" : indexName, isPrimary, isUnique);
-              byIndex.put(collectorKey, collector);
-            }
-            collector.byAttnum.put(Integer.valueOf(attnum), col);
-            if (indkeyText != null && collector.indkeyText == null) {
-              collector.indkeyText = indkeyText;
+              Map<String, PgIndexCollector> byIndex = collectors.get(meta);
+              if (byIndex == null) {
+                byIndex = new LinkedHashMap<String, PgIndexCollector>();
+                collectors.put(meta, byIndex);
+              }
+              PgIndexCollector collector = byIndex.get(collectorKey);
+              if (collector == null) {
+                collector = new PgIndexCollector(indexName == null ? "" : indexName, isPrimary, isUnique);
+                byIndex.put(collectorKey, collector);
+              }
+              collector.byAttnum.put(Integer.valueOf(attnum), col);
+              if (indkeyText != null && collector.indkeyText == null) {
+                collector.indkeyText = indkeyText;
+              }
             }
           }
+        } finally {
+          clearActiveStatement(ps);
         }
       }
 
@@ -2257,47 +2552,51 @@ public class McpMetadataInspector {
 
     try (PreparedStatement ps = con.prepareStatement(synSql)) {
       applyDictStatementOptions(ps);
-      int idx = 1;
-      if (hasExplicitSchema) {
-        ps.setString(idx++, schemaParam);
-      }
-      for (TableRequest req : missingReqs) {
-        ps.setString(idx++, req.tableQuoted ? req.rawTable : req.rawTable.toLowerCase(Locale.ROOT));
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String synName = rs.getString(1);
-          String synSchema = rs.getString(2);
-          String objSchema = rs.getString(3);
-          String objName = rs.getString(4);
-          String spCsv = safeGetString(rs, 5);
-          if (synName == null || objName == null || objName.trim().isEmpty()) {
-            continue;
-          }
-          if (spRanks.isEmpty() && spCsv != null && !spCsv.trim().isEmpty()) {
-            String[] parts = spCsv.split(",");
-            for (int r = 0; r < parts.length; r++) {
-              String p = parts[r].trim();
-              if (!p.isEmpty() && !spRanks.containsKey(p)) {
-                spRanks.put(p, Integer.valueOf(r));
+      try {
+        int idx = 1;
+        if (hasExplicitSchema) {
+          ps.setString(idx++, schemaParam);
+        }
+        for (TableRequest req : missingReqs) {
+          ps.setString(idx++, req.tableQuoted ? req.rawTable : req.rawTable.toLowerCase(Locale.ROOT));
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String synName = rs.getString(1);
+            String synSchema = rs.getString(2);
+            String objSchema = rs.getString(3);
+            String objName = rs.getString(4);
+            String spCsv = safeGetString(rs, 5);
+            if (synName == null || objName == null || objName.trim().isEmpty()) {
+              continue;
+            }
+            if (spRanks.isEmpty() && spCsv != null && !spCsv.trim().isEmpty()) {
+              String[] parts = spCsv.split(",");
+              for (int r = 0; r < parts.length; r++) {
+                String p = parts[r].trim();
+                if (!p.isEmpty() && !spRanks.containsKey(p)) {
+                  spRanks.put(p, Integer.valueOf(r));
+                }
               }
             }
-          }
-          int rank =
-              synSchema != null && spRanks.containsKey(synSchema)
-                  ? spRanks.get(synSchema).intValue()
-                  : 999999;
-          Integer cur = bestRankBySyn.get(synName);
-          if (cur == null || rank < cur.intValue()) {
-            bestRankBySyn.put(synName, Integer.valueOf(rank));
-            bestBySyn.put(
-                synName,
-                new PgSynonymInfo(
-                    synName,
-                    objSchema == null ? "" : objSchema.trim(),
-                    objName.trim()));
+            int rank =
+                synSchema != null && spRanks.containsKey(synSchema)
+                    ? spRanks.get(synSchema).intValue()
+                    : 999999;
+            Integer cur = bestRankBySyn.get(synName);
+            if (cur == null || rank < cur.intValue()) {
+              bestRankBySyn.put(synName, Integer.valueOf(rank));
+              bestBySyn.put(
+                  synName,
+                  new PgSynonymInfo(
+                      synName,
+                      objSchema == null ? "" : objSchema.trim(),
+                      objName.trim()));
+            }
           }
         }
+      } finally {
+        clearActiveStatement(ps);
       }
       if (inTx && sp != null) {
         try {
@@ -2432,6 +2731,10 @@ public class McpMetadataInspector {
   }
 
   private static void applyDictStatementOptions(PreparedStatement ps) {
+    SideCancelContext cancelCtx = ACTIVE_CANCEL_CTX.get();
+    if (cancelCtx != null) {
+      cancelCtx.setStatement(ps);
+    }
     try {
       ps.setQueryTimeout(DICT_QUERY_TIMEOUT_SEC);
     } catch (Throwable ignored) {
@@ -2439,6 +2742,13 @@ public class McpMetadataInspector {
     try {
       ps.setFetchSize(DICT_FETCH_SIZE);
     } catch (Throwable ignored) {
+    }
+  }
+
+  private static void clearActiveStatement(PreparedStatement ps) {
+    SideCancelContext cancelCtx = ACTIVE_CANCEL_CTX.get();
+    if (cancelCtx != null) {
+      cancelCtx.clearStatement(ps);
     }
   }
 
@@ -2568,7 +2878,12 @@ public class McpMetadataInspector {
   }
 
   private static String buildFlightKey(
-      String sourceId, String epochKey, String schemaScope, String tableKey, boolean refresh) {
+      String sourceId,
+      String epochKey,
+      String schemaScope,
+      String tableKey,
+      boolean refresh,
+      boolean includeComments) {
     return sourceId
         + "|"
         + epochKey
@@ -2576,10 +2891,11 @@ public class McpMetadataInspector {
         + (schemaScope == null ? "" : schemaScope)
         + "|"
         + (tableKey == null ? "" : tableKey)
+        + (includeComments ? "|cmt" : "")
         + (refresh ? "|refresh" : "");
   }
 
-  private TableMeta getCachedMeta(String key) {
+  private TableMeta getCachedMeta(String key, boolean requireComments) {
     CachedMeta entry = metaCache.get(key);
     if (entry == null) {
       return null;
@@ -2587,6 +2903,9 @@ public class McpMetadataInspector {
     long now = System.currentTimeMillis();
     if (isMetaExpired(entry, now)) {
       metaCache.remove(key, entry);
+      return null;
+    }
+    if (requireComments && !entry.negative && entry.meta != null && !entry.meta.commentsLoaded) {
       return null;
     }
     entry.lastAccessAt = now;
@@ -3518,9 +3837,9 @@ public class McpMetadataInspector {
             "TIMESTAMP 小数秒精度变小(" + oraP + "->" + gauP + ")");
       }
       return new TypeCompareResult(
-          DiffCategory.INCOMPATIBLE,
-          "high",
-          "TIMESTAMP 精度不一致(" + oraP + " vs " + gauP + ")");
+          DiffCategory.DIALECT_EQUIVALENT,
+          "info",
+          "TIMESTAMP 小数秒精度安全扩宽(" + oraP + "->" + gauP + ")");
     }
 
     // 9. TIMESTAMP WITH TIME ZONE family
@@ -3537,9 +3856,9 @@ public class McpMetadataInspector {
             "TIMESTAMPTZ 精度变小(" + oraP + "->" + gauP + ")");
       }
       return new TypeCompareResult(
-          DiffCategory.INCOMPATIBLE,
-          "high",
-          "TIMESTAMPTZ 精度不一致(" + oraP + " vs " + gauP + ")");
+          DiffCategory.DIALECT_EQUIVALENT,
+          "info",
+          "TIMESTAMPTZ 精度安全扩宽(" + oraP + "->" + gauP + ")");
     }
 
     // 10. BOOLEAN / UUID / JSON / XML
@@ -3607,10 +3926,32 @@ public class McpMetadataInspector {
             "warning",
             "小数标度变小(scale " + oraScale + "->" + gauScale + ")");
       }
+      if (ora.precision != null && gau.precision != null) {
+        int oraIntDigits = ora.precision.intValue() - oraScale;
+        int gauIntDigits = gau.precision.intValue() - gauScale;
+        if (gauIntDigits >= oraIntDigits) {
+          return new TypeCompareResult(
+              DiffCategory.PRECISION_WIDEN,
+              "warning",
+              "小数标度扩宽(scale " + oraScale + "->" + gauScale + "，整数位未缩窄)");
+        }
+        return new TypeCompareResult(
+            DiffCategory.PRECISION_SHRINK,
+            "warning",
+            "整数位宽变小("
+                + oraIntDigits
+                + "->"
+                + gauIntDigits
+                + ")且小数标度变化(scale "
+                + oraScale
+                + "->"
+                + gauScale
+                + ")");
+      }
       return new TypeCompareResult(
-          DiffCategory.INCOMPATIBLE,
-          "high",
-          "小数标度不一致(scale " + oraScale + " vs " + gauScale + ")");
+          DiffCategory.PRECISION_WIDEN,
+          "warning",
+          "小数标度扩宽(scale " + oraScale + "->" + gauScale + ")");
     }
 
     // Same scale (both 0 or both equal non-zero)
@@ -4629,6 +4970,7 @@ public class McpMetadataInspector {
   enum DiffCategory {
     EXACT("exact"),
     DIALECT_EQUIVALENT("dialectEquivalent"),
+    PRECISION_WIDEN("precisionWiden"),
     PRECISION_SHRINK("precisionShrink"),
     INCOMPATIBLE("incompatible");
 
@@ -4693,6 +5035,7 @@ public class McpMetadataInspector {
     boolean hasActionableDiff() {
       return typeCategory == DiffCategory.INCOMPATIBLE
           || typeCategory == DiffCategory.PRECISION_SHRINK
+          || typeCategory == DiffCategory.PRECISION_WIDEN
           || nullabilityDiff
           || defaultDiff;
     }
@@ -4703,7 +5046,8 @@ public class McpMetadataInspector {
 
     String primaryCategory() {
       if (typeCategory == DiffCategory.INCOMPATIBLE
-          || typeCategory == DiffCategory.PRECISION_SHRINK) {
+          || typeCategory == DiffCategory.PRECISION_SHRINK
+          || typeCategory == DiffCategory.PRECISION_WIDEN) {
         return typeCategory.label;
       }
       if (nullabilityDiff) {
@@ -4733,6 +5077,56 @@ public class McpMetadataInspector {
 
     void completeExceptionally(Throwable t) {
       setException(t);
+    }
+  }
+
+  private static final class SideCancelContext {
+    final AtomicReference<Connection> connRef = new AtomicReference<Connection>();
+    final AtomicReference<PreparedStatement> stmtRef = new AtomicReference<PreparedStatement>();
+    final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+    void setConnection(Connection con) {
+      connRef.set(con);
+      if (cancelled.get() && con != null) {
+        JdbcConnectionManager.markPoisoned(con);
+      }
+    }
+
+    void clearConnection() {
+      connRef.set(null);
+    }
+
+    void setStatement(PreparedStatement ps) {
+      stmtRef.set(ps);
+      if (cancelled.get() && ps != null) {
+        try {
+          ps.cancel();
+        } catch (Throwable ignored) {
+        }
+      }
+    }
+
+    void clearStatement(PreparedStatement ps) {
+      stmtRef.compareAndSet(ps, null);
+    }
+
+    boolean isCancelled() {
+      return cancelled.get();
+    }
+
+    void cancelAndPoison() {
+      cancelled.set(true);
+      PreparedStatement ps = stmtRef.get();
+      if (ps != null) {
+        try {
+          ps.cancel();
+        } catch (Throwable ignored) {
+        }
+      }
+      Connection con = connRef.get();
+      if (con != null) {
+        JdbcConnectionManager.markPoisoned(con);
+      }
     }
   }
 
@@ -4983,6 +5377,7 @@ public class McpMetadataInspector {
     public String synonymTarget = "";
     public String dbLink = "";
     public boolean notFound = false;
+    public boolean commentsLoaded = true;
 
     public int effectiveTotalColumns() {
       return Math.max(totalColumns, columns.size());

@@ -16,6 +16,7 @@ public class MigrationProperties {
   private int queryTimeoutSeconds = 30;
   private int sampleTimeoutSeconds = 8;
   private String pdfFont = "";
+  private String mcpAllowedOrigins = "";
 
   public String getVersion() {
     return version;
@@ -71,6 +72,14 @@ public class MigrationProperties {
 
   public void setPdfFont(String pdfFont) {
     this.pdfFont = pdfFont;
+  }
+
+  public String getMcpAllowedOrigins() {
+    return mcpAllowedOrigins;
+  }
+
+  public void setMcpAllowedOrigins(String mcpAllowedOrigins) {
+    this.mcpAllowedOrigins = mcpAllowedOrigins == null ? "" : mcpAllowedOrigins;
   }
 
   public Path getRootPath() {

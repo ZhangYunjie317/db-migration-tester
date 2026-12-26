@@ -1,5 +1,7 @@
 package com.dbmigration.tester.controller;
 
+import com.dbmigration.tester.config.McpCorsFilter;
+import com.dbmigration.tester.config.MigrationProperties;
 import com.dbmigration.tester.mcp.McpBridgeService;
 import com.dbmigration.tester.mcp.McpSanitizer;
 import com.dbmigration.tester.util.JsonUtil;
@@ -14,11 +16,12 @@ import java.util.Locale;
 import javax.servlet.DispatcherType;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.lang.Nullable;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -30,9 +33,17 @@ public class McpController {
     private static final String ATTR_SSE_BODY = McpController.class.getName() + ".SSE_BODY";
 
     private final McpBridgeService mcpBridgeService;
+    private final MigrationProperties migrationProperties;
 
     public McpController(McpBridgeService mcpBridgeService) {
+        this(mcpBridgeService, null);
+    }
+
+    @Autowired
+    public McpController(
+            McpBridgeService mcpBridgeService, @Nullable MigrationProperties migrationProperties) {
         this.mcpBridgeService = mcpBridgeService;
+        this.migrationProperties = migrationProperties;
     }
 
     @RequestMapping("/mcp")
@@ -45,6 +56,10 @@ public class McpController {
             ResponseEntity<?> precheckErr = validateBrowserCsrf(request);
             if (precheckErr != null) {
                 return precheckErr;
+            }
+            ResponseEntity<?> originErr = validateOrigin(request);
+            if (originErr != null) {
+                return originErr;
             }
             BodyReadResult read = readPostBody(request);
             if (read.errorResponse != null) {
@@ -102,11 +117,20 @@ public class McpController {
             if (csrfErr != null) {
                 return csrfErr;
             }
+            ResponseEntity<?> originErr = validateOrigin(request);
+            if (originErr != null) {
+                return originErr;
+            }
             BodyReadResult read = readPostBody(request);
             if (read.errorResponse != null) {
                 return read.errorResponse;
             }
             body = read.body;
+        } else {
+            ResponseEntity<?> originErr = validateOrigin(request);
+            if (originErr != null) {
+                return originErr;
+            }
         }
         return executeSyncMcp(request, body);
     }
@@ -163,6 +187,24 @@ public class McpController {
         HttpHeaders headers = buildCorsHeaders(request);
         headers.set(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE);
         return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
+                .headers(headers)
+                .body(buildJsonRpcErrorJson(null, -32600, msg));
+    }
+
+    private ResponseEntity<?> validateOrigin(HttpServletRequest request) {
+        String origin = McpCorsFilter.normalizeOrigin(request != null ? request.getHeader("Origin") : null);
+        if (McpCorsFilter.isTrustedOrigin(origin, request, migrationProperties)) {
+            return null;
+        }
+        String msg = "Forbidden: untrusted Origin";
+        try {
+            mcpBridgeService.recordProtocolErrorAudit(request, -32600, msg, "untrusted_origin");
+        } catch (Throwable ignored) {
+        }
+        HttpHeaders headers = new HttpHeaders();
+        headers.set(HttpHeaders.VARY, "Origin");
+        headers.set(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE);
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .headers(headers)
                 .body(buildJsonRpcErrorJson(null, -32600, msg));
     }
@@ -234,7 +276,11 @@ public class McpController {
         return lower.contains("text/event-stream");
     }
 
-    private static ResponseEntity<byte[]> buildPreflightResponse(HttpServletRequest request) {
+    private ResponseEntity<?> buildPreflightResponse(HttpServletRequest request) {
+        ResponseEntity<?> originErr = validateOrigin(request);
+        if (originErr != null) {
+            return originErr;
+        }
         HttpHeaders headers = buildCorsHeaders(request);
         headers.set("Access-Control-Max-Age", "600");
         headers.set(
@@ -243,7 +289,7 @@ public class McpController {
         return ResponseEntity.noContent().headers(headers).build();
     }
 
-    private static ResponseEntity<byte[]> withCorsHeaders(
+    private ResponseEntity<byte[]> withCorsHeaders(
             ResponseEntity<byte[]> resp, HttpServletRequest request) {
         if (resp == null) {
             return null;
@@ -254,20 +300,24 @@ public class McpController {
         return ResponseEntity.status(resp.getStatusCode()).headers(headers).body(resp.getBody());
     }
 
-    private static HttpHeaders buildCorsHeaders(HttpServletRequest request) {
+    private HttpHeaders buildCorsHeaders(HttpServletRequest request) {
         HttpHeaders headers = new HttpHeaders();
         applyCorsHeaders(headers, request);
         return headers;
     }
 
-    private static void applyCorsHeaders(HttpHeaders headers, HttpServletRequest request) {
-        String origin = request != null ? request.getHeader("Origin") : null;
-        if (origin != null) {
-            origin = origin.replace("\r", "").replace("\n", "").trim();
+    private void applyCorsHeaders(HttpHeaders headers, HttpServletRequest request) {
+        String origin =
+                McpCorsFilter.normalizeOrigin(request != null ? request.getHeader("Origin") : null);
+        if (!origin.isEmpty()
+                && !McpCorsFilter.isTrustedOrigin(origin, request, migrationProperties)) {
+            headers.remove("Access-Control-Allow-Origin");
+            if (!headers.containsKey(HttpHeaders.VARY)) {
+                headers.set(HttpHeaders.VARY, "Origin");
+            }
+            return;
         }
-        headers.set(
-                "Access-Control-Allow-Origin",
-                (origin != null && !origin.isEmpty()) ? origin : "*");
+        headers.set("Access-Control-Allow-Origin", !origin.isEmpty() ? origin : "*");
         headers.set("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS");
         headers.set(
                 "Access-Control-Allow-Headers",

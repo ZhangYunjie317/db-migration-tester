@@ -18,6 +18,11 @@ vi.mock('../src/api/client', async () => {
 import { ConfirmProvider } from '../src/components/ui';
 import { parseExact } from '../src/utils/jsonExact';
 import McpPage, { estimateTokens, getNextBudgetStep } from '../src/pages/McpPage';
+import {
+  formatMcpProbeHttpError,
+  getSoftFailHint,
+  mergeLightweightMcp,
+} from '../src/components/mcp/mcpUtils';
 import ResourceMonitorDrawer from '../src/components/ResourceMonitorDrawer';
 
 const noopRunAction = async (_key, fn) => fn();
@@ -1128,12 +1133,15 @@ describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选
       );
     });
 
-    // 7. Manual refresh sends { includeSchemas: false }
+    // 7. Manual refresh sends { includeSchemas: false, includeAudit: false }
     onRefreshMcp.mockClear();
     onFetchMcpAudit.mockClear();
     await user.click(screen.getByRole('button', { name: /^刷新$/ }));
     await waitFor(() => {
-      expect(onRefreshMcp).toHaveBeenCalledWith({ includeSchemas: false });
+      expect(onRefreshMcp).toHaveBeenCalledWith({
+        includeSchemas: false,
+        includeAudit: false,
+      });
       expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
     });
 
@@ -2374,5 +2382,177 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('Tab 3 手动刷新与 5s 自动刷新调用 onRefreshMcp 均携带 { includeSchemas: false, includeAudit: false }，避免重复 H2 审计聚合', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const onRefreshMcp = vi.fn().mockResolvedValue({});
+    const onFetchMcpAudit = vi.fn().mockResolvedValue({
+      items: [
+        {
+          seq: 201,
+          time: '2026-12-26 16:00:00',
+          tool: 'get_table_metadata',
+          status: 'soft_fail',
+          ok: false,
+          ms: 140,
+          responseChars: 680,
+          errorCategory: 'METADATA_DEGRADED',
+          error: '目标端表元数据降级：仅返回源端字段结构',
+        },
+      ],
+      total: 1,
+      summary: {
+        total: 1,
+        okCount: 0,
+        softFailCount: 1,
+        errorCount: 0,
+        truncatedCount: 0,
+        fallbackCount: 0,
+        avgMs: 140,
+        maxMs: 140,
+        totalTokens: 290,
+      },
+      byTool: [],
+    });
+
+    try {
+      render(
+        <StatefulMcpHost
+          initialMcp={createSampleMcp()}
+          onRefreshMcp={onRefreshMcp}
+          onFetchMcpAudit={onFetchMcpAudit}
+        />,
+      );
+
+      await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+      await waitFor(() => {
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+      });
+
+      // Soft-fail diagnostic summary & inline error details rendered clearly
+      expect(
+        screen.getByText(/业务软失败（如批量校验未通过、参数采样未命中、EXPLAIN 报错或单侧\/内嵌元数据降级）/),
+      ).toBeInTheDocument();
+      expect(screen.getByText('METADATA_DEGRADED')).toBeInTheDocument();
+      expect(
+        screen.getByText('目标端表元数据降级：仅返回源端字段结构'),
+      ).toBeInTheDocument();
+
+      // Quick filter button toggles soft_fail filter
+      await user.click(screen.getByRole('button', { name: /筛选软失败记录/ }));
+      await waitFor(() => {
+        expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+          expect.objectContaining({ status: 'soft_fail' }),
+        );
+      });
+
+      // 1. Manual refresh -> { includeSchemas: false, includeAudit: false }
+      onRefreshMcp.mockClear();
+      onFetchMcpAudit.mockClear();
+      await user.click(screen.getByRole('button', { name: /^刷新$/ }));
+      await waitFor(() => {
+        expect(onRefreshMcp).toHaveBeenCalledTimes(1);
+        expect(onRefreshMcp).toHaveBeenCalledWith({
+          includeSchemas: false,
+          includeAudit: false,
+        });
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+      });
+
+      // 2. Enable 5s auto-refresh -> timer tick sends { includeSchemas: false, includeAudit: false }
+      onRefreshMcp.mockClear();
+      onFetchMcpAudit.mockClear();
+      await user.click(document.getElementById('mcp-audit-auto'));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5100);
+      });
+
+      await waitFor(() => {
+        expect(onRefreshMcp).toHaveBeenCalledTimes(1);
+        expect(onRefreshMcp).toHaveBeenCalledWith({
+          includeSchemas: false,
+          includeAudit: false,
+        });
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('mergeLightweightMcp 在 includeAudit: false 未返回审计字段时保留 prev 兜底审计数据，且显式返回空数组时正确清空', () => {
+    const prev = {
+      enabled: true,
+      toolSchemas: [{ name: 'list_services' }],
+      defaultGuide: 'guide',
+      defaultRules: { list_services: 'desc' },
+      metadataCache: { size: 2, hits: 5, misses: 1, hitRate: 0.83 },
+      audit: [{ seq: 1, tool: 'list_services', status: 'ok', ok: true }],
+      auditSummary: { total: 1, okCount: 1, softFailCount: 0, errorCount: 0 },
+      auditByTool: [{ tool: 'list_services', calls: 1 }],
+    };
+
+    // includeAudit: false -> backend omits audit / auditSummary / auditByTool
+    const mergedLight = mergeLightweightMcp(prev, {
+      enabled: true,
+      metadataCache: { size: 4, hits: 10, misses: 2, hitRate: 0.83 },
+    });
+    expect(mergedLight.metadataCache.size).toBe(4);
+    expect(mergedLight.toolSchemas).toEqual(prev.toolSchemas);
+    expect(mergedLight.audit).toEqual(prev.audit);
+    expect(mergedLight.auditSummary).toEqual(prev.auditSummary);
+    expect(mergedLight.auditByTool).toEqual(prev.auditByTool);
+
+    // clearAudit: true -> backend explicitly returns empty audit arrays/summary
+    const mergedCleared = mergeLightweightMcp(prev, {
+      audit: [],
+      auditSummary: { total: 0, okCount: 0, softFailCount: 0, errorCount: 0 },
+      auditByTool: [],
+    });
+    expect(mergedCleared.audit).toEqual([]);
+    expect(mergedCleared.auditSummary.total).toBe(0);
+    expect(mergedCleared.auditByTool).toEqual([]);
+
+    // Soft-fail default diagnostic hint covers core diagnostic tools
+    expect(getSoftFailHint({ tool: 'render_and_explain_sql' })).toContain('EXPLAIN');
+    expect(getSoftFailHint({ tool: 'get_table_metadata' })).toContain('元数据');
+    expect(formatMcpProbeHttpError(403, 'Forbidden Origin').error).toContain(
+      'migration.mcp-allowed-origins',
+    );
+  });
+
+  it('McpConnectModal 收到 HTTP 403 时展示清晰的安全 Origin 拦截提示与配置指引', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      text: async () => 'Origin not allowed',
+    });
+    globalThis.fetch = fetchMock;
+
+    render(<StatefulMcpHost initialMcp={createSampleMcp()} />);
+
+    await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
+    const dialog = screen.getByRole('dialog');
+
+    await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByText(/探测失败/)).toBeInTheDocument();
+      expect(within(dialog).getByText('HTTP 403 Origin 被拒')).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/Origin 被服务端安全策略拒绝（HTTP 403：Origin not allowed）/),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/migration\.mcp-allowed-origins/),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/本机 \/ 内网域名访问/),
+      ).toBeInTheDocument();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

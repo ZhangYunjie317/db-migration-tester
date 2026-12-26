@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api, fetchMcpAudit } from './api/client';
 import { prettyJson } from './utils/jsonExact';
+import { mergeLightweightMcp as mergeLightweightMcpData } from './components/mcp/mcpUtils';
 import { enqueueNotice, inferNoticeMeta } from './utils/noticeClassifier';
 import { buildLatestRunMap, isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
@@ -362,31 +363,20 @@ function AppContent() {
   }, []);
 
   const mergeLightweightMcp = useCallback(
-    (prev, data) =>
-      prev
-        ? {
-            ...prev,
-            ...data,
-            toolSchemas: data?.toolSchemas ?? prev.toolSchemas,
-            defaultGuide: data?.defaultGuide ?? prev.defaultGuide,
-            defaultRules: data?.defaultRules ?? prev.defaultRules,
-            defaultTools: data?.defaultTools ?? prev.defaultTools,
-            effectiveCatalogPreview:
-              data?.effectiveCatalogPreview ?? prev.effectiveCatalogPreview,
-          }
-        : data,
+    (prev, data) => mergeLightweightMcpData(prev, data),
     [],
   );
 
   const loadMcp = useCallback(
     async (opts = {}) => {
       const seq = ++mcpReqSeqRef.current;
-      const lightweight = Boolean(opts && opts.includeSchemas === false);
-      const data = await api(
-        'mcp/settings',
-        lightweight ? { includeSchemas: false } : {},
-        { exact: false },
-      );
+      const skipSchemas = Boolean(opts && opts.includeSchemas === false);
+      const skipAudit = Boolean(opts && opts.includeAudit === false);
+      const lightweight = skipSchemas || skipAudit;
+      const payload = {};
+      if (skipSchemas) payload.includeSchemas = false;
+      if (skipAudit) payload.includeAudit = false;
+      const data = await api('mcp/settings', payload, { exact: false });
       if (seq !== mcpReqSeqRef.current) return null;
       if (lightweight) {
         setMcp((prev) => mergeLightweightMcp(prev, data));
@@ -1563,6 +1553,7 @@ function AppContent() {
         mcpRef.current.toolSchemas.length > 0;
       const useLightweight =
         safePatch.includeSchemas === false ||
+        safePatch.includeAudit === false ||
         (!touchesCatalog &&
           hasCachedSchemas &&
           safePatch.includeSchemas !== true);

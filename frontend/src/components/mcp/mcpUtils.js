@@ -332,10 +332,70 @@ export function formatRelativeTime(timeStr) {
 
 export function normalizeAuditStatus(row) {
   if (!row || typeof row !== 'object') return 'error';
-  if (row.status === 'soft_fail') return 'soft_fail';
-  if (row.status === 'error') return 'error';
-  if (row.status === 'ok') return 'ok';
+  const status =
+    typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
+  if (status === 'soft_fail') return 'soft_fail';
+  if (status === 'error') return 'error';
+  if (status === 'ok') return 'ok';
   return row.ok ? 'ok' : 'error';
+}
+
+export const SOFT_FAIL_TOOL_HINTS = {
+  validate_test_parameters: '批量参数校验存在未通过项',
+  generate_test_parameters: '参数采样未命中或部分降级',
+  render_and_explain_sql: 'SQL 渲染或 EXPLAIN 诊断报错',
+  get_table_metadata: '单侧/双端表元数据读取降级或报错',
+  get_case_detail: '内嵌表元数据读取降级或报错',
+};
+
+export function getSoftFailHint(row) {
+  if (!row || typeof row !== 'object') return '';
+  if (row.error && String(row.error).trim()) return String(row.error).trim();
+  if (row.errorCategory && String(row.errorCategory).trim()) {
+    return String(row.errorCategory).trim();
+  }
+  if (row.tool && SOFT_FAIL_TOOL_HINTS[row.tool]) {
+    return SOFT_FAIL_TOOL_HINTS[row.tool];
+  }
+  return '工具已返回结构化响应，但包含业务未通过或降级诊断';
+}
+
+export function mergeLightweightMcp(prev, data) {
+  if (!prev) return data;
+  return {
+    ...prev,
+    ...data,
+    toolSchemas: data?.toolSchemas ?? prev.toolSchemas,
+    defaultGuide: data?.defaultGuide ?? prev.defaultGuide,
+    defaultRules: data?.defaultRules ?? prev.defaultRules,
+    defaultTools: data?.defaultTools ?? prev.defaultTools,
+    effectiveCatalogPreview:
+      data?.effectiveCatalogPreview ?? prev.effectiveCatalogPreview,
+    audit: data?.audit ?? prev.audit,
+    auditSummary: data?.auditSummary ?? prev.auditSummary,
+    auditByTool: data?.auditByTool ?? prev.auditByTool,
+  };
+}
+
+export function formatMcpProbeHttpError(status, bodyText = '', stepLabel = '') {
+  const text = String(bodyText || '').trim();
+  if (status === 404) {
+    return {
+      detail: 'HTTP 404',
+      error: 'MCP 服务当前已停用（HTTP 404 Disabled），请先启用服务后再探测。',
+    };
+  }
+  if (status === 403) {
+    return {
+      detail: 'HTTP 403 Origin 被拒',
+      error: `Origin 被服务端安全策略拒绝（HTTP 403${text ? `：${text}` : ''}），请在服务端配置 migration.mcp-allowed-origins 白名单，或通过本机 / 内网域名访问后重试。`,
+    };
+  }
+  const prefix = stepLabel ? `${stepLabel} 返回 ` : '';
+  return {
+    detail: `HTTP ${status || '网络异常'}`,
+    error: `${prefix}HTTP ${status}${text ? `：${text}` : ''}`,
+  };
 }
 
 export function formatParamType(propObj) {
