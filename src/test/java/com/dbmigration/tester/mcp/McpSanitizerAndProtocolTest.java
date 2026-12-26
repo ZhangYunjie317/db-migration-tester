@@ -1614,6 +1614,7 @@ class McpSanitizerAndProtocolTest {
       assertEquals("non_existent_tool", s(entry, "tool"));
       assertFalse(b(entry, "ok"));
       assertTrue(n(entry, "responseChars", 0) > 0, "Audit entry must record responseChars");
+      assertEquals(McpBudgetGuard.DEFAULT_MAX_RESPONSE_CHARS, n(entry, "budgetChars", 0));
       assertFalse(s(entry, "error").isEmpty(), "Failed audit entry must record error brief");
 
       // 5. Clear audit & clear metadata cache
@@ -1623,6 +1624,61 @@ class McpSanitizerAndProtocolTest {
       assertEquals(0, n(obj(cleared, "metadataCache"), "size", -1));
       assertEquals(0, n(obj(cleared, "metadataCache"), "hits", -1));
       assertEquals(0, n(obj(cleared, "metadataCache"), "misses", -1));
+
+      // 6. Whitespace-only rule falls back to default, JSON null fields don't clobber settings,
+      //    overflowing long maxResponseChars clamps to MAX_RESPONSE_CHARS, includeSchemas=false trims response
+      JsonObject patchNullAndWs =
+          parse(
+              "{\"enabled\":null,\"compactCatalog\":null,\"maxResponseChars\":99999999999,"
+                  + "\"rules\":{\"run_select_tests\":\"   \"}}");
+      JsonObject afterPatch = fx.service.getOrUpdateSettings(patchNullAndWs);
+      assertTrue(b(afterPatch, "enabled"), "Explicit JSON null must not disable MCP");
+      assertTrue(b(afterPatch, "compactCatalog"), "Explicit JSON null must not flip compactCatalog");
+      assertEquals(McpBudgetGuard.MAX_RESPONSE_CHARS, n(afterPatch, "maxResponseChars", 0));
+      assertEquals(
+          s(obj(initial, "defaultRules"), "run_select_tests"),
+          s(obj(afterPatch, "rules"), "run_select_tests"),
+          "Whitespace-only rule must fall back to default");
+
+      JsonObject lightPoll = fx.service.getOrUpdateSettings(jo("includeSchemas", false));
+      assertFalse(lightPoll.has("toolSchemas"), "includeSchemas=false must omit toolSchemas");
+      assertFalse(lightPoll.has("defaultGuide"), "includeSchemas=false must omit defaultGuide");
+      assertFalse(lightPoll.has("defaultRules"), "includeSchemas=false must omit defaultRules");
+      assertTrue(lightPoll.has("audit") && lightPoll.has("catalogStats") && lightPoll.has("metadataCache"));
+
+      // 7. scan_sql_changes tool schema reflects branch/tag/HEAD~1 support
+      JsonArray fullSchemas = arr(initial, "toolSchemas");
+      JsonObject scanSchema = null;
+      for (int i = 0; i < fullSchemas.size(); i++) {
+        JsonObject t = fullSchemas.get(i).getAsJsonObject();
+        if ("scan_sql_changes".equals(s(t, "name"))) {
+          scanSchema = t;
+          break;
+        }
+      }
+      assertNotNull(scanSchema);
+      String beforeDesc = s(obj(obj(obj(scanSchema, "inputSchema"), "properties"), "before"), "description");
+      assertTrue(beforeDesc.contains("分支") && beforeDesc.contains("HEAD~1"), beforeDesc);
+
+      // 8. McpController differentiates IOException (400 -32700) from oversize (413) and catches Throwable (-32603)
+      McpBridgeService errBridge = mock(McpBridgeService.class);
+      when(errBridge.handleMcp(any(), anyString())).thenThrow(new AssertionError("unexpected-error"));
+      McpController errCtrl = new McpController(errBridge);
+      MockHttpServletRequest throwReq = new MockHttpServletRequest("POST", "/mcp");
+      throwReq.setContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".getBytes(StandardCharsets.UTF_8));
+      ResponseEntity<?> throwResp = errCtrl.handleMcp(throwReq);
+      assertEquals(HttpStatus.OK, throwResp.getStatusCode());
+      assertEquals(
+          -32603,
+          n(obj(parse(new String((byte[]) throwResp.getBody(), StandardCharsets.UTF_8)), "error"), "code", 0));
+
+      javax.servlet.http.HttpServletRequest brokenIoReq = mock(javax.servlet.http.HttpServletRequest.class);
+      when(brokenIoReq.getMethod()).thenReturn("POST");
+      when(brokenIoReq.getContentLengthLong()).thenReturn(-1L);
+      when(brokenIoReq.getInputStream()).thenThrow(new java.io.IOException("client reset"));
+      ResponseEntity<?> ioErrResp = errCtrl.handleMcp(brokenIoReq);
+      assertEquals(HttpStatus.BAD_REQUEST, ioErrResp.getStatusCode());
+      assertTrue(ioErrResp.getBody().toString().contains("-32700"));
     } finally {
       fx.service.shutdown();
     }

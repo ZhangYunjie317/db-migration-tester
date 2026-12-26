@@ -850,7 +850,7 @@ describe('全量页面交互与组件升级测试', () => {
     });
     unmountApi();
 
-    // McpPage SwitchCard + NumberStepper
+    // McpPage SwitchCard + 底部悬浮未保存条保存
     const onEditMcp = vi.fn().mockResolvedValue(undefined);
     renderWithConfirm(
       <McpPage
@@ -869,7 +869,7 @@ describe('全量页面交互与组件升级测试', () => {
       />,
     );
     await user.click(document.getElementById('mcp-compact-catalog'));
-    await user.click(screen.getByRole('button', { name: /保存 MCP 配置与规则/ }));
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
     await waitFor(() => {
       expect(onEditMcp).toHaveBeenCalledWith(
         expect.objectContaining({ compactCatalog: false, maxResponseChars: 12000 }),
@@ -993,8 +993,20 @@ describe('全量页面交互与组件升级测试', () => {
     windowConfirmSpy.mockRestore();
   });
 
-  it('McpPage 支持内网 HTTP 剪贴板降级、NumberStepper 键盘输入 25000、恢复默认确认弹窗与保存提示', async () => {
+  it('McpPage 支持内网 HTTP 剪贴板降级、NumberStepper 键盘输入 25000、按范围恢复默认弹窗与保存提示', async () => {
     const user = userEvent.setup();
+    const initialMcp = {
+      enabled: true,
+      compactCatalog: true,
+      maxResponseChars: 12000,
+      guide: 'custom guide',
+      defaultGuide: 'default guide',
+      rules: { list_services: 'custom rule' },
+      defaultRules: { list_services: 'default rule' },
+      defaultMaxResponseChars: 12000,
+      defaultCompactCatalog: true,
+      audit: [],
+    };
     const onEditMcp = vi.fn().mockResolvedValue(undefined);
     const setNotice = vi.fn();
 
@@ -1012,14 +1024,7 @@ describe('全量页面交互与组件升级测试', () => {
     try {
       renderWithConfirm(
         <McpPage
-          mcp={{
-            enabled: true,
-            compactCatalog: true,
-            maxResponseChars: 12000,
-            guide: 'custom guide',
-            rules: { list_services: 'custom rule' },
-            audit: [],
-          }}
+          mcp={initialMcp}
           busyKey=""
           runAction={noopRunAction}
           setNotice={setNotice}
@@ -1027,39 +1032,53 @@ describe('全量页面交互与组件升级测试', () => {
         />,
       );
 
-      // 内网 HTTP（navigator.clipboard === undefined）降级复制成功并提示
-      await user.click(screen.getByRole('button', { name: /复制配置 JSON/ }));
+      // 内网 HTTP（navigator.clipboard === undefined）在接入配置弹窗降级复制成功并提示
+      await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
+      const connectDialog = screen.getByRole('dialog');
+      await user.click(
+        within(connectDialog).getByRole('button', { name: /复制当前配置/ }),
+      );
       await waitFor(() => {
         expect(document.execCommand).toHaveBeenCalledWith('copy');
         expect(setNotice).toHaveBeenCalledWith(
-          expect.stringContaining('已复制 MCP 直连配置 JSON'),
+          expect.stringContaining('已复制客户端接入配置'),
           'success',
         );
       });
+      await user.click(
+        within(connectDialog).getByRole('button', { name: '关闭' }),
+      );
 
-      // NumberStepper 支持直接键入 25000（不再被 min=2000 首位截断）
+      // NumberStepper 支持直接键入 25000（不再被 min=2000 首位截断）并通过悬浮条保存
       const budgetInput = document.getElementById('mcp-budget');
       await user.clear(budgetInput);
       await user.type(budgetInput, '25000');
       expect(budgetInput).toHaveValue('25000');
 
-      await user.click(screen.getByRole('button', { name: /保存 MCP 配置与规则/ }));
+      await user.click(screen.getByRole('button', { name: /保存并生效/ }));
       await waitFor(() => {
         expect(onEditMcp).toHaveBeenCalledWith(
           expect.objectContaining({ maxResponseChars: 25000 }),
         );
-        expect(setNotice).toHaveBeenCalledWith('MCP 配置与规则已保存', 'success');
+        expect(setNotice).toHaveBeenCalledWith(
+          'MCP 运行策略与工具规则已保存并实时生效',
+          'success',
+        );
       });
 
-      // 恢复默认描述先弹出确认框，确认后才执行 reset 并发出成功提示
-      await user.click(screen.getByRole('button', { name: /恢复默认描述/ }));
-      expect(onEditMcp).not.toHaveBeenCalledWith({ reset: true });
-      expect(screen.getByText('确认恢复默认工具描述？')).toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: '确认恢复' }));
+      // 按范围恢复默认弹窗（Modal 3）默认勾选已自定义的指引与工具说明，不误重置运行策略
+      onEditMcp.mockClear();
+      await user.click(screen.getByRole('button', { name: /恢复默认配置/ }));
+      expect(onEditMcp).not.toHaveBeenCalled();
+      expect(screen.getByText('恢复 MCP 默认配置')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: /确认恢复选中项 \(2\)/ }));
       await waitFor(() => {
-        expect(onEditMcp).toHaveBeenCalledWith({ reset: true });
+        expect(onEditMcp).toHaveBeenCalledWith({
+          resetGuide: true,
+          resetRules: true,
+        });
         expect(setNotice).toHaveBeenCalledWith(
-          expect.stringContaining('已恢复默认 MCP 工具描述'),
+          expect.stringContaining('已恢复系统默认'),
           'success',
         );
       });
@@ -1802,5 +1821,447 @@ describe('全量页面交互与组件升级测试', () => {
         delete navigator.clipboard;
       }
     }
+  });
+
+  it('McpPage 回归：parseExact 命中率解包、探测严格校验 JSON-RPC 错误、按范围恢复与预算调大保留未保存草稿、审计分页', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+
+    const auditList = Array.from({ length: 25 }, (_, i) => ({
+      time: `2026-12-26 10:00:${String(i).padStart(2, '0')}`,
+      tool: i === 24 ? 'get_table_metadata' : `tool_${i + 1}`,
+      ok: true,
+      ms: 42 + i,
+      responseChars: i === 24 ? 11800 : 320,
+      ...(i === 24
+        ? { truncated: true, rawChars: 18500, budgetChars: 12000 }
+        : {}),
+    }));
+
+    const baseMcp = {
+      enabled: true,
+      compactCatalog: true,
+      maxResponseChars: 12000,
+      guide: 'system default guide',
+      defaultGuide: 'system default guide',
+      rules: {
+        list_services: 'default list_services',
+        run_select_tests: 'default run_select_tests',
+      },
+      defaultRules: {
+        list_services: 'default list_services',
+        run_select_tests: 'default run_select_tests',
+      },
+      defaultMaxResponseChars: 12000,
+      defaultCompactCatalog: true,
+      metadataCache: {
+        size: 4,
+        hits: 3,
+        misses: 3,
+        hitRate: { $type: 'decimal', value: '0.5' },
+        ttlSeconds: 300,
+      },
+      audit: auditList,
+    };
+
+    const origFetch = globalThis.fetch;
+    const fetchMock = vi
+      .fn()
+      // 1st probe: HTTP 200 JSON-RPC error must fail cleanly (NOT false-pass)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 1,
+          error: { code: -32603, message: 'internal boom' },
+        }),
+      })
+      // 2nd probe: valid initialize + tools/list batch succeeds
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            result: {
+              protocolVersion: '2025-11-25',
+              serverInfo: { version: '0.9.0' },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              tools: [{ name: 'list_services' }, { name: 'run_select_tests' }],
+            },
+          },
+        ],
+      });
+    globalThis.fetch = fetchMock;
+
+    try {
+      let currentMcp = baseMcp;
+      const onEditMcp = vi.fn().mockImplementation(async (patch) => {
+        if (patch.maxResponseChars) {
+          currentMcp = { ...currentMcp, maxResponseChars: patch.maxResponseChars };
+        }
+        return currentMcp;
+      });
+
+      const { rerender } = renderWithConfirm(
+        <McpPage
+          mcp={currentMcp}
+          busyKey=""
+          runAction={noopRunAction}
+          setNotice={setNotice}
+          onEditMcp={onEditMcp}
+        />,
+      );
+
+      // 1. parseExact decimal object ({ $type: 'decimal', value: '0.5' }) renders 50% (not '—')
+      expect(screen.getByText('50%')).toBeInTheDocument();
+
+      // 2. Modal 1 connectivity probe rejects HTTP 200 JSON-RPC error, then passes valid response
+      await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
+      const connectDialog = screen.getByRole('dialog');
+      await user.click(
+        within(connectDialog).getByRole('button', { name: /立即探测 \/mcp/ }),
+      );
+      await waitFor(() => {
+        expect(within(connectDialog).getByText(/探测失败/)).toBeInTheDocument();
+        expect(
+          within(connectDialog).getByText(/JSON-RPC 错误 \(-32603\)：internal boom/),
+        ).toBeInTheDocument();
+      });
+      expect(within(connectDialog).queryByText(/握手成功/)).not.toBeInTheDocument();
+
+      await user.click(
+        within(connectDialog).getByRole('button', { name: /立即探测 \/mcp/ }),
+      );
+      await waitFor(() => {
+        expect(within(connectDialog).getByText(/握手成功/)).toBeInTheDocument();
+        expect(within(connectDialog).getByText(/2025-11-25/)).toBeInTheDocument();
+      });
+      await user.click(
+        within(connectDialog).getByRole('button', { name: '关闭' }),
+      );
+
+      // 3. Modal 3 granular reset works on draft-only edits AND preserves unchecked drafts
+      const guideEl = document.getElementById('guide');
+      await user.clear(guideEl);
+      await user.type(guideEl, 'unsaved draft guide');
+      await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+      await user.click(screen.getByText('list_services'));
+      const toolModal = screen.getByRole('dialog');
+      const toolDesc = document.getElementById('mcp-modal-tool-desc');
+      await user.clear(toolDesc);
+      await user.type(toolDesc, 'unsaved draft rule');
+      await user.click(
+        within(toolModal).getByRole('button', { name: '应用到草稿' }),
+      );
+
+      await user.click(screen.getByRole('button', { name: /恢复默认配置/ }));
+      const resetDialog = screen.getByRole('dialog');
+      // Uncheck reset-rules so ONLY guide is reset while rules draft stays intact
+      await user.click(document.getElementById('reset-rules'));
+      await user.click(
+        within(resetDialog).getByRole('button', { name: /确认恢复选中项 \(1\)/ }),
+      );
+      await waitFor(() => {
+        expect(onEditMcp).toHaveBeenCalledWith({ resetGuide: true });
+      });
+      await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+      expect(document.getElementById('guide')).toHaveValue('system default guide');
+      // Unchecked tool draft is preserved (sticky dirty bar still reports 1 项工具说明)
+      expect(screen.getByText(/1 项工具说明/)).toBeInTheDocument();
+
+      // 4. Edit guide draft again -> Tab 3 pagination (20/page across 25 rows) -> Modal 7 budget bump preserves guide draft
+      const guideEl2 = document.getElementById('guide');
+      await user.clear(guideEl2);
+      await user.type(guideEl2, 'keep-my-unsaved-guide');
+
+      await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+      expect(screen.getByText(/显示第 1–20 条 \/ 共 25 条/)).toBeInTheDocument();
+      expect(screen.getByText('1 / 2')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '下一页' }));
+      expect(screen.getByText(/显示第 21–25 条 \/ 共 25 条/)).toBeInTheDocument();
+      expect(screen.getByText('2 / 2')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '上一页' }));
+      expect(screen.getByText('1 / 2')).toBeInTheDocument();
+
+      // Open Modal 7 for the truncated latest call (get_table_metadata)
+      const latestRow = screen.getByText('get_table_metadata').closest('tr');
+      await user.click(
+        within(latestRow).getByRole('button', { name: /诊断详情/ }),
+      );
+      const auditDialog = screen.getByRole('dialog');
+      expect(
+        within(auditDialog).getByText(/调用时上限 12,000 字符/),
+      ).toBeInTheDocument();
+      await user.click(
+        within(auditDialog).getByRole('button', {
+          name: /一键调大预算至 24,000/,
+        }),
+      );
+      await waitFor(() => {
+        expect(onEditMcp).toHaveBeenCalledWith({ maxResponseChars: 24000 });
+      });
+      rerender(
+        <ConfirmProvider>
+          <McpPage
+            mcp={currentMcp}
+            busyKey=""
+            runAction={noopRunAction}
+            setNotice={setNotice}
+            onEditMcp={onEditMcp}
+          />
+        </ConfirmProvider>,
+      );
+
+      await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+      expect(document.getElementById('guide')).toHaveValue('keep-my-unsaved-guide');
+      expect(document.getElementById('mcp-budget')).toHaveValue('24000');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('ScanPage 回归：缺省 props 不循环、三页签切换、真实 <include> 识别、切换单服务批次自动重置 resService、单分支单提交预检取消不污染配置', async () => {
+    const user = userEvent.setup();
+    const setScanLists = vi.fn();
+    const setScanSettings = vi.fn();
+
+    const repos = [
+      { id: 'r-1', name: 'svc-a', path: '/opt/repos/svc-a', project: 'core' },
+    ];
+
+    // 1. Default-prop stability (omitting scanResult / scanChanges / tasks / scanLists / scanBranches / scanSettings)
+    const { rerender } = renderWithConfirm(
+      <ScanPage
+        repos={repos}
+        sources={[]}
+        caseOptions={[]}
+        setScanLists={setScanLists}
+        setScanSettings={setScanSettings}
+        scanDeep={false}
+        setScanDeep={vi.fn()}
+        busyKey=""
+        runAction={noopRunAction}
+        setNotice={vi.fn()}
+        onLaunch={vi.fn()}
+        onImportCases={vi.fn()}
+      />,
+    );
+
+    // 2. 3-tab switching (config -> tasks -> results -> config)
+    const configTab = screen.getByRole('tab', { name: /选择服务与版本/ });
+    const tasksTab = screen.getByRole('tab', { name: /扫描进度与记录/ });
+    const resultsTab = screen.getByRole('tab', { name: /变更结果与导入/ });
+    expect(configTab).toHaveAttribute('aria-selected', 'true');
+    await user.click(tasksTab);
+    expect(tasksTab).toHaveAttribute('aria-selected', 'true');
+    await user.click(resultsTab);
+    expect(resultsTab).toHaveAttribute('aria-selected', 'true');
+    await user.click(configTab);
+    expect(configTab).toHaveAttribute('aria-selected', 'true');
+
+    // 3. Modal ① single-branch with only 1 commit -> ok: false without mutating Tab 1 state on cancel
+    mockApi.mockImplementation(async (endpoint) => {
+      if (endpoint === 'branches') {
+        return [{ name: 'main', current: true, commitId: 'aaaa1111' }];
+      }
+      if (endpoint === 'commits') {
+        return [{ id: 'aaaa1111', parent: '', message: 'initial commit' }];
+      }
+      return [];
+    });
+
+    await user.click(
+      screen.getByRole('button', { name: /批量配置 \/ 跨分支对比/ }),
+    );
+    const batchDialog = screen.getByRole('dialog');
+    await user.click(
+      within(batchDialog).getByRole('button', { name: /单分支最新提交模式/ }),
+    );
+    await user.click(
+      within(batchDialog).getByRole('button', { name: /拉取最新分支并预检/ }),
+    );
+    await waitFor(() => {
+      expect(
+        within(batchDialog).getByText(/该分支仅 1 条提交，无父提交可对比/),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(batchDialog).getByRole('button', { name: /应用到 0 个微服务并勾选/ }),
+    ).toBeDisabled();
+    await user.click(within(batchDialog).getByRole('button', { name: '取消' }));
+    expect(setScanLists).not.toHaveBeenCalled();
+    expect(setScanSettings).not.toHaveBeenCalled();
+
+    // 4. Real <include> tag detection + resService auto-reset when switching to single-service batch
+    const multiServiceResults = [
+      {
+        id: 'scan-1',
+        name: 'OrderMapper.selectPlain',
+        service: 'svc-a',
+        path: 'mapper/OrderMapper.xml',
+        status: '待确认',
+        oldRaw: '<select id="selectPlain">SELECT * FROM t_ord</select>',
+        newRaw: '<select id="selectPlain">SELECT * FROM t_ord</select>',
+        oldScript: 'SELECT * FROM t_ord',
+        newScript: 'SELECT * FROM t_ord',
+      },
+      {
+        id: 'scan-2',
+        name: 'BillMapper.selectWithInclude',
+        service: 'svc-b',
+        path: 'mapper/BillMapper.xml',
+        status: '待确认',
+        oldRaw:
+          '<select id="selectWithInclude">SELECT <include refid="BaseCols"/> FROM t_bill</select>',
+        newRaw:
+          '<select id="selectWithInclude">SELECT <include refid="BaseCols"/> FROM t_bill</select>',
+        oldScript: 'SELECT id FROM t_bill',
+        newScript: 'SELECT id FROM t_bill',
+      },
+    ];
+
+    rerender(
+      <ConfirmProvider>
+        <ScanPage
+          repos={repos}
+          sources={[]}
+          caseOptions={[]}
+          scanResult={multiServiceResults}
+          scanChanges={[]}
+          setScanLists={setScanLists}
+          setScanSettings={setScanSettings}
+          scanDeep={false}
+          setScanDeep={vi.fn()}
+          busyKey=""
+          runAction={noopRunAction}
+          setNotice={vi.fn()}
+          onLaunch={vi.fn()}
+          onImportCases={vi.fn()}
+        />
+      </ConfirmProvider>,
+    );
+
+    await user.click(screen.getByRole('tab', { name: /变更结果与导入/ }));
+    const plainRow = screen.getByText('OrderMapper.selectPlain').closest('tr');
+    const includeRow = screen.getByText('BillMapper.selectWithInclude').closest('tr');
+    expect(within(plainRow).queryByText(/含 <include>/)).not.toBeInTheDocument();
+    expect(within(includeRow).getByText(/含 <include>/)).toBeInTheDocument();
+
+    // Filter results to svc-b, then switch scanResult to a single-service batch (svc-a only)
+    await user.click(
+      screen.getByText('全部微服务 (2)').closest('[role="combobox"]'),
+    );
+    await user.click(screen.getByRole('option', { name: 'svc-b' }));
+    expect(screen.queryByText('OrderMapper.selectPlain')).not.toBeInTheDocument();
+    expect(screen.getByText('BillMapper.selectWithInclude')).toBeInTheDocument();
+
+    rerender(
+      <ConfirmProvider>
+        <ScanPage
+          repos={repos}
+          sources={[]}
+          caseOptions={[]}
+          scanResult={[multiServiceResults[0]]}
+          scanChanges={[]}
+          setScanLists={setScanLists}
+          setScanSettings={setScanSettings}
+          scanDeep={false}
+          setScanDeep={vi.fn()}
+          busyKey=""
+          runAction={noopRunAction}
+          setNotice={vi.fn()}
+          onLaunch={vi.fn()}
+          onImportCases={vi.fn()}
+        />
+      </ConfirmProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('OrderMapper.selectPlain')).toBeInTheDocument();
+    });
+  });
+
+  it('ReposPage 回归：省略 discovered 不触发无限循环，且 Modal 4 批量设置空值「统一修改」拦截报错而非清空绑定', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue({ repos: [] });
+
+    renderWithConfirm(
+      <ReposPage
+        repos={[
+          {
+            id: 'repo-1',
+            name: 'order-svc',
+            project: 'payments',
+            path: '/opt/repos/order-svc',
+            source: 'src-ora',
+            target: 'src-gau',
+          },
+        ]}
+        sources={[
+          { id: 'src-ora', name: 'Oracle-SIT', role: 'source' },
+          { id: 'src-gau', name: 'Gauss-SIT', role: 'target' },
+        ]}
+        presets={[]}
+        caseOptions={[]}
+        projectRoot=""
+        setProjectRoot={vi.fn()}
+        setDiscovered={vi.fn()}
+        busyKey=""
+        setNotice={vi.fn()}
+        onSave={onSave}
+        onDelete={vi.fn()}
+        onNavigate={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('order-svc')).toBeInTheDocument();
+
+    // Select repo and open Modal 4 (Batch Config)
+    await user.click(
+      screen.getByRole('checkbox', { name: '选择微服务 order-svc' }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: /批量设置项目 \/ 数据源/ }),
+    );
+    const batchDialog = screen.getByRole('dialog');
+
+    // Switch project mode to 'set' with empty value -> blocked with validation error
+    const projectGroup = within(batchDialog).getByRole('radiogroup', {
+      name: '批量修改所属项目模式',
+    });
+    await user.click(within(projectGroup).getByRole('radio', { name: '统一修改' }));
+    await user.click(
+      within(batchDialog).getByRole('button', { name: /应用到 1 个微服务/ }),
+    );
+    expect(
+      within(batchDialog).getByText(
+        '请填写要统一修改的项目名称；如需清空请切换为「清空」模式。',
+      ),
+    ).toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Switch project back to keep and source mode to 'set' without picking a source -> blocked
+    await user.click(within(projectGroup).getByRole('radio', { name: '保持原值' }));
+    const sourceGroup = within(batchDialog).getByRole('radiogroup', {
+      name: '批量修改 Oracle 源库模式',
+    });
+    await user.click(within(sourceGroup).getByRole('radio', { name: '统一修改' }));
+    await user.click(
+      within(batchDialog).getByRole('button', { name: /应用到 1 个微服务/ }),
+    );
+    expect(
+      within(batchDialog).getByText(
+        '请选择要统一修改的 Oracle 源数据源；如需清空请切换为「清空」模式。',
+      ),
+    ).toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
   });
 });

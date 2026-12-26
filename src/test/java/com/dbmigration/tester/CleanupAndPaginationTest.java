@@ -4,16 +4,23 @@ import static com.dbmigration.tester.util.JsonUtil.arr;
 import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
+import static com.dbmigration.tester.util.JsonUtil.obj;
 import static com.dbmigration.tester.util.JsonUtil.s;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.dbmigration.tester.config.DataDirInitializer;
+import com.dbmigration.tester.mapper.DriverMapper;
 import com.dbmigration.tester.mapper.TaskMapper;
 import com.dbmigration.tester.model.AsyncTaskEntity;
+import com.dbmigration.tester.model.DriverEntity;
+import com.dbmigration.tester.model.TaskScanFileEntity;
+import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -21,14 +28,18 @@ import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import javax.sql.DataSource;
+import org.eclipse.jgit.api.Git;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -69,6 +80,9 @@ class CleanupAndPaginationTest {
 
     @Autowired
     private TaskMapper taskMapper;
+
+    @Autowired
+    private DriverMapper driverMapper;
 
     @Autowired
     private DataSource dataSource;
@@ -480,5 +494,152 @@ class CleanupAndPaginationTest {
         assertEquals(0, n(res, "skippedActive", 0));
         assertNull(taskMapper.findTaskById(id1));
         assertNull(taskMapper.findTaskById(id2));
+    }
+
+    @Test
+    void concurrentBatchDeleteNeverDoubleCountsAndDeletesScanFiles() throws Exception {
+        List<String> taskIds = new ArrayList<String>();
+        for (int i = 0; i < 6; i++) {
+            String tid = "race-del-" + i;
+            taskIds.add(tid);
+            taskMapper.insertTask(
+                    new AsyncTaskEntity(
+                            tid,
+                            3000L + i,
+                            "扫描",
+                            "完成",
+                            jo("id", tid, "epoch", 3000L + i, "type", "扫描", "state", "完成", "name", "scan-" + i).toString(),
+                            null));
+            taskMapper.insertScanFile(new TaskScanFileEntity(tid, "file-" + i, null, "{\"changes\":[],\"cases\":[]}"));
+        }
+        taskService.restoreTasks();
+
+        int threads = 8;
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Integer>> futures = new ArrayList<Future<Integer>>();
+            for (int t = 0; t < threads; t++) {
+                futures.add(
+                        pool.submit(
+                                new Callable<Integer>() {
+                                    @Override
+                                    public Integer call() throws Exception {
+                                        ready.countDown();
+                                        start.await();
+                                        JsonObject r = taskService.deleteTasks(taskIds);
+                                        return n(r, "deleted", 0);
+                                    }
+                                }));
+            }
+            ready.await();
+            start.countDown();
+            int totalDeleted = 0;
+            for (Future<Integer> f : futures) {
+                totalDeleted += f.get();
+            }
+            assertEquals(taskIds.size(), totalDeleted, "Concurrent batch delete must never double-count");
+        } finally {
+            pool.shutdownNow();
+        }
+        for (String tid : taskIds) {
+            assertNull(taskMapper.findTaskById(tid));
+            assertTrue(taskMapper.findScanFilesByTaskId(tid).isEmpty());
+        }
+    }
+
+    @Test
+    void scanTaskDeduplicatesReposSetsStartedEpochValidatesJsonAndStateTrimsRepoAndBlocksSourceResurrection()
+            throws Exception {
+        // 1. Repo trimming on saveItem("repos")
+        Path gitDir = tempDir.resolve("dedup-scan-repo");
+        Files.createDirectories(gitDir);
+        try (Git git = Git.init().setDirectory(gitDir.toFile()).setInitialBranch("main").call()) {
+            Path xml = gitDir.resolve("UserMapper.xml");
+            Files.write(
+                    xml,
+                    "<mapper namespace=\"demo.UserMapper\"><select id=\"q\">SELECT 1</select></mapper>"
+                            .getBytes(StandardCharsets.UTF_8));
+            git.add().addFilepattern(".").call();
+            git.commit().setAuthor("Tester", "t@local").setMessage("c1").call();
+            Files.write(
+                    xml,
+                    "<mapper namespace=\"demo.UserMapper\"><select id=\"q\">SELECT 2</select></mapper>"
+                            .getBytes(StandardCharsets.UTF_8));
+            git.add().addFilepattern(".").call();
+            git.commit().setAuthor("Tester", "t@local").setMessage("c2").call();
+        }
+        JsonObject savedRepo =
+                stateService.saveItem(
+                        "repos",
+                        jo(
+                                "name", "  trimmed-svc  ",
+                                "project", "  core-proj  ",
+                                "path", "  " + gitDir.toAbsolutePath() + "  ",
+                                "source", "",
+                                "target", ""));
+        assertEquals("trimmed-svc", s(savedRepo, "name"));
+        assertEquals("core-proj", s(savedRepo, "project"));
+        assertEquals(gitDir.toAbsolutePath().toString(), s(savedRepo, "path"));
+
+        // 2. Non-object repos element & non-primitive ids element rejected with IllegalArgumentException
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> taskService.startTask("扫描", jo("repos", Collections.singletonList("bad-item"))));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> taskService.startTask("执行", jo("ids", Collections.singletonList(jo("x", 1)))));
+
+        // 3. Duplicate repo entries in scan request are deduplicated, and startedEpoch is exposed
+        String repoId = s(savedRepo, "id");
+        JsonObject scanSnap =
+                taskService.startTask(
+                        "扫描",
+                        jo(
+                                "repos",
+                                Arrays.asList(
+                                        jo("id", repoId, "before", "HEAD~1", "after", "HEAD"),
+                                        jo("id", repoId, "before", "HEAD~1", "after", "HEAD"))));
+        assertTrue(scanSnap.has("startedEpoch") && scanSnap.get("startedEpoch").getAsLong() > 0L);
+        assertEquals(1, arr(scanSnap, "services").size(), "Duplicate repo IDs must be deduplicated");
+        String scanTaskId = s(scanSnap, "id");
+        for (int i = 0; i < 60; i++) {
+            JsonObject task = obj(taskService.getLogs(scanTaskId), "task");
+            if ("完成".equals(s(task, "state"))) {
+                assertEquals("", s(task, "current"));
+                break;
+            }
+            Thread.sleep(50);
+        }
+        taskService.deleteTask(scanTaskId);
+        stateService.deleteItem("repos", repoId);
+
+        // 4. Updating a deleted source with a non-empty password must NOT resurrect it
+        String drvId = "cleanup-h2-drv";
+        if (driverMapper.findById(drvId) == null) {
+            driverMapper.insert(
+                    new DriverEntity(
+                            drvId, "H2", "org.h2.Driver", JdbcConnectionManager.BUILTIN_CLASSPATH_FILE, "2026-01-01 00:00:00"));
+        }
+        JsonObject src =
+                stateService.saveItem(
+                        "sources",
+                        jo("name", "TempSrc", "driver", drvId, "role", "source", "url", "jdbc:h2:mem:ztest", "user", "sa", "password", "p1"));
+        String srcId = s(src, "id");
+        stateService.deleteItem("sources", srcId);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        stateService.saveItem(
+                                "sources",
+                                jo(
+                                        "id", srcId,
+                                        "name", "Resurrected",
+                                        "driver", drvId,
+                                        "role", "source",
+                                        "url", "jdbc:h2:mem:ztest",
+                                        "user", "sa",
+                                        "password", "new-password")));
     }
 }

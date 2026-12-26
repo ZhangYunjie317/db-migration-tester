@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { diffLines, diffWordsWithSpace } from 'diff';
 import {
+  AlertCircle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -11,6 +12,10 @@ import {
 import { copyTextSafe } from '../utils/clipboard';
 import { cn } from '../lib/utils';
 import { Button, Checkbox } from './ui';
+
+const LARGE_DIFF_CHAR_LIMIT = 120000;
+const INLINE_DIFF_MAX_CHANGED_ROWS = 200;
+const INITIAL_DISPLAY_ROWS = 400;
 
 function splitLinesPreserve(text) {
   if (!text) return [];
@@ -23,48 +28,189 @@ function splitLinesPreserve(text) {
 }
 
 function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
-  const normLine = (s) => (ignoreWs ? String(s || '').replace(/\s+/g, ' ').trim() : String(s || ''));
+  const normLine = (s) =>
+    ignoreWs ? String(s || '').replace(/\s+/g, ' ').trim() : String(s || '');
   const leftStr = String(rawLeft ?? '').replace(/\r\n/g, '\n');
   const rightStr = String(rawRight ?? '').replace(/\r\n/g, '\n');
 
   if (!leftStr && !rightStr) {
-    return { rows: [], hunks: [] };
+    return { rows: [], hunks: [], largeFallback: false, skippedInline: false };
   }
 
-  const parts =
-    leftStr.length + rightStr.length > 120000
-      ? [
-          { removed: true, value: leftStr },
-          { added: true, value: rightStr },
-        ]
-      : diffLines(leftStr, rightStr, { ignoreWhitespace: ignoreWs });
+  const leftOrigLines = splitLinesPreserve(leftStr);
+  const rightOrigLines = splitLinesPreserve(rightStr);
+
+  // Fast-path: identical strings skip diffLines entirely
+  if (leftStr === rightStr) {
+    const rows = leftOrigLines.map((line, idx) => ({
+      key: idx,
+      leftNo: idx + 1,
+      rightNo: idx + 1,
+      leftText: line,
+      rightText: line,
+      leftType: 'eq',
+      rightType: 'eq',
+      changed: false,
+      inlineTokens: null,
+    }));
+    return { rows, hunks: [], largeFallback: false, skippedInline: false };
+  }
+
+  const linesEqual = (a, b) => (ignoreWs ? normLine(a) === normLine(b) : a === b);
+
+  // Trim common prefix and suffix lines before diffLines so 1-line shifts don't hit >120KB fallback
+  let prefix = 0;
+  const minLen = Math.min(leftOrigLines.length, rightOrigLines.length);
+  while (
+    prefix < minLen &&
+    linesEqual(leftOrigLines[prefix], rightOrigLines[prefix])
+  ) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < leftOrigLines.length - prefix &&
+    suffix < rightOrigLines.length - prefix &&
+    linesEqual(
+      leftOrigLines[leftOrigLines.length - 1 - suffix],
+      rightOrigLines[rightOrigLines.length - 1 - suffix],
+    )
+  ) {
+    suffix += 1;
+  }
+
+  // Entirely equal under ignoreWs
+  if (
+    prefix + suffix === leftOrigLines.length &&
+    prefix + suffix === rightOrigLines.length
+  ) {
+    const rows = leftOrigLines.map((lLine, idx) => ({
+      key: idx,
+      leftNo: idx + 1,
+      rightNo: idx + 1,
+      leftText: lLine,
+      rightText: rightOrigLines[idx] ?? lLine,
+      leftType: 'eq',
+      rightType: 'eq',
+      changed: false,
+      inlineTokens: null,
+    }));
+    return { rows, hunks: [], largeFallback: false, skippedInline: false };
+  }
+
+  const midLeftLines = leftOrigLines.slice(prefix, leftOrigLines.length - suffix);
+  const midRightLines = rightOrigLines.slice(
+    prefix,
+    rightOrigLines.length - suffix,
+  );
+  const midLeftStr = midLeftLines.length ? `${midLeftLines.join('\n')}\n` : '';
+  const midRightStr = midRightLines.length
+    ? `${midRightLines.join('\n')}\n`
+    : '';
+
+  const largeFallback =
+    midLeftStr.length + midRightStr.length > LARGE_DIFF_CHAR_LIMIT;
+
+  let parts;
+  if (largeFallback) {
+    parts = [];
+    if (midLeftLines.length) {
+      parts.push({ removed: true, value: midLeftStr, count: midLeftLines.length });
+    }
+    if (midRightLines.length) {
+      parts.push({ added: true, value: midRightStr, count: midRightLines.length });
+    }
+  } else {
+    parts = diffLines(midLeftStr, midRightStr, { ignoreWhitespace: ignoreWs });
+  }
 
   const rows = [];
-  let leftNo = 1;
-  let rightNo = 1;
+  for (let k = 0; k < prefix; k += 1) {
+    rows.push({
+      key: rows.length,
+      leftNo: k + 1,
+      rightNo: k + 1,
+      leftText: leftOrigLines[k],
+      rightText: rightOrigLines[k],
+      leftType: 'eq',
+      rightType: 'eq',
+      changed: false,
+      inlineTokens: null,
+    });
+  }
+
+  // Estimate changed rows upfront to skip expensive diffWordsWithSpace on huge diffs
+  let changedRowEstimate = 0;
+  for (let p = 0; p < parts.length; p += 1) {
+    const part = parts[p];
+    if (part.removed && p + 1 < parts.length && parts[p + 1].added) {
+      const rCnt = part.count ?? splitLinesPreserve(part.value).length;
+      const aCnt = parts[p + 1].count ?? splitLinesPreserve(parts[p + 1].value).length;
+      changedRowEstimate += Math.max(rCnt, aCnt);
+      p += 1;
+    } else if (part.removed || part.added) {
+      changedRowEstimate += part.count ?? splitLinesPreserve(part.value).length;
+    }
+  }
+
+  const allowInlineDiff =
+    !largeFallback && changedRowEstimate <= INLINE_DIFF_MAX_CHANGED_ROWS;
+  const skippedInline =
+    !allowInlineDiff && changedRowEstimate > 0;
+
+  let leftNo = prefix + 1;
+  let rightNo = prefix + 1;
   let i = 0;
+
+  const takeLeftOrig = (fallback) => {
+    const idx = leftNo - 1;
+    leftNo += 1;
+    return idx >= 0 && idx < leftOrigLines.length ? leftOrigLines[idx] : fallback;
+  };
+  const takeRightOrig = (fallback) => {
+    const idx = rightNo - 1;
+    rightNo += 1;
+    return idx >= 0 && idx < rightOrigLines.length
+      ? rightOrigLines[idx]
+      : fallback;
+  };
 
   while (i < parts.length) {
     const part = parts[i];
     if (part.removed && i + 1 < parts.length && parts[i + 1].added) {
-      const remLines = splitLinesPreserve(part.value);
-      const addLines = splitLinesPreserve(parts[i + 1].value);
-      const maxLen = Math.max(remLines.length, addLines.length);
+      const remFallback = splitLinesPreserve(part.value);
+      const addFallback = splitLinesPreserve(parts[i + 1].value);
+      const remCount = part.count ?? remFallback.length;
+      const addCount = parts[i + 1].count ?? addFallback.length;
+      const maxLen = Math.max(remCount, addCount);
+
       for (let k = 0; k < maxLen; k += 1) {
-        const lText = k < remLines.length ? remLines[k] : null;
-        const rText = k < addLines.length ? addLines[k] : null;
+        const hasL = k < remCount;
+        const hasR = k < addCount;
+        const lNo = hasL ? leftNo : null;
+        const rNo = hasR ? rightNo : null;
+        const lText = hasL ? takeLeftOrig(remFallback[k] ?? '') : null;
+        const rText = hasR ? takeRightOrig(addFallback[k] ?? '') : null;
         const changed =
           lText === null ||
           rText === null ||
           normLine(lText) !== normLine(rText);
         let inlineTokens = null;
-        if (changed && lText !== null && rText !== null && lText.length + rText.length <= 2400) {
-          inlineTokens = diffWordsWithSpace(lText, rText, { maxEditLength: 800 }) || null;
+        if (
+          allowInlineDiff &&
+          changed &&
+          lText !== null &&
+          rText !== null &&
+          lText.length + rText.length <= 2400
+        ) {
+          inlineTokens =
+            diffWordsWithSpace(lText, rText, { maxEditLength: 800 }) || null;
         }
         rows.push({
           key: rows.length,
-          leftNo: lText !== null ? leftNo++ : null,
-          rightNo: rText !== null ? rightNo++ : null,
+          leftNo: lNo,
+          rightNo: rNo,
           leftText: lText,
           rightText: rText,
           leftType: lText !== null ? (changed ? 'del' : 'eq') : 'pad',
@@ -77,14 +223,17 @@ function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
       continue;
     }
 
-    const lines = splitLinesPreserve(part.value);
+    const fallbackLines = splitLinesPreserve(part.value);
+    const lineCount = part.count ?? fallbackLines.length;
     if (part.removed) {
-      for (const line of lines) {
+      for (let k = 0; k < lineCount; k += 1) {
+        const lNo = leftNo;
+        const lText = takeLeftOrig(fallbackLines[k] ?? '');
         rows.push({
           key: rows.length,
-          leftNo: leftNo++,
+          leftNo: lNo,
           rightNo: null,
-          leftText: line,
+          leftText: lText,
           rightText: null,
           leftType: 'del',
           rightType: 'pad',
@@ -93,13 +242,15 @@ function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
         });
       }
     } else if (part.added) {
-      for (const line of lines) {
+      for (let k = 0; k < lineCount; k += 1) {
+        const rNo = rightNo;
+        const rText = takeRightOrig(fallbackLines[k] ?? '');
         rows.push({
           key: rows.length,
           leftNo: null,
-          rightNo: rightNo++,
+          rightNo: rNo,
           leftText: null,
-          rightText: line,
+          rightText: rText,
           leftType: 'pad',
           rightType: 'add',
           changed: true,
@@ -107,13 +258,17 @@ function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
         });
       }
     } else {
-      for (const line of lines) {
+      for (let k = 0; k < lineCount; k += 1) {
+        const lNo = leftNo;
+        const rNo = rightNo;
+        const lText = takeLeftOrig(fallbackLines[k] ?? '');
+        const rText = takeRightOrig(fallbackLines[k] ?? '');
         rows.push({
           key: rows.length,
-          leftNo: leftNo++,
-          rightNo: rightNo++,
-          leftText: line,
-          rightText: line,
+          leftNo: lNo,
+          rightNo: rNo,
+          leftText: lText,
+          rightText: rText,
           leftType: 'eq',
           rightType: 'eq',
           changed: false,
@@ -122,6 +277,22 @@ function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
       }
     }
     i += 1;
+  }
+
+  for (let k = 0; k < suffix; k += 1) {
+    const lIdx = leftOrigLines.length - suffix + k;
+    const rIdx = rightOrigLines.length - suffix + k;
+    rows.push({
+      key: rows.length,
+      leftNo: lIdx + 1,
+      rightNo: rIdx + 1,
+      leftText: leftOrigLines[lIdx],
+      rightText: rightOrigLines[rIdx],
+      leftType: 'eq',
+      rightType: 'eq',
+      changed: false,
+      inlineTokens: null,
+    });
   }
 
   // Group contiguous changed rows into hunks for clean Prev/Next navigation
@@ -138,10 +309,10 @@ function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
     }
   }
 
-  return { rows, hunks };
+  return { rows, hunks, largeFallback, skippedInline };
 }
 
-export default function DiffBox({
+const DiffBox = React.memo(function DiffBox({
   left = '',
   right = '',
   leftTitle = '原始 SQL',
@@ -161,6 +332,7 @@ export default function DiffBox({
   const [wrapLines, setWrapLines] = useState(Boolean(defaultWrap));
   const [copiedSide, setCopiedSide] = useState(null);
   const [jumpPos, setJumpPos] = useState(-1);
+  const [displayLimit, setDisplayLimit] = useState(INITIAL_DISPLAY_ROWS);
   const leftPaneRef = useRef(null);
   const rightPaneRef = useRef(null);
   const syncingRef = useRef(false);
@@ -180,7 +352,7 @@ export default function DiffBox({
   const rawLeft = String(left ?? '');
   const rawRight = String(right ?? '');
 
-  const { rows, hunks } = useMemo(
+  const { rows, hunks, largeFallback, skippedInline } = useMemo(
     () => buildAlignedRows(rawLeft, rawRight, ignoreWs),
     [rawLeft, rawRight, ignoreWs],
   );
@@ -192,10 +364,31 @@ export default function DiffBox({
 
   useEffect(() => {
     setJumpPos(-1);
+    setDisplayLimit(INITIAL_DISPLAY_ROWS);
   }, [rawLeft, rawRight, ignoreWs, diffOnly, stacked]);
+
+  const renderedRows = useMemo(
+    () =>
+      visibleRows.length > displayLimit
+        ? visibleRows.slice(0, displayLimit)
+        : visibleRows,
+    [visibleRows, displayLimit],
+  );
+  const hiddenRowCount = Math.max(0, visibleRows.length - renderedRows.length);
 
   const activeRowKey =
     jumpPos >= 0 && hunks[jumpPos] !== undefined ? hunks[jumpPos] : -1;
+
+  const scrollPaneToRow = (pane, rowKey) => {
+    if (!pane) return;
+    const target = pane.querySelector(`[data-row-key="${rowKey}"]`);
+    if (!target) return;
+    const nextTop = Math.max(
+      0,
+      target.offsetTop - Math.floor(pane.clientHeight / 2) + Math.floor(target.offsetHeight / 2),
+    );
+    pane.scrollTop = nextTop;
+  };
 
   const handleJump = (delta) => {
     if (!hunks.length) return;
@@ -207,20 +400,23 @@ export default function DiffBox({
         : (((jumpPos + delta) % hunks.length) + hunks.length) % hunks.length;
     setJumpPos(nextIdx);
     const targetKey = hunks[nextIdx];
+    const visIdx = visibleRows.findIndex((r) => r.key === targetKey);
+    if (visIdx >= displayLimit) {
+      setDisplayLimit(Math.max(displayLimit, visIdx + 100));
+    }
     window.requestAnimationFrame(() => {
-      const leftTarget = leftPaneRef.current?.querySelector(
-        `[data-row-key="${targetKey}"]`,
-      );
-      const rightTarget = rightPaneRef.current?.querySelector(
-        `[data-row-key="${targetKey}"]`,
-      );
-      leftTarget?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
-      rightTarget?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      syncingRef.current = true;
+      scrollPaneToRow(leftPaneRef.current, targetKey);
+      scrollPaneToRow(rightPaneRef.current, targetKey);
+      window.requestAnimationFrame(() => {
+        syncingRef.current = false;
+      });
     });
   };
 
   const handleCopy = async (side) => {
     const text = side === 0 ? rawLeft : rawRight;
+    if (!text) return;
     const ok = await copyTextSafe(text);
     if (!ok || !mountedRef.current) return;
     setCopiedSide(side);
@@ -280,6 +476,7 @@ export default function DiffBox({
     const title = isLeft ? leftTitle : rightTitle;
     const meta = isLeft ? leftMeta : rightMeta;
     const paneRef = isLeft ? leftPaneRef : rightPaneRef;
+    const isEmptySide = isLeft ? !rawLeft : !rawRight;
 
     return (
       <section className="flex flex-col min-w-0 min-h-0 flex-1 border border-[#dce6ee] rounded-[8px] overflow-hidden bg-white">
@@ -304,7 +501,12 @@ export default function DiffBox({
               </span>
             ) : null}
           </div>
-          <Button variant="outline" size="xs" onClick={() => handleCopy(sideIdx)}>
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={isEmptySide}
+            onClick={() => handleCopy(sideIdx)}
+          >
             {copiedSide === sideIdx ? (
               <Check className="h-3.5 w-3.5 text-[#0f766e]" />
             ) : (
@@ -318,13 +520,13 @@ export default function DiffBox({
           ref={paneRef}
           onScroll={() => handleSyncScroll(sideIdx)}
           className={cn(
-            'overflow-auto font-mono text-[12.5px] leading-[1.68] bg-[#fcfdfe]',
+            'relative overflow-auto font-mono text-[12.5px] leading-[1.68] bg-[#fcfdfe]',
             fillHeight ? 'flex-1 min-h-0' : 'max-h-[420px] min-h-[96px]',
           )}
         >
-          {visibleRows.length ? (
-            <div className="min-w-full w-max">
-              {visibleRows.map((row) => {
+          {renderedRows.length ? (
+            <div className={wrapLines ? 'w-full' : 'min-w-full w-max'}>
+              {renderedRows.map((row) => {
                 const lineNo = isLeft ? row.leftNo : row.rightNo;
                 const rowType = isLeft ? row.leftType : row.rightType;
                 const isActiveHunk = activeRowKey === row.key;
@@ -347,7 +549,7 @@ export default function DiffBox({
                               : '',
                     )}
                   >
-                    <span className="w-10 shrink-0 select-none text-right pr-2 pl-1 text-[#8ba0b2] bg-[#f4f8fa] border-r border-[#e5edf3] tabular-nums">
+                    <span className="min-w-[3rem] shrink-0 select-none text-right pr-2 pl-1.5 text-[#6e8598] bg-[#f4f8fa] border-r border-[#e5edf3] tabular-nums">
                       {lineNo ?? ''}
                     </span>
                     <span
@@ -366,7 +568,7 @@ export default function DiffBox({
                       className={cn(
                         'flex-1 px-2 text-[#132a3e]',
                         wrapLines
-                          ? 'whitespace-pre-wrap break-all'
+                          ? 'min-w-0 whitespace-pre-wrap break-all'
                           : 'whitespace-pre',
                       )}
                     >
@@ -377,7 +579,7 @@ export default function DiffBox({
               })}
             </div>
           ) : (
-            <div className="py-10 text-center text-xs text-[#647b8f]">
+            <div className="py-10 text-center text-xs text-[#52687c]">
               {rawLeft || rawRight
                 ? '当前内容完全一致，无差异行。'
                 : '（无 SQL 内容）'}
@@ -483,6 +685,17 @@ export default function DiffBox({
         </div>
       </div>
 
+      {largeFallback || skippedInline ? (
+        <div className="shrink-0 mb-2 px-3 py-1.5 rounded-[7px] border border-[#f4dca0] bg-[#fffbeb] text-[#92400e] text-xs flex items-center gap-1.5">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#d97706]" />
+          <span>
+            {largeFallback
+              ? '变更区间超过 120 KB，已切换为整块对比并关闭行内词级高亮以保持界面流畅。'
+              : '差异行数超过 200 行，已自动关闭行内词级高亮以保持渲染流畅。'}
+          </span>
+        </div>
+      ) : null}
+
       <div
         className={cn(
           'grid gap-2.5',
@@ -498,6 +711,37 @@ export default function DiffBox({
         {renderPane(0)}
         {renderPane(1)}
       </div>
+
+      {hiddenRowCount > 0 ? (
+        <div className="shrink-0 mt-2 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-[7px] border border-[#dce6ee] bg-[#f7fafc] text-xs text-[#4b6478]">
+          <span className="font-mono tabular-nums">
+            当前显示前 {renderedRows.length} / {visibleRows.length} 行（剩余{' '}
+            {hiddenRowCount} 行未展开）
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() =>
+                setDisplayLimit((prev) => prev + INITIAL_DISPLAY_ROWS)
+              }
+            >
+              展开剩余行 (+{Math.min(INITIAL_DISPLAY_ROWS, hiddenRowCount)})
+            </Button>
+            {hiddenRowCount > INITIAL_DISPLAY_ROWS ? (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => setDisplayLimit(visibleRows.length)}
+              >
+                全部展开 ({visibleRows.length} 行)
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
-}
+});
+
+export default DiffBox;

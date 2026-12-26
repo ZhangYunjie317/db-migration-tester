@@ -28,6 +28,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -163,15 +164,25 @@ class GitScanAndReportTest {
         assertEquals(headSha, engine.resolveCommitId(repoPath, headSha.substring(0, 8)));
         assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "non-existent-branch"));
         assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "bad ref with space"));
+        assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "main\n\nfoo"));
+        assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "main\u0007"));
         assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "--flag"));
 
-        // 2. commits() on feat/gauss returns 2 commits, on v1.0 returns 1 commit
+        // 2. commits() on feat/gauss returns 2 commits with ISO-8601 UTC timestamps, on v1.0 returns 1 commit
         JsonArray gaussCommits = engine.commits(repoPath, "feat/gauss");
         assertEquals(2, gaussCommits.size());
         assertEquals("fix: migrate nvl to coalesce", s(gaussCommits.get(0).getAsJsonObject(), "message"));
         assertEquals(1, n(gaussCommits.get(0).getAsJsonObject(), "parents", -1));
+        String commitIsoTime = s(gaussCommits.get(0).getAsJsonObject(), "time");
+        assertTrue(commitIsoTime.endsWith("Z"), "Commit time must be ISO-8601 UTC: " + commitIsoTime);
+        assertNotNull(Instant.parse(commitIsoTime));
         assertEquals("feat: initial oracle mapper", s(gaussCommits.get(1).getAsJsonObject(), "message"));
         assertEquals(0, n(gaussCommits.get(1).getAsJsonObject(), "parents", -1));
+
+        IllegalArgumentException badRefEx =
+                assertThrows(IllegalArgumentException.class, () -> engine.commits(repoPath, "HEAD~abc"));
+        assertTrue(badRefEx.getMessage().contains("无法解析分支或标签"), badRefEx.getMessage());
+        assertFalse(badRefEx.getMessage().contains("RevisionSyntaxException"), badRefEx.getMessage());
 
         JsonArray tagCommits = engine.commits(repoPath, "v1.0");
         assertEquals(1, tagCommits.size());
@@ -233,10 +244,60 @@ class GitScanAndReportTest {
             JsonArray cases = arr(analyzed, "cases");
             assertEquals(1, cases.size());
             JsonObject c0 = cases.get(0).getAsJsonObject();
+            assertEquals("SELECT", s(c0, "type"));
             assertTrue(s(c0, "oldScript").contains("NVL(amount, 0)"));
             assertTrue(s(c0, "newScript").contains("COALESCE(amount, 0)"));
             assertEquals(1, arr(c0, "endpoints").size());
         }
+    }
+
+    @Test
+    void branchesSkipsNonCommitBlobTagsAndAnalyzePreservesWrapperRawAndType() throws Exception {
+        Path repoDir = tempDir.resolve("blob-tag-repo");
+        Files.createDirectories(repoDir);
+        Path readme = repoDir.resolve("README.md");
+        writeUtf8(readme, "blob content\n");
+
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).setInitialBranch("main").call()) {
+            git.add().addFilepattern(".").call();
+            git.commit().setAuthor("Tester", "tester@corp.local").setMessage("init").call();
+            git.tag().setName("v1.0-ann").setAnnotated(true).setMessage("annotated").call();
+
+            org.eclipse.jgit.lib.Repository repo = git.getRepository();
+            org.eclipse.jgit.lib.ObjectId blobId = repo.resolve("HEAD:README.md");
+            assertNotNull(blobId);
+            org.eclipse.jgit.lib.RefUpdate ru = repo.updateRef("refs/tags/blob-only-tag");
+            ru.setNewObjectId(blobId);
+            ru.update();
+        }
+
+        GitScanEngine engine = new GitScanEngine(new MigrationProperties());
+        JsonArray branches = engine.branches(repoDir.toAbsolutePath().toString());
+        assertEquals(2, branches.size(), "Non-commit blob tag should be skipped cleanly: " + branches);
+        for (int i = 0; i < branches.size(); i++) {
+            JsonObject item = branches.get(i).getAsJsonObject();
+            assertNotEquals("blob-only-tag", s(item, "name"));
+            assertTrue(s(item, "commitId").matches("[a-f0-9]{40}"));
+        }
+
+        Map<String, String> beforeFiles = new HashMap<String, String>();
+        Map<String, String> afterFiles = new HashMap<String, String>();
+        beforeFiles.put("src/DemoDao.java", "class DemoDao { void q() { new QueryWrapper<String>().eq(\"a\", 1); } }");
+        afterFiles.put("src/DemoDao.java", "class DemoDao { void q() { new QueryWrapper<String>().eq(\"a\", 2); } }");
+        JsonObject analyzed =
+                engine.analyze(
+                        jo("path", repoDir.toString(), "before", "a", "after", "b"),
+                        beforeFiles,
+                        afterFiles,
+                        new HashMap<String, org.w3c.dom.Element>(),
+                        new HashMap<String, org.w3c.dom.Element>(),
+                        null);
+        JsonArray cases = arr(analyzed, "cases");
+        assertEquals(1, cases.size());
+        JsonObject wrapperCase = cases.get(0).getAsJsonObject();
+        assertEquals("JAVA", s(wrapperCase, "type"));
+        assertTrue(s(wrapperCase, "oldRaw").contains("eq(\"a\", 1)"));
+        assertTrue(s(wrapperCase, "newRaw").contains("eq(\"a\", 2)"));
     }
 
     @Test

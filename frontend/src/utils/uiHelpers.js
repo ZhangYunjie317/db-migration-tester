@@ -5,7 +5,7 @@ export function getBadgeVariant(status) {
   if (/失败|单边/.test(s)) return 'fail';
   if (/运行中/.test(s)) return 'running';
   if (/排队中/.test(s)) return 'queued';
-  if (/差异|待|部分|取消中|已中止|已取消|中断/.test(s)) return 'warning';
+  if (/未完成|未就绪|停止|已停止|差异|待|部分|取消中|已中止|已取消|中断/.test(s)) return 'warning';
   if (/已确认通过|空结果一致|完成|就绪|执行通过|测试通过|响应一致|已开启/.test(s)) return 'pass';
   return '';
 }

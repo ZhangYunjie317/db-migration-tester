@@ -22,6 +22,11 @@ test('getBadgeVariant 正确映射已开启及状态徽章语义', () => {
   assert.equal(getBadgeVariant('已开启'), 'pass');
   assert.equal(getBadgeVariant('执行通过'), 'pass');
   assert.equal(getBadgeVariant('响应一致'), 'pass');
+  assert.equal(getBadgeVariant('已完成'), 'pass');
+  assert.equal(getBadgeVariant('已就绪'), 'pass');
+  assert.equal(getBadgeVariant('未完成'), 'warning');
+  assert.equal(getBadgeVariant('未就绪'), 'warning');
+  assert.equal(getBadgeVariant('已停止'), 'warning');
   assert.equal(getBadgeVariant('已关闭'), '');
   assert.equal(getBadgeVariant('数据差异'), 'warning');
   assert.equal(getBadgeVariant('测试失败'), 'fail');

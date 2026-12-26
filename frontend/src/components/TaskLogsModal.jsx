@@ -25,21 +25,49 @@ import {
   TaskProgressBar,
   TaskStatPills,
   TaskTypeBadge,
-  formatElapsed,
 } from './JobList';
 import { useModalChrome } from './ModalDialog';
 import { Button, Checkbox, SearchInput, Segmented } from './ui';
+import { ElapsedTimer } from './ui/ElapsedTimer';
 
-// Unified regexes across counts, filtering, and row styling (fixes PSQLException mismatch)
-const LOG_ERROR_RE = /\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i;
-const LOG_WARN_RE = /\[WARN\s*\]|WARN|警告|跳过：/i;
+// Unified word/token-bounded regexes across counts, filtering, and row styling
+// Avoids false positives on scan paths like ErrorLogMapper.xml / WarnConfigDao.xml
+const LOG_ERROR_RE =
+  /\[ERROR\]|\[FATAL\]|(?:^|[\s(:])ERROR(?=$|[\s):])|\b\w*Exception\b|失败|\b(?:ORA|GAUSS)-\d*/i;
+const LOG_WARN_RE =
+  /\[WARN\s*\]|(?:^|[\s(:])WARN(?:ING)?(?=$|[\s):])|警告|跳过：/i;
 
-function highlightLine(line, keyword) {
-  if (!keyword) return line;
-  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const parts = String(line).split(new RegExp(`(${escaped})`, 'gi'));
+function computeNewLogCount(prevLogs, nextLogs) {
+  if (!Array.isArray(nextLogs) || nextLogs.length === 0) return 0;
+  if (!Array.isArray(prevLogs) || prevLogs.length === 0) return nextLogs.length;
+
+  const prevLen = prevLogs.length;
+  const nextLen = nextLogs.length;
+  const maxOverlap = Math.min(prevLen, nextLen);
+
+  // Find longest suffix of prevLogs that matches prefix of nextLogs (handles ring-buffer rollover accurately)
+  for (let overlap = maxOverlap; overlap >= 1; overlap -= 1) {
+    let matched = true;
+    const prevStart = prevLen - overlap;
+    for (let i = 0; i < overlap; i += 1) {
+      if (prevLogs[prevStart + i] !== nextLogs[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return nextLen - overlap;
+    }
+  }
+
+  return nextLen;
+}
+
+function highlightLine(line, searchRegex, keywordLower) {
+  if (!searchRegex || !keywordLower) return line;
+  const parts = String(line).split(searchRegex);
   return parts.map((part, idx) =>
-    part.toLowerCase() === keyword.toLowerCase() ? (
+    part.toLowerCase() === keywordLower ? (
       <mark key={idx} className="bg-amber-300 text-[#132a3e] rounded px-0.5">
         {part}
       </mark>
@@ -49,17 +77,17 @@ function highlightLine(line, keyword) {
   );
 }
 
-function renderFormattedLogLine(text, keyword) {
+function renderFormattedLogLine(text, searchRegex, keywordLower) {
   const tsMatch = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(\s+)(.*)$/.exec(text);
   if (tsMatch) {
     return (
       <>
         <span className="text-[#6c8aa3] mr-2 select-none">{tsMatch[1]}</span>
-        <span>{highlightLine(tsMatch[3], keyword)}</span>
+        <span>{highlightLine(tsMatch[3], searchRegex, keywordLower)}</span>
       </>
     );
   }
-  return highlightLine(text, keyword);
+  return highlightLine(text, searchRegex, keywordLower);
 }
 
 export default function TaskLogsModal({
@@ -88,10 +116,12 @@ export default function TaskLogsModal({
   const [wrapLines, setWrapLines] = useState(true);
   const [followTail, setFollowTail] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [hasOverflow, setHasOverflow] = useState(false);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const [pollStopped, setPollStopped] = useState(false);
   const [copied, setCopied] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [resuming, setResuming] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [lastRefreshed, setLastRefreshed] = useState('');
 
   const consoleRef = useRef(null);
@@ -99,18 +129,15 @@ export default function TaskLogsModal({
   const mountedRef = useRef(true);
   const activeTaskIdRef = useRef(taskId);
   const prevTaskIdRef = useRef(taskId);
-  const prevLastLineRef = useRef(
-    Array.isArray(initialLog) && initialLog.length > 0
-      ? initialLog[initialLog.length - 1]
-      : '',
-  );
-  const prevLogLenRef = useRef(Array.isArray(initialLog) ? initialLog.length : 0);
+  const prevLogsRef = useRef(Array.isArray(initialLog) ? initialLog : []);
   const reqSeqRef = useRef(0);
   const inFlightRef = useRef(false);
   const initialTaskRef = useRef(initialTask);
   const initialLogRef = useRef(initialLog);
+  const chromeRef = useRef(chrome);
   initialTaskRef.current = initialTask;
   initialLogRef.current = initialLog;
+  chromeRef.current = chrome;
 
   useEffect(() => {
     activeTaskIdRef.current = taskId;
@@ -123,17 +150,22 @@ export default function TaskLogsModal({
       : [];
     setTask(initialTaskRef.current);
     setLogs(nextInitLog);
-    prevLogLenRef.current = nextInitLog.length;
-    prevLastLineRef.current =
-      nextInitLog.length > 0 ? nextInitLog[nextInitLog.length - 1] : '';
+    prevLogsRef.current = nextInitLog;
     setErrorMsg('');
     setSearch('');
     setLevel('ALL');
     setFollowTail(true);
     setUnreadCount(0);
+    setHasOverflow(false);
+    setIsAtBottom(true);
+    setPollStopped(false);
     setStopping(false);
     setResuming(false);
     setCopied(false);
+    setLastRefreshed('');
+    if (consoleRef.current) {
+      consoleRef.current.scrollTop = 0;
+    }
   }, [taskId]);
 
   useEffect(() => {
@@ -150,16 +182,6 @@ export default function TaskLogsModal({
   const isCancelling = stopping || task?.state === '取消中';
   const isFiltering = level !== 'ALL' || search.trim().length > 0;
   const effectiveFollow = followTail && !isFiltering;
-
-  // Tick elapsed timer while running
-  useEffect(() => {
-    if (!running) return undefined;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      if (!document.hidden) setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
 
   const fetchLogs = useCallback(
     async (silent = false) => {
@@ -181,15 +203,8 @@ export default function TaskLogsModal({
         if (res?.task) setTask(res.task);
         if (Array.isArray(res?.log)) {
           const nextLog = res.log;
-          const nextLast = nextLog.length > 0 ? nextLog[nextLog.length - 1] : '';
-          const grew =
-            nextLog.length > prevLogLenRef.current
-              ? nextLog.length - prevLogLenRef.current
-              : nextLast && nextLast !== prevLastLineRef.current
-                ? 1
-                : 0;
-          prevLogLenRef.current = nextLog.length;
-          prevLastLineRef.current = nextLast;
+          const grew = computeNewLogCount(prevLogsRef.current, nextLog);
+          prevLogsRef.current = nextLog;
           if (grew > 0) {
             setUnreadCount((prev) => prev + grew);
           }
@@ -199,6 +214,8 @@ export default function TaskLogsModal({
         const pad = (n) => String(n).padStart(2, '0');
         setLastRefreshed(`${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`);
         setErrorMsg('');
+        setPollStopped(false);
+        chromeRef.current?.clearError?.();
         if (!silent && onToast) onToast('已刷新任务日志', 'success');
       } catch (e) {
         if (
@@ -208,7 +225,13 @@ export default function TaskLogsModal({
         ) {
           return;
         }
-        if (!silent) setErrorMsg(e?.message || '刷新日志失败');
+        const msg = e?.message || '刷新日志失败';
+        if (/任务不存在/.test(msg)) {
+          setPollStopped(true);
+          setErrorMsg('该任务已被删除或不存在，已停止自动刷新。');
+        } else if (!silent) {
+          setErrorMsg(msg);
+        }
       } finally {
         if (reqSeqRef.current === seq) {
           inFlightRef.current = false;
@@ -228,7 +251,7 @@ export default function TaskLogsModal({
 
   // Auto-refresh logs while task is running (decoupled from auto-scroll)
   useEffect(() => {
-    if (!running) return undefined;
+    if (!running || pollStopped) return undefined;
     const timer = window.setInterval(() => {
       if (!document.hidden) fetchLogs(true);
     }, 2500);
@@ -240,55 +263,88 @@ export default function TaskLogsModal({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [running, fetchLogs]);
+  }, [running, pollStopped, fetchLogs]);
+
+  const syncScrollMetrics = useCallback(() => {
+    const el = consoleRef.current;
+    if (!el) return;
+    const overflow = el.scrollHeight > el.clientHeight + 4;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = !overflow || dist <= 24;
+    setHasOverflow((prev) => (prev === overflow ? prev : overflow));
+    setIsAtBottom((prev) => (prev === atBottom ? prev : atBottom));
+  }, []);
 
   const scrollToBottom = useCallback(() => {
     const el = consoleRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      const overflow = el.scrollHeight > el.clientHeight + 4;
+      setHasOverflow((prev) => (prev === overflow ? prev : overflow));
+      setIsAtBottom(true);
+    }
   }, []);
 
   const handleConsoleScroll = useCallback(() => {
     const el = consoleRef.current;
     if (!el) return;
+    const overflow = el.scrollHeight > el.clientHeight + 4;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setHasOverflow((prev) => (prev === overflow ? prev : overflow));
     if (distanceFromBottom > 24) {
+      setIsAtBottom((prev) => (prev ? false : prev));
       setFollowTail((prev) => (prev ? false : prev));
-    } else if (el.scrollHeight > el.clientHeight && distanceFromBottom <= 8) {
-      setFollowTail((prev) => (prev ? prev : true));
+    } else if (!overflow || distanceFromBottom <= 8) {
+      setIsAtBottom((prev) => (prev ? prev : true));
+      if (overflow) {
+        setFollowTail((prev) => (prev ? prev : true));
+      }
       setUnreadCount(0);
     }
   }, []);
 
+  const parsedLogs = useMemo(
+    () =>
+      logs.map((raw, idx) => {
+        const text = String(raw ?? '');
+        const isErr = LOG_ERROR_RE.test(text);
+        const isWarn = !isErr && LOG_WARN_RE.test(text);
+        return { no: idx + 1, text, isErr, isWarn };
+      }),
+    [logs],
+  );
+
   const levelCounts = useMemo(() => {
     let err = 0;
     let warnPlus = 0;
-    for (const raw of logs) {
-      const text = String(raw ?? '');
-      if (LOG_ERROR_RE.test(text)) {
+    for (let i = 0; i < parsedLogs.length; i += 1) {
+      const item = parsedLogs[i];
+      if (item.isErr) {
         err += 1;
         warnPlus += 1;
-      } else if (LOG_WARN_RE.test(text)) {
+      } else if (item.isWarn) {
         warnPlus += 1;
       }
     }
-    return { all: logs.length, warnPlus, err };
-  }, [logs]);
+    return { all: parsedLogs.length, warnPlus, err };
+  }, [parsedLogs]);
+
+  const trimmedSearch = search.trim();
+  const searchLower = trimmedSearch.toLowerCase();
+  const searchRegex = useMemo(() => {
+    if (!trimmedSearch) return null;
+    const escaped = trimmedSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(${escaped})`, 'gi');
+  }, [trimmedSearch]);
 
   const filteredLines = useMemo(() => {
-    const kw = search.trim().toLowerCase();
-    return logs
-      .map((line, idx) => ({ no: idx + 1, text: String(line ?? '') }))
-      .filter(({ text }) => {
-        if (level === 'ERROR' && !LOG_ERROR_RE.test(text)) {
-          return false;
-        }
-        if (level === 'WARN' && !LOG_ERROR_RE.test(text) && !LOG_WARN_RE.test(text)) {
-          return false;
-        }
-        if (kw && !text.toLowerCase().includes(kw)) return false;
-        return true;
-      });
-  }, [logs, search, level]);
+    return parsedLogs.filter((item) => {
+      if (level === 'ERROR' && !item.isErr) return false;
+      if (level === 'WARN' && !item.isErr && !item.isWarn) return false;
+      if (searchLower && !item.text.toLowerCase().includes(searchLower)) return false;
+      return true;
+    });
+  }, [parsedLogs, searchLower, level]);
 
   const lastLogLine = logs.length > 0 ? logs[logs.length - 1] : '';
 
@@ -296,8 +352,25 @@ export default function TaskLogsModal({
     if (effectiveFollow) {
       scrollToBottom();
       setUnreadCount(0);
+    } else {
+      syncScrollMetrics();
     }
-  }, [logs, lastLogLine, filteredLines.length, effectiveFollow, scrollToBottom]);
+  }, [
+    logs,
+    lastLogLine,
+    filteredLines.length,
+    wrapLines,
+    effectiveFollow,
+    chrome?.fullscreen,
+    scrollToBottom,
+    syncScrollMetrics,
+  ]);
+
+  useEffect(() => {
+    const onResize = () => syncScrollMetrics();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [syncScrollMetrics]);
 
   const handleCopy = async () => {
     const fullText = isFiltering
@@ -338,7 +411,11 @@ export default function TaskLogsModal({
 
   const handleDownload = () => {
     const fullText = [task?.error, ...logs].filter(Boolean).join('\n');
-    const blob = new Blob([fullText || '（暂无日志）'], {
+    if (!fullText) {
+      if (onToast) onToast('暂无可下载的日志', 'warn');
+      return;
+    }
+    const blob = new Blob([fullText], {
       type: 'text/plain;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
@@ -348,7 +425,7 @@ export default function TaskLogsModal({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     if (onToast) onToast('日志已开始下载', 'success');
   };
 
@@ -368,7 +445,7 @@ export default function TaskLogsModal({
             {task?.name || '任务日志'}
           </h2>
           {task?.state ? <Badge text={task.state} /> : null}
-          {running ? (
+          {running && !pollStopped ? (
             <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-[#e6f7f5] text-[#0b6b5c] border border-[#b7e4dd]">
               <span className="w-1.5 h-1.5 rounded-full bg-[#0d9488] kpi-pulse-green" />
               <span>自动刷新 · 2.5s</span>
@@ -428,12 +505,15 @@ export default function TaskLogsModal({
                 <strong>{task.count ?? 0}</strong> / {task.total || '—'}{' '}
                 {task.type === '扫描' ? '个文件' : '条用例'}
               </span>
-              {running && task.epoch ? (
+              {running && (task.startedEpoch || task.epoch) ? (
                 <>
                   <span className="text-[#647b8f]">·</span>
-                  <strong className="text-[#0369a1]">
-                    已用 {formatElapsed(task.epoch, nowMs)}
-                  </strong>
+                  <ElapsedTimer
+                    epoch={task.startedEpoch || task.epoch}
+                    active={running}
+                    prefix="已用 "
+                    className="font-bold text-[#0369a1]"
+                  />
                 </>
               ) : null}
             </div>
@@ -456,7 +536,7 @@ export default function TaskLogsModal({
         ) : null}
 
         {task?.error ? (
-          <div className="shrink-0 px-3.5 py-2 rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] text-[#991b1b] text-xs flex items-start justify-between gap-2 break-words">
+          <div className="shrink-0 max-h-24 overflow-y-auto px-3.5 py-2 rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] text-[#991b1b] text-xs flex items-start justify-between gap-2 break-words">
             <div className="flex items-start gap-2 min-w-0 flex-1">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#dc2626]" />
               <div className="min-w-0 flex-1">
@@ -567,43 +647,39 @@ export default function TaskLogsModal({
         </div>
 
         {/* Full-height Dark Console Log Viewer + Floating Scroll-to-Bottom Pill */}
-        <div className="flex-1 min-h-[260px] relative rounded-[8px] overflow-hidden border border-[#1d3448]">
+        <div className="flex-1 min-h-[120px] relative rounded-[8px] overflow-hidden border border-[#1d3448]">
           <div
             ref={consoleRef}
             onScroll={handleConsoleScroll}
             className="h-full overflow-auto bg-[#0f1f2e] text-[#d9e5f0] p-3 font-mono text-xs leading-6"
           >
             {filteredLines.length ? (
-              filteredLines.map(({ no, text }) => {
-                const isErr = LOG_ERROR_RE.test(text);
-                const isWarn = !isErr && LOG_WARN_RE.test(text);
-                return (
-                  <div
-                    key={no}
-                    className={cn(
-                      'flex gap-3 px-2 rounded',
-                      isErr
-                        ? 'bg-[#45151a]/80 text-[#fecaca]'
-                        : isWarn
-                          ? 'bg-[#3d2d0d]/70 text-[#fde68a]'
-                          : 'hover:bg-white/[0.04]',
-                    )}
+              filteredLines.map(({ no, text, isErr, isWarn }) => (
+                <div
+                  key={no}
+                  className={cn(
+                    'flex gap-3 px-2 rounded',
+                    isErr
+                      ? 'bg-[#45151a]/80 text-[#fecaca]'
+                      : isWarn
+                        ? 'bg-[#3d2d0d]/70 text-[#fde68a]'
+                        : 'hover:bg-white/[0.04]',
+                  )}
+                >
+                  <span className="min-w-[2.5rem] text-right text-[#89a3ba] select-none shrink-0 tabular-nums">
+                    {no}
+                  </span>
+                  <span
+                    className={
+                      wrapLines
+                        ? 'whitespace-pre-wrap break-all'
+                        : 'whitespace-pre'
+                    }
                   >
-                    <span className="min-w-[2.5rem] text-right text-[#638099] select-none shrink-0 tabular-nums">
-                      {no}
-                    </span>
-                    <span
-                      className={
-                        wrapLines
-                          ? 'whitespace-pre-wrap break-all'
-                          : 'whitespace-pre'
-                      }
-                    >
-                      {renderFormattedLogLine(text, search.trim())}
-                    </span>
-                  </div>
-                );
-              })
+                    {renderFormattedLogLine(text, searchRegex, searchLower)}
+                  </span>
+                </div>
+              ))
             ) : (
               <div className="py-12 text-center text-[#7d97ad]">
                 {logs.length === 0 ? '暂无输出日志。' : '没有匹配当前筛选条件的日志行。'}
@@ -611,11 +687,11 @@ export default function TaskLogsModal({
             )}
           </div>
 
-          {!effectiveFollow && filteredLines.length > 0 ? (
+          {hasOverflow && !isAtBottom && filteredLines.length > 0 ? (
             <button
               type="button"
               onClick={() => {
-                setFollowTail(true);
+                if (!isFiltering) setFollowTail(true);
                 setUnreadCount(0);
                 scrollToBottom();
               }}
@@ -678,7 +754,7 @@ export default function TaskLogsModal({
                   if (!mountedRef.current || activeTaskIdRef.current !== taskId) {
                     return;
                   }
-                  if (resumed !== false) {
+                  if (resumed === true) {
                     await fetchLogs(true);
                   }
                 } finally {
@@ -694,12 +770,9 @@ export default function TaskLogsModal({
             </Button>
           ) : null}
 
-          {!running &&
-          task?.type === '扫描' &&
-          (task.found || 0) > 0 &&
-          onResults ? (
+          {!running && task?.type === '扫描' && onResults ? (
             <Button
-              variant="primary"
+              variant={(task.found || 0) > 0 ? 'primary' : 'outline'}
               size="sm"
               onClick={() => {
                 if (chrome?.onClose) chrome.onClose();
@@ -707,7 +780,11 @@ export default function TaskLogsModal({
               }}
             >
               <SearchCheck className="h-3.5 w-3.5" />
-              <span>查看扫描结果 ({task.found})</span>
+              <span>
+                {(task.found || 0) > 0
+                  ? `查看扫描结果 (${task.found})`
+                  : '查看扫描明细 (0)'}
+              </span>
             </Button>
           ) : null}
 

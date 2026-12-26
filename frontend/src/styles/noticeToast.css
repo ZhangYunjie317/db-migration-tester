@@ -1,7 +1,7 @@
 /* 主内容区顶部居中 · 云隙毛玻璃 + 轻重分层双轨全局通知（参考 billDraftSimulator 方案 C） */
 
 .notice-toast-viewport {
-  --notice-left-offset: 210px;
+  --notice-left-offset: var(--sidebar-offset, 210px);
   position: fixed;
   top: 16px;
   left: var(--notice-left-offset);
@@ -231,6 +231,11 @@
   background: #f0f7ff;
 }
 
+.notice-toast-action-btn:focus-visible {
+  outline: 2px solid #006e68;
+  outline-offset: 2px;
+}
+
 .notice-toast-action-btn.is-copied {
   border-color: #0f766e;
   color: #0f766e;
@@ -256,6 +261,11 @@
 .notice-toast-close-btn:hover {
   background: rgba(15, 27, 44, 0.08);
   color: #0f172a;
+}
+
+.notice-toast-close-btn:focus-visible {
+  outline: 2px solid #006e68;
+  outline-offset: 1px;
 }
 
 .notice-toast-close-btn svg {

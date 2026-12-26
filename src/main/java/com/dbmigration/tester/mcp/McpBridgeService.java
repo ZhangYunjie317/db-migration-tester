@@ -363,33 +363,46 @@ public class McpBridgeService {
       ensureConfigLoaded();
       boolean changed = false;
       if (q != null) {
-        if (q.has("enabled")) {
+        if (q.has("enabled") && !q.get("enabled").isJsonNull()) {
           config.addProperty("enabled", b(q, "enabled"));
           changed = true;
         }
-        if (q.has("guide")) {
+        if (q.has("guide") && !q.get("guide").isJsonNull()) {
           config.addProperty("guide", s(q, "guide"));
           changed = true;
         }
-        if (q.has("compactCatalog")) {
+        if (q.has("compactCatalog") && !q.get("compactCatalog").isJsonNull()) {
           config.addProperty("compactCatalog", b(q, "compactCatalog"));
           changed = true;
         }
-        if (q.has("maxResponseChars")) {
+        if (q.has("maxResponseChars") && !q.get("maxResponseChars").isJsonNull()) {
+          JsonElement budgetEl = q.get("maxResponseChars");
+          require(budgetEl.isJsonPrimitive(), "字段类型无效: maxResponseChars");
+          long rawBudget = DEFAULT_MAX_RESPONSE_CHARS;
+          try {
+            rawBudget = budgetEl.getAsLong();
+          } catch (Exception ignored) {
+            try {
+              rawBudget = (long) Double.parseDouble(budgetEl.getAsString().trim());
+            } catch (Exception ignored2) {
+              rawBudget = DEFAULT_MAX_RESPONSE_CHARS;
+            }
+          }
           int budget =
-              McpBudgetGuard.clamp(
-                  n(q, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
-                  MIN_RESPONSE_CHARS,
-                  MAX_RESPONSE_CHARS);
+              (int)
+                  Math.max(
+                      (long) MIN_RESPONSE_CHARS,
+                      Math.min((long) MAX_RESPONSE_CHARS, rawBudget));
           config.addProperty("maxResponseChars", budget);
           changed = true;
         }
-        if (q.has("rules")) {
+        if (q.has("rules") && !q.get("rules").isJsonNull()) {
           JsonObject reqRules = obj(q, "rules");
           JsonObject curRules = obj(config, "rules");
           for (String k : DEFAULT_TOOLS.keySet()) {
             if (reqRules.has(k)) {
-              curRules.addProperty(k, s(reqRules, k));
+              String trimmed = s(reqRules, k).trim();
+              curRules.addProperty(k, trimmed.isEmpty() ? DEFAULT_TOOLS.get(k) : trimmed);
             }
           }
           config.add("rules", curRules);
@@ -430,13 +443,20 @@ public class McpBridgeService {
       if (this.runtimeSnapshot == null) {
         rebuildRuntimeSnapshotLocked();
       }
+      boolean includeSchemas =
+          !(q != null
+              && q.has("includeSchemas")
+              && !q.get("includeSchemas").isJsonNull()
+              && !b(q, "includeSchemas"));
       JsonObject out = config.deepCopy();
       out.add("audit", snapshotAuditArray());
       out.add("catalogStats", this.runtimeSnapshot.activeCatalogStats().deepCopy());
       out.add("catalogStatsCompact", this.runtimeSnapshot.catalogStatsCompact.deepCopy());
       out.add("catalogStatsFull", this.runtimeSnapshot.catalogStatsFull.deepCopy());
-      out.addProperty("defaultGuide", DEFAULT_GUIDE);
-      out.add("defaultRules", McpBudgetGuard.G_MCP.toJsonTree(DEFAULT_TOOLS));
+      if (includeSchemas) {
+        out.addProperty("defaultGuide", DEFAULT_GUIDE);
+        out.add("defaultRules", McpBudgetGuard.G_MCP.toJsonTree(DEFAULT_TOOLS));
+      }
       out.addProperty("defaultMaxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
       out.addProperty("defaultCompactCatalog", true);
       JsonArray hiddenArr = new JsonArray();
@@ -449,7 +469,9 @@ public class McpBridgeService {
         protoArr.add(pv);
       }
       out.add("protocolVersions", protoArr);
-      out.add("toolSchemas", arr(this.runtimeSnapshot.catalogFull, "tools").deepCopy());
+      if (includeSchemas) {
+        out.add("toolSchemas", arr(this.runtimeSnapshot.catalogFull, "tools").deepCopy());
+      }
       JsonObject metaCache = getMetadataCacheStats();
       if (metaCache != null) {
         out.add("metadataCache", metaCache.deepCopy());
@@ -735,7 +757,8 @@ public class McpBridgeService {
         long elapsed = System.currentTimeMillis() - start;
         String errorBrief = failed ? s(content, "error") : null;
         int respChars = outcome.serializedJson != null ? outcome.serializedJson.length() : 0;
-        recordAudit(k, !failed, elapsed, outcome.truncated, respChars, outcome.rawChars, errorBrief);
+        recordAudit(
+            k, !failed, elapsed, outcome.truncated, respChars, outcome.rawChars, budget, errorBrief);
 
         JsonArray contentArr = new JsonArray();
         JsonObject textItem = new JsonObject();
@@ -825,8 +848,11 @@ public class McpBridgeService {
         compactCatalog = storedRules.get(INTERNAL_COMPACT_CATALOG_KEY).getAsBoolean();
       }
       for (String k : DEFAULT_TOOLS.keySet()) {
-        if (storedRules.has(k) && !s(storedRules, k).trim().isEmpty()) {
-          rules.addProperty(k, s(storedRules, k));
+        if (storedRules.has(k)) {
+          String trimmedRule = s(storedRules, k).trim();
+          if (!trimmedRule.isEmpty()) {
+            rules.addProperty(k, trimmedRule);
+          }
         }
       }
     }
@@ -869,26 +895,32 @@ public class McpBridgeService {
   }
 
   private void persistConfig() {
-    int maxChars =
-        McpBudgetGuard.clamp(
-            n(config, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
-            MIN_RESPONSE_CHARS,
-            MAX_RESPONSE_CHARS);
-    JsonObject rulesToStore = obj(config, "rules").deepCopy();
-    rulesToStore.addProperty(
-        INTERNAL_COMPACT_CATALOG_KEY,
-        !config.has("compactCatalog") || b(config, "compactCatalog"));
-    McpConfigEntity entity =
-        new McpConfigEntity(
-            1,
-            b(config, "enabled"),
-            "",
-            s(config, "guide"),
-            McpBudgetGuard.G_MCP.toJson(rulesToStore),
-            snapshotAuditJson(),
-            maxChars);
-    if (mcpConfigMapper.update(entity) == 0) {
-      mcpConfigMapper.insert(entity);
+    synchronized (auditFlushLock) {
+      int maxChars =
+          McpBudgetGuard.clamp(
+              n(config, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
+              MIN_RESPONSE_CHARS,
+              MAX_RESPONSE_CHARS);
+      JsonObject rulesToStore = obj(config, "rules").deepCopy();
+      rulesToStore.addProperty(
+          INTERNAL_COMPACT_CATALOG_KEY,
+          !config.has("compactCatalog") || b(config, "compactCatalog"));
+      String auditJson;
+      synchronized (auditRingLock) {
+        auditJson = snapshotAuditJsonLocked();
+      }
+      McpConfigEntity entity =
+          new McpConfigEntity(
+              1,
+              b(config, "enabled"),
+              "",
+              s(config, "guide"),
+              McpBudgetGuard.G_MCP.toJson(rulesToStore),
+              auditJson,
+              maxChars);
+      if (mcpConfigMapper.update(entity) == 0) {
+        mcpConfigMapper.insert(entity);
+      }
     }
   }
 
@@ -899,6 +931,7 @@ public class McpBridgeService {
       boolean truncated,
       int responseChars,
       int rawChars,
+      int budgetChars,
       String errorBrief) {
     JsonObject entry = new JsonObject();
     entry.addProperty("time", now());
@@ -907,6 +940,9 @@ public class McpBridgeService {
     entry.addProperty("ms", ms);
     if (responseChars > 0) {
       entry.addProperty("responseChars", responseChars);
+    }
+    if (budgetChars > 0) {
+      entry.addProperty("budgetChars", budgetChars);
     }
     if (truncated) {
       entry.addProperty("truncated", true);
@@ -917,7 +953,11 @@ public class McpBridgeService {
     if (!ok && errorBrief != null && !errorBrief.trim().isEmpty()) {
       String cleanErr = errorBrief.trim();
       if (cleanErr.length() > 300) {
-        cleanErr = cleanErr.substring(0, 300) + "...";
+        int cut = 300;
+        if (Character.isHighSurrogate(cleanErr.charAt(cut - 1))) {
+          cut--;
+        }
+        cleanErr = cleanErr.substring(0, cut) + "...";
       }
       entry.addProperty("error", cleanErr);
     }
@@ -926,8 +966,8 @@ public class McpBridgeService {
       while (auditRing.size() > MAX_AUDIT_ENTRIES) {
         auditRing.removeFirst();
       }
+      auditDirty.set(true);
     }
-    auditDirty.set(true);
     scheduleDebouncedAuditFlush();
   }
 
@@ -935,12 +975,15 @@ public class McpBridgeService {
     synchronized (auditFlushLock) {
       synchronized (auditRingLock) {
         auditRing.clear();
+        auditDirty.set(false);
       }
-      auditDirty.set(false);
       auditFlushScheduled.set(false);
       try {
         mcpConfigMapper.updateAudit(1, "[]");
       } catch (Throwable ignored) {
+      }
+      if (auditDirty.get()) {
+        scheduleDebouncedAuditFlush();
       }
     }
   }
@@ -966,10 +1009,13 @@ public class McpBridgeService {
   void flushAuditNow() {
     synchronized (auditFlushLock) {
       auditFlushScheduled.set(false);
-      if (!auditDirty.compareAndSet(true, false)) {
-        return;
+      String auditJson;
+      synchronized (auditRingLock) {
+        if (!auditDirty.compareAndSet(true, false)) {
+          return;
+        }
+        auditJson = snapshotAuditJsonLocked();
       }
-      String auditJson = snapshotAuditJson();
       try {
         mcpConfigMapper.updateAudit(1, auditJson);
       } catch (Throwable ignored) {
@@ -980,18 +1026,22 @@ public class McpBridgeService {
     }
   }
 
-  private JsonArray snapshotAuditArray() {
+  private JsonArray snapshotAuditArrayLocked() {
     JsonArray out = new JsonArray();
-    synchronized (auditRingLock) {
-      for (JsonObject entry : auditRing) {
-        out.add(entry.deepCopy());
-      }
+    for (JsonObject entry : auditRing) {
+      out.add(entry.deepCopy());
     }
     return out;
   }
 
-  private String snapshotAuditJson() {
-    return McpBudgetGuard.G_MCP.toJson(snapshotAuditArray());
+  private String snapshotAuditJsonLocked() {
+    return McpBudgetGuard.G_MCP.toJson(snapshotAuditArrayLocked());
+  }
+
+  private JsonArray snapshotAuditArray() {
+    synchronized (auditRingLock) {
+      return snapshotAuditArrayLocked();
+    }
   }
 
   private static JsonObject buildCatalog(JsonObject rules, boolean compact) {
@@ -1036,8 +1086,8 @@ public class McpBridgeService {
             ruleDesc(rules, "scan_sql_changes"),
             propsOf(
                 prop("service", "string", "微服务名", compact),
-                prop("before", "string", "变更前Commit哈希(7-40位)", compact),
-                prop("after", "string", "变更后Commit哈希(7-40位)", compact),
+                prop("before", "string", "变更前版本(SHA/分支/Tag/HEAD~1)", compact),
+                prop("after", "string", "变更后版本(SHA/分支/Tag/HEAD~1)", compact),
                 propBool("deep", "是否深度分析Java调用链", compact),
                 propInt(
                     "waitSeconds",
@@ -3600,7 +3650,7 @@ public class McpBridgeService {
   // ---- Schema Builder Helpers ----
 
   private static String ruleDesc(JsonObject rules, String name) {
-    String custom = s(rules, name);
+    String custom = s(rules, name).trim();
     if (!custom.isEmpty()) {
       return custom;
     }

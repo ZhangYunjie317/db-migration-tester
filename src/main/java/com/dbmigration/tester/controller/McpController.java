@@ -39,16 +39,24 @@ public class McpController {
             }
             try {
                 body = readBodyUtf8(request.getInputStream(), MAX_MCP_BODY_BYTES);
-            } catch (IOException e) {
+            } catch (PayloadTooLargeException e) {
                 return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
                         .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
                         .body(
                                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request body too large\"}}");
+            } catch (IOException e) {
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                        .header(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE)
+                        .body(
+                                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error: failed to read request body\"}}");
             }
         }
         try {
             return mcpBridgeService.handleMcp(request, body);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            if (e instanceof VirtualMachineError) {
+                throw (VirtualMachineError) e;
+            }
             JsonObject errResp = new JsonObject();
             errResp.addProperty("jsonrpc", "2.0");
             errResp.add("id", JsonNull.INSTANCE);
@@ -69,10 +77,18 @@ public class McpController {
         int len;
         while ((len = in.read(buf)) != -1) {
             if (out.size() + len > maxBytes) {
-                throw new IOException("内容超过限制");
+                throw new PayloadTooLargeException("内容超过限制");
             }
             out.write(buf, 0, len);
         }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static final class PayloadTooLargeException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        PayloadTooLargeException(String message) {
+            super(message);
+        }
     }
 }

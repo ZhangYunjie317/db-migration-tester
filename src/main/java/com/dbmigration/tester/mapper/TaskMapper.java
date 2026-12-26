@@ -19,6 +19,8 @@ public interface TaskMapper {
 
   int deleteTaskById(@Param("id") String id);
 
+  int deleteTasksByIds(@Param("ids") List<String> ids);
+
   List<TaskScanFileEntity> findScanFilesByTaskId(@Param("taskId") String taskId);
 
   TaskScanFileEntity findScanFile(@Param("taskId") String taskId, @Param("fileKey") String fileKey);
@@ -28,4 +30,6 @@ public interface TaskMapper {
   int updateScanFile(TaskScanFileEntity entity);
 
   int deleteScanFilesByTaskId(@Param("taskId") String taskId);
+
+  int deleteScanFilesByTaskIds(@Param("taskIds") List<String> taskIds);
 }

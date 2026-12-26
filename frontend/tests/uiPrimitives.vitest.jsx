@@ -26,6 +26,8 @@ import {
   validateAcceptedFile,
 } from '../src/components/ui';
 import ModalDialog, { useModalChrome } from '../src/components/ModalDialog';
+import Badge from '../src/components/Badge';
+import { ElapsedTimer, formatElapsed } from '../src/components/ui/ElapsedTimer';
 import useTaskPolling from '../src/hooks/useTaskPolling';
 
 vi.mock('../src/api/client', () => ({
@@ -937,5 +939,113 @@ describe('shadcn/ui 基础交互组件库', () => {
     });
     expect(setTasks).not.toHaveBeenCalled();
     expect(setNotice).not.toHaveBeenCalled();
+  });
+
+  it('Select 失效/未匹配 value 展示兜底标签并保留可点击的清空按钮', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+
+    render(
+      <Select
+        aria-label="绑定数据源"
+        value="deleted-ds-id"
+        onChange={onChange}
+        allowClear
+        placeholder="暂不绑定"
+        options={[
+          { value: 'src-ora', label: 'Oracle-SIT' },
+          { value: 'src-gs', label: 'GaussDB-SIT' },
+        ]}
+      />,
+    );
+
+    const trigger = screen.getByRole('combobox', { name: '绑定数据源' });
+    expect(trigger).toHaveTextContent('已失效选项 (deleted-ds-id)');
+
+    const clearBtn = screen.getByRole('button', { name: '清空选择' });
+    expect(clearBtn).toBeEnabled();
+    await user.click(clearBtn);
+    expect(onChange).toHaveBeenCalledWith('');
+  });
+
+  it('Badge 对空/纯空白文本返回 null，对正常状态渲染语义徽章', () => {
+    const { container, rerender } = render(<Badge text={null} />);
+    expect(container.firstChild).toBeNull();
+
+    rerender(<Badge text="" />);
+    expect(container.firstChild).toBeNull();
+
+    rerender(<Badge text="   " />);
+    expect(container.firstChild).toBeNull();
+
+    rerender(<Badge text="运行中" />);
+    expect(container.firstChild).toHaveClass('badge', 'running');
+    expect(container.firstChild).toHaveTextContent('运行中');
+  });
+
+  it('ConfirmDialog 内容区具备 max-h-[90vh] overflow-y-auto 防矮屏裁切', async () => {
+    const user = userEvent.setup();
+
+    function LongConfirmDemo() {
+      const confirm = useConfirm();
+      return (
+        <Button
+          onClick={() =>
+            confirm({
+              title: '确认断点续跑？',
+              targetText: 'line\n'.repeat(30),
+              description: '长错误信息在 720px 屏幕中应可内部滚动',
+            })
+          }
+        >
+          打开长确认框
+        </Button>
+      );
+    }
+
+    render(
+      <ConfirmProvider>
+        <LongConfirmDemo />
+      </ConfirmProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: '打开长确认框' }));
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog.className).toContain('max-h-[90vh]');
+    expect(dialog.className).toContain('overflow-y-auto');
+    await user.click(screen.getByRole('button', { name: '取消' }));
+  });
+
+  it('formatElapsed 与 ElapsedTimer 正确格式化 Xs / Xm YYs / Xh YYm / — 并按 active 控制计时', () => {
+    const base = 1_700_000_000_000;
+    expect(formatElapsed(null, base)).toBe('—');
+    expect(formatElapsed(0, base)).toBe('—');
+    expect(formatElapsed(-100, base)).toBe('—');
+    expect(formatElapsed(base - 45_000, base)).toBe('45s');
+    expect(formatElapsed(base - 125_000, base)).toBe('2m 05s');
+    expect(formatElapsed(base - 3_900_000, base)).toBe('1h 05m');
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(base);
+      const { rerender } = render(
+        <ElapsedTimer epoch={base - 5_000} active prefix="已用 " className="font-mono" />,
+      );
+      expect(screen.getByText('已用 5s')).toHaveClass('font-mono');
+
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      expect(screen.getByText('已用 8s')).toBeInTheDocument();
+
+      // active=false 时停止计时刷新
+      rerender(<ElapsedTimer epoch={base - 5_000} active={false} prefix="已用 " />);
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(screen.getByText('已用 8s')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

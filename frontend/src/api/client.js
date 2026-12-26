@@ -1,11 +1,21 @@
 import { parseExact } from '../utils/jsonExact';
 
-export async function api(path, data = {}, raw = false) {
-  const r = await fetch('/api/' + path, {
+export async function api(path, data = {}, rawOrOptions = false, extraOptions = {}) {
+  const isOptionsObj =
+    rawOrOptions !== null && typeof rawOrOptions === 'object';
+  const raw = isOptionsObj ? Boolean(rawOrOptions.raw) : Boolean(rawOrOptions);
+  const signal = isOptionsObj ? rawOrOptions.signal : extraOptions?.signal;
+
+  const fetchInit = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
-  });
+  };
+  if (signal) {
+    fetchInit.signal = signal;
+  }
+
+  const r = await fetch('/api/' + path, fetchInit);
 
   if (raw) {
     if (!r.ok) {

@@ -6,15 +6,15 @@ PORT="${PORT:-8080}"
 DATA_DIR="${DATA_DIR:-$(pwd)/migration-data}"
 JAVA_OPTS="${JAVA_OPTS:--Xms256m -Xmx1024m}"
 if [ -z "${JAR_FILE:-}" ]; then
-  if [ -f "$(pwd)/db-migration-tester-0.8.0.jar" ]; then
-    JAR_FILE="$(pwd)/db-migration-tester-0.8.0.jar"
+  if [ -f "$(pwd)/db-migration-tester-0.9.0.jar" ]; then
+    JAR_FILE="$(pwd)/db-migration-tester-0.9.0.jar"
   else
     JAR_FILE="$(ls -1r "$(pwd)"/db-migration-tester-*.jar 2>/dev/null | head -n 1 || true)"
     if [ -z "$JAR_FILE" ]; then
       if [ -f "$(pwd)/db-migration-tester.jar" ]; then
         JAR_FILE="$(pwd)/db-migration-tester.jar"
       else
-        JAR_FILE="$(pwd)/db-migration-tester-0.8.0.jar"
+        JAR_FILE="$(pwd)/db-migration-tester-0.9.0.jar"
       fi
     fi
   fi

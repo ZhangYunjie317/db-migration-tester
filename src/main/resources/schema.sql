@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS test_cases (
 
 CREATE INDEX IF NOT EXISTS idx_cases_seq ON test_cases(seq);
 CREATE INDEX IF NOT EXISTS idx_cases_group ON test_cases(group_key);
+CREATE INDEX IF NOT EXISTS idx_cases_pending ON test_cases(pending);
+CREATE INDEX IF NOT EXISTS idx_cases_service ON test_cases(service);
 
 CREATE TABLE IF NOT EXISTS test_runs (
     id VARCHAR(64) PRIMARY KEY,
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
 
 CREATE INDEX IF NOT EXISTS idx_runs_seq ON test_runs(seq);
 CREATE INDEX IF NOT EXISTS idx_runs_case ON test_runs(case_id);
+CREATE INDEX IF NOT EXISTS idx_runs_case_seq ON test_runs(case_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_batch ON test_runs(batch_id);
 
 CREATE TABLE IF NOT EXISTS api_cases (

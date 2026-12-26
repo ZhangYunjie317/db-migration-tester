@@ -4,8 +4,10 @@ import { isActiveTask, sortJobsDesc } from '../utils/sqlHelpers';
 import { buildTasksSnapshotKey } from '../utils/uiHelpers';
 
 const POLL_PAGES = ['home', 'jobs', 'scan'];
+const META_REFRESH_PAGES = ['home', 'jobs'];
 const ACTIVE_POLL_INTERVAL_MS = 1800;
 const IDLE_POLL_INTERVAL_MS = 6000;
+const BACKGROUND_ACTIVE_POLL_INTERVAL_MS = 4000;
 
 function isNetworkFailure(err) {
   if (!err) return false;
@@ -48,6 +50,8 @@ export default function useTaskPolling({
   }, []);
 
   const hasActiveTasks = (tasks || []).some(isActiveTask);
+  const hasActiveTasksRef = useRef(hasActiveTasks);
+  hasActiveTasksRef.current = hasActiveTasks;
 
   const poll = useCallback(async () => {
     if (pollingRef.current || unmountedRef.current || document.hidden) return;
@@ -72,17 +76,25 @@ export default function useTaskPolling({
         setTasks(nextJobs);
       }
 
-      if (wasInitialized && pageRef.current === 'home' && nextJobs.length) {
+      if (
+        wasInitialized &&
+        META_REFRESH_PAGES.includes(pageRef.current) &&
+        nextJobs.length
+      ) {
+        const prevFinishedIds = new Set();
+        for (let i = 0; i < prevTasks.length; i += 1) {
+          if (!isActiveTask(prevTasks[i])) {
+            prevFinishedIds.add(prevTasks[i].id);
+          }
+        }
         const finishedNow = nextJobs.some(
-          (t) =>
-            !isActiveTask(t) &&
-            !prevTasks.some((x) => x.id === t.id && !isActiveTask(x)),
+          (t) => !isActiveTask(t) && !prevFinishedIds.has(t.id),
         );
         if (finishedNow) {
           try {
             const nextMeta = await api('meta');
             if (unmountedRef.current) return;
-            if (pageRef.current === 'home') {
+            if (META_REFRESH_PAGES.includes(pageRef.current)) {
               setState({
                 ...emptyState,
                 ...nextMeta,
@@ -123,17 +135,23 @@ export default function useTaskPolling({
   }, [pageRef, setTasks, setState, emptyState, setNotice]);
 
   useEffect(() => {
-    if (!POLL_PAGES.includes(page)) return;
-    const intervalMs = hasActiveTasks
-      ? ACTIVE_POLL_INTERVAL_MS
-      : IDLE_POLL_INTERVAL_MS;
+    const onPollPage = POLL_PAGES.includes(page);
+    if (!onPollPage && !hasActiveTasks) return;
+    const intervalMs = onPollPage
+      ? hasActiveTasks
+        ? ACTIVE_POLL_INTERVAL_MS
+        : IDLE_POLL_INTERVAL_MS
+      : BACKGROUND_ACTIVE_POLL_INTERVAL_MS;
     const timer = setInterval(() => {
       if (!document.hidden) {
         poll();
       }
     }, intervalMs);
     const onVisibility = () => {
-      if (!document.hidden && POLL_PAGES.includes(pageRef.current)) {
+      if (
+        !document.hidden &&
+        (POLL_PAGES.includes(pageRef.current) || hasActiveTasksRef.current)
+      ) {
         poll();
       }
     };

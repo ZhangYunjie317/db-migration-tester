@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.8.0）
+## 核心特性与功能模块（V0.9.0）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -80,7 +80,7 @@ mvn clean package
 ```
 
 打包完成后，`target/` 目录会自动产出完整部署包：
-- `target/db-migration-tester-0.8.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
+- `target/db-migration-tester-0.9.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
 - `target/start.bat` / `target/stop.bat` — Windows 一键双击启停脚本
 - `target/start.sh` / `target/stop.sh` — Linux / macOS 一键启停脚本
 
@@ -92,7 +92,7 @@ mvn clean package
 
 ### 方式一：一键脚本启停（推荐）
 
-将 `target/` 目录下的 `db-migration-tester-0.8.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
+将 `target/` 目录下的 `db-migration-tester-0.9.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
 
 - **Windows 本地使用**：
   - 双击 `start.bat`：后台启动服务、等待端口就绪并自动打开浏览器访问 `http://127.0.0.1:8080`；
@@ -116,10 +116,10 @@ mvn clean package
 
 ```bash
 # 直接启动（默认 0.0.0.0:8080）
-java -jar target/db-migration-tester-0.8.0.jar --port=8080 --data=/data/migration-data
+java -jar target/db-migration-tester-0.9.0.jar --port=8080 --data=/data/migration-data
 
 # 仅限本机访问（可选）
-java -jar target/db-migration-tester-0.8.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
+java -jar target/db-migration-tester-0.9.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
 ```
 
 ### 常用启动参数与配置项
@@ -137,7 +137,7 @@ java -jar target/db-migration-tester-0.8.0.jar --port=8080 --bind=127.0.0.1 --da
 
 ---
 
-## V0.8.0 用例处理流程
+## V0.9.0 用例处理流程
 
 1. 导入扫描结果后，缺参项显示「待 DevAgent 补充」，无参项显示「待执行」，有历史参数时先验证。导入本身不访问业务库。
 2. 在 SQL 测试页勾选用例，点击「一键自动测试」。平台按原用例联合采样，保留可识别的固定条件和关联关系，双端验证命中后原位保存并执行查询。失败保留原值，查看来源及验证记录。写入另走批量执行或回滚工具。
@@ -160,7 +160,19 @@ java -jar target/db-migration-tester-0.8.0.jar --port=8080 --bind=127.0.0.1 --da
 - **零缩进 `ResultComparator` 比对热路径**：移除 `ResultComparator` 热循环中的冗余格式化（pretty-print）开销，显著加速大结果集逐行比对并降低 GC 压力。
 - **Git 差异优先高速扫描与 XML 缓存**：基于 JGit `TreeFilter.ANY_DIFF` 仅追踪实际变更路径，并新增基于 **Blob SHA-1 的 MyBatis XML 解析缓存**（与 AST 缓存协同），大幅缩短大仓库重复扫描耗时。
 
-#### 性能表现（V0.5.0 基准实测）
+#### 性能表现（V0.9.0 实测更新）
+
+V0.9.0 在 Windows、JDK 8 和 H2 上复测了全量前后端性能（后端 103/103 JUnit 5 测试含 `PerformanceBenchmarkTest` 11/11、前端 `node --test` 21/21 + Vitest 64/64、Fat JAR 20 并发实机压测与前端大数据集渲染压测）：
+
+| 压测维度（V0.9.0 新增/复测优化） | 优化前基线（V0.8.0 / 重构初版） | V0.9.0 实测表现 | 提升效果 |
+|---|---|---|---|
+| **前端入口 JS 产物分包（Vite `manualChunks` + `React.lazy`）** | 单 Chunk `796.31 kB`（gzip `244.77 kB`，触发 `>500 kB` 告警） | 入口 `133.11 kB`（gzip **`43.76 kB`**），0 体积/CSS 告警 | 首屏核心包体积缩小 **83%** |
+| **前端大列表渲染（`ReposPage` 200×500 / `ScanPage` 500 / `McpPage` 500）** | `444.2 ms` / `638.0 ms` / `215.5 ms`（`10,220 ~ 14,290` DOM） | **`58.4 ms`** / **`119.1 ms`** / **`31.1 ms`**（`600 ~ 1,524` DOM） | **5.4x ~ 7.6x 提速**，DOM 减少 **89% ~ 94%** |
+| **`DiffBox` 超大偏移文本对比（>120 KB，900 行）** | `498.5 ms`（`16,270` DOM） | **`143.2 ms`**（`3,269` DOM，公共前后缀裁剪） | **3.5x 提速**，DOM 减少 **80%** |
+| **Git 分支列表 `POST /api/branches`（20 并发）** | P50 `26.32 ms` / P95 `43.28 ms`（`683 req/s`） | P50 **`17.34 ms`** / P95 **`31.05 ms`**（**`1,009 req/s`**） | P50 **-34.1%**，吞吐 **+47.8%** |
+| **MCP 审计轻量轮询 `POST /api/mcp/settings`（`includeSchemas=false`）** | 全量 `20,233 B`，P50 `7.91 ms`（`2,565 req/s`） | 精简 **`3,061 B`**，P50 **`2.92 ms`**（**`6,401 req/s`**） | 轮询载荷 **-84.9%**，吞吐 **2.50x** |
+| **用例分页 `POST /api/cases/query`（20 并发 + H2 热点索引）** | P50 `10.26 ms`（`1,392 req/s`） | P50 **`9.20 ms`**（**`1,484 req/s`**） | P50 **-10.3%**，吞吐 **+6.6%** |
+| **MCP 并发批处理 `POST /mcp`（Batch × 5，20 并发）** | P50 `11.12 ms`（`1,498 req/s`） | P50 **`8.78 ms`**（**`1,822 req/s`**） | P50 **-21.0%**，吞吐 **+21.6%** |
 
 V0.8.0 在 Windows、JDK 8 和 H2 上复测 5,000 条用例与 10,000 条执行记录。普通关键词采用 LOCATE，含通配符或转义符的查询保留 LIKE。带服务名、关键词和最近执行记录的 50 条分页平均耗时 20.98 ms，25 条执行记录分页平均耗时 1.54 ms。500 行 × 60 列的无序比对平均 24.45 ms。基准结果受机器负载影响。
 
@@ -286,8 +298,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.8.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.8.0 React 18 + Vite 5 前端源码（11 个业务模块）
+- `pom.xml`、`src/` — V0.9.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.9.0 React 18 + Vite 5 前端源码（11 个业务模块，支持按需懒加载分包）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录

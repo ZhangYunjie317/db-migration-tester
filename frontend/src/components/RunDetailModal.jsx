@@ -21,7 +21,7 @@ import { cn } from '../lib/utils';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
 import { useModalChrome } from './ModalDialog';
-import { Button, Checkbox, Collapsible, Input } from './ui';
+import { Button, Checkbox, Collapsible, Input, useModalPortalContainer } from './ui';
 
 function formatAnyValue(val) {
   if (val === null || val === undefined) return 'NULL';
@@ -727,6 +727,7 @@ export default function RunDetailModal({
   onToast,
 }) {
   const chrome = useModalChrome();
+  const portalContainer = useModalPortalContainer();
   const wrapId = useId();
   const headingId = useId();
   const [aligned, setAligned] = useState(run?.alignment || null);
@@ -1492,13 +1493,13 @@ export default function RunDetailModal({
         </div>
       </Collapsible>
 
-      {/* Cell Value Inspect Popover Overlay (Portaled to body to avoid clipping) */}
+      {/* Cell Value Inspect Popover Overlay (Portaled into active ModalDialog container so wheel scroll & focus stay unlocked) */}
       {inspectedCell
         ? createPortal(
             <div
               ref={inspectOverlayRef}
               style={{ pointerEvents: 'auto' }}
-              className="fixed inset-0 z-[80] bg-[#0a1c34]/35 flex items-center justify-center p-4 pointer-events-auto"
+              className="fixed inset-0 z-[80] rounded-[inherit] bg-[#0a1c34]/35 flex items-center justify-center p-4 pointer-events-auto"
               role="presentation"
               onPointerDown={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
@@ -1558,7 +1559,7 @@ export default function RunDetailModal({
                 </pre>
               </div>
             </div>,
-            document.body,
+            portalContainer || document.body,
           )
         : null}
     </div>

@@ -133,9 +133,11 @@ public class PlatformApiController {
     @PostMapping("/api/testConnection")
     public ResponseEntity<byte[]> testConnection(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
+        boolean hasId = q.has("id") && !s(q, "id").trim().isEmpty();
         boolean isDraft =
                 (q.has("url") && !s(q, "url").trim().isEmpty())
-                        || (q.has("driver") && !s(q, "driver").trim().isEmpty());
+                        || (q.has("driver") && !s(q, "driver").trim().isEmpty())
+                        || !hasId;
         long startedAt = System.currentTimeMillis();
         try (Connection c =
                 isDraft

@@ -162,7 +162,7 @@ function CleanupForm({ onConfirm, onCancel }) {
 const RUNS_PAGE_SIZE = 25;
 const MAX_SELECT_ALL_RUNS = 200;
 
-export default function RunsPage({
+function RunsPage({
   runsPageData,
   runsLoading,
   batches,
@@ -657,3 +657,5 @@ export default function RunsPage({
     </div>
   );
 }
+
+export default React.memo(RunsPage);

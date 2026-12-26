@@ -92,7 +92,7 @@ export function Segmented({
               moveRadioFocus(e, options, idx, disabled, btnRefs, onChange)
             }
             className={cn(
-              'ui-btn border-0 rounded-[5px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap select-none disabled:cursor-not-allowed',
+              'ui-btn border-0 rounded-[5px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 focus-visible:ring-offset-1 disabled:cursor-not-allowed',
               size === 'sm' ? 'h-6 px-2.5 text-xs' : 'h-7 px-3 text-xs',
               fullWidth && 'flex-1 justify-center',
               opt.mono && 'font-mono',
@@ -168,7 +168,7 @@ export function RadioCards({
               moveRadioFocus(e, options, idx, disabled, btnRefs, onChange)
             }
             className={cn(
-              'ui-btn flex flex-col items-start text-left p-3 rounded-[8px] border transition-all duration-150 cursor-pointer whitespace-normal disabled:opacity-55 disabled:cursor-not-allowed',
+              'ui-btn flex flex-col items-start text-left p-3 rounded-[8px] border transition-all duration-150 cursor-pointer whitespace-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 focus-visible:ring-offset-1 disabled:opacity-55 disabled:cursor-not-allowed',
               active
                 ? isDanger
                   ? 'border-[#dc2626] bg-[#fef2f2] ring-1 ring-[#dc2626]'

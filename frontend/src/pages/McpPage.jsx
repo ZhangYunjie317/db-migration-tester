@@ -1,4 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -19,7 +25,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { copyTextSafe } from '../utils/clipboard';
-import { prettyJson } from '../utils/jsonExact';
+import { formatCell, prettyJson } from '../utils/jsonExact';
 import { cn } from '../lib/utils';
 import DiffBox from '../components/DiffBox';
 import ModalDialog from '../components/ModalDialog';
@@ -40,6 +46,13 @@ import {
 const MIN_BUDGET = 2000;
 const MAX_BUDGET = 60000;
 const DEFAULT_BUDGET = 12000;
+const EMPTY_ARRAY = [];
+
+const AUDIT_PAGE_SIZE_OPTIONS = [
+  { value: 20, label: '20 条/页' },
+  { value: 50, label: '50 条/页' },
+  { value: 100, label: '100 条/页' },
+];
 
 const BUDGET_PRESETS = [
   { val: 8000, label: '8k 紧凑' },
@@ -139,10 +152,37 @@ function approxTokens(chars) {
   return n <= 0 ? 0 : Math.max(1, Math.ceil(n / 3.2));
 }
 
-function formatHitRate(rate) {
-  if (typeof rate === 'string') return rate;
+function formatHitRate(rate, hits, misses) {
+  if (typeof rate === 'string') {
+    const trimmed = rate.trim();
+    if (trimmed.endsWith('%')) return trimmed;
+    if (trimmed) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) {
+        const pct = parsed <= 1 ? parsed * 100 : parsed;
+        return `${Math.round(pct * 10) / 10}%`;
+      }
+      return trimmed;
+    }
+  }
+  let num = NaN;
   if (typeof rate === 'number' && Number.isFinite(rate)) {
-    const pct = rate <= 1 ? rate * 100 : rate;
+    num = rate;
+  } else if (rate && typeof rate === 'object') {
+    const raw = formatCell(rate).trim();
+    if (raw) {
+      num = Number(raw);
+    }
+  }
+  if (!Number.isFinite(num)) {
+    const h = Number(hits) || 0;
+    const m = Number(misses) || 0;
+    if (h + m > 0) {
+      num = h / (h + m);
+    }
+  }
+  if (Number.isFinite(num)) {
+    const pct = num <= 1 ? num * 100 : num;
     return `${Math.round(pct * 10) / 10}%`;
   }
   return '—';
@@ -172,7 +212,12 @@ function formatParamType(propObj) {
     return `enum(${propObj.enum.join(' | ')})`;
   }
   if (propObj.type === 'array') {
-    const itemType = propObj.items?.type || 'any';
+    const rawItemType = propObj.items?.type;
+    const itemType = Array.isArray(rawItemType)
+      ? rawItemType.length > 0
+        ? `(${rawItemType.join(' | ')})`
+        : 'any'
+      : rawItemType || 'any';
     return `${itemType}[]`;
   }
   if (
@@ -209,6 +254,12 @@ function getToolSafety(toolName, schemaObj) {
   return 'task';
 }
 
+function quoteShellArg(val) {
+  const str = String(val);
+  if (/^[A-Za-z0-9._:@/-]+$/.test(str)) return str;
+  return `'${str.replace(/'/g, "'\\''")}'`;
+}
+
 function buildClientSnippet(clientType, url, serverName, timeout) {
   const name = String(serverName || 'migration-tester').trim() || 'migration-tester';
   const to = Math.max(5, Math.min(300, Number(timeout) || 60));
@@ -243,34 +294,34 @@ function buildClientSnippet(clientType, url, serverName, timeout) {
     });
   }
   if (clientType === 'claudecode') {
-    return `claude mcp add --transport http ${name} ${url}`;
+    return `claude mcp add --transport http ${quoteShellArg(name)} ${quoteShellArg(url)}`;
   }
   return `curl -sS -X POST "${url}" \\\n  -H "Content-Type: application/json" \\\n  -H "MCP-Protocol-Version: 2025-11-25" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`;
 }
 
-function buildSavedSignature(mcp) {
-  if (!mcp) return '';
+function extractSavedSnapshot(mcpObj) {
+  if (!mcpObj) return null;
   const cleanRules = {};
-  const rawRules = mcp.rules && typeof mcp.rules === 'object' ? mcp.rules : {};
+  const rawRules =
+    mcpObj.rules && typeof mcpObj.rules === 'object' ? mcpObj.rules : {};
   Object.keys(rawRules)
     .filter((k) => !k.startsWith('_'))
-    .sort()
     .forEach((k) => {
       cleanRules[k] = rawRules[k] || '';
     });
-  return JSON.stringify({
-    guide: mcp.guide || '',
+  return {
+    guide: mcpObj.guide || '',
     rules: cleanRules,
     maxResponseChars:
-      typeof mcp.maxResponseChars === 'number'
-        ? mcp.maxResponseChars
+      typeof mcpObj.maxResponseChars === 'number'
+        ? mcpObj.maxResponseChars
         : DEFAULT_BUDGET,
     compactCatalog:
-      typeof mcp.compactCatalog === 'boolean' ? mcp.compactCatalog : true,
-  });
+      typeof mcpObj.compactCatalog === 'boolean' ? mcpObj.compactCatalog : true,
+  };
 }
 
-export default function McpPage({
+function McpPage({
   mcp,
   busyKey,
   runAction,
@@ -280,12 +331,12 @@ export default function McpPage({
 }) {
   const confirm = useConfirm();
 
-  // Draft form state (synced from server only when saved server config changes)
+  // Draft form state (reconciled per-field against server snapshots so unrelated drafts are preserved)
   const [guide, setGuide] = useState('');
   const [rules, setRules] = useState({});
   const [maxResponseChars, setMaxResponseChars] = useState(DEFAULT_BUDGET);
   const [compactCatalog, setCompactCatalog] = useState(true);
-  const prevSavedSigRef = useRef('');
+  const prevSavedRef = useRef(null);
 
   // Workspace tabs & filters
   const [activeTab, setActiveTab] = useState('policy'); // policy | tools | audit
@@ -293,6 +344,8 @@ export default function McpPage({
   const [toolFilter, setToolFilter] = useState('all'); // all | exposed | hidden | custom
   const [auditFilter, setAuditFilter] = useState('all'); // all | ok | fail | truncated
   const [auditSearch, setAuditSearch] = useState('');
+  const [auditPage, setAuditPage] = useState(0);
+  const [auditPageSize, setAuditPageSize] = useState(20);
   const [autoRefreshAudit, setAutoRefreshAudit] = useState(false);
 
   // Inline micro-feedback
@@ -308,6 +361,8 @@ export default function McpPage({
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState(null);
   const copySnippetTimerRef = useRef(null);
+  const probeSeqRef = useRef(0);
+  const probeAbortRef = useRef(null);
 
   // Modal 3: Granular Reset Default Config
   const [resetOpen, setResetOpen] = useState(false);
@@ -322,6 +377,7 @@ export default function McpPage({
   // Modal 5: AI Guide Diff vs Default
   const [guideDiffOpen, setGuideDiffOpen] = useState(false);
   const [guideDiffText, setGuideDiffText] = useState('');
+  const deferredGuideDiffText = useDeferredValue(guideDiffText);
 
   // Modal 6: Capabilities & Safety Guardrails
   const [infoOpen, setInfoOpen] = useState(false);
@@ -329,53 +385,120 @@ export default function McpPage({
   // Modal 7: Audit Call Diagnosis Detail
   const [selectedAudit, setSelectedAudit] = useState(null);
 
-  // Cleanup timers on unmount
+  // Cleanup timers & active probe on unmount
   useEffect(
     () => () => {
       if (copyUrlTimerRef.current) window.clearTimeout(copyUrlTimerRef.current);
       if (copySnippetTimerRef.current) {
         window.clearTimeout(copySnippetTimerRef.current);
       }
+      probeSeqRef.current += 1;
+      if (probeAbortRef.current) {
+        probeAbortRef.current.abort();
+        probeAbortRef.current = null;
+      }
     },
     [],
   );
 
-  // Sync draft only when server saved config signature actually changes (preserves draft during audit polling)
-  const savedSig = useMemo(() => buildSavedSignature(mcp), [mcp]);
+  // Reconcile incoming server snapshots per-field so unrelated unsaved drafts are never wiped
   useEffect(() => {
     if (!mcp) return;
-    if (savedSig !== prevSavedSigRef.current) {
-      prevSavedSigRef.current = savedSig;
-      setGuide(mcp.guide || '');
-      setRules(mcp.rules ? { ...mcp.rules } : {});
-      setMaxResponseChars(
-        typeof mcp.maxResponseChars === 'number'
-          ? mcp.maxResponseChars
-          : DEFAULT_BUDGET,
-      );
-      setCompactCatalog(
-        typeof mcp.compactCatalog === 'boolean' ? mcp.compactCatalog : true,
+    const nextSaved = extractSavedSnapshot(mcp);
+    const prevSaved = prevSavedRef.current;
+    prevSavedRef.current = nextSaved;
+
+    if (!prevSaved) {
+      setGuide(nextSaved.guide);
+      setRules({ ...nextSaved.rules });
+      setMaxResponseChars(nextSaved.maxResponseChars);
+      setCompactCatalog(nextSaved.compactCatalog);
+      return;
+    }
+
+    if (nextSaved.guide !== prevSaved.guide) {
+      setGuide((cur) => (cur === prevSaved.guide ? nextSaved.guide : cur));
+    }
+    if (nextSaved.maxResponseChars !== prevSaved.maxResponseChars) {
+      setMaxResponseChars((cur) =>
+        cur === prevSaved.maxResponseChars ? nextSaved.maxResponseChars : cur,
       );
     }
-  }, [mcp, savedSig]);
+    if (nextSaved.compactCatalog !== prevSaved.compactCatalog) {
+      setCompactCatalog((cur) =>
+        cur === prevSaved.compactCatalog ? nextSaved.compactCatalog : cur,
+      );
+    }
+    setRules((cur) => {
+      let changed = false;
+      const merged = { ...cur };
+      const allKeys = new Set([
+        ...Object.keys(prevSaved.rules),
+        ...Object.keys(nextSaved.rules),
+      ]);
+      for (const k of allKeys) {
+        const prevVal = prevSaved.rules[k] || '';
+        const nextVal = nextSaved.rules[k] || '';
+        if (!(k in merged)) {
+          merged[k] = nextVal;
+          changed = true;
+        } else if (nextVal !== prevVal && (merged[k] || '') === prevVal) {
+          merged[k] = nextVal;
+          changed = true;
+        }
+      }
+      return changed ? merged : cur;
+    });
+  }, [mcp]);
 
-  // Auto-refresh audit every 5s when enabled and Audit tab is active
+  // Auto-refresh audit every 5s when enabled and Audit tab is active; pause on document.hidden
   useEffect(() => {
-    if (!autoRefreshAudit || activeTab !== 'audit' || !onRefreshMcp) return;
+    if (!autoRefreshAudit || activeTab !== 'audit' || !onRefreshMcp) return undefined;
     let running = false;
+    let cancelled = false;
+    let timerId = null;
+
     const tick = async () => {
-      if (running || document.hidden) return;
+      if (cancelled || running || document.hidden) return;
       running = true;
       try {
-        await onRefreshMcp();
+        await onRefreshMcp({ includeSchemas: false });
       } catch {
         // ignore transient poll failures
       } finally {
         running = false;
       }
     };
-    const timer = window.setInterval(tick, 5000);
-    return () => window.clearInterval(timer);
+
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const startTimer = () => {
+      if (timerId === null && !document.hidden) {
+        timerId = window.setInterval(tick, 5000);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        tick();
+        startTimer();
+      }
+    };
+
+    startTimer();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      stopTimer();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [autoRefreshAudit, activeTab, onRefreshMcp]);
 
   const url = `${window.location.origin}/mcp`;
@@ -426,6 +549,37 @@ export default function McpPage({
     }
     return map;
   }, [mcp]);
+
+  const { toolParamsMap, toolParamCountMap, toolParamsSearchMap } = useMemo(() => {
+    const paramsMap = new Map();
+    const countMap = new Map();
+    const searchMap = new Map();
+    for (const [name, schemaObj] of toolSchemaMap.entries()) {
+      const params = extractToolParams(schemaObj);
+      paramsMap.set(name, params);
+      countMap.set(name, params.length);
+      searchMap.set(
+        name,
+        params
+          .map((p) => `${p.name} ${p.desc}`)
+          .join(' ')
+          .toLowerCase(),
+      );
+    }
+    return {
+      toolParamsMap: paramsMap,
+      toolParamCountMap: countMap,
+      toolParamsSearchMap: searchMap,
+    };
+  }, [toolSchemaMap]);
+
+  const connectSnippet = useMemo(
+    () =>
+      connectOpen
+        ? buildClientSnippet(connectTab, url, serverName, clientTimeout)
+        : '',
+    [connectOpen, connectTab, url, serverName, clientTimeout],
+  );
 
   const ruleKeys = useMemo(
     () => Object.keys(rules).filter((k) => !k.startsWith('_')),
@@ -548,12 +702,7 @@ export default function McpPage({
         )
       : 0;
     const successRate = total ? Math.round((okCount / total) * 1000) / 10 : 100;
-    const cutoff = Date.now() - 5 * 60000;
-    const recentActiveCount = auditRows.filter((x) => {
-      const ts = parseAuditTimeMs(x.time);
-      return !Number.isNaN(ts) && ts >= cutoff;
-    }).length;
-    return { total, okCount, failCount, truncCount, avgMs, successRate, recentActiveCount };
+    return { total, okCount, failCount, truncCount, avgMs, successRate };
   }, [auditRows]);
 
   const filteredAuditRows = useMemo(() => {
@@ -566,6 +715,27 @@ export default function McpPage({
       return true;
     });
   }, [auditRows, auditFilter, auditSearch]);
+
+  useEffect(() => {
+    setAuditPage(0);
+  }, [auditFilter, auditSearch, auditPageSize]);
+
+  const auditTotalPages = Math.max(
+    1,
+    Math.ceil(filteredAuditRows.length / auditPageSize),
+  );
+  const safeAuditPage = Math.min(auditPage, auditTotalPages - 1);
+
+  useEffect(() => {
+    if (auditPage !== safeAuditPage) {
+      setAuditPage(safeAuditPage);
+    }
+  }, [auditPage, safeAuditPage]);
+
+  const pagedAuditRows = useMemo(() => {
+    const start = safeAuditPage * auditPageSize;
+    return filteredAuditRows.slice(start, start + auditPageSize);
+  }, [filteredAuditRows, safeAuditPage, auditPageSize]);
 
   // Tool counts & filtered groups
   const toolFilterCounts = useMemo(() => {
@@ -595,10 +765,7 @@ export default function McpPage({
       if (toolFilter === 'hidden' && !isHidden) return false;
       if (toolFilter === 'custom' && !isCustom) return false;
       if (kw) {
-        const schemaObj = toolSchemaMap.get(k);
-        const paramsText = extractToolParams(schemaObj)
-          .map((p) => `${p.name} ${p.desc}`)
-          .join(' ');
+        const paramsText = toolParamsSearchMap.get(k) || '';
         const hay = `${k} ${desc} ${paramsText}`.toLowerCase();
         if (!hay.includes(kw)) return false;
       }
@@ -637,7 +804,7 @@ export default function McpPage({
     defaultRules,
     toolFilter,
     toolSearch,
-    toolSchemaMap,
+    toolParamsSearchMap,
   ]);
 
   if (!mcp) {
@@ -661,14 +828,28 @@ export default function McpPage({
     }
   };
 
+  const abortActiveProbe = () => {
+    probeSeqRef.current += 1;
+    if (probeAbortRef.current) {
+      probeAbortRef.current.abort();
+      probeAbortRef.current = null;
+    }
+    setProbing(false);
+  };
+
   const handleToggleService = async () => {
     if (mcp.enabled) {
+      const cutoff = Date.now() - 5 * 60000;
+      const recentActiveCount = auditRows.filter((x) => {
+        const ts = parseAuditTimeMs(x.time);
+        return !Number.isNaN(ts) && ts >= cutoff;
+      }).length;
       const ok = await confirm({
         title: '确认停用 MCP 服务？',
         targetText: `受影响接入端点：${url}`,
         warningNotice:
-          auditSummary.recentActiveCount > 0
-            ? `检测到最近 5 分钟内有 ${auditSummary.recentActiveCount} 次 AI 客户端调用，停用后所有发往 /mcp 的新请求将立即返回 404 Disabled。`
+          recentActiveCount > 0
+            ? `检测到最近 5 分钟内有 ${recentActiveCount} 次 AI 客户端调用，停用后所有发往 /mcp 的新请求将立即返回 404 Disabled。`
             : '',
         safetyNotice:
           '停用不会删除任何已保存的 AI 分析指引、工具说明或审计日志，随时可一键重新开启。',
@@ -704,22 +885,41 @@ export default function McpPage({
       ruleKeys.forEach((k) => {
         cleanRules[k] = rules[k] || '';
       });
-      await onEditMcp({
+      const updated = await onEditMcp({
         guide,
         rules: cleanRules,
         maxResponseChars: safeBudget,
         compactCatalog,
       });
+      const nextSaved = extractSavedSnapshot(updated);
+      if (nextSaved) {
+        prevSavedRef.current = nextSaved;
+        setGuide(nextSaved.guide);
+        setRules({ ...nextSaved.rules });
+        setMaxResponseChars(nextSaved.maxResponseChars);
+        setCompactCatalog(nextSaved.compactCatalog);
+      }
       setNotice?.('MCP 运行策略与工具规则已保存并实时生效', 'success');
     });
 
   const openConnectModal = () => {
+    abortActiveProbe();
     setCopiedSnippet(false);
     setProbeResult(null);
     setConnectOpen(true);
   };
 
+  const closeConnectModal = () => {
+    abortActiveProbe();
+    setConnectOpen(false);
+  };
+
   const handleRunProbe = async () => {
+    abortActiveProbe();
+    const seq = ++probeSeqRef.current;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    probeAbortRef.current = controller;
     setProbing(true);
     setProbeResult(null);
     const start = performance.now();
@@ -749,10 +949,13 @@ export default function McpPage({
           'MCP-Protocol-Version': '2025-11-25',
         },
         body: JSON.stringify(payload),
+        signal: controller?.signal,
       });
+      if (seq !== probeSeqRef.current) return;
       const elapsed = Math.max(1, Math.round(performance.now() - start));
       if (!resp.ok) {
         const text = (await resp.text()).trim();
+        if (seq !== probeSeqRef.current) return;
         setProbeResult({
           ok: false,
           status: resp.status,
@@ -765,21 +968,51 @@ export default function McpPage({
         return;
       }
       const data = await resp.json();
+      if (seq !== probeSeqRef.current) return;
       const arr = Array.isArray(data) ? data : [data];
-      const initRes = arr.find((x) => x?.id === 1)?.result || {};
-      const listRes = arr.find((x) => x?.id === 2)?.result || {};
-      const tools = Array.isArray(listRes.tools) ? listRes.tools : [];
+      const rpcErrorItem = arr.find((x) => x && x.error);
+      if (rpcErrorItem?.error) {
+        const code = rpcErrorItem.error.code;
+        const msg = rpcErrorItem.error.message || 'JSON-RPC 调用返回错误';
+        setProbeResult({
+          ok: false,
+          status: resp.status,
+          ms: elapsed,
+          error: `JSON-RPC 错误${code !== undefined ? ` (${code})` : ''}：${msg}`,
+        });
+        return;
+      }
+      const initRes = arr.find((x) => x?.id === 1)?.result;
+      const listRes = arr.find((x) => x?.id === 2)?.result;
+      if (
+        !initRes ||
+        typeof initRes.protocolVersion !== 'string' ||
+        !initRes.protocolVersion ||
+        !listRes ||
+        !Array.isArray(listRes.tools)
+      ) {
+        setProbeResult({
+          ok: false,
+          status: resp.status,
+          ms: elapsed,
+          error:
+            '响应不符合 MCP JSON-RPC 2.0 协议（缺少 initialize.protocolVersion 或 tools/list.tools）。',
+        });
+        return;
+      }
+      const tools = listRes.tools;
       const listChars = JSON.stringify(listRes).length;
       setProbeResult({
         ok: true,
         ms: elapsed,
-        protocol: initRes.protocolVersion || '2025-11-25',
+        protocol: initRes.protocolVersion,
         serverVersion: initRes.serverInfo?.version || '',
         exposed: tools.length,
         chars: listChars,
         tokens: approxTokens(listChars),
       });
     } catch (err) {
+      if (err?.name === 'AbortError' || seq !== probeSeqRef.current) return;
       const elapsed = Math.max(1, Math.round(performance.now() - start));
       setProbeResult({
         ok: false,
@@ -788,7 +1021,10 @@ export default function McpPage({
         error: err?.message || '网络连接失败，请确认服务端口可访问。',
       });
     } finally {
-      setProbing(false);
+      if (seq === probeSeqRef.current) {
+        probeAbortRef.current = null;
+        setProbing(false);
+      }
     }
   };
 
@@ -823,20 +1059,59 @@ export default function McpPage({
     runAction('resetRules', async () => {
       const patch = {};
       const labels = [];
-      if (resetGuideChk) {
+      const doGuide = resetGuideChk;
+      const doRules = resetRulesChk;
+      const doPolicy = resetPolicyChk;
+      if (doGuide) {
         patch.resetGuide = true;
         labels.push('AI 分析指引');
       }
-      if (resetRulesChk) {
+      if (doRules) {
         patch.resetRules = true;
         labels.push('工具调用说明');
       }
-      if (resetPolicyChk) {
+      if (doPolicy) {
         patch.resetPolicy = true;
         labels.push('运行策略');
       }
       if (!labels.length) return;
-      await onEditMcp(patch);
+      const updated = await onEditMcp(patch);
+      const nextSaved = extractSavedSnapshot(updated);
+      if (nextSaved) {
+        prevSavedRef.current = nextSaved;
+      } else if (prevSavedRef.current) {
+        prevSavedRef.current = {
+          ...prevSavedRef.current,
+          ...(doGuide ? { guide: defaultGuide } : {}),
+          ...(doRules && Object.keys(defaultRules).length > 0
+            ? { rules: { ...defaultRules } }
+            : {}),
+          ...(doPolicy
+            ? {
+                maxResponseChars: defaultBudget,
+                compactCatalog: defaultCompact,
+              }
+            : {}),
+        };
+      }
+      if (doGuide) {
+        setGuide(nextSaved ? nextSaved.guide : defaultGuide);
+      }
+      if (doRules) {
+        if (nextSaved) {
+          setRules({ ...nextSaved.rules });
+        } else if (Object.keys(defaultRules).length > 0) {
+          setRules({ ...defaultRules });
+        }
+      }
+      if (doPolicy) {
+        setMaxResponseChars(
+          nextSaved ? nextSaved.maxResponseChars : defaultBudget,
+        );
+        setCompactCatalog(
+          nextSaved ? nextSaved.compactCatalog : defaultCompact,
+        );
+      }
       setResetOpen(false);
       setNotice?.(`已恢复系统默认：${labels.join('、')}`, 'success');
     });
@@ -888,18 +1163,24 @@ export default function McpPage({
       if (!editingToolName) return;
       const targetName = editingToolName;
       const nextText = editingToolText;
-      // Preserve other unsaved draft edits while committing this tool rule immediately
-      const nextSavedRules = { ...savedRules, [targetName]: nextText };
       const updated = await onEditMcp({ rules: { [targetName]: nextText } });
-      if (updated) {
-        prevSavedSigRef.current = buildSavedSignature(updated);
-      } else {
-        prevSavedSigRef.current = buildSavedSignature({
-          ...mcp,
-          rules: nextSavedRules,
-        });
+      const nextSaved = extractSavedSnapshot(updated);
+      const effectiveText =
+        nextSaved && targetName in nextSaved.rules
+          ? nextSaved.rules[targetName]
+          : nextText;
+      if (nextSaved) {
+        prevSavedRef.current = nextSaved;
+      } else if (prevSavedRef.current) {
+        prevSavedRef.current = {
+          ...prevSavedRef.current,
+          rules: {
+            ...prevSavedRef.current.rules,
+            [targetName]: effectiveText,
+          },
+        };
       }
-      setRules((prev) => ({ ...prev, [targetName]: nextText }));
+      setRules((prev) => ({ ...prev, [targetName]: effectiveText }));
       setEditingToolName('');
       setNotice?.(`已保存 ${targetName} 调用说明并立即生效`, 'success');
     });
@@ -907,7 +1188,20 @@ export default function McpPage({
   const handleBumpBudgetFromAudit = () =>
     runAction('mcpBumpBudget', async () => {
       const nextBudget = 24000;
-      await onEditMcp({ maxResponseChars: nextBudget });
+      const updated = await onEditMcp({ maxResponseChars: nextBudget });
+      const nextSaved = extractSavedSnapshot(updated);
+      const effectiveBudget = nextSaved
+        ? nextSaved.maxResponseChars
+        : nextBudget;
+      if (nextSaved) {
+        prevSavedRef.current = nextSaved;
+      } else if (prevSavedRef.current) {
+        prevSavedRef.current = {
+          ...prevSavedRef.current,
+          maxResponseChars: effectiveBudget,
+        };
+      }
+      setMaxResponseChars(effectiveBudget);
       setSelectedAudit(null);
       setNotice?.('已将单次响应最大字符预算提升至 24,000 字符', 'success');
     });
@@ -918,9 +1212,9 @@ export default function McpPage({
   const editingSchemaObj = editingToolName
     ? toolSchemaMap.get(editingToolName)
     : null;
-  const editingParams = editingSchemaObj
-    ? extractToolParams(editingSchemaObj)
-    : [];
+  const editingParams = editingToolName
+    ? toolParamsMap.get(editingToolName) || EMPTY_ARRAY
+    : EMPTY_ARRAY;
   const editingDefaultDesc = editingToolName
     ? defaultRules[editingToolName] ?? ''
     : '';
@@ -930,14 +1224,26 @@ export default function McpPage({
   const editingHidden =
     Boolean(editingToolName) && compactCatalog && hiddenToolSet.has(editingToolName);
 
-  const connectSnippet = buildClientSnippet(
-    connectTab,
-    url,
-    serverName,
-    clientTimeout,
-  );
   const resetSelCount =
     (resetGuideChk ? 1 : 0) + (resetRulesChk ? 1 : 0) + (resetPolicyChk ? 1 : 0);
+
+  const defaultCompactLabel = defaultCompact ? '精简开启' : '全量目录';
+  const auditRangeStart =
+    filteredAuditRows.length === 0 ? 0 : safeAuditPage * auditPageSize + 1;
+  const auditRangeEnd = Math.min(
+    filteredAuditRows.length,
+    (safeAuditPage + 1) * auditPageSize,
+  );
+  const selectedAuditBudgetCap =
+    typeof selectedAudit?.budgetChars === 'number' &&
+    selectedAudit.budgetChars > 0
+      ? selectedAudit.budgetChars
+      : savedBudget;
+  const selectedAuditBudgetLabel =
+    typeof selectedAudit?.budgetChars === 'number' &&
+    selectedAudit.budgetChars > 0
+      ? `调用时上限 ${selectedAuditBudgetCap.toLocaleString()} 字符`
+      : `当前上限 ${selectedAuditBudgetCap.toLocaleString()} 字符`;
 
   return (
     <div id="mcp-body" className={cn('space-y-4', dirty.isDirty && 'pb-20')}>
@@ -1038,16 +1344,16 @@ export default function McpPage({
       </section>
 
       {/* 2. Four KPI Metric Cards */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
         {/* KPI 1: Exposed Tool Catalog */}
         <button
           type="button"
           onClick={() => setActiveTab('tools')}
           className="ui-btn text-left bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0f766e] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] hover:bg-[#f8fcfb] hover:border-[#9ed0c8] hover:shadow-[0_4px_12px_rgba(15,118,110,0.08)] hover:-translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between gap-2 w-full">
-            <span className="text-xs font-medium text-[#446073]">暴露工具目录</span>
-            <span className="text-xs px-1.5 py-0.5 rounded bg-[#e6f7f5] text-[#0f766e] font-medium">
+          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
+            <span className="text-xs font-medium text-[#446073] whitespace-nowrap">暴露工具目录</span>
+            <span className="text-xs px-1.5 py-0.5 rounded bg-[#e6f7f5] text-[#0f766e] font-medium whitespace-nowrap">
               {savedCompact
                 ? savePct !== null
                   ? `128k 精简 · 省 ${savePct}%`
@@ -1055,21 +1361,21 @@ export default function McpPage({
                 : '全量目录'}
             </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
+          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
             <span className="text-2xl font-bold text-[#15364e] mon-mono">
               {catalogStats?.exposedTools ?? ruleKeys.length}
             </span>
-            <span className="text-xs text-[#647b8f] mon-mono">
+            <span className="text-xs text-[#647b8f] mon-mono whitespace-nowrap">
               / {catalogStats?.totalTools ?? ruleKeys.length} 项
             </span>
           </div>
-          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1 w-full">
-            <span className="mon-mono">
+          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1.5 w-full flex-wrap">
+            <span className="mon-mono whitespace-nowrap">
               {typeof catalogStats?.approxTokens === 'number'
                 ? `~${catalogStats.approxTokens.toLocaleString()} Tokens`
                 : 'tools/list 统计'}
             </span>
-            <span className="text-[#0f766e] font-medium">查看目录 →</span>
+            <span className="text-[#0f766e] font-medium whitespace-nowrap">查看目录 →</span>
           </div>
         </button>
 
@@ -1079,30 +1385,30 @@ export default function McpPage({
           onClick={() => setActiveTab('policy')}
           className="ui-btn text-left bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0f766e] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] hover:bg-[#f8fcfb] hover:border-[#9ed0c8] hover:shadow-[0_4px_12px_rgba(15,118,110,0.08)] hover:-translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between"
         >
-          <div className="flex items-center justify-between gap-2 w-full">
-            <span className="text-xs font-medium text-[#446073]">单次响应预算护栏</span>
-            <span className="text-xs px-1.5 py-0.5 rounded bg-[#eef4f7] text-[#355469] font-medium">
+          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
+            <span className="text-xs font-medium text-[#446073] whitespace-nowrap">单次响应预算护栏</span>
+            <span className="text-xs px-1.5 py-0.5 rounded bg-[#eef4f7] text-[#355469] font-medium whitespace-nowrap">
               防撑爆
             </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
+          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
             <span className="text-2xl font-bold text-[#15364e] mon-mono">
               {savedBudget.toLocaleString()}
             </span>
-            <span className="text-xs text-[#647b8f]">字符</span>
+            <span className="text-xs text-[#647b8f] whitespace-nowrap">字符</span>
           </div>
-          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1 w-full">
-            <span className="mon-mono">
+          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1.5 w-full flex-wrap">
+            <span className="mon-mono whitespace-nowrap">
               ≈ {approxTokens(savedBudget).toLocaleString()} Tokens
             </span>
-            <span className="text-[#0f766e] font-medium">调整策略 →</span>
+            <span className="text-[#0f766e] font-medium whitespace-nowrap">调整策略 →</span>
           </div>
         </button>
 
         {/* KPI 3: Table Metadata Cache */}
         <div className="bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0284c7] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#446073] inline-flex items-center gap-1">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-medium text-[#446073] inline-flex items-center gap-1 whitespace-nowrap">
               <Database className="h-3.5 w-3.5 text-[#0284c7]" />
               <span>表元数据缓存</span>
             </span>
@@ -1129,7 +1435,11 @@ export default function McpPage({
               张表 · 命中率{' '}
               <strong className="text-[#0b6b5c]">
                 {(metadataCache?.hits ?? 0) + (metadataCache?.misses ?? 0) > 0
-                  ? formatHitRate(metadataCache?.hitRate)
+                  ? formatHitRate(
+                      metadataCache?.hitRate,
+                      metadataCache?.hits,
+                      metadataCache?.misses,
+                    )
                   : '—'}
               </strong>
             </span>
@@ -1153,23 +1463,23 @@ export default function McpPage({
                 : 'border-t-[#0d9488]',
           )}
         >
-          <div className="flex items-center justify-between gap-2 w-full">
-            <span className="text-xs font-medium text-[#446073]">近期调用健康度</span>
+          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
+            <span className="text-xs font-medium text-[#446073] whitespace-nowrap">近期调用健康度</span>
             {auditSummary.failCount > 0 ? (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fef1f0] text-[#b91c1c] font-medium">
+              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fef1f0] text-[#b91c1c] font-medium whitespace-nowrap">
                 {auditSummary.failCount} 失败
               </span>
             ) : auditSummary.truncCount > 0 ? (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fff7e0] text-[#9a5b00] font-medium">
+              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fff7e0] text-[#9a5b00] font-medium whitespace-nowrap">
                 {auditSummary.truncCount} 截断
               </span>
             ) : (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#e6f7f2] text-[#0b6b5c] font-medium">
+              <span className="text-xs px-1.5 py-0.5 rounded bg-[#e6f7f2] text-[#0b6b5c] font-medium whitespace-nowrap">
                 {auditSummary.total > 0 ? '健康' : '待调用'}
               </span>
             )}
           </div>
-          <div className="mt-2 flex items-baseline gap-1.5">
+          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
             <span
               className={cn(
                 'text-2xl font-bold mon-mono',
@@ -1178,17 +1488,17 @@ export default function McpPage({
             >
               {auditSummary.total > 0 ? `${auditSummary.successRate}%` : '—'}
             </span>
-            <span className="text-xs text-[#647b8f]">
+            <span className="text-xs text-[#647b8f] whitespace-nowrap">
               近 {auditSummary.total} 次 · 均 {auditSummary.avgMs}ms
             </span>
           </div>
-          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1 w-full">
-            <span>
+          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1.5 w-full flex-wrap">
+            <span className="whitespace-nowrap">
               {auditSummary.truncCount > 0
                 ? `预算截断 ${auditSummary.truncCount} 次`
                 : '无响应截断'}
             </span>
-            <span className="text-[#0f766e] font-medium">审计排障 →</span>
+            <span className="text-[#0f766e] font-medium whitespace-nowrap">审计排障 →</span>
           </div>
         </button>
       </section>
@@ -1573,7 +1883,7 @@ export default function McpPage({
                         {group.items.map((name) => {
                           const desc = rules[name] || '';
                           const schemaObj = toolSchemaMap.get(name);
-                          const paramCount = extractToolParams(schemaObj).length;
+                          const paramCount = toolParamCountMap.get(name) || 0;
                           const isHidden =
                             compactCatalog && hiddenToolSet.has(name);
                           const isCustom =
@@ -1784,85 +2094,130 @@ export default function McpPage({
                   ) : null}
                 </div>
               ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>时间</th>
-                        <th>工具</th>
-                        <th>状态</th>
-                        <th>耗时</th>
-                        <th>响应体积 / 截断</th>
-                        <th className="!text-right">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredAuditRows.map((x) => (
-                        <tr
-                          key={x._uid}
-                          onClick={() => setSelectedAudit(x)}
-                          className="cursor-pointer"
-                        >
-                          <td className="cell-num" title={x.time}>
-                            <div className="font-medium text-[#132a3e]">
-                              {formatRelativeTime(x.time)}
-                            </div>
-                            <div className="text-[11px] text-[#7a8fa1] mon-mono">
-                              {String(x.time || '').slice(11) || x.time}
-                            </div>
-                          </td>
-                          <td className="mon-mono font-semibold text-[#132a3e]">
-                            {x.tool}
-                          </td>
-                          <td>
-                            <span
+                <div className="space-y-3">
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>时间</th>
+                          <th>工具</th>
+                          <th>状态</th>
+                          <th>耗时</th>
+                          <th>响应体积 / 截断</th>
+                          <th className="!text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pagedAuditRows.map((x) => (
+                          <tr
+                            key={x._uid}
+                            onClick={() => setSelectedAudit(x)}
+                            className="cursor-pointer"
+                          >
+                            <td className="cell-num" title={x.time}>
+                              <div className="font-medium text-[#132a3e]">
+                                {formatRelativeTime(x.time)}
+                              </div>
+                              <div className="text-[11px] text-[#7a8fa1] mon-mono">
+                                {String(x.time || '').slice(11) || x.time}
+                              </div>
+                            </td>
+                            <td className="mon-mono font-semibold text-[#132a3e]">
+                              {x.tool}
+                            </td>
+                            <td>
+                              <span
+                                className={cn(
+                                  'badge',
+                                  x.ok ? 'pass' : 'fail',
+                                )}
+                              >
+                                {x.ok ? '成功' : '失败'}
+                              </span>
+                            </td>
+                            <td
                               className={cn(
-                                'badge',
-                                x.ok ? 'pass' : 'fail',
+                                'cell-num',
+                                typeof x.ms === 'number' &&
+                                  x.ms >= 2000 &&
+                                  'text-[#b45309] font-semibold',
                               )}
                             >
-                              {x.ok ? '成功' : '失败'}
-                            </span>
-                          </td>
-                          <td
-                            className={cn(
-                              'cell-num',
-                              typeof x.ms === 'number' &&
-                                x.ms >= 2000 &&
-                                'text-[#b45309] font-semibold',
-                            )}
-                          >
-                            {typeof x.ms === 'number' ? `${x.ms} ms` : '—'}
-                          </td>
-                          <td>
-                            <div className="inline-flex items-center gap-1.5 flex-wrap">
-                              <span className="mon-mono text-xs text-[#355469]">
-                                {typeof x.responseChars === 'number'
-                                  ? `${x.responseChars.toLocaleString()} 字`
-                                  : '—'}
-                              </span>
-                              {x.truncated ? (
-                                <span className="badge warning">已截断</span>
-                              ) : null}
-                            </div>
-                          </td>
-                          <td className="cell-actions !text-right">
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedAudit(x);
-                              }}
-                            >
-                              <FileText className="h-3 w-3" />
-                              <span>诊断详情</span>
-                            </Button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                              {typeof x.ms === 'number' ? `${x.ms} ms` : '—'}
+                            </td>
+                            <td>
+                              <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                <span className="mon-mono text-xs text-[#355469]">
+                                  {typeof x.responseChars === 'number'
+                                    ? `${x.responseChars.toLocaleString()} 字`
+                                    : '—'}
+                                </span>
+                                {x.truncated ? (
+                                  <span className="badge warning">已截断</span>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td className="cell-actions !text-right">
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedAudit(x);
+                                }}
+                              >
+                                <FileText className="h-3 w-3" />
+                                <span>诊断详情</span>
+                              </Button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs text-[#52687c]">
+                    <span className="mon-mono">
+                      显示第 {auditRangeStart}–{auditRangeEnd} 条 / 共{' '}
+                      {filteredAuditRows.length} 条
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Segmented
+                        aria-label="每页显示审计条数"
+                        size="sm"
+                        value={auditPageSize}
+                        onChange={(v) => setAuditPageSize(Number(v))}
+                        options={AUDIT_PAGE_SIZE_OPTIONS}
+                      />
+                      <div className="inline-flex items-center gap-1.5">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          disabled={safeAuditPage <= 0}
+                          onClick={() =>
+                            setAuditPage((p) => Math.max(0, p - 1))
+                          }
+                        >
+                          上一页
+                        </Button>
+                        <span className="mon-mono px-1.5 text-[#355469]">
+                          {safeAuditPage + 1} / {auditTotalPages}
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          disabled={safeAuditPage >= auditTotalPages - 1}
+                          onClick={() =>
+                            setAuditPage((p) =>
+                              Math.min(auditTotalPages - 1, p + 1),
+                            )
+                          }
+                        >
+                          下一页
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -1872,8 +2227,11 @@ export default function McpPage({
 
       {/* Sticky Bottom Dirty Bar */}
       {dirty.isDirty ? (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[min(780px,94vw)]">
-          <div className="rounded-[12px] border border-[#f5d08a] bg-[#10283b] text-white px-4 py-3 shadow-xl flex flex-wrap items-center justify-between gap-3">
+        <div
+          className="fixed bottom-4 right-0 z-40 pointer-events-none flex justify-center px-4"
+          style={{ left: 'var(--sidebar-offset, 210px)' }}
+        >
+          <div className="pointer-events-auto w-full max-w-[780px] rounded-[12px] border border-[#f5d08a] bg-[#10283b] text-white px-4 py-3 shadow-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-2.5 h-2.5 rounded-full bg-[#f59e0b] kpi-pulse-amber shrink-0" />
               <div className="text-xs leading-snug min-w-0">
@@ -1911,7 +2269,7 @@ export default function McpPage({
       {/* MODAL 1: Client Onboarding & Real Connectivity Probe */}
       <ModalDialog
         open={connectOpen}
-        onClose={() => setConnectOpen(false)}
+        onClose={closeConnectModal}
         title="客户端接入配置与连通性自检"
         titleIcon={<Link2 className="h-4 w-4 text-[#0f766e]" />}
         size="lg"
@@ -1920,7 +2278,7 @@ export default function McpPage({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setConnectOpen(false)}
+              onClick={closeConnectModal}
             >
               关闭
             </Button>
@@ -1944,142 +2302,150 @@ export default function McpPage({
           </>
         }
       >
-        <div className="space-y-4">
-          {!mcp.enabled ? (
-            <div className="rounded-[8px] border border-[#f5d08a] bg-[#fffbeb] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
-              <span>
-                <strong>注意：</strong>MCP 服务当前已停用，客户端连接此地址将收到{' '}
-                <code className="mon-mono">404 Disabled</code>。
-              </span>
-              <Button
-                variant="primary"
-                size="xs"
-                loading={busyKey === 'mcpToggle'}
-                onClick={() =>
-                  runAction('mcpToggle', async () => {
-                    await onEditMcp({ enabled: true });
-                    setProbeResult(null);
-                    setNotice?.('MCP 服务已启用', 'success');
-                  })
-                }
-              >
-                立即启用服务
-              </Button>
-            </div>
-          ) : null}
+        {connectOpen ? (
+          <div className="space-y-4">
+            {!mcp.enabled ? (
+              <div className="rounded-[8px] border border-[#f5d08a] bg-[#fffbeb] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
+                <span>
+                  <strong>注意：</strong>MCP 服务当前已停用，客户端连接此地址将收到{' '}
+                  <code className="mon-mono">404 Disabled</code>。
+                </span>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  loading={busyKey === 'mcpToggle'}
+                  onClick={() =>
+                    runAction('mcpToggle', async () => {
+                      await onEditMcp({ enabled: true });
+                      setProbeResult(null);
+                      setNotice?.('MCP 服务已启用', 'success');
+                    })
+                  }
+                >
+                  立即启用服务
+                </Button>
+              </div>
+            ) : null}
 
-          <Segmented
-            aria-label="客户端类型"
-            value={connectTab}
-            onChange={(next) => {
-              setConnectTab(next);
-              setCopiedSnippet(false);
-            }}
-            options={[
-              { value: 'generic', label: '通用 Streamable HTTP' },
-              { value: 'cursor', label: 'Cursor' },
-              { value: 'vscode', label: 'VS Code Copilot' },
-              { value: 'claudecode', label: 'Claude Code CLI' },
-              { value: 'curl', label: 'cURL 探测' },
-            ]}
-          />
+            <Segmented
+              aria-label="客户端类型"
+              value={connectTab}
+              onChange={(next) => {
+                setConnectTab(next);
+                setCopiedSnippet(false);
+              }}
+              options={[
+                { value: 'generic', label: '通用 Streamable HTTP' },
+                { value: 'cursor', label: 'Cursor' },
+                { value: 'vscode', label: 'VS Code Copilot' },
+                { value: 'claudecode', label: 'Claude Code CLI' },
+                { value: 'curl', label: 'cURL 探测' },
+              ]}
+            />
 
-          {connectTab !== 'curl' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <FormField label="Server 名称" htmlFor="mcp-connect-name">
-                <Input
-                  id="mcp-connect-name"
-                  size="sm"
-                  mono
-                  value={serverName}
-                  onChange={(e) => setServerName(e.target.value)}
-                />
-              </FormField>
-              {connectTab === 'generic' ? (
-                <FormField label="请求超时（秒）" htmlFor="mcp-connect-timeout">
-                  <NumberStepper
-                    id="mcp-connect-timeout"
+            {connectTab !== 'curl' ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <FormField label="Server 名称" htmlFor="mcp-connect-name">
+                  <Input
+                    id="mcp-connect-name"
                     size="sm"
-                    min={5}
-                    max={300}
-                    step={5}
-                    suffix="秒"
-                    value={clientTimeout}
-                    onChange={setClientTimeout}
-                    className="w-full"
+                    mono
+                    value={serverName}
+                    onChange={(e) => {
+                      setServerName(e.target.value);
+                      setCopiedSnippet(false);
+                    }}
                   />
                 </FormField>
+                {connectTab === 'generic' ? (
+                  <FormField label="请求超时（秒）" htmlFor="mcp-connect-timeout">
+                    <NumberStepper
+                      id="mcp-connect-timeout"
+                      size="sm"
+                      min={5}
+                      max={300}
+                      step={5}
+                      suffix="秒"
+                      value={clientTimeout}
+                      onChange={(val) => {
+                        setClientTimeout(val);
+                        setCopiedSnippet(false);
+                      }}
+                      className="w-full"
+                    />
+                  </FormField>
+                ) : (
+                  <div className="flex items-end pb-1.5 text-xs text-[#647b8f]">
+                    {connectTab === 'cursor'
+                      ? '粘贴至项目或用户目录的 .cursor/mcp.json'
+                      : connectTab === 'vscode'
+                        ? '粘贴至工作区 .vscode/mcp.json'
+                        : '在终端运行即可注册到当前环境'}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            <div className="rounded-[8px] border border-[#cfdce6] overflow-hidden">
+              <div className="px-3 py-1.5 bg-[#eef3f7] border-b border-[#d5e0ea] flex items-center justify-between gap-2 text-xs text-[#4b6478]">
+                <span className="mon-mono font-semibold">
+                  {connectTab === 'claudecode' || connectTab === 'curl'
+                    ? 'Shell Command'
+                    : 'JSON Configuration'}
+                </span>
+                <span className="mon-mono truncate">{url}</span>
+              </div>
+              <pre className="!m-0 !rounded-none !bg-[#10283b] !text-[#e2f1f8] !p-3.5 text-xs overflow-x-auto leading-relaxed">
+                {connectSnippet}
+              </pre>
+            </div>
+
+            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-semibold text-[#132a3e]">
+                  端到端连通性自检（真实发送 initialize + tools/list）
+                </span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={probing}
+                  className="border-[#006e68] text-[#006e68] hover:bg-[#e6f7f5]"
+                  onClick={handleRunProbe}
+                >
+                  {probing ? '探测中…' : '立即探测 /mcp'}
+                </Button>
+              </div>
+              {probeResult ? (
+                probeResult.ok ? (
+                  <div className="rounded-[7px] border border-[#b7e6da] bg-[#e6f7f2] px-3 py-2 text-xs text-[#0b6b5c] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>✓ 握手成功</strong> · 协议{' '}
+                      <code className="mon-mono">{probeResult.protocol}</code>
+                      {probeResult.serverVersion
+                        ? ` · v${probeResult.serverVersion}`
+                        : ''}{' '}
+                      · 暴露 <strong>{probeResult.exposed}</strong> 项工具（
+                      {probeResult.chars.toLocaleString()} 字符 / ~
+                      {probeResult.tokens.toLocaleString()} Tokens）
+                    </span>
+                    <span className="mon-mono font-semibold">
+                      {probeResult.ms} ms
+                    </span>
+                  </div>
+                ) : (
+                  <div className="rounded-[7px] border border-[#f5c6c4] bg-[#fef1f0] px-3 py-2 text-xs text-[#b91c1c]">
+                    <strong>✕ 探测失败</strong>（{probeResult.ms} ms）：
+                    {probeResult.error}
+                  </div>
+                )
               ) : (
-                <div className="flex items-end pb-1.5 text-xs text-[#647b8f]">
-                  {connectTab === 'cursor'
-                    ? '粘贴至项目或用户目录的 .cursor/mcp.json'
-                    : connectTab === 'vscode'
-                      ? '粘贴至工作区 .vscode/mcp.json'
-                      : '在终端运行即可注册到当前环境'}
-                </div>
+                <p className="text-xs text-[#647b8f] m-0">
+                  点击“立即探测 /mcp”模拟 AI 客户端握手，不写入调用审计日志，即时验证当前端口、协议版本与工具目录体积。
+                </p>
               )}
             </div>
-          ) : null}
-
-          <div className="rounded-[8px] border border-[#cfdce6] overflow-hidden">
-            <div className="px-3 py-1.5 bg-[#eef3f7] border-b border-[#d5e0ea] flex items-center justify-between gap-2 text-xs text-[#4b6478]">
-              <span className="mon-mono font-semibold">
-                {connectTab === 'claudecode' || connectTab === 'curl'
-                  ? 'Shell Command'
-                  : 'JSON Configuration'}
-              </span>
-              <span className="mon-mono truncate">{url}</span>
-            </div>
-            <pre className="!m-0 !rounded-none !bg-[#10283b] !text-[#e2f1f8] !p-3.5 text-xs overflow-x-auto leading-relaxed">
-              {connectSnippet}
-            </pre>
           </div>
-
-          <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-xs font-semibold text-[#132a3e]">
-                端到端连通性自检（真实发送 initialize + tools/list）
-              </span>
-              <Button
-                variant="outline"
-                size="xs"
-                loading={probing}
-                className="border-[#006e68] text-[#006e68] hover:bg-[#e6f7f5]"
-                onClick={handleRunProbe}
-              >
-                {probing ? '探测中…' : '立即探测 /mcp'}
-              </Button>
-            </div>
-            {probeResult ? (
-              probeResult.ok ? (
-                <div className="rounded-[7px] border border-[#b7e6da] bg-[#e6f7f2] px-3 py-2 text-xs text-[#0b6b5c] flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    <strong>✓ 握手成功</strong> · 协议{' '}
-                    <code className="mon-mono">{probeResult.protocol}</code>
-                    {probeResult.serverVersion
-                      ? ` · v${probeResult.serverVersion}`
-                      : ''}{' '}
-                    · 暴露 <strong>{probeResult.exposed}</strong> 项工具（
-                    {probeResult.chars.toLocaleString()} 字符 / ~
-                    {probeResult.tokens.toLocaleString()} Tokens）
-                  </span>
-                  <span className="mon-mono font-semibold">
-                    {probeResult.ms} ms
-                  </span>
-                </div>
-              ) : (
-                <div className="rounded-[7px] border border-[#f5c6c4] bg-[#fef1f0] px-3 py-2 text-xs text-[#b91c1c]">
-                  <strong>✕ 探测失败</strong>（{probeResult.ms} ms）：
-                  {probeResult.error}
-                </div>
-              )
-            ) : (
-              <p className="text-xs text-[#647b8f] m-0">
-                点击“立即探测 /mcp”模拟 AI 客户端握手，不写入调用审计日志，即时验证当前端口、协议版本与工具目录体积。
-              </p>
-            )}
-          </div>
-        </div>
+        ) : null}
       </ModalDialog>
 
       {/* MODAL 3: Granular Reset Default Config */}
@@ -2112,104 +2478,106 @@ export default function McpPage({
           </>
         }
       >
-        <div className="space-y-3">
-          <p className="text-xs text-[#4f667a] m-0 leading-relaxed">
-            请勾选需要恢复为系统默认值的配置范围（未勾选的项保持不变，避免误重置响应预算或精简目录开关）：
-          </p>
+        {resetOpen ? (
+          <div className="space-y-3">
+            <p className="text-xs text-[#4f667a] m-0 leading-relaxed">
+              请勾选需要恢复为系统默认值的配置范围（未勾选的项保持不变，避免误重置响应预算或精简目录开关）：
+            </p>
 
-          {[
-            {
-              id: 'reset-guide',
-              checked: resetGuideChk,
-              setChecked: setResetGuideChk,
-              disabled: customStats.hasDefaults && !customStats.guideCustom,
-              title: 'AI 分析指引（Instructions）',
-              sub:
-                !customStats.hasDefaults || customStats.guideCustom
-                  ? '将重置自定义的 128k 工作流指引文本为系统默认'
-                  : '当前已是系统默认内容',
-              tag:
-                !customStats.hasDefaults || customStats.guideCustom
-                  ? '已自定义'
-                  : '已是默认',
-            },
-            {
-              id: 'reset-rules',
-              checked: resetRulesChk,
-              setChecked: setResetRulesChk,
-              disabled:
-                customStats.hasDefaults && customStats.customTools.length === 0,
-              title: `工具调用说明（${ruleKeys.length} 项）`,
-              sub:
-                customStats.customTools.length > 0
-                  ? `受影响工具：${customStats.customTools.join('、')}`
-                  : !customStats.hasDefaults
-                    ? '将重置所有 MCP 工具调用说明为系统默认'
-                    : '全部工具说明均已是系统默认值',
-              tag:
-                customStats.customTools.length > 0
-                  ? `${customStats.customTools.length} 项已自定义`
-                  : !customStats.hasDefaults
-                    ? '可重置'
+            {[
+              {
+                id: 'reset-guide',
+                checked: resetGuideChk,
+                setChecked: setResetGuideChk,
+                disabled: customStats.hasDefaults && !customStats.guideCustom,
+                title: 'AI 分析指引（Instructions）',
+                sub:
+                  !customStats.hasDefaults || customStats.guideCustom
+                    ? '将重置自定义的 128k 工作流指引文本为系统默认'
+                    : '当前已是系统默认内容',
+                tag:
+                  !customStats.hasDefaults || customStats.guideCustom
+                    ? '已自定义'
                     : '已是默认',
-            },
-            {
-              id: 'reset-policy',
-              checked: resetPolicyChk,
-              setChecked: setResetPolicyChk,
-              disabled: !customStats.policyCustom,
-              title: '运行策略（128k 精简目录 & 响应字符预算）',
-              sub: customStats.policyCustom
-                ? `将从「${compactCatalog ? '精简' : '全量'} / ${safeBudget.toLocaleString()} 字符」重置为「精简开启 / ${defaultBudget.toLocaleString()} 字符」`
-                : `当前已是默认策略（精简开启 / ${defaultBudget.toLocaleString()} 字符）`,
-              tag: customStats.policyCustom ? '已修改' : '已是默认',
-            },
-          ].map((item) => (
-            <div
-              key={item.id}
-              onClick={() => {
-                if (!item.disabled) item.setChecked(!item.checked);
-              }}
-              className={cn(
-                'flex items-start gap-3 p-3 rounded-[8px] border transition-colors',
-                item.disabled
-                  ? 'border-[#e2ebf1] bg-[#f8fafc] opacity-60 cursor-not-allowed'
-                  : item.checked
-                    ? 'border-[#f59e0b] bg-[#fffbeb] cursor-pointer'
-                    : 'border-[#dce6ee] bg-white hover:bg-[#f8fafc] cursor-pointer',
-              )}
-            >
-              <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
-                <Checkbox
-                  id={item.id}
-                  checked={item.checked}
-                  disabled={item.disabled}
-                  onCheckedChange={item.setChecked}
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-[#132a3e]">
-                    {item.title}
-                  </span>
-                  <span
-                    className={cn(
-                      'text-[11px] px-1.5 py-0.5 rounded font-medium',
-                      item.disabled
-                        ? 'bg-[#eef4f7] text-[#647b8f]'
-                        : 'bg-[#fef3c7] text-[#92400e]',
-                    )}
-                  >
-                    {item.tag}
-                  </span>
+              },
+              {
+                id: 'reset-rules',
+                checked: resetRulesChk,
+                setChecked: setResetRulesChk,
+                disabled:
+                  customStats.hasDefaults && customStats.customTools.length === 0,
+                title: `工具调用说明（${ruleKeys.length} 项）`,
+                sub:
+                  customStats.customTools.length > 0
+                    ? `受影响工具：${customStats.customTools.join('、')}`
+                    : !customStats.hasDefaults
+                      ? '将重置所有 MCP 工具调用说明为系统默认'
+                      : '全部工具说明均已是系统默认值',
+                tag:
+                  customStats.customTools.length > 0
+                    ? `${customStats.customTools.length} 项已自定义`
+                    : !customStats.hasDefaults
+                      ? '可重置'
+                      : '已是默认',
+              },
+              {
+                id: 'reset-policy',
+                checked: resetPolicyChk,
+                setChecked: setResetPolicyChk,
+                disabled: !customStats.policyCustom,
+                title: '运行策略（128k 精简目录 & 响应字符预算）',
+                sub: customStats.policyCustom
+                  ? `将从「${compactCatalog ? '精简' : '全量'} / ${safeBudget.toLocaleString()} 字符」重置为「${defaultCompactLabel} / ${defaultBudget.toLocaleString()} 字符」`
+                  : `当前已是默认策略（${defaultCompactLabel} / ${defaultBudget.toLocaleString()} 字符）`,
+                tag: customStats.policyCustom ? '已修改' : '已是默认',
+              },
+            ].map((item) => (
+              <div
+                key={item.id}
+                onClick={() => {
+                  if (!item.disabled) item.setChecked(!item.checked);
+                }}
+                className={cn(
+                  'flex items-start gap-3 p-3 rounded-[8px] border transition-colors',
+                  item.disabled
+                    ? 'border-[#e2ebf1] bg-[#f8fafc] opacity-60 cursor-not-allowed'
+                    : item.checked
+                      ? 'border-[#f59e0b] bg-[#fffbeb] cursor-pointer'
+                      : 'border-[#dce6ee] bg-white hover:bg-[#f8fafc] cursor-pointer',
+                )}
+              >
+                <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
+                  <Checkbox
+                    id={item.id}
+                    checked={item.checked}
+                    disabled={item.disabled}
+                    onCheckedChange={item.setChecked}
+                  />
                 </div>
-                <div className="text-xs text-[#52687c] mt-0.5 leading-relaxed break-words">
-                  {item.sub}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-[#132a3e]">
+                      {item.title}
+                    </span>
+                    <span
+                      className={cn(
+                        'text-[11px] px-1.5 py-0.5 rounded font-medium',
+                        item.disabled
+                          ? 'bg-[#eef4f7] text-[#647b8f]'
+                          : 'bg-[#fef3c7] text-[#92400e]',
+                      )}
+                    >
+                      {item.tag}
+                    </span>
+                  </div>
+                  <div className="text-xs text-[#52687c] mt-0.5 leading-relaxed break-words">
+                    {item.sub}
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        ) : null}
       </ModalDialog>
 
       {/* MODAL 4: Single Tool Detail, Description Editor & Live Parameter Schema */}
@@ -2330,7 +2698,7 @@ export default function McpPage({
                 </span>
               </div>
               {editingParams.length > 0 ? (
-                <div className="table-wrap max-h-[260px]">
+                <div className="table-wrap !max-h-[260px]">
                   <table>
                     <thead>
                       <tr>
@@ -2414,25 +2782,27 @@ export default function McpPage({
           </>
         }
       >
-        <div className="space-y-4">
-          <DiffBox
-            left={defaultGuide || savedGuide}
-            right={guideDiffText}
-            leftTitle="系统默认指引"
-            rightTitle="当前编辑指引"
-            leftMeta={`${(defaultGuide || savedGuide).length} 字`}
-            rightMeta={`${guideDiffText.length} 字 · ~${approxTokens(guideDiffText.length)} Tokens`}
-            defaultWrap
-          />
-          <CodeTextarea
-            id="mcp-guide-diff-editor"
-            label="在此直接编辑当前指引（上方 Diff 实时同步）"
-            badge={`${guideDiffText.length} 字符`}
-            minHeight={110}
-            value={guideDiffText}
-            onChange={(e) => setGuideDiffText(e.target.value)}
-          />
-        </div>
+        {guideDiffOpen ? (
+          <div className="space-y-4">
+            <DiffBox
+              left={defaultGuide || savedGuide}
+              right={deferredGuideDiffText}
+              leftTitle="系统默认指引"
+              rightTitle="当前编辑指引"
+              leftMeta={`${(defaultGuide || savedGuide).length} 字`}
+              rightMeta={`${guideDiffText.length} 字 · ~${approxTokens(guideDiffText.length)} Tokens`}
+              defaultWrap
+            />
+            <CodeTextarea
+              id="mcp-guide-diff-editor"
+              label="在此直接编辑当前指引（上方 Diff 实时同步）"
+              badge={`${guideDiffText.length} 字符`}
+              minHeight={110}
+              value={guideDiffText}
+              onChange={(e) => setGuideDiffText(e.target.value)}
+            />
+          </div>
+        ) : null}
       </ModalDialog>
 
       {/* MODAL 6: Capabilities & Safety Guardrails */}
@@ -2453,89 +2823,91 @@ export default function McpPage({
           </Button>
         }
       >
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
-              <div className="text-xs font-bold text-[#0f766e]">
-                ① 128k 上下文深度优化
+        {infoOpen ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
+                <div className="text-xs font-bold text-[#0f766e]">
+                  ① 128k 上下文深度优化
+                </div>
+                <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
+                  默认紧凑无 HTML 转义 JSON、128k 精简目录、单次输出字符预算护栏，以及表元数据 5 分钟 TTL 本地缓存。
+                </p>
               </div>
-              <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
-                默认紧凑无 HTML 转义 JSON、128k 精简目录、单次输出字符预算护栏，以及表元数据 5 分钟 TTL 本地缓存。
-              </p>
-            </div>
-            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
-              <div className="text-xs font-bold text-[#0f766e]">
-                ② 批量并发与双端探查
+              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
+                <div className="text-xs font-bold text-[#0f766e]">
+                  ② 批量并发与双端探查
+                </div>
+                <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
+                  支持 JSON-RPC Batch Array、8 路并发 SELECT 执行与 6 路并发参数采样（单批上限 20 条），免凭据调用{' '}
+                  <code className="mon-mono">query_test_data(side=&quot;both&quot;)</code>{' '}
+                  双端并发探查。
+                </p>
               </div>
-              <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
-                支持 JSON-RPC Batch Array、8 路并发 SELECT 执行与 6 路并发参数采样（单批上限 20 条），免凭据调用{' '}
-                <code className="mon-mono">query_test_data(side=&quot;both&quot;)</code>{' '}
-                双端并发探查。
-              </p>
-            </div>
-            <div className="rounded-[8px] border border-[#f4dca0] bg-[#fffbeb] p-3.5 space-y-1.5">
-              <div className="text-xs font-bold text-[#9a5b00]">
-                ③ DML 强制回滚 · 0 提交红线
+              <div className="rounded-[8px] border border-[#f4dca0] bg-[#fffbeb] p-3.5 space-y-1.5">
+                <div className="text-xs font-bold text-[#9a5b00]">
+                  ③ DML 强制回滚 · 0 提交红线
+                </div>
+                <p className="text-xs text-[#784910] m-0 leading-relaxed">
+                  <code className="mon-mono">run_dml_rollback</code>{' '}
+                  强制开启事务并回滚，绝不自动写入业务库；正式写入仅允许{' '}
+                  <code className="mon-mono">create_dml_task</code>{' '}
+                  登记草稿转交网页审核。
+                </p>
               </div>
-              <p className="text-xs text-[#784910] m-0 leading-relaxed">
-                <code className="mon-mono">run_dml_rollback</code>{' '}
-                强制开启事务并回滚，绝不自动写入业务库；正式写入仅允许{' '}
-                <code className="mon-mono">create_dml_task</code>{' '}
-                登记草稿转交网页审核。
-              </p>
-            </div>
-            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
-              <div className="text-xs font-bold text-[#0f766e]">
-                ④ 纯内网无脱敏排障模式
+              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
+                <div className="text-xs font-bold text-[#0f766e]">
+                  ④ 纯内网无脱敏排障模式
+                </div>
+                <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
+                  纯内网零鉴权直连，完整保留原始报错、用例参数、仓库路径与{' '}
+                  <code className="mon-mono">diffSamples</code>{' '}
+                  差异样本，便于 AI 一次性定位改写方案。
+                </p>
               </div>
-              <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
-                纯内网零鉴权直连，完整保留原始报错、用例参数、仓库路径与{' '}
-                <code className="mon-mono">diffSamples</code>{' '}
-                差异样本，便于 AI 一次性定位改写方案。
-              </p>
             </div>
-          </div>
 
-          <div className="rounded-[8px] border border-[#d5e2ea] bg-white p-3.5 space-y-2">
-            <div className="text-xs font-bold text-[#132a3e]">
-              推荐 4 步 AI 协同工作流
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-              <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                <strong className="text-[#0f766e] block mb-0.5">
-                  1. 扫改导入
-                </strong>
-                <span className="mon-mono text-[#4b6478]">
-                  list_services → list_git_commits → scan_sql_changes
-                </span>
+            <div className="rounded-[8px] border border-[#d5e2ea] bg-white p-3.5 space-y-2">
+              <div className="text-xs font-bold text-[#132a3e]">
+                推荐 4 步 AI 协同工作流
               </div>
-              <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                <strong className="text-[#0f766e] block mb-0.5">
-                  2. 排障取参
-                </strong>
-                <span className="mon-mono text-[#4b6478]">
-                  get_case_detail → generate_test_parameters
-                </span>
-              </div>
-              <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                <strong className="text-[#0f766e] block mb-0.5">
-                  3. 并发比对与沙箱
-                </strong>
-                <span className="mon-mono text-[#4b6478]">
-                  run_select_tests / compare_ad_hoc_sql
-                </span>
-              </div>
-              <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                <strong className="text-[#0f766e] block mb-0.5">
-                  4. 回滚实测与审核
-                </strong>
-                <span className="mon-mono text-[#4b6478]">
-                  run_dml_rollback → create_dml_task
-                </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
+                  <strong className="text-[#0f766e] block mb-0.5">
+                    1. 扫改导入
+                  </strong>
+                  <span className="mon-mono text-[#4b6478]">
+                    list_services → list_git_commits → scan_sql_changes
+                  </span>
+                </div>
+                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
+                  <strong className="text-[#0f766e] block mb-0.5">
+                    2. 排障取参
+                  </strong>
+                  <span className="mon-mono text-[#4b6478]">
+                    get_case_detail → generate_test_parameters
+                  </span>
+                </div>
+                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
+                  <strong className="text-[#0f766e] block mb-0.5">
+                    3. 并发比对与沙箱
+                  </strong>
+                  <span className="mon-mono text-[#4b6478]">
+                    run_select_tests / compare_ad_hoc_sql
+                  </span>
+                </div>
+                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
+                  <strong className="text-[#0f766e] block mb-0.5">
+                    4. 回滚实测与审核
+                  </strong>
+                  <span className="mon-mono text-[#4b6478]">
+                    run_dml_rollback → create_dml_task
+                  </span>
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        ) : null}
       </ModalDialog>
 
       {/* MODAL 7: Single Audit Call Diagnosis Detail */}
@@ -2615,7 +2987,7 @@ export default function McpPage({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
                   <span className="text-[#4b6478]">
-                    响应预算占用（当前上限 {savedBudget.toLocaleString()} 字符）
+                    响应预算占用（{selectedAuditBudgetLabel}）
                   </span>
                   <span
                     className={cn(
@@ -2628,7 +3000,8 @@ export default function McpPage({
                     {Math.min(
                       100,
                       Math.round(
-                        (selectedAudit.responseChars / Math.max(1, savedBudget)) *
+                        (selectedAudit.responseChars /
+                          Math.max(1, selectedAuditBudgetCap)) *
                           100,
                       ),
                     )}
@@ -2647,7 +3020,7 @@ export default function McpPage({
                         100,
                         Math.round(
                           (selectedAudit.responseChars /
-                            Math.max(1, savedBudget)) *
+                            Math.max(1, selectedAuditBudgetCap)) *
                             100,
                         ),
                       )}%`,
@@ -2688,3 +3061,5 @@ export default function McpPage({
     </div>
   );
 }
+
+export default React.memo(McpPage);

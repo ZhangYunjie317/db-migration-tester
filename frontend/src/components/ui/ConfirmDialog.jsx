@@ -79,7 +79,7 @@ export function ConfirmProvider({ children }) {
       >
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="confirm-overlay-anim fixed inset-0 z-[90] bg-[#0a1c34]/50 backdrop-blur-[2px]" />
-          <AlertDialog.Content className="confirm-content-anim fixed left-1/2 top-1/2 z-[95] w-[min(490px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[12px] border border-[#cbd7e2] bg-white p-5 text-[#132a3e] shadow-ui-modal outline-none space-y-3">
+          <AlertDialog.Content className="confirm-content-anim fixed left-1/2 top-1/2 z-[95] w-[min(490px,92vw)] max-h-[90vh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-[12px] border border-[#cbd7e2] bg-white p-5 text-[#132a3e] shadow-ui-modal outline-none space-y-3">
             <div className="flex items-center gap-3">
               <div
                 className={cn(
@@ -105,7 +105,7 @@ export function ConfirmProvider({ children }) {
             </div>
 
             {state.targetText ? (
-              <div className="px-3 py-2 rounded-[7px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all whitespace-pre-wrap leading-relaxed">
+              <div className="px-3 py-2 max-h-40 overflow-y-auto rounded-[7px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all whitespace-pre-wrap leading-relaxed">
                 {state.targetText}
               </div>
             ) : null}

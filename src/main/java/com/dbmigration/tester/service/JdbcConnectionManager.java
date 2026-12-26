@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -249,6 +251,9 @@ public class JdbcConnectionManager {
       DataSourceEntity existing = dataSourceMapper.findById(sourceId.trim());
       JsonUtil.require(existing != null, "记录不存在: sources");
       if (existing.getEncryptedPassword() != null && !existing.getEncryptedPassword().isEmpty()) {
+        JsonUtil.require(
+            sameJdbcEndpoint(existing.getUrl(), jdbcUrl),
+            "连接地址或数据库类型已变更，请重新输入密码后再测试连接");
         password = cryptoService.decrypt(existing.getEncryptedPassword());
       }
     }
@@ -359,6 +364,144 @@ public class JdbcConnectionManager {
     }
   }
 
+  private static final Pattern ORACLE_SID_OR_SVC =
+      Pattern.compile("^jdbc:oracle:thin:@(?:(?:[^@/\\s]+)/[^@\\s]*@)?(\\[[^\\]]+\\]|[^:/?\\s]+):(\\d+)[:/].*$");
+  private static final Pattern ORACLE_TNS_HOST =
+      Pattern.compile("(?i)\\(\\s*HOST\\s*=\\s*([^)\\s]+)\\s*\\)");
+  private static final Pattern ORACLE_TNS_PORT =
+      Pattern.compile("(?i)\\(\\s*PORT\\s*=\\s*(\\d+)\\s*\\)");
+
+  static boolean sameJdbcEndpoint(String savedUrl, String draftUrl) {
+    String a = normalizeJdbcTarget(savedUrl);
+    String b = normalizeJdbcTarget(draftUrl);
+    return a != null && a.equals(b);
+  }
+
+  static String normalizeJdbcTarget(String rawUrl) {
+    if (rawUrl == null) {
+      return null;
+    }
+    String u = rawUrl.trim();
+    if (u.isEmpty()) {
+      return null;
+    }
+    String lower = u.toLowerCase(java.util.Locale.ROOT);
+    if (!lower.startsWith("jdbc:")) {
+      return null;
+    }
+    if (lower.startsWith("jdbc:h2:")) {
+      if (lower.startsWith("jdbc:h2:tcp://") || lower.startsWith("jdbc:h2:ssl://")) {
+        return normalizeSlashAuthority(lower);
+      }
+      int semi = lower.indexOf(';');
+      return semi >= 0 ? lower.substring(0, semi) : lower;
+    }
+    if (lower.startsWith("jdbc:oracle:")) {
+      int slashSlash = lower.indexOf("//");
+      if (slashSlash > 0) {
+        String authority = extractAuthority(lower.substring(slashSlash + 2));
+        if (authority != null) {
+          return "jdbc:oracle|" + normalizeHostPort(authority, "1521");
+        }
+      }
+      Matcher m = ORACLE_SID_OR_SVC.matcher(lower);
+      if (m.matches()) {
+        return "jdbc:oracle|" + m.group(1) + ":" + m.group(2);
+      }
+      Matcher hm = ORACLE_TNS_HOST.matcher(lower);
+      Matcher pm = ORACLE_TNS_PORT.matcher(lower);
+      StringBuilder tns = new StringBuilder();
+      while (hm.find()) {
+        if (tns.length() > 0) {
+          tns.append(',');
+        }
+        tns.append(hm.group(1));
+        if (pm.find()) {
+          tns.append(':').append(pm.group(1));
+        }
+      }
+      if (tns.length() > 0) {
+        return "jdbc:oracle|tns:" + tns;
+      }
+      return lower;
+    }
+    if (lower.contains("://")) {
+      String norm = normalizeSlashAuthority(lower);
+      if (norm != null) {
+        return norm;
+      }
+    }
+    return lower;
+  }
+
+  private static String normalizeSlashAuthority(String lowerUrl) {
+    int idx = lowerUrl.indexOf("://");
+    if (idx <= 0) {
+      return null;
+    }
+    String scheme = lowerUrl.substring(0, idx);
+    String authority = extractAuthority(lowerUrl.substring(idx + 3));
+    if (authority == null || authority.isEmpty()) {
+      return null;
+    }
+    String defPort = defaultPortForScheme(scheme);
+    return scheme + "|" + normalizeHostPort(authority, defPort);
+  }
+
+  private static String extractAuthority(String rest) {
+    if (rest == null || rest.isEmpty()) {
+      return null;
+    }
+    int end = rest.length();
+    for (char sep : new char[] {'/', '?', ';'}) {
+      int pos = rest.indexOf(sep);
+      if (pos >= 0 && pos < end) {
+        end = pos;
+      }
+    }
+    String auth = rest.substring(0, end);
+    int at = auth.lastIndexOf('@');
+    if (at >= 0) {
+      auth = auth.substring(at + 1);
+    }
+    return auth.trim();
+  }
+
+  private static String normalizeHostPort(String authority, String defaultPort) {
+    String a = authority.trim();
+    if (a.startsWith("[")) {
+      int close = a.indexOf(']');
+      if (close > 0) {
+        String host = a.substring(0, close + 1);
+        if (close + 1 < a.length() && a.charAt(close + 1) == ':') {
+          return host + a.substring(close + 1);
+        }
+        return defaultPort.isEmpty() ? host : (host + ":" + defaultPort);
+      }
+    }
+    int colon = a.lastIndexOf(':');
+    if (colon > 0 && colon < a.length() - 1) {
+      return a;
+    }
+    return defaultPort.isEmpty() ? a : (a + ":" + defaultPort);
+  }
+
+  private static String defaultPortForScheme(String scheme) {
+    if ("jdbc:postgresql".equals(scheme) || "jdbc:opengauss".equals(scheme)) {
+      return "5432";
+    }
+    if ("jdbc:mysql".equals(scheme) || "jdbc:mariadb".equals(scheme)) {
+      return "3306";
+    }
+    if ("jdbc:sqlserver".equals(scheme)) {
+      return "1433";
+    }
+    if ("jdbc:dm".equals(scheme)) {
+      return "5236";
+    }
+    return "";
+  }
+
   static void validateSchema(String schema) {
     JsonUtil.require(schema.isEmpty() || schema.matches("[A-Za-z_][A-Za-z0-9_$]{0,127}"),
         "Schema 仅支持普通标识符，请勿填写引号、点或 SQL");
@@ -369,10 +512,23 @@ public class JdbcConnectionManager {
       return;
     }
     validateSchema(schema);
-    String product = c.getMetaData().getDatabaseProductName().toLowerCase(java.util.Locale.ROOT);
+    String rawProduct = c.getMetaData().getDatabaseProductName();
+    String product = rawProduct == null ? "" : rawProduct.toLowerCase(java.util.Locale.ROOT);
     boolean oracle = product.contains("oracle");
     boolean h2 = product.equals("h2");
     boolean mysql = product.contains("mysql") || product.contains("mariadb");
+    boolean sqlServer = product.contains("sql server") || product.contains("microsoft");
+    boolean dm = product.contains("dm dbms") || product.contains("dameng") || "dm".equals(product);
+    if (sqlServer) {
+      return;
+    }
+    if (dm) {
+      String dmName = schema.toUpperCase(java.util.Locale.ROOT);
+      try (java.sql.Statement st = c.createStatement()) {
+        st.execute("SET SCHEMA \"" + dmName + "\"");
+      }
+      return;
+    }
     if (mysql) {
       try (java.sql.Statement st = c.createStatement()) {
         st.execute("USE `" + schema + "`");
@@ -475,6 +631,21 @@ public class JdbcConnectionManager {
       }
     }
     sourceToDriver.remove(sourceId);
+    AtomicInteger active = activeCounts.get(sourceId);
+    if (active != null && active.get() <= 0) {
+      activeCounts.remove(sourceId, active);
+    }
+  }
+
+  public void removeSource(String sourceId) {
+    if (sourceId == null) {
+      return;
+    }
+    evictSource(sourceId);
+    AtomicInteger active = activeCounts.get(sourceId);
+    if (active == null || active.get() <= 0) {
+      sourceEpochs.remove(sourceId);
+    }
   }
 
   public void evictDriver(String driverId) {
@@ -607,9 +778,12 @@ public class JdbcConnectionManager {
             }
             if ("close".equals(name) && method.getParameterTypes().length == 0) {
               if (closed.compareAndSet(false, true)) {
-                activeCounter.decrementAndGet();
+                int remaining = activeCounter.decrementAndGet();
                 returnToPool(
                     sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
+                if (remaining <= 0 && !pools.containsKey(sourceId)) {
+                  activeCounts.remove(sourceId, activeCounter);
+                }
               }
               return null;
             }

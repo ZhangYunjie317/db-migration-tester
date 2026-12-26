@@ -20,6 +20,7 @@ const SIZE_CLASSES = {
 export default function ModalDialog({
   open,
   error,
+  onClearError = null,
   onClose,
   title = '',
   titleIcon = null,
@@ -46,18 +47,26 @@ export default function ModalDialog({
     }
   }, [open]);
 
+  const toggleFullscreen = React.useCallback(
+    () => setFullscreen((prev) => !prev),
+    [],
+  );
+
   const chromeValue = useMemo(
     () => ({
+      title,
       onClose: () => {
         if (closable && onClose) onClose();
       },
       fullscreen,
       fullscreenable,
       closable,
-      toggleFullscreen: () => setFullscreen((prev) => !prev),
+      toggleFullscreen,
+      onToggleFullscreen: toggleFullscreen,
       error,
+      clearError: onClearError,
     }),
-    [onClose, fullscreen, fullscreenable, closable, error],
+    [title, onClose, fullscreen, fullscreenable, closable, toggleFullscreen, error, onClearError],
   );
 
   const widthClass = SIZE_CLASSES[size] || SIZE_CLASSES.xl;
@@ -91,13 +100,16 @@ export default function ModalDialog({
           className={cn(
             'fixed z-[55] flex flex-col border border-[#cbd7e2] bg-white text-[#132a3e] shadow-ui-modal overflow-visible outline-none transition-[width,height,border-radius] duration-150',
             fullscreen
-              ? 'inset-2 w-auto max-h-none rounded-[10px]'
+              ? cn(
+                  className,
+                  'inset-2 left-2 top-2 translate-x-0 translate-y-0 w-auto max-w-none max-h-none h-auto rounded-[10px]',
+                )
               : cn(
                   'left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 max-h-[90vh] rounded-[12px]',
                   widthClass,
+                  customChrome && 'h-[min(88vh,860px)]',
+                  className,
                 ),
-            customChrome && !fullscreen && 'h-[min(88vh,860px)]',
-            className,
           )}
         >
           <div className="flex flex-col flex-1 min-h-0 overflow-hidden rounded-[inherit]">

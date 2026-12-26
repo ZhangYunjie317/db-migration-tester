@@ -132,6 +132,8 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const dataRef = useRef(data);
   const reqSeqRef = useRef(0);
   const confirmingRef = useRef(false);
+  const drawerRef = useRef(null);
+  const previousFocusRef = useRef(null);
   openRef.current = open;
   dataRef.current = data;
 
@@ -183,13 +185,26 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       setLoading(false);
       return undefined;
     }
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     fetchPools(false);
+    const focusTimer = window.setTimeout(() => {
+      drawerRef.current?.focus();
+    }, 0);
     // Lock background page scroll while drawer is open (never restore 'hidden')
     const prevOverflow = document.body.style.overflow;
     const restoreOverflow = prevOverflow === 'hidden' ? '' : prevOverflow;
     document.body.style.overflow = 'hidden';
     return () => {
+      window.clearTimeout(focusTimer);
       document.body.style.overflow = restoreOverflow;
+      const prevEl = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prevEl && prevEl.isConnected && typeof prevEl.focus === 'function') {
+        prevEl.focus();
+      }
     };
   }, [open, fetchPools]);
 
@@ -206,12 +221,34 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   useEffect(() => {
     if (!open) return undefined;
     const onKeyDown = (e) => {
-      if (
-        e.key === 'Escape' &&
-        !confirmingRef.current &&
-        !document.querySelector('[role="alertdialog"]')
-      ) {
+      if (confirmingRef.current || document.querySelector('[role="alertdialog"]')) {
+        return;
+      }
+      if (e.key === 'Escape') {
         onClose();
+        return;
+      }
+      if (e.key === 'Tab' && drawerRef.current) {
+        const focusables = drawerRef.current.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (!focusables.length) {
+          e.preventDefault();
+          drawerRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !drawerRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !drawerRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -453,7 +490,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       }}
     >
       <div
-        className="monitor-drawer"
+        ref={drawerRef}
+        tabIndex={-1}
+        className="monitor-drawer outline-none"
         role="dialog"
         aria-modal="true"
         aria-label="系统资源与连接池实时监控"

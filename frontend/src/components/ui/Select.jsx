@@ -11,22 +11,25 @@ const BADGE_TONES = {
   neutral: 'bg-[#e8eff5] text-[#455e72] border-[#cddbe6]',
 };
 
-export function Select({
-  id,
-  value = '',
-  onChange,
-  options = [],
-  placeholder = '请选择',
-  searchable,
-  searchPlaceholder = '输入关键词搜索…',
-  allowClear = false,
-  emptyText = '无匹配选项',
-  size = 'md',
-  disabled = false,
-  className,
-  popoverClassName,
-  'aria-label': ariaLabel,
-}) {
+export const Select = React.forwardRef(function Select(
+  {
+    id,
+    value = '',
+    onChange,
+    options = [],
+    placeholder = '请选择',
+    searchable,
+    searchPlaceholder = '输入关键词搜索…',
+    allowClear = false,
+    emptyText = '无匹配选项',
+    size = 'md',
+    disabled = false,
+    className,
+    popoverClassName,
+    'aria-label': ariaLabel,
+  },
+  ref,
+) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -234,8 +237,8 @@ export function Select({
   };
 
   const heightCls = size === 'sm' ? 'h-8 text-xs' : 'h-9 text-[13px]';
-  const hasSelectedValue =
-    selectedOption && String(selectedOption.value) !== '';
+  const hasSelectedValue = String(normalizedValue) !== '';
+  const isStaleValue = hasSelectedValue && !selectedOption;
   const showClearBtn = Boolean(allowClear && hasSelectedValue && !disabled);
   const activeOptionId =
     effectiveOpen && activeIndex >= 0
@@ -256,6 +259,7 @@ export function Select({
       <div className={cn('relative flex items-center w-full', className)}>
         <Popover.Trigger asChild>
           <button
+            ref={ref}
             id={id}
             type="button"
             role="combobox"
@@ -283,11 +287,16 @@ export function Select({
               <span
                 className={cn(
                   'truncate',
-                  !selectedOption && 'text-[#748b9e]',
+                  !selectedOption && !isStaleValue && 'text-[#52687c]',
+                  isStaleValue && 'text-[#b45309] font-medium',
                   selectedOption?.mono && 'font-mono text-xs',
                 )}
               >
-                {selectedOption ? selectedOption.label : placeholder}
+                {selectedOption
+                  ? selectedOption.label
+                  : isStaleValue
+                    ? `已失效选项 (${normalizedValue})`
+                    : placeholder}
               </span>
               {selectedOption?.badge ? (
                 <span
@@ -314,7 +323,7 @@ export function Select({
               e.stopPropagation();
               if (onChange) onChange('');
             }}
-            className="ui-btn absolute right-7 top-1/2 -translate-y-1/2 p-0.5 rounded border-0 bg-transparent text-[#6c8295] hover:bg-[#e8f0f5] hover:text-[#132a3e] cursor-pointer flex items-center justify-center"
+            className="ui-btn absolute right-7 top-1/2 -translate-y-1/2 p-0.5 rounded border-0 bg-transparent text-[#52687c] hover:bg-[#e8f0f5] hover:text-[#132a3e] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 cursor-pointer flex items-center justify-center"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -343,14 +352,14 @@ export function Select({
                 aria-activedescendant={activeOptionId}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={searchPlaceholder}
-                className="ui-native-reset w-full bg-transparent border-0 outline-none text-xs text-[#132a3e] placeholder:text-[#8297a8]"
+                className="ui-native-reset w-full bg-transparent border-0 outline-none text-xs text-[#132a3e] placeholder:text-[#52687c]"
               />
               {query ? (
                 <button
                   type="button"
                   aria-label="清空搜索"
                   onClick={() => setQuery('')}
-                  className="ui-btn p-0.5 border-0 bg-transparent text-[#6c8295] hover:text-[#132a3e] cursor-pointer"
+                  className="ui-btn p-0.5 rounded border-0 bg-transparent text-[#52687c] hover:text-[#132a3e] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -401,7 +410,7 @@ export function Select({
                         }}
                         onClick={() => selectOption(opt)}
                         className={cn(
-                          'ui-btn flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-[5px] border-0 text-left text-[13px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
+                          'ui-btn flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-[5px] border-0 text-left text-[13px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 focus-visible:ring-inset disabled:opacity-50 disabled:cursor-not-allowed',
                           isSelected
                             ? 'bg-[#e6f5f3] text-[#005853] font-medium'
                             : isActive
@@ -456,6 +465,6 @@ export function Select({
       </Popover.Portal>
     </Popover.Root>
   );
-}
+});
 
 export default Select;

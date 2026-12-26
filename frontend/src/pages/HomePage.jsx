@@ -61,10 +61,11 @@ function buildRunSummaryText(run) {
   return '—';
 }
 
-export default function HomePage({
+function HomePage({
   state,
   tasks,
   busyKey,
+  activeScanTaskId = '',
   onNavigate,
   onOpenPendingCases,
   onOpenRun,
@@ -75,6 +76,7 @@ export default function HomePage({
   onJobDelete,
   onJobResults,
   onShowBatch,
+  onToast = null,
 }) {
   const [runFilterMode, setRunFilterMode] = useState('all');
   const [stepperCollapsed, setStepperCollapsed] = useState(() => {
@@ -566,6 +568,7 @@ export default function HomePage({
           short
           sectionTitle="最近任务"
           totalCount={tasks.length}
+          activeScanTaskId={activeScanTaskId}
           onViewAll={() => onNavigate('jobs')}
           busyKey={busyKey}
           onLogs={onJobLogs}
@@ -575,6 +578,8 @@ export default function HomePage({
           onResults={onJobResults}
           onShowBatch={onShowBatch}
           onGoCases={() => onNavigate('cases')}
+          onGoPendingCases={onOpenPendingCases}
+          onToast={onToast}
         />
       ) : null}
 
@@ -760,3 +765,5 @@ export default function HomePage({
     </>
   );
 }
+
+export default React.memo(HomePage);

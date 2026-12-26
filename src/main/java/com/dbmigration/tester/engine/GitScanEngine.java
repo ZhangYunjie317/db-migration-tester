@@ -24,11 +24,11 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -53,6 +53,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import javax.annotation.PreDestroy;
 import javax.xml.XMLConstants;
@@ -73,6 +74,7 @@ import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
+import org.eclipse.jgit.revwalk.RevObject;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.treewalk.TreeWalk;
 import org.eclipse.jgit.treewalk.filter.TreeFilter;
@@ -93,6 +95,7 @@ public class GitScanEngine {
 
   private static final long MAX_SCAN_FILE_BYTES = 4L * 1024L * 1024L;
   public static final int MAX_XML_CACHE_ENTRIES = 8000;
+  private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s");
   private static final int PARSE_THREADS =
       Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 8));
   private static final ConcurrentHashMap<String, XmlBlobSummary> XML_CACHE =
@@ -342,7 +345,8 @@ public class GitScanEngine {
     List<JsonObject> remoteBranches = new ArrayList<JsonObject>();
     List<JsonObject> tags = new ArrayList<JsonObject>();
 
-    try (Git g = openGit(path)) {
+    try (Git g = openGit(path);
+        RevWalk rw = new RevWalk(g.getRepository())) {
       Repository repo = g.getRepository();
       String fullBranch = repo.getFullBranch();
 
@@ -354,13 +358,12 @@ public class GitScanEngine {
         if (refName == null || refName.endsWith("/HEAD")) {
           continue;
         }
+        String commitId = peelCommitId(rw, ref);
+        if (commitId == null) {
+          continue;
+        }
         String shortName = Repository.shortenRefName(refName);
         boolean isCurrent = refName.equals(fullBranch);
-        ObjectId commitOid = repo.resolve(refName + "^{commit}");
-        String commitId =
-            commitOid != null
-                ? commitOid.getName()
-                : (ref.getObjectId() != null ? ref.getObjectId().getName() : "");
         JsonObject item =
             jo(
                 "name",
@@ -390,13 +393,12 @@ public class GitScanEngine {
         if (refName == null) {
           continue;
         }
+        String commitId = peelCommitId(rw, ref);
+        if (commitId == null) {
+          continue;
+        }
         String shortName = Repository.shortenRefName(refName);
         boolean isCurrent = refName.equals(fullBranch);
-        ObjectId commitOid = repo.resolve(refName + "^{commit}");
-        String commitId =
-            commitOid != null
-                ? commitOid.getName()
-                : (ref.getObjectId() != null ? ref.getObjectId().getName() : "");
         tags.add(
             jo(
                 "name",
@@ -439,23 +441,62 @@ public class GitScanEngine {
     return out;
   }
 
-  public String resolveCommitId(String path, String rev) throws Exception {
+  private static String peelCommitId(RevWalk rw, Ref ref) {
+    ObjectId oid = ref.getObjectId();
+    if (oid == null) {
+      return null;
+    }
+    try {
+      RevObject peeled = rw.peel(rw.parseAny(oid));
+      return peeled instanceof RevCommit ? peeled.getName() : null;
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  private static String validateRevSyntax(String rev) {
+    if (rev != null) {
+      for (int i = 0; i < rev.length(); i++) {
+        char ch = rev.charAt(i);
+        if (ch != '\r' && ch != '\n' && ch != '\t' && Character.isISOControl(ch)) {
+          throw new IllegalArgumentException("版本引用格式无效: " + rev.trim());
+        }
+      }
+    }
     String trimmed = rev == null ? "" : rev.trim();
     require(!trimmed.isEmpty(), "请填写对比版本号（Commit SHA、分支名、标签或相对引用）");
     require(trimmed.length() <= 256, "版本引用长度不能超过 256 个字符");
-    require(!trimmed.startsWith("-") && !trimmed.matches(".*\\s.*"), "版本引用格式无效: " + trimmed);
-    try (Git g = openGit(path)) {
-      Repository repo = g.getRepository();
-      ObjectId targetId = null;
-      try {
-        targetId = repo.resolve(trimmed + "^{commit}");
-      } catch (Exception ignored) {
-        targetId = null;
+    boolean hasControl = false;
+    for (int i = 0; i < trimmed.length(); i++) {
+      if (Character.isISOControl(trimmed.charAt(i))) {
+        hasControl = true;
+        break;
       }
-      require(
-          targetId != null,
-          "无法解析版本引用「" + trimmed + "」，请输入有效的 Commit SHA、分支名、标签或相对引用（如 HEAD~1）");
-      return targetId.getName();
+    }
+    require(
+        !trimmed.startsWith("-") && !WHITESPACE_PATTERN.matcher(trimmed).find() && !hasControl,
+        "版本引用格式无效: " + trimmed);
+    return trimmed;
+  }
+
+  public String resolveCommitId(Repository repo, String rev) throws Exception {
+    String trimmed = validateRevSyntax(rev);
+    ObjectId targetId = null;
+    try {
+      targetId = repo.resolve(trimmed + "^{commit}");
+    } catch (Exception ignored) {
+      targetId = null;
+    }
+    require(
+        targetId != null,
+        "无法解析版本引用「" + trimmed + "」，请输入有效的 Commit SHA、分支名、标签或相对引用（如 HEAD~1）");
+    return targetId.getName();
+  }
+
+  public String resolveCommitId(String path, String rev) throws Exception {
+    validateRevSyntax(rev);
+    try (Git g = openGit(path)) {
+      return resolveCommitId(g.getRepository(), rev);
     }
   }
 
@@ -470,7 +511,12 @@ public class GitScanEngine {
       String trimmedRef = ref == null ? "" : ref.trim();
       Iterable<RevCommit> log;
       if (!trimmedRef.isEmpty()) {
-        ObjectId targetId = repo.resolve(trimmedRef + "^{commit}");
+        ObjectId targetId = null;
+        try {
+          targetId = repo.resolve(trimmedRef + "^{commit}");
+        } catch (Exception ignored) {
+          targetId = null;
+        }
         require(targetId != null, "无法解析分支或标签: " + trimmedRef);
         log = g.log().add(targetId).setMaxCount(250).call();
       } else {
@@ -486,7 +532,7 @@ public class GitScanEngine {
                 "message",
                 c.getShortMessage(),
                 "time",
-                new Date(c.getCommitTime() * 1000L).toString(),
+                Instant.ofEpochSecond(c.getCommitTime()).toString(),
                 "parent",
                 c.getParentCount() >= 1 ? c.getParent(0).getName() : "",
                 "parents",
@@ -736,6 +782,8 @@ public class GitScanEngine {
                   id(),
                   "name",
                   p + " / SQL 文件",
+                  "type",
+                  "SQL",
                   "path",
                   p,
                   "repo",
@@ -745,9 +793,9 @@ public class GitScanEngine {
                   "after",
                   after,
                   "oldRaw",
-                  a.get(p),
+                  a.get(p) == null ? "" : a.get(p),
                   "newRaw",
-                  z.get(p),
+                  z.get(p) == null ? "" : z.get(p),
                   "oldScript",
                   "",
                   "newScript",
@@ -774,6 +822,8 @@ public class GitScanEngine {
                   id(),
                   "name",
                   p + " / Wrapper 或 Provider",
+                  "type",
+                  "JAVA",
                   "path",
                   p,
                   "repo",
@@ -782,6 +832,10 @@ public class GitScanEngine {
                   before,
                   "after",
                   after,
+                  "oldRaw",
+                  a.get(p) == null ? "" : a.get(p),
+                  "newRaw",
+                  z.get(p) == null ? "" : z.get(p),
                   "oldScript",
                   "",
                   "newScript",
@@ -806,12 +860,15 @@ public class GitScanEngine {
       if (o.equals(v)) {
         continue;
       }
+      String stmtType = s(v, "type").isEmpty() ? s(o, "type") : s(v, "type");
       JsonObject c =
           jo(
               "id",
               id(),
               "name",
               i,
+              "type",
+              stmtType,
               "path",
               s(v, "path").isEmpty() ? s(o, "path") : s(v, "path"),
               "repo",

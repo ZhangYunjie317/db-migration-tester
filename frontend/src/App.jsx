@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ClipboardCheck,
   Cpu,
@@ -18,24 +18,42 @@ import { prettyJson } from './utils/jsonExact';
 import { enqueueNotice, inferNoticeMeta } from './utils/noticeClassifier';
 import { buildLatestRunMap, isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
-import DiffBox from './components/DiffBox';
 import EngineStatusCard from './components/EngineStatusCard';
 import ModalDialog from './components/ModalDialog';
 import NoticeToastStack from './components/NoticeToastStack';
-import RunDetailModal from './components/RunDetailModal';
-import TaskLogsModal from './components/TaskLogsModal';
 import { Button, Collapsible, ConfirmProvider, useConfirm } from './components/ui';
 import HomePage from './pages/HomePage';
-import DriversPage from './pages/DriversPage';
-import SourcesPage from './pages/SourcesPage';
-import ReposPage from './pages/ReposPage';
-import ScanPage from './pages/ScanPage';
-import JobsPage from './pages/JobsPage';
-import CasesPage, { CaseEditor } from './pages/CasesPage';
-import PresetsPage from './pages/PresetsPage';
-import ApisPage, { ApiEditorForm } from './pages/ApisPage';
-import RunsPage from './pages/RunsPage';
-import McpPage from './pages/McpPage';
+
+const DriversPage = lazy(() => import('./pages/DriversPage'));
+const SourcesPage = lazy(() => import('./pages/SourcesPage'));
+const ReposPage = lazy(() => import('./pages/ReposPage'));
+const ScanPage = lazy(() => import('./pages/ScanPage'));
+const JobsPage = lazy(() => import('./pages/JobsPage'));
+const CasesPage = lazy(() => import('./pages/CasesPage'));
+const PresetsPage = lazy(() => import('./pages/PresetsPage'));
+const ApisPage = lazy(() => import('./pages/ApisPage'));
+const RunsPage = lazy(() => import('./pages/RunsPage'));
+const McpPage = lazy(() => import('./pages/McpPage'));
+
+const DiffBox = lazy(() => import('./components/DiffBox'));
+const RunDetailModal = lazy(() => import('./components/RunDetailModal'));
+const TaskLogsModal = lazy(() => import('./components/TaskLogsModal'));
+const CaseEditor = lazy(() => import('./components/CaseEditor'));
+const ApiEditorForm = lazy(() => import('./components/ApiEditorForm'));
+
+function PageLoadingFallback({ compact = false }) {
+  return (
+    <div
+      className={
+        compact
+          ? 'py-10 text-center text-xs text-[#52687c]'
+          : 'card py-12 text-center text-xs text-[#52687c]'
+      }
+    >
+      正在加载模块…
+    </div>
+  );
+}
 
 const PAGES = [
   ['home', '工作台', LayoutDashboard],
@@ -55,7 +73,7 @@ const CASES_PAGE_SIZE = 50;
 const RUNS_PAGE_SIZE = 25;
 
 const EMPTY_META = {
-  version: '0.8.0',
+  version: '0.9.0',
   drivers: [],
   sources: [],
   repos: [],
@@ -154,8 +172,6 @@ function AppContent() {
   const pinnedCaseRef = useRef(pinnedCase);
   const runningActionsRef = useRef(new Set());
   const activeScanTaskIdRef = useRef(activeScanTaskId);
-  const scanResultsRef = useRef(null);
-  const pendingScrollScanRef = useRef(false);
   const caseQueryRef = useRef({ service: '', keyword: '', filter: '', page: 0 });
   const runQueryRef = useRef({ batchId: '', keyword: '', page: 0 });
 
@@ -263,6 +279,10 @@ function AppContent() {
     setModal((prev) => ({ ...prev, error: error || '' }));
   }, []);
 
+  const clearModalError = useCallback(() => {
+    setModal((prev) => (prev.error ? { ...prev, error: '' } : prev));
+  }, []);
+
   // Warn user before leaving if unsaved case drafts exist
   useEffect(() => {
     const handler = (e) => {
@@ -275,19 +295,27 @@ function AppContent() {
     return () => window.removeEventListener('beforeunload', handler);
   }, []);
 
-  // Scroll to scan results when jumping from job card
-  useEffect(() => {
-    if (page === 'scan' && pendingScrollScanRef.current) {
-      pendingScrollScanRef.current = false;
-      setTimeout(() => {
-        scanResultsRef.current?.scrollIntoView({ block: 'center' });
-      }, 50);
+  const loadMcp = useCallback(async (opts = {}) => {
+    const lightweight = Boolean(opts && opts.includeSchemas === false);
+    const data = await api(
+      'mcp/settings',
+      lightweight ? { includeSchemas: false } : {},
+    );
+    if (lightweight) {
+      setMcp((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...data,
+              toolSchemas: data?.toolSchemas ?? prev.toolSchemas,
+              defaultGuide: data?.defaultGuide ?? prev.defaultGuide,
+              defaultRules: data?.defaultRules ?? prev.defaultRules,
+            }
+          : data,
+      );
+    } else {
+      setMcp(data);
     }
-  }, [page, scanResult]);
-
-  const loadMcp = useCallback(async () => {
-    const data = await api('mcp/settings');
-    setMcp(data);
     return data;
   }, []);
 
@@ -332,7 +360,7 @@ function AppContent() {
         if (!opts.quiet) return normalized;
         const old = new Map(prev.items.map(row => [row.id, row]));
         const changed = items.filter(row => old.has(row.id) &&
-          prettyJson(row) !== prettyJson(old.get(row.id))).map(row => row.id);
+          JSON.stringify(row) !== JSON.stringify(old.get(row.id))).map(row => row.id);
         if (!changed.length && prev.total === total && prev.items.length === items.length &&
             items.every((row,i) => row.id === prev.items[i].id)) return prev;
         return { ...normalized, changed };
@@ -426,6 +454,9 @@ function AppContent() {
       if (key) {
         runningActionsRef.current.add(key);
         setBusyKey(key);
+      }
+      if (modalOpenRef.current) {
+        setModalError('');
       }
       try {
         return await fn();
@@ -535,7 +566,7 @@ function AppContent() {
       setNotice('', false);
       if (nextPage === 'mcp') {
         runAction('load-mcp', loadMcp);
-      } else if (nextPage === 'jobs') {
+      } else if (nextPage === 'jobs' || nextPage === 'scan') {
         poll();
       } else if (['cases', 'runs', 'home'].includes(nextPage)) {
         runAction(`nav-refresh:${nextPage}`, refresh);
@@ -650,6 +681,7 @@ function AppContent() {
           confirmOpts.title ||
           (many ? `确认永久删除 ${removed.size} 条用例？` : '确认删除此记录？'),
         targetText: confirmOpts.targetText || '',
+        warningNotice: confirmOpts.warningNotice || '',
         safetyNotice: confirmOpts.safetyNotice || '',
         description:
           confirmOpts.description ||
@@ -664,19 +696,22 @@ function AppContent() {
       let deleted = false;
       await runAction(`delete:${type}:${many ? removed.size : id}`, async () => {
         let nextMeta = null;
-        if (many) {
-          if (type === 'cases') {
-            nextMeta = await api('cases/delete', { ids: id });
-          } else {
-            for (const singleId of id) {
-              nextMeta = await api('delete', { type, id: singleId, compact: true });
+        try {
+          if (many) {
+            if (type === 'cases') {
+              nextMeta = await api('cases/delete', { ids: id });
+            } else {
+              for (const singleId of id) {
+                nextMeta = await api('delete', { type, id: singleId, compact: true });
+              }
             }
+          } else {
+            nextMeta = await api('delete', { type, id, compact: true });
           }
-        } else {
-          nextMeta = await api('delete', { type, id, compact: true });
-        }
-        if (nextMeta) {
-          setState(normalizeMeta(nextMeta));
+        } finally {
+          if (nextMeta) {
+            setState(normalizeMeta(nextMeta));
+          }
         }
         if (type === 'cases') {
           setSelectedIds((prev) => {
@@ -954,11 +989,21 @@ function AppContent() {
 
   const handleHomeNavigate = useCallback(
     (nextPage) => {
-      if (nextPage === 'cases' && caseQueryRef.current.filter) {
+      if (
+        nextPage === 'cases' &&
+        (caseQueryRef.current.filter ||
+          caseQueryRef.current.service ||
+          caseQueryRef.current.keyword ||
+          caseQueryRef.current.page)
+      ) {
         setCaseFilter('');
+        setCaseService('');
+        setCaseSearch('');
         setCasePage(0);
+        setPinnedCase(null);
         caseQueryRef.current = {
-          ...caseQueryRef.current,
+          service: '',
+          keyword: '',
           filter: '',
           page: 0,
         };
@@ -966,6 +1011,26 @@ function AppContent() {
       navigate(nextPage);
     },
     [navigate],
+  );
+
+  const handleGoCases = useCallback(
+    () => handleHomeNavigate('cases'),
+    [handleHomeNavigate],
+  );
+
+  const handleDeleteCase = useCallback(
+    (cid, opts) => handleDelete('cases', cid, opts),
+    [handleDelete],
+  );
+
+  const handleEditApi = useCallback(
+    (aid) => openApiEditorModal(aid),
+    [openApiEditorModal],
+  );
+
+  const handleUpdateMeta = useCallback(
+    (nextMeta) => setState(normalizeMeta(nextMeta)),
+    [],
   );
 
   const handleOpenPendingCases = useCallback(() => {
@@ -1142,7 +1207,7 @@ function AppContent() {
             onResume={handleJobResume}
             onResults={handleJobResults}
             onShowBatch={handleShowBatch}
-            onGoCases={() => handleHomeNavigate('cases')}
+            onGoCases={handleGoCases}
             onGoPendingCases={handleOpenPendingCases}
             onToast={pushToast}
           />,
@@ -1156,7 +1221,7 @@ function AppContent() {
       handleJobResume,
       handleJobResults,
       handleShowBatch,
-      handleHomeNavigate,
+      handleGoCases,
       handleOpenPendingCases,
       pushToast,
     ],
@@ -1217,9 +1282,17 @@ function AppContent() {
             setScanChanges([]);
           }
         }
-        const deletedCount = res?.deleted ?? ids.length;
+        const deletedCount =
+          typeof res?.deleted === 'number' ? res.deleted : ids.length;
         const skippedActive = res?.skippedActive || 0;
-        if (skippedActive > 0) {
+        if (deletedCount === 0 && skippedActive === 0) {
+          pushToast('未找到可清理的历史任务记录。', 'info');
+        } else if (deletedCount === 0 && skippedActive > 0) {
+          pushToast(
+            `所选 ${skippedActive} 条任务均正在运行中，已跳过清理。`,
+            'warn',
+          );
+        } else if (skippedActive > 0) {
           pushToast(
             `已清理 ${deletedCount} 条历史任务，自动跳过 ${skippedActive} 条运行中任务。`,
             'info',
@@ -1334,11 +1407,11 @@ function AppContent() {
         onDraftChange={handleDraftChange}
         onDiscardDraft={handleDiscardDraft}
         onSaveCase={handleSaveCase}
-        onDeleteCase={(cid, opts) => handleDelete('cases', cid, opts)}
+        onDeleteCase={handleDeleteCase}
         onShowSqlDiff={openSqlDiffModal}
         onOpenRun={openRunDetail}
         onLinkApi={handleLinkApi}
-        onEditApi={(aid) => openApiEditorModal(aid)}
+        onEditApi={handleEditApi}
         onAfterRun={handleAfterCaseRun}
       />,
       {
@@ -1359,11 +1432,11 @@ function AppContent() {
     handleDraftChange,
     handleDiscardDraft,
     handleSaveCase,
-    handleDelete,
+    handleDeleteCase,
     openSqlDiffModal,
     openRunDetail,
     handleLinkApi,
-    openApiEditorModal,
+    handleEditApi,
     handleAfterCaseRun,
   ]);
 
@@ -1393,7 +1466,7 @@ function AppContent() {
           <span className="logo">↔</span>
           <div>
             迁移测试平台
-            <small>v0.8.0 · 迁移回归</small>
+            <small>v0.9.0 · 迁移回归</small>
           </div>
         </div>
         <nav id="nav">
@@ -1483,6 +1556,7 @@ function AppContent() {
               state={state}
               tasks={tasks}
               busyKey={busyKey}
+              activeScanTaskId={activeScanTaskId}
               onNavigate={handleHomeNavigate}
               onOpenPendingCases={handleOpenPendingCases}
               onOpenRun={openRunDetail}
@@ -1493,227 +1567,225 @@ function AppContent() {
               onJobDelete={handleJobDelete}
               onJobResults={handleJobResults}
               onShowBatch={handleShowBatch}
-            />
-          ) : null}
-
-          {page === 'drivers' ? (
-            <DriversPage
-              drivers={state.drivers}
-              sources={state.sources}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onRefresh={refresh}
-              onDelete={handleDelete}
-              onNavigate={navigate}
-            />
-          ) : null}
-
-          {page === 'sources' ? (
-            <SourcesPage
-              sources={state.sources}
-              drivers={state.drivers}
-              repos={state.repos}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onSave={saveItem}
-              onDelete={handleDelete}
-              onNavigate={navigate}
-            />
-          ) : null}
-
-          {page === 'repos' ? (
-            <ReposPage
-              repos={state.repos}
-              sources={state.sources}
-              presets={state.presets}
-              caseOptions={state.caseOptions}
-              projectRoot={projectRoot}
-              setProjectRoot={setProjectRoot}
-              discovered={discovered}
-              setDiscovered={setDiscovered}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onSave={saveItem}
-              onDelete={handleDelete}
-              onNavigate={navigate}
-              onOpenServiceCases={handleOpenServiceCases}
-            />
-          ) : null}
-
-          {page === 'scan' ? (
-            <ScanPage
-              repos={state.repos}
-              sources={state.sources}
-              caseOptions={state.caseOptions}
-              tasks={tasks}
-              scanLists={scanLists}
-              setScanLists={setScanLists}
-              scanBranches={scanBranches}
-              setScanBranches={setScanBranches}
-              scanSettings={scanSettings}
-              setScanSettings={setScanSettings}
-              scanDeep={scanDeep}
-              setScanDeep={setScanDeep}
-              scanResult={scanResult}
-              setScanResult={setScanResult}
-              scanChanges={scanChanges}
-              setScanChanges={setScanChanges}
-              activeScanTaskId={activeScanTaskId}
-              setActiveScanTaskId={setActiveScanTaskId}
-              scanActiveTab={scanActiveTab}
-              setScanActiveTab={setScanActiveTab}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onLaunch={handleLaunchTask}
-              onImportCases={handleImportCases}
-              onPreviewScan={openSqlDiffModal}
-              onJobLogs={handleJobLogs}
-              onJobStop={handleJobStop}
-              onJobResume={handleJobResume}
-              onJobDelete={handleJobDelete}
-              onJobResults={handleJobResults}
-              onShowBatch={handleShowBatch}
-              onNavigate={navigate}
-              resultsCardRef={scanResultsRef}
-            />
-          ) : null}
-
-          {page === 'jobs' ? (
-            <JobsPage
-              tasks={tasks}
-              busyKey={busyKey}
-              activeScanTaskId={activeScanTaskId}
-              onLogs={handleJobLogs}
-              onStop={handleJobStop}
-              onResume={handleJobResume}
-              onDelete={handleJobDelete}
-              onBatchDelete={handleJobBatchDelete}
-              onResults={handleJobResults}
-              onShowBatch={handleShowBatch}
-              onNavigate={navigate}
-              onGoCases={() => handleHomeNavigate('cases')}
-              onGoPendingCases={handleOpenPendingCases}
               onToast={pushToast}
             />
-          ) : null}
+          ) : (
+            <Suspense fallback={<PageLoadingFallback />}>
+              {page === 'drivers' ? (
+                <DriversPage
+                  drivers={state.drivers}
+                  sources={state.sources}
+                  busyKey={busyKey}
+                  setNotice={setNotice}
+                  onRefresh={refresh}
+                  onDelete={handleDelete}
+                  onNavigate={navigate}
+                />
+              ) : null}
 
-          {page === 'cases' ? (
-            <CasesPage
-              casesPageData={casesPageData}
-              casesLoading={casesLoading}
-              pinnedCase={pinnedCase}
-              services={state.services}
-              sources={state.sources}
-              apis={state.apis}
-              latestRunMap={latestRunMap}
-              selectedId={selectedId}
-              setSelectedId={setSelectedId}
-              selectedIds={selectedIds}
-              setSelectedIds={setSelectedIds}
-              caseSearch={caseSearch}
-              setCaseSearch={setCaseSearch}
-              caseService={caseService}
-              setCaseService={setCaseService}
-              caseFilter={caseFilter}
-              setCaseFilter={setCaseFilter}
-              casePage={casePage}
-              setCasePage={setCasePage}
-              cap={cap}
-              setCap={setCap}
-              drafts={drafts}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onLoadCasesPage={handleLoadCasesPage}
-              onDraftChange={handleDraftChange}
-              onDiscardDraft={handleDiscardDraft}
-              onSaveCase={handleSaveCase}
-              onDeleteCase={(cid, opts) => handleDelete('cases', cid, opts)}
-              onOpenNewCaseModal={openNewCaseModal}
-              onShowSqlDiff={openSqlDiffModal}
-              onOpenRun={openRunDetail}
-              onLinkApi={handleLinkApi}
-              onEditApi={(aid) => openApiEditorModal(aid)}
-              onAfterRun={handleAfterCaseRun}
-              onLaunch={handleLaunchTask}
-              openModal={openModal}
-              closeModal={closeModal}
-            />
-          ) : null}
+              {page === 'sources' ? (
+                <SourcesPage
+                  sources={state.sources}
+                  drivers={state.drivers}
+                  repos={state.repos}
+                  busyKey={busyKey}
+                  setNotice={setNotice}
+                  onSave={saveItem}
+                  onDelete={handleDelete}
+                  onNavigate={navigate}
+                />
+              ) : null}
 
-          {page === 'preset' ? (
-            <PresetsPage
-              repos={state.repos}
-              presets={state.presets}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onSave={saveItem}
-              onDelete={handleDelete}
-            />
-          ) : null}
+              {page === 'repos' ? (
+                <ReposPage
+                  repos={state.repos}
+                  sources={state.sources}
+                  presets={state.presets}
+                  caseOptions={state.caseOptions}
+                  projectRoot={projectRoot}
+                  setProjectRoot={setProjectRoot}
+                  discovered={discovered}
+                  setDiscovered={setDiscovered}
+                  busyKey={busyKey}
+                  setNotice={setNotice}
+                  onSave={saveItem}
+                  onDelete={handleDelete}
+                  onNavigate={navigate}
+                  onOpenServiceCases={handleOpenServiceCases}
+                />
+              ) : null}
 
-          {page === 'apis' ? (
-            <ApisPage
-              apis={state.apis}
-              caseOptions={state.caseOptions}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onRefresh={refresh}
-              onEditApi={openApiEditorModal}
-              onOpenCase={handleOpenCase}
-              onDelete={handleDelete}
-            />
-          ) : null}
+              {page === 'scan' ? (
+                <ScanPage
+                  repos={state.repos}
+                  sources={state.sources}
+                  caseOptions={state.caseOptions}
+                  tasks={tasks}
+                  scanLists={scanLists}
+                  setScanLists={setScanLists}
+                  scanBranches={scanBranches}
+                  setScanBranches={setScanBranches}
+                  scanSettings={scanSettings}
+                  setScanSettings={setScanSettings}
+                  scanDeep={scanDeep}
+                  setScanDeep={setScanDeep}
+                  scanResult={scanResult}
+                  setScanResult={setScanResult}
+                  scanChanges={scanChanges}
+                  setScanChanges={setScanChanges}
+                  activeScanTaskId={activeScanTaskId}
+                  setActiveScanTaskId={setActiveScanTaskId}
+                  scanActiveTab={scanActiveTab}
+                  setScanActiveTab={setScanActiveTab}
+                  busyKey={busyKey}
+                  runAction={runAction}
+                  setNotice={setNotice}
+                  onLaunch={handleLaunchTask}
+                  onImportCases={handleImportCases}
+                  onJobLogs={handleJobLogs}
+                  onJobStop={handleJobStop}
+                  onJobResume={handleJobResume}
+                  onJobDelete={handleJobDelete}
+                  onJobResults={handleJobResults}
+                  onNavigate={navigate}
+                />
+              ) : null}
 
-          {page === 'runs' ? (
-            <RunsPage
-              runsPageData={runsPageData}
-              runsLoading={runsLoading}
-              batches={state.batches}
-              caseOptions={state.caseOptions}
-              runFilter={runFilter}
-              setRunFilter={setRunFilter}
-              runSearch={runSearch}
-              setRunSearch={setRunSearch}
-              runPage={runPage}
-              setRunPage={setRunPage}
-              runIds={runIds}
-              setRunIds={setRunIds}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onOpenRun={openRunDetail}
-              onOpenCase={handleOpenCase}
-              onUpdateMeta={(nextMeta) => setState(normalizeMeta(nextMeta))}
-              onLoadRunsPage={handleLoadRunsPage}
-              onRefresh={refresh}
-              openModal={openModal}
-              closeModal={closeModal}
-            />
-          ) : null}
+              {page === 'jobs' ? (
+                <JobsPage
+                  tasks={tasks}
+                  busyKey={busyKey}
+                  activeScanTaskId={activeScanTaskId}
+                  onLogs={handleJobLogs}
+                  onStop={handleJobStop}
+                  onResume={handleJobResume}
+                  onDelete={handleJobDelete}
+                  onBatchDelete={handleJobBatchDelete}
+                  onResults={handleJobResults}
+                  onShowBatch={handleShowBatch}
+                  onNavigate={navigate}
+                  onGoCases={handleGoCases}
+                  onGoPendingCases={handleOpenPendingCases}
+                  onToast={pushToast}
+                />
+              ) : null}
 
-          {page === 'mcp' ? (
-            <McpPage
-              mcp={mcp}
-              busyKey={busyKey}
-              runAction={runAction}
-              setNotice={setNotice}
-              onEditMcp={handleEditMcp}
-              onRefreshMcp={loadMcp}
-            />
-          ) : null}
+              {page === 'cases' ? (
+                <CasesPage
+                  casesPageData={casesPageData}
+                  casesLoading={casesLoading}
+                  pinnedCase={pinnedCase}
+                  services={state.services}
+                  sources={state.sources}
+                  apis={state.apis}
+                  latestRunMap={latestRunMap}
+                  selectedId={selectedId}
+                  setSelectedId={setSelectedId}
+                  selectedIds={selectedIds}
+                  setSelectedIds={setSelectedIds}
+                  caseSearch={caseSearch}
+                  setCaseSearch={setCaseSearch}
+                  caseService={caseService}
+                  setCaseService={setCaseService}
+                  caseFilter={caseFilter}
+                  setCaseFilter={setCaseFilter}
+                  casePage={casePage}
+                  setCasePage={setCasePage}
+                  cap={cap}
+                  setCap={setCap}
+                  drafts={drafts}
+                  busyKey={busyKey}
+                  runAction={runAction}
+                  setNotice={setNotice}
+                  onLoadCasesPage={handleLoadCasesPage}
+                  onDraftChange={handleDraftChange}
+                  onDiscardDraft={handleDiscardDraft}
+                  onSaveCase={handleSaveCase}
+                  onDeleteCase={handleDeleteCase}
+                  onOpenNewCaseModal={openNewCaseModal}
+                  onShowSqlDiff={openSqlDiffModal}
+                  onOpenRun={openRunDetail}
+                  onLinkApi={handleLinkApi}
+                  onEditApi={handleEditApi}
+                  onAfterRun={handleAfterCaseRun}
+                  onLaunch={handleLaunchTask}
+                  openModal={openModal}
+                  closeModal={closeModal}
+                />
+              ) : null}
+
+              {page === 'preset' ? (
+                <PresetsPage
+                  repos={state.repos}
+                  presets={state.presets}
+                  busyKey={busyKey}
+                  runAction={runAction}
+                  setNotice={setNotice}
+                  onSave={saveItem}
+                  onDelete={handleDelete}
+                />
+              ) : null}
+
+              {page === 'apis' ? (
+                <ApisPage
+                  apis={state.apis}
+                  caseOptions={state.caseOptions}
+                  busyKey={busyKey}
+                  runAction={runAction}
+                  setNotice={setNotice}
+                  onRefresh={refresh}
+                  onEditApi={openApiEditorModal}
+                  onOpenCase={handleOpenCase}
+                  onDelete={handleDelete}
+                />
+              ) : null}
+
+              {page === 'runs' ? (
+                <RunsPage
+                  runsPageData={runsPageData}
+                  runsLoading={runsLoading}
+                  batches={state.batches}
+                  caseOptions={state.caseOptions}
+                  runFilter={runFilter}
+                  setRunFilter={setRunFilter}
+                  runSearch={runSearch}
+                  setRunSearch={setRunSearch}
+                  runPage={runPage}
+                  setRunPage={setRunPage}
+                  runIds={runIds}
+                  setRunIds={setRunIds}
+                  busyKey={busyKey}
+                  runAction={runAction}
+                  setNotice={setNotice}
+                  onOpenRun={openRunDetail}
+                  onOpenCase={handleOpenCase}
+                  onUpdateMeta={handleUpdateMeta}
+                  onLoadRunsPage={handleLoadRunsPage}
+                  onRefresh={refresh}
+                  openModal={openModal}
+                  closeModal={closeModal}
+                />
+              ) : null}
+
+              {page === 'mcp' ? (
+                <McpPage
+                  mcp={mcp}
+                  busyKey={busyKey}
+                  runAction={runAction}
+                  setNotice={setNotice}
+                  onEditMcp={handleEditMcp}
+                  onRefreshMcp={loadMcp}
+                />
+              ) : null}
+            </Suspense>
+          )}
         </section>
       </main>
 
       <ModalDialog
         open={modal.open}
         error={modal.error}
+        onClearError={clearModalError}
         onClose={closeModal}
         title={modal.options?.title}
         titleIcon={modal.options?.titleIcon}
@@ -1726,7 +1798,9 @@ function AppContent() {
         bodyClassName={modal.options?.bodyClassName}
         className={modal.options?.className}
       >
-        {modal.content}
+        <Suspense fallback={<PageLoadingFallback compact />}>
+          {modal.content}
+        </Suspense>
       </ModalDialog>
     </>
   );

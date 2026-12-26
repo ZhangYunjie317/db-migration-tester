@@ -35,6 +35,14 @@
         WHERE id = #{id}
     </delete>
 
+    <delete id="deleteTasksByIds">
+        DELETE FROM async_tasks
+        WHERE id IN
+        <foreach collection="ids" item="item" open="(" separator="," close=")">
+            #{item}
+        </foreach>
+    </delete>
+
     <select id="findScanFilesByTaskId" resultType="com.dbmigration.tester.model.TaskScanFileEntity">
         SELECT task_id, file_key, seq, result_json
         FROM task_scan_files
@@ -62,6 +70,14 @@
     <delete id="deleteScanFilesByTaskId">
         DELETE FROM task_scan_files
         WHERE task_id = #{taskId}
+    </delete>
+
+    <delete id="deleteScanFilesByTaskIds">
+        DELETE FROM task_scan_files
+        WHERE task_id IN
+        <foreach collection="taskIds" item="item" open="(" separator="," close=")">
+            #{item}
+        </foreach>
     </delete>
 
 </mapper>

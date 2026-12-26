@@ -402,21 +402,24 @@ public class StateService {
     JsonObject o = item == null ? new JsonObject() : item.deepCopy();
 
     if ("repos".equals(type)) {
-      require(
-          !s(o, "name").trim().isEmpty() && !s(o, "path").trim().isEmpty(),
-          "微服务名称和仓库路径不能为空");
-      require(
-          s(o, "source").isEmpty() || !s(o, "source").equals(s(o, "target")), "源库和目标库不能相同");
-      String itemId = s(o, "id").isEmpty() ? id() : s(o, "id");
+      String name = s(o, "name").trim();
+      String project = s(o, "project").trim();
+      String path = s(o, "path").trim();
+      String source = s(o, "source").trim();
+      String target = s(o, "target").trim();
+      require(!name.isEmpty() && !path.isEmpty(), "微服务名称和仓库路径不能为空");
+      require(source.isEmpty() || !source.equals(target), "源库和目标库不能相同");
+      String existingRepoId = s(o, "id").trim();
+      String itemId = existingRepoId.isEmpty() ? id() : existingRepoId;
       o.addProperty("id", itemId);
       RepoEntity entity =
           new RepoEntity(
               itemId,
-              s(o, "name"),
-              s(o, "project"),
-              s(o, "path"),
-              s(o, "source"),
-              s(o, "target"),
+              name,
+              project,
+              path,
+              source,
+              target,
               now());
       if (repoMapper.update(entity) == 0) {
         repoMapper.insert(entity);
@@ -496,13 +499,16 @@ public class StateService {
       require(driverMapper.findById(driver) != null, "记录不存在: drivers");
 
       String existingId = s(o, "id").trim();
+      DataSourceEntity existing = null;
+      if (!existingId.isEmpty()) {
+        existing = dataSourceMapper.findById(existingId);
+        require(existing != null, "记录不存在: sources");
+      }
       String pass = s(o, "password");
       String encrypted;
       if (!pass.isEmpty()) {
         encrypted = cryptoService.encrypt(pass);
-      } else if (!existingId.isEmpty()) {
-        DataSourceEntity existing = dataSourceMapper.findById(existingId);
-        require(existing != null, "记录不存在: sources");
+      } else if (existing != null) {
         encrypted = existing.getEncryptedPassword() == null ? "" : existing.getEncryptedPassword();
       } else {
         encrypted = "";
@@ -523,11 +529,8 @@ public class StateService {
               encrypted,
               now());
       String schema = s(o, "schema").trim();
-      if (!o.has("schema") && !existingId.isEmpty()) {
-        DataSourceEntity prior = dataSourceMapper.findById(existingId);
-        if (prior != null && prior.getSchemaName() != null) {
-          schema = prior.getSchemaName();
-        }
+      if (!o.has("schema") && existing != null && existing.getSchemaName() != null) {
+        schema = existing.getSchemaName();
       }
       JdbcConnectionManager.validateSchema(schema);
       entity.setSchemaName(schema);
@@ -601,7 +604,7 @@ public class StateService {
         }
       }
       require(repoMapper.countBySourceOrTarget(id) == 0, "数据源仍被微服务引用");
-      jdbcConnectionManager.evictSource(id);
+      jdbcConnectionManager.removeSource(id);
       dataSourceMapper.deleteById(id);
       return;
     }

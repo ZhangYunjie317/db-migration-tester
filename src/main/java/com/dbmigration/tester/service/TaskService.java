@@ -59,6 +59,7 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class TaskService {
@@ -195,27 +196,46 @@ public class TaskService {
 
     JsonArray scanServices = new JsonArray();
     if ("扫描".equals(type)) {
-      require(arr(q, "repos").size() > 0, "请选择微服务");
-      for (JsonElement el : arr(q, "repos")) {
+      JsonArray rawRepos = arr(q, "repos");
+      require(rawRepos.size() > 0, "请选择微服务");
+      JsonArray dedupRepos = new JsonArray();
+      Set<String> seenRepoIds = new LinkedHashSet<String>();
+      for (JsonElement el : rawRepos) {
+        require(el != null && el.isJsonObject(), "微服务配置项格式无效");
         JsonObject rp = el.getAsJsonObject();
-        JsonObject reg = stateService.getItem("repos", s(rp, "id"));
+        String repoId = s(rp, "id").trim();
+        require(!repoId.isEmpty(), "缺少微服务 ID");
+        if (!seenRepoIds.add(repoId)) {
+          continue;
+        }
+        rp.addProperty("id", repoId);
+        JsonObject reg = stateService.getItem("repos", repoId);
         for (String key : REPO_COPY_KEYS) {
           rp.addProperty(key, s(reg, key));
         }
         String repoPath = s(rp, "path");
         String repoName = s(rp, "name");
-        String resolvedBefore = gitScanEngine.resolveCommitId(repoPath, s(rp, "before"));
-        String resolvedAfter = gitScanEngine.resolveCommitId(repoPath, s(rp, "after"));
+        String resolvedBefore;
+        String resolvedAfter;
+        try (Git g = gitScanEngine.openGit(repoPath)) {
+          resolvedBefore = gitScanEngine.resolveCommitId(g.getRepository(), s(rp, "before"));
+          resolvedAfter = gitScanEngine.resolveCommitId(g.getRepository(), s(rp, "after"));
+        }
         require(!resolvedBefore.equals(resolvedAfter), repoName + " 对比的前后版本指向同一个 Commit");
         rp.addProperty("before", resolvedBefore);
         rp.addProperty("after", resolvedAfter);
+        dedupRepos.add(rp);
         scanServices.add(repoName);
       }
+      require(dedupRepos.size() > 0, "请选择微服务");
+      q.add("repos", dedupRepos);
     } else {
-      require(arr(q, "ids").size() > 0, "请选择用例");
+      JsonArray rawIds = arr(q, "ids");
+      require(rawIds.size() > 0, "请选择用例");
       JsonArray list = new JsonArray();
       Set<String> seen = new HashSet<String>();
-      for (JsonElement el : arr(q, "ids")) {
+      for (JsonElement el : rawIds) {
+        require(el != null && el.isJsonPrimitive(), "用例编号无效");
         String caseId = el.getAsString();
         if (seen.add(caseId)) {
           list.add(stateService.getItem("cases", caseId).deepCopy());
@@ -227,6 +247,7 @@ public class TaskService {
       }
     }
 
+    long createdEpoch = System.currentTimeMillis();
     JsonObject info =
         jo(
             "id",
@@ -236,7 +257,11 @@ public class TaskService {
             "time",
             now(),
             "epoch",
-            System.currentTimeMillis(),
+            createdEpoch,
+            "startedEpoch",
+            createdEpoch,
+            "state",
+            "排队中",
             "type",
             type,
             "done",
@@ -255,8 +280,7 @@ public class TaskService {
     } else if ("执行".equals(type)) {
       j.set("passed", 0, "failed", 0, "review", 0, "skipped", 0);
     }
-    jobs.put(uid, j);
-    launch(j, q);
+    launch(j, q, true);
     return j.snapshot();
   }
 
@@ -277,7 +301,7 @@ public class TaskService {
 
   public JsonObject resumeTask(String taskId) throws Exception {
     Job j = find(taskId);
-    launch(j, null);
+    launch(j, null, false);
     return j.snapshot();
   }
 
@@ -304,6 +328,7 @@ public class TaskService {
     if (req.has("scanId")) {
       Set<String> selected = new HashSet<String>();
       for (JsonElement el : arr(req, "ids")) {
+        require(el != null && el.isJsonPrimitive(), "扫描结果编号无效");
         selected.add(el.getAsString());
       }
       JsonArray chosen = new JsonArray();
@@ -319,16 +344,19 @@ public class TaskService {
     }
   }
 
+  @Transactional
   public void deleteTask(String taskId) {
     Job j = find(taskId);
     synchronized (j) {
+      require(jobs.get(j.uid) == j, "任务不存在");
       require(!j.active, "运行中的任务不可删除，请先停止");
       taskMapper.deleteScanFilesByTaskId(j.uid);
       taskMapper.deleteTaskById(j.uid);
-      jobs.remove(j.uid);
+      jobs.remove(j.uid, j);
     }
   }
 
+  @Transactional
   public JsonObject deleteTasks(List<String> taskIds) {
     int deleted = 0;
     int skippedActive = 0;
@@ -339,27 +367,50 @@ public class TaskService {
           uniqueIds.add(tid.trim());
         }
       }
+      List<Job> removedJobs = new ArrayList<Job>();
+      List<String> idsToDelete = new ArrayList<String>();
       for (String tid : uniqueIds) {
         Job j = jobs.get(tid);
         if (j == null) {
           continue;
         }
         synchronized (j) {
+          if (jobs.get(j.uid) != j) {
+            continue;
+          }
           if (j.active) {
             skippedActive++;
             continue;
           }
-          taskMapper.deleteScanFilesByTaskId(j.uid);
-          taskMapper.deleteTaskById(j.uid);
-          jobs.remove(j.uid);
-          deleted++;
+          if (jobs.remove(j.uid, j)) {
+            removedJobs.add(j);
+            idsToDelete.add(j.uid);
+          }
+        }
+      }
+      if (!idsToDelete.isEmpty()) {
+        try {
+          int chunkSize = 500;
+          for (int i = 0; i < idsToDelete.size(); i += chunkSize) {
+            List<String> chunk =
+                idsToDelete.subList(i, Math.min(i + chunkSize, idsToDelete.size()));
+            taskMapper.deleteScanFilesByTaskIds(chunk);
+            taskMapper.deleteTasksByIds(chunk);
+          }
+          deleted = idsToDelete.size();
+        } catch (RuntimeException e) {
+          for (Job restored : removedJobs) {
+            jobs.putIfAbsent(restored.uid, restored);
+          }
+          throw e;
         }
       }
     }
     return jo("ok", true, "deleted", deleted, "skippedActive", skippedActive, "tasks", listTasks());
   }
 
-  private void launch(final Job j, JsonObject initialRequest) throws Exception {
+  private void launch(final Job j, JsonObject initialRequest, boolean publishInMap)
+      throws Exception {
     final JsonObject requestPayload;
     final String persistedRequestJson;
     synchronized (j) {
@@ -380,8 +431,9 @@ public class TaskService {
         requestPayload = parse(persistedRequestJson);
       }
 
+      long startedEpoch = System.currentTimeMillis();
       j.stop = false;
-      j.set("state", "排队中", "started", 1, "error", "");
+      j.set("state", "排队中", "started", 1, "startedEpoch", startedEpoch, "error", "");
       try {
         persistJob(j, persistedRequestJson);
       } catch (Exception e) {
@@ -389,6 +441,9 @@ public class TaskService {
         throw e;
       }
       j.active = true;
+      if (publishInMap) {
+        jobs.put(j.uid, j);
+      }
     }
 
     pool.submit(
@@ -407,9 +462,9 @@ public class TaskService {
               }
               j.set("state", j.stop ? "已中止" : "完成", "current", "");
             } catch (CancellationException e) {
-              j.set("state", "已中止");
+              j.set("state", "已中止", "current", "");
             } catch (Throwable e) {
-              j.set("state", "失败", "error", e.toString());
+              j.set("state", "失败", "error", e.toString(), "current", "");
               j.log(e.toString());
             } finally {
               synchronized (j) {
@@ -506,32 +561,55 @@ public class TaskService {
                         }
                       }));
             }
-            for (int i = 0; i < futures.size(); i++) {
-              Future<ScanFileOutcome> f = futures.get(i);
-              if (j.stop) {
-                for (int k = i; k < futures.size(); k++) {
-                  futures.get(k).cancel(false);
+            boolean chunkDone = false;
+            try {
+              for (int i = 0; i < futures.size(); i++) {
+                Future<ScanFileOutcome> f = futures.get(i);
+                if (j.stop) {
+                  throw new CancellationException();
                 }
-                throw new CancellationException();
+                ScanFileOutcome outcome;
+                try {
+                  outcome = f.get();
+                } catch (ExecutionException ee) {
+                  Throwable cause = ee.getCause();
+                  if (cause instanceof CancellationException) {
+                    throw (CancellationException) cause;
+                  }
+                  if (cause instanceof Exception) {
+                    throw (Exception) cause;
+                  }
+                  throw new RuntimeException(cause != null ? cause : ee);
+                } catch (InterruptedException ie) {
+                  Thread.currentThread().interrupt();
+                  throw new CancellationException();
+                }
+                j.set("current", s(rp, "name") + " / " + outcome.path);
+                persistScanOutcome(j, rp, outcome, persistedRequestJson);
               }
-              ScanFileOutcome outcome;
-              try {
-                outcome = f.get();
-              } catch (ExecutionException ee) {
-                Throwable cause = ee.getCause();
-                if (cause instanceof CancellationException) {
-                  throw (CancellationException) cause;
+              chunkDone = true;
+            } finally {
+              if (!chunkDone) {
+                for (Future<ScanFileOutcome> f : futures) {
+                  f.cancel(false);
                 }
-                if (cause instanceof Exception) {
-                  throw (Exception) cause;
+                boolean interrupted = false;
+                for (Future<ScanFileOutcome> f : futures) {
+                  while (true) {
+                    try {
+                      f.get();
+                      break;
+                    } catch (InterruptedException ie) {
+                      interrupted = true;
+                    } catch (CancellationException | ExecutionException ignored) {
+                      break;
+                    }
+                  }
                 }
-                throw new RuntimeException(cause != null ? cause : ee);
-              } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                throw new CancellationException();
+                if (interrupted) {
+                  Thread.currentThread().interrupt();
+                }
               }
-              j.set("current", s(rp, "name") + " / " + outcome.path);
-              persistScanOutcome(j, rp, outcome, persistedRequestJson);
             }
           }
         }

@@ -8,8 +8,8 @@ if "%DATA_DIR%"=="" set "DATA_DIR=%~dp0migration-data"
 if "%JAVA_OPTS%"=="" set "JAVA_OPTS=-Xms256m -Xmx1024m"
 set "APP_DIR=%~dp0"
 if "%JAR_FILE%"=="" (
-    if exist "%~dp0db-migration-tester-0.8.0.jar" (
-        set "JAR_FILE=%~dp0db-migration-tester-0.8.0.jar"
+    if exist "%~dp0db-migration-tester-0.9.0.jar" (
+        set "JAR_FILE=%~dp0db-migration-tester-0.9.0.jar"
     ) else (
         for /f "delims=" %%F in ('dir /b /o-n "%~dp0db-migration-tester-*.jar" 2^>nul') do (
             if "!JAR_FILE!"=="" set "JAR_FILE=%~dp0%%F"
@@ -18,7 +18,7 @@ if "%JAR_FILE%"=="" (
             if exist "%~dp0db-migration-tester.jar" (
                 set "JAR_FILE=%~dp0db-migration-tester.jar"
             ) else (
-                set "JAR_FILE=%~dp0db-migration-tester-0.8.0.jar"
+                set "JAR_FILE=%~dp0db-migration-tester-0.9.0.jar"
             )
         )
     )

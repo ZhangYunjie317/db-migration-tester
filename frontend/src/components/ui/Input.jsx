@@ -68,7 +68,7 @@ export const Input = React.forwardRef(function Input(
         disabled={disabled}
         aria-invalid={error ? 'true' : undefined}
         className={cn(
-          'ui-native-reset w-full h-full bg-transparent border-0 outline-none px-2.5 text-[#132a3e] placeholder:text-[#748b9e] disabled:cursor-not-allowed',
+          'ui-native-reset w-full h-full bg-transparent border-0 outline-none px-2.5 text-[#132a3e] placeholder:text-[#52687c] disabled:cursor-not-allowed',
           leftIcon && 'pl-2',
           mono && 'font-mono text-[12.5px]',
           inputClassName,
@@ -88,7 +88,7 @@ export const Input = React.forwardRef(function Input(
             }
             internalRef.current?.focus();
           }}
-          className="ui-btn mr-1.5 p-1 rounded text-[#718799] hover:text-[#132a3e] hover:bg-[#edf3f7] transition-colors border-0 bg-transparent cursor-pointer flex items-center justify-center shrink-0"
+          className="ui-btn mr-1.5 p-1 rounded text-[#52687c] hover:text-[#132a3e] hover:bg-[#edf3f7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 transition-colors border-0 bg-transparent cursor-pointer flex items-center justify-center shrink-0"
         >
           <X className="h-3.5 w-3.5" />
         </button>
@@ -129,7 +129,7 @@ export const PasswordInput = React.forwardRef(function PasswordInput(
         placeholder={placeholder}
         disabled={disabled}
         aria-invalid={error ? 'true' : undefined}
-        className="ui-native-reset w-full h-full bg-transparent border-0 outline-none px-2.5 font-mono text-[12.5px] text-[#132a3e] placeholder:text-[#748b9e]"
+        className="ui-native-reset w-full h-full bg-transparent border-0 outline-none px-2.5 font-mono text-[12.5px] text-[#132a3e] placeholder:text-[#52687c]"
         {...rest}
       />
       <button
@@ -139,7 +139,7 @@ export const PasswordInput = React.forwardRef(function PasswordInput(
         title={visible ? '隐藏密码' : '显示密码'}
         disabled={disabled}
         onClick={() => setVisible((prev) => !prev)}
-        className="ui-btn mr-1.5 p-1 rounded text-[#647b8f] hover:text-[#132a3e] hover:bg-[#edf3f7] transition-colors border-0 bg-transparent cursor-pointer flex items-center justify-center shrink-0"
+        className="ui-btn mr-1.5 p-1 rounded text-[#52687c] hover:text-[#132a3e] hover:bg-[#edf3f7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 transition-colors border-0 bg-transparent cursor-pointer flex items-center justify-center shrink-0"
       >
         {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
       </button>
@@ -342,7 +342,7 @@ export const Textarea = React.forwardRef(function Textarea(
       disabled={disabled}
       aria-invalid={error ? 'true' : undefined}
       className={cn(
-        'ui-native-reset w-full rounded-[7px] border px-3 py-2 text-[13px] leading-relaxed text-[#132a3e] placeholder:text-[#748b9e] transition-all duration-150 outline-none resize-y',
+        'ui-native-reset w-full rounded-[7px] border px-3 py-2 text-[13px] leading-relaxed text-[#132a3e] placeholder:text-[#52687c] transition-all duration-150 outline-none resize-y',
         mono && 'font-mono text-[12.5px]',
         error
           ? 'bg-[#fff8f8] border-[#dc2626] focus:bg-white focus:border-[#dc2626] focus:ring-[3px] focus:ring-[#dc2626]/15'
@@ -407,7 +407,7 @@ export function CodeTextarea({
         disabled={disabled}
         style={{ minHeight }}
         className={cn(
-          'ui-native-reset block w-full border-0 outline-none bg-transparent focus:bg-white px-3 py-2.5 font-mono text-[12.5px] leading-[1.6] text-[#132a3e] placeholder:text-[#748b9e] resize-y transition-colors duration-150',
+          'ui-native-reset block w-full border-0 outline-none bg-transparent focus:bg-white px-3 py-2.5 font-mono text-[12.5px] leading-[1.6] text-[#132a3e] placeholder:text-[#52687c] resize-y transition-colors duration-150',
           textareaClassName,
         )}
         {...rest}
@@ -485,7 +485,7 @@ export function TagInput({
                 e.stopPropagation();
                 removeTag(tag);
               }}
-              className="ui-btn p-0 border-0 bg-transparent text-[#6a8194] hover:text-[#dc2626] cursor-pointer flex items-center"
+              className="ui-btn p-0 rounded border-0 bg-transparent text-[#52687c] hover:text-[#dc2626] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 cursor-pointer flex items-center"
             >
               <X className="h-3 w-3" />
             </button>
@@ -536,7 +536,7 @@ export function TagInput({
         onBlur={() => {
           if (draft.trim()) addDraft(draft);
         }}
-        className="ui-native-reset flex-1 min-w-[120px] bg-transparent border-0 outline-none font-mono text-xs text-[#132a3e] placeholder:text-[#8297a8] py-0.5"
+        className="ui-native-reset flex-1 min-w-[120px] bg-transparent border-0 outline-none font-mono text-xs text-[#132a3e] placeholder:text-[#52687c] py-0.5"
       />
     </div>
   );

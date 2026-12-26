@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -20,6 +20,9 @@ import { isActiveTask } from '../utils/sqlHelpers';
 import { cn } from '../lib/utils';
 import Badge from './Badge';
 import { Button } from './ui';
+import { ElapsedTimer, formatElapsed } from './ui/ElapsedTimer';
+
+export { formatElapsed };
 
 export function getTaskTypeMeta(type) {
   if (type === '扫描') {
@@ -60,16 +63,6 @@ export function TaskTypeBadge({ type, compact = false }) {
       <span>{compact ? short : label}</span>
     </span>
   );
-}
-
-export function formatElapsed(epoch, nowMs) {
-  const sec = Math.max(0, Math.floor((nowMs - (epoch || nowMs)) / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
-  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
-  return `${s}s`;
 }
 
 export function resolveProgressMeta(task, running) {
@@ -113,7 +106,7 @@ export function TaskProgressBar({ task, compact = false, className = '' }) {
 
   if (isIndeterminate) {
     return (
-      <div className={cn('flex items-center gap-2.5', compact ? 'my-0' : 'my-2.5', className)}>
+      <div className={cn('flex items-center', compact ? 'my-0 gap-1.5' : 'my-2.5 gap-2.5', className)}>
         <div
           role="progressbar"
           aria-valuemin={0}
@@ -121,7 +114,7 @@ export function TaskProgressBar({ task, compact = false, className = '' }) {
           aria-valuenow={undefined}
           className={cn(
             'flex-1 rounded-full bg-[#e4edf3] overflow-hidden relative',
-            compact ? 'h-1.5 min-w-[72px]' : 'h-2',
+            compact ? 'h-1.5 min-w-[56px]' : 'h-2',
           )}
         >
           <div className="h-full rounded-full bg-gradient-to-r from-[#38bdf8] via-[#0284c7] to-[#38bdf8] task-indeterminate-bar" />
@@ -147,7 +140,7 @@ export function TaskProgressBar({ task, compact = false, className = '' }) {
       : [];
 
   return (
-    <div className={cn('flex items-center gap-2.5', compact ? 'my-0' : 'my-2.5', className)}>
+    <div className={cn('flex items-center', compact ? 'my-0 gap-1.5' : 'my-2.5 gap-2.5', className)}>
       <div
         role="progressbar"
         aria-valuemin={0}
@@ -155,7 +148,7 @@ export function TaskProgressBar({ task, compact = false, className = '' }) {
         aria-valuenow={ariaValueNow}
         className={cn(
           'flex-1 rounded-full bg-[#e4edf3] overflow-hidden flex',
-          compact ? 'h-1.5 min-w-[72px]' : execSegs.length > 0 ? 'h-2.5' : 'h-2',
+          compact ? 'h-1.5 min-w-[56px]' : execSegs.length > 0 ? 'h-2.5' : 'h-2',
         )}
       >
         {execSegs.length > 0 ? (
@@ -415,7 +408,7 @@ export function getTaskCardAccent(task) {
   return 'border-[#d8e3ec] border-l-[#0d9488] bg-white';
 }
 
-export default function JobList({
+function JobList({
   tasks,
   short = false,
   scanOnly = false,
@@ -436,28 +429,16 @@ export default function JobList({
   onGoPendingCases,
   onToast = null,
 }) {
-  const filtered = (tasks || [])
-    .filter((x) => !scanOnly || x.type === '扫描')
-    .slice(0, short ? 3 : 200);
-
-  const hasRunning = filtered.some(isActiveTask);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!hasRunning) return undefined;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      if (!document.hidden) setNowMs(Date.now());
-    }, 1000);
-    const onVisibility = () => {
-      if (!document.hidden) setNowMs(Date.now());
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [hasRunning]);
+  const baseFiltered = (tasks || []).filter(
+    (x) => !scanOnly || x.type === '扫描',
+  );
+  const ordered = short
+    ? [
+        ...baseFiltered.filter(isActiveTask),
+        ...baseFiltered.filter((x) => !isActiveTask(x)),
+      ]
+    : baseFiltered;
+  const filtered = ordered.slice(0, short ? 3 : 200);
 
   if (!filtered.length) {
     return short ? null : (
@@ -529,14 +510,17 @@ export default function JobList({
 
           <div className="text-xs text-[#52687c] font-mono tabular-nums shrink-0 flex items-center gap-1.5">
             <span>
-              {running ? '最近进度' : '结束于'} {x.updated}
+              {running ? '最近进度' : '结束于'} {x.updated || '—'}
             </span>
-            {running && x.epoch ? (
+            {running && (x.startedEpoch || x.epoch) ? (
               <>
                 <span>·</span>
-                <strong className="text-[#0369a1]">
-                  已用 {formatElapsed(x.epoch, nowMs)}
-                </strong>
+                <ElapsedTimer
+                  epoch={x.startedEpoch || x.epoch}
+                  active={running}
+                  prefix="已用 "
+                  className="font-bold text-[#0369a1]"
+                />
               </>
             ) : null}
             {isRetained && onArchiveRetained ? (
@@ -588,7 +572,9 @@ export default function JobList({
             className="mb-2.5 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fb] border border-[#e2ebf1] text-xs font-mono text-[#3b556a] truncate"
             title={x.current}
           >
-            <span className="text-[#647b8f] font-sans mr-1">当前步骤：</span>
+            <span className="text-[#647b8f] font-sans mr-1">
+              {running ? '当前步骤：' : '最后步骤：'}
+            </span>
             {x.current}
           </div>
         ) : !x.error ? (
@@ -710,3 +696,5 @@ export default function JobList({
     </div>
   );
 }
+
+export default React.memo(JobList);

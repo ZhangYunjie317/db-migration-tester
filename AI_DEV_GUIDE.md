@@ -14,10 +14,10 @@
 ## 1. 项目概览与架构定位
 
 - **项目名称**：Database Migration Tester（`db-migration-tester`）
-- **当前版本**：`0.8.0`
+- **当前版本**：`0.9.0`
 - **远程仓库**：`https://github.com/ZhangYunjie317/db-migration-tester.git`（主分支 `main`）
 - **核心定位**：面向 **Oracle → GaussDB / openGauss** 数据库迁移场景的一站式 SQL 与 HTTP 接口回归测试辅助平台（**纯内网离线自用，免登录直连**）。
-- **核心交付形态**：**单一可执行 Fat JAR**（`target/db-migration-tester-0.8.0.jar`）+ 跨平台一键启停脚本（`start.bat`/`stop.bat`/`start.sh`/`stop.sh`），支持**完全离线运行**与**内网开箱即用**：
+- **核心交付形态**：**单一可执行 Fat JAR**（`target/db-migration-tester-0.9.0.jar`）+ 跨平台一键启停脚本（`start.bat`/`stop.bat`/`start.sh`/`stop.sh`），支持**完全离线运行**与**内网开箱即用**：
   - React 前端编译产物内嵌在 JAR 内的 `static/` 目录中，无需额外部署 Nginx 或 Node.js；
   - 内嵌 H2 数据库零外部数据库依赖，启动自动建表并无缝迁移旧版 `state.json`；
   - Fat JAR 内置 Oracle 与 openGauss JDBC 驱动，启动自动注册，开箱即可配数据源；
@@ -200,15 +200,15 @@ db-migration-tester/
 
 成功标志：
 - 所有 JUnit 5 单元测试 **0 Failures / 0 Errors**；
-- `target/db-migration-tester-0.8.0.jar` 生成成功；
+- `target/db-migration-tester-0.9.0.jar` 生成成功；
 - `target/start.bat`、`target/stop.bat`、`target/start.sh`、`target/stop.sh` 已自动复制到 `target/` 目录。
 
 > 如果本次改动的是 `versions/v0.2.1-reconstructed`（仅在用户明确要求时），则在该目录下运行 `.\build.ps1`（Windows）或 `./build.sh`（Linux/macOS）。
 
 ### 步骤 3：运行时冒烟与回归验证
 
-除 `mvn test` 全绿外，涉及后端接口、启动参数、静态资源、启停脚本或核心引擎的改动，必须对新生成的 `target/db-migration-tester-0.8.0.jar` 做实测验证：
-- 使用独立临时数据目录与临时端口启动（例如 `java -jar target/db-migration-tester-0.8.0.jar --port=18080 --data=tmp-smoke-data`）；
+除 `mvn test` 全绿外，涉及后端接口、启动参数、静态资源、启停脚本或核心引擎的改动，必须对新生成的 `target/db-migration-tester-0.9.0.jar` 做实测验证：
+- 使用独立临时数据目录与临时端口启动（例如 `java -jar target/db-migration-tester-0.9.0.jar --port=18080 --data=tmp-smoke-data`）；
 - 验证首页 `/` 返回 `200`、`/api/session` 与 `/api/state` 正常响应，以及本次修改对应的核心 API/功能按预期工作；
 - **验证完毕后必须停止测试进程并彻底删除临时目录**（如 `tmp-smoke-data`），不留垃圾文件。
 
