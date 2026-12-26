@@ -23,7 +23,7 @@
 | **参数配置** | 按作用域配置可复用的公共 SQL 测试参数预设，减少重复补参 |
 | **接口测试** | 基于 **Apache HttpClient**（原生支持 `PATCH`）执行单条与**批量并发 HTTP 接口回归**，支持嵌套 JSON 路径与数组通配忽略（如 `data.traceId`、`data.items[].time`）及结构化 `fieldDiffs` 差异展示，可与 SQL 用例关联联动 |
 | **结果与报告** | 通过轻量 `/api/meta` 启动与 H2 SQL 下推服务端分页（`/api/cases/query`、`/api/runs/query`）快速检索；结果详情弹窗支持**按需懒加载 JSON 与 100 行分页渲染**；提供 **DML 变更前/变更后/自定义校验可视化差异对比表**与 `align()` 行级主键对齐（同步支持 `emptyStringAsNull`）；一键导出 **HTML（支持 `includeRaw` 精简切换）/ Excel (`.xlsx`，支持超 26 列）/ PDF（O(L) 高速渲染 + 页码 + 内置中文字体）/ JSON**；支持按天数与保留条数组合清理历史记录 |
-| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0，面向 128k 上下文深度优化），纯内网零鉴权无脱敏直连，支持 **Batch Array 并发**；内置 **22 项工具**，默认启用 **128k 精简目录**（`compactCatalog`，省约 55%~60% 目录 Token 且旧入口全兼容）、8/6 路并发批量执行/采样（上限 20）、`compare_ad_hoc_sql` 实时双库改写沙箱、`run_dml_rollback` 纯回滚实测、`list_git_commits`、`query_test_data` 紧凑二维数组与 `side="both"`、表元数据 5 分钟 TTL 缓存、差异直出 `diffSamples` 与 `G_MCP` 禁 HTML 转义 |
+| **MCP 工具** | 内置 HTTP MCP Server（`/mcp`，JSON-RPC 2.0 + Streamable HTTP，面向 128k 上下文深度优化），纯内网零鉴权直连，原生适配 **JetBrains IDEA 插件** / Cursor / Cline；采用 **Smart-Compact 核心工具目录收口**（支持按工具禁用与旧工具名全兼容）、`Mcp-Session-Id` 与 `notifications/cancelled` 真取消、按需 `resources/*` & `prompts/*`（0 常驻 Token 税）；新增 `render_and_explain_sql`（OGNL 渲染 + 只读 EXPLAIN + 方言兼容参数）、`manage_task`、`start_batch_task`、`list_batches`、`analyze_failed_cases` 根因聚类模式；独立 `mcp_audit_log` 审计表支持软失败识别、BPE 加权 Token 统计与按工具聚合诊断看板 |
 
 ---
 
@@ -231,52 +231,103 @@ V0.8.0 在 Windows、JDK 8 和 H2 上复测 5,000 条用例与 10,000 条执行�
 
 ---
 
-## 内置 HTTP MCP Server（纯内网零鉴权无脱敏直连 & 128k 上下文深度优化）
+## 内置 HTTP MCP Server（纯内网直连 · 128k 上下文深度优化 · IDEA Streamable HTTP 原生适配）
 
-在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 JSON-RPC 2.0 标准的 MCP 服务（支持协议版本 `2025-03-26`、`2025-06-18`、`2025-11-25` 及 **JSON-RPC 2.0 Batch Array** 并发数组请求，单批最多 20 条子请求）。针对纯内网自用场景，全工具免鉴权直连、不做数据/错误脱敏，可直接回显参数与采样值并自由执行只读 `query_test_data` 查询（支持 `side="source"|"target"|"both"`），同时继续严禁直接提交 DML 写库（`run_dml_rollback` 硬编码纯回滚实测，正式写库仍需经 `create_dml_task` 转交网页人工审核）。
+在网页「**MCP 工具**」页面启用后，平台会在 `/mcp` 暴露符合 **MCP Streamable HTTP（JSON-RPC 2.0）** 标准的 MCP 服务（协议版本协商支持 `2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`）。针对纯内网自用场景，全工具免鉴权直连、不做业务数据/PII 脱敏（报错日志自动脱敏 JDBC 账号密码凭据），支持 `Mcp-Session-Id` 会话追踪、`notifications/cancelled` / `DELETE /mcp` 实时取消在途查询、长任务按需 SSE 保活、CORS 预检与浏览器 CSRF `Content-Type` 防护，同时严禁直接提交 DML 写库（`run_dml_rollback` 强制 `WHERE` 校验与纯回滚实测，正式写库仍需经 `create_dml_task` 转交网页人工审核）。
 
-面向内网 128k 上下文 AI 的全链路性能与 Token 优化：
-- **128k 精简工具目录（`compactCatalog`，默认开启）**：向 AI 隐藏重叠旧入口（`sample_test_data`、`update_test_cases`）并高密度压缩工具说明，每轮节省约 **55%~60%** System Prompt 工具目录 Token；`tools/call` 仍 **100% 向下兼容全部 22 项工具名与旧参数**，网页端可一键切换并实时查看当前目录工具数/估算 Token 与表元数据缓存命中指标。
-- **`G_MCP` 禁用 HTML 转义 + 紧凑序列化 + 智能预算裁剪**：消除 SQL 中的 `\u003c`/`\u003d`/`\u003e` 转义膨胀（立省 **25%~40%** SQL Token），配合可配置单次响应字符预算护栏（`maxResponseChars`，默认 `12000`）与估算收敛裁剪算法避免超大响应撑爆上下文。
-- **并发编排与无锁架构**：内置 8 路并发执行池与 6 路并发采样池（批量上限提至 **20 条**）；`validate_test_parameters` 改为双库并行建连且零多余 RTT；`get_pending_cases` 先分页切片再解析正则；配置采用无锁 `volatile` 快照读取，审计采用异步防抖落盘 H2。
-- **表元数据 5 分钟 TTL 缓存与批量字典 SQL**：双库并行建连 + Oracle/openGauss 批量字典 SQL（支持 `refresh=true` 穿透缓存，按数据源 epoch 自动失效，精准保留 `NUMBER(p,s)`/`numeric(p,s)` 精度与小数位），并在 MCP 页面与左下角系统资源监控抽屉实时展示缓存条目与命中次数。
-- **差异与报错诊断直出 & 协议/并发加固**：数据差异自动直出前 5 条 `diffSamples` 核心差异列（支持透传 `compareOptions`）与 4 键高风险优先精简 `columnMetaDiffs`；执行失败直出双端完整渲染 `renderedSql` 与 `bindValues`；`get_case_detail` 透出 `updatedAt`，`validate_test_parameters`/`update_test_cases` 强制支持 `expectedVersion` 乐观锁；严格遵循 JSON-RPC 2.0 规范（校验 `"jsonrpc":"2.0"` 并保留成功响应 `"id":null`），MyBatis XML 含 `&lt;=`/`&gt;=` 实体亦可准确识别 `kind`。
+面向内网 128k 上下文 AI 的全链路性能、协议与 Token 优化：
+- **Smart-Compact 工具目录收口（`compactCatalog`，默认开启）+ 按工具禁用开关（`disabledTools`）**：将重复与碎片化入口收口为精炼高信噪比的核心工具集，砍掉冗余 Schema 样板并在前端按 **BPE 加权公式**（CJK × `0.75` + JSON 标点 × `0.55` + 其余 ASCII × `0.28`）实时核算常驻 Token 与占 128k 比例；同时支持在「MCP 工具」页按分组/单工具启用禁用，且旧工具名（`manage_scan_task`、`get_scan_results`、`import_scan_cases`、`sample_test_data`、`update_test_cases`）在 `tools/call` 仍 **100% 静默兼容**。
+- **0 常驻 Token 税的 `resources/*` 与 `prompts/*`**：提供 `dmt://guide/workflow`、`dmt://services`、`dmt://cases/{caseId}` 资源以及 `triage-failed-cases`、`fix-sql-case`、`scan-and-verify-commit` 提示词模板，按需拉取不占用每轮 System Prompt 空间。
+- **四级语义裁剪 + 结构化骨架兜底（`McpBudgetGuard`）**：采用 `G_MCP` 禁 HTML 转义并保留数据区显式 `null`（修复 Oracle `""` 与 GaussDB `null` 右侧蒸发问题）；超预算时按 4 级语义优先级裁剪并保持同级双端数组对称缩容、回写一致的 `hasMore`/`nextOffset`/`resumeHint`，极端超限时退回结构化紧凑骨架（标记 `fallbackUsed: true`）彻底废除双重转义 `preview`。
+- **生产级双库元数据与只读护栏**：`McpMetadataInspector` 集成 JSqlParser 表提取、Oracle 同义词/DBLink/合并 PK+索引查询、GaussDB/openGauss `search_path` + `pg_catalog`/`pg_synonym`、等价类型归一化、Single-Flight 防并发击穿、30s 负缓存与可配置 TTL（`30~3600s`）；`McpProbe` 对生产源/目标库（Oracle/openGauss/PostgreSQL）强制 `SET TRANSACTION READ ONLY` + `rollback` 与 SQL 行数下推、256KB 熔断保护。
+- **独立审计表 `mcp_audit_log` 与按工具聚合诊断看板**：持久化所有工具调用与协议错误（可配置保留 `100~10000` 条），精准区分「成功 / 业务软失败（`soft_fail`）/ 异常（`error`）」，提供 `GET /api/mcp/audit` 服务端检索排序与按工具维度聚合看板（含高频重试告警、Token 消耗、截断/兜底降级率与缓存命中率），并在左下角资源监控抽屉展示 MCP 运行健康与线程池队列深度。
 
-### 内网直连客户端配置示例
+### JetBrains IDEA 插件（Streamable HTTP）接入示例（推荐）
 
-可直接从「**MCP 工具**」页面一键复制，或按如下 JSON 配置到 AI 客户端：
+在 JetBrains IDEA 中打开 `Settings → Tools → AI Assistant / MCP Servers`，选择 **Streamable HTTP** 类型，填入接入地址或粘贴以下 JSON（也可直接从网页「**MCP 工具 → 接入配置与自检**」一键复制）：
 
 ```json
 {
   "mcpServers": {
     "migration-tester": {
-      "transportType": "streamable-http",
-      "timeout": 60,
-      "url": "http://127.0.0.1:8080/mcp"
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "timeout": 60
     }
   }
 }
 ```
 
-> 如服务端部署在内网其他主机，将 `127.0.0.1:8080` 替换为实际的内网 IP 与端口即可，无需额外配置 `Authorization` 请求头。
+> 如服务端部署在内网其他主机，或分享配置给同事的 IDEA 插件，请将 `127.0.0.1:8080` 替换为本机实际内网 IP 与端口（无需配置 `Authorization` 请求头）。Cursor / Cline / 通用 MCP 客户端同样支持从「MCP 工具」页一键复制对应片段。
 
-### 内置 22 项工具（精简目录显示 20 项）
+### 命令行三步握手探活示例（Windows PowerShell 5.1 / Linux curl）
 
-- `mark_case_status` 接受 `caseId`、`decision` 和必填依据 `note`。支持待 DevAgent 检查、已忽略、原 SQL 异常、业务未使用及恢复。人工确认通过仅限网页。
+Windows PowerShell 5.1（避免 bash `\` 换行报错）：
 
-- **服务发现与变更扫描**：`list_services`、`list_git_commits`（列出分支/Tag 与提交历史，打通按提交自动扫测闭环）、`scan_sql_changes`（新增 `waitSeconds` 同步等待与 `autoImport=true` 自动导入，5 轮合 1 轮）、`manage_scan_task`、`get_scan_results`、`import_scan_cases`
-- **用例洞察、元数据缓存与自由探查**：`get_pending_cases`（先切片分页再解析）、`get_case_detail`（新增 `includeMeta=true` 一步附带表结构差异，3 轮合 1 轮）、`get_table_metadata`（5 分钟 TTL 缓存 + 批量字典 SQL + `diff`/`referenced`/`full` + `refresh=true`）、`query_test_data`（默认 `format="compact"` 紧凑二维数组省 45%~60% Token，`format="objects"` 兼容；支持 `side="source"|"target"|"both"` 双端并发探查）、`sample_test_data`（兼容旧入口，精简目录默认隐藏）
-- **并发参数生成与批量验证**：`generate_test_parameters`（6 路并发采样，单批上限 20 条）、`validate_test_parameters`（零多余 RTT 并行建连，支持批量 `items` 上限 20 条与 `runImmediately=true` 验证通过直接执行，2 轮合 1 轮）、`update_test_cases`（兼容旧入口，精简目录默认隐藏）
-- **双库执行、改写沙箱、纯回滚实测与报告**：`run_select_tests`（8 路并发执行，单批上限 20 条，支持 `compareOptions` 临时覆盖，直出 `diffSamples` 与 `renderedSql`）、`compare_ad_hoc_sql`（实时双库改写 SQL 沙箱，纯内存不落历史，支持复用 `caseId` 仅传新 `newScript`，可选 `saveNewScript=true` 写回）、`run_dml_rollback`（强制 `commit=false` 双库并发纯回滚实测 DML，返回前后对比摘要，绝不提交写库）、`create_dml_task`（登记写库任务转交网页审核）、`get_test_results`、`analyze_failed_cases`、`export_test_report`
+```powershell
+$url = "http://127.0.0.1:8080/mcp"
+# 1. initialize 握手并读取协商协议与 Mcp-Session-Id
+$initBody = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ps-probe","version":"1.0"}}}'
+$initResp = Invoke-WebRequest -Method Post -Uri $url -ContentType "application/json; charset=utf-8" -Headers @{ Accept = "application/json, text/event-stream" } -Body $initBody -UseBasicParsing
+$proto = ($initResp.Content | ConvertFrom-Json).result.protocolVersion
+$hdrs = @{ Accept = "application/json, text/event-stream"; "MCP-Protocol-Version" = $proto }
+if ($initResp.Headers["Mcp-Session-Id"]) { $hdrs["Mcp-Session-Id"] = $initResp.Headers["Mcp-Session-Id"] }
+
+# 2. 发送 notifications/initialized（期望返回 HTTP 202）
+Invoke-WebRequest -Method Post -Uri $url -ContentType "application/json; charset=utf-8" -Headers $hdrs -Body '{"jsonrpc":"2.0","method":"notifications/initialized"}' -UseBasicParsing | Select-Object StatusCode
+
+# 3. 拉取暴露工具目录 tools/list
+Invoke-RestMethod -Method Post -Uri $url -ContentType "application/json; charset=utf-8" -Headers $hdrs -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | ConvertTo-Json -Depth 4
+```
+
+Linux / macOS (`curl`)：
+
+```bash
+curl -sS -i -X POST "http://127.0.0.1:8080/mcp" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl-probe","version":"1.0"}}}'
+curl -sS -i -X POST "http://127.0.0.1:8080/mcp" -H "Content-Type: application/json" -H "MCP-Protocol-Version: 2025-03-26" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+curl -sS -X POST "http://127.0.0.1:8080/mcp" -H "Content-Type: application/json" -H "MCP-Protocol-Version: 2025-03-26" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+```
+
+### Smart-Compact 核心工具目录（旧入口静默全兼容）
+
+- **服务发现、Git 扫描与异步任务编排**：
+  - `list_services` — 分页查服务名、仓库路径与双库数据源 ID
+  - `list_git_commits` — 查服务分支/Tag 与最近提交历史（支持 `offset` 与 `includeBranches`）
+  - `scan_sql_changes` — 扫 Git 提交 SQL 变更（事件驱动 `waitSeconds` 与 `autoImport=true` 自动导入）
+  - `manage_task` — **统一任务控制入口**（收口替代 `manage_scan_task` / `get_scan_results` / `import_scan_cases` 并支持批量任务：`action="status"|"wait"|"logs"|"stop"|"resume"|"list"|"scan_results"|"import_cases"`，支持事件驱动等待与增量 `logCursor`）
+  - `start_batch_task` — 面向 `>20` 条用例发起异步批量执行/取参任务并产出 `batchId`（强制 `commit=false`）
+  - `list_batches` — 分页查询执行批次 ID、名称与创建时间
+- **用例洞察、表元数据与参数治理**：
+  - `get_pending_cases` — SQL 索引分页查待补参/全部用例（支持 `kind`、`hasParams` 与列式 `format="compact"` 省 60% Token）
+  - `get_case_detail` — 1-Turn 排障诊断包（支持 `caseId` 或 `service+keyword`，默认 `sqlView="diff"` 与 `metaMode="referenced"`，按需展开 `includeAttempts`/`includeReviewHistory`）
+  - `get_table_metadata` — 查双端/单端表结构与等价类型归一化差异（支持传 `service`、`includeComments`、`onlyIncompatible=true`、`refresh=true` 与可配置 TTL 缓存）
+  - `generate_test_parameters` — 6 路并发采样验证参数（`≤20` 条，支持 `dryRun=true` 吸收旧 `sample_test_data`、`onlyNonPass=true`）
+  - `validate_test_parameters` — 双库并行验参/原位保存/即测（单条或 `items≤20`，支持 `validate=false` 吸收旧 `update_test_cases`、`expectedVersion`、`allowEmpty` 与 `runImmediately=true`）
+  - `mark_case_status` — 支持单条 `caseId` 或批量 `caseIds[]`（`≤100`）登记人工状态与依据（人工确认通过仅限网页）
+- **双库执行、改写沙箱、SQL 诊断与 DML 回滚实测**：
+  - `run_select_tests` — 8 路并发执行就绪 SELECT（`≤20` 条，支持 `onlyNonPass=true`、`keys` 与 `compareOptions` 5 键，直出 `diffSamples` 与 `renderedSql`）
+  - `compare_ad_hoc_sql` — 双库沙箱比对改写 SELECT（支持 `service` 自动解析数据源、`saveMode="none"|"onPass"|"force"` 防差异误覆盖、`recordRunOnPass=true` 原子通过回写并记账 `runs`、`expectedVersion` 乐观锁与 `emptyNullOnly`/`midnightTimeOnly`/`rowOrderOnly` 自动诊断）
+  - `render_and_explain_sql` — **只读诊断工具**：一步完成 MyBatis OGNL 渲染 + 可选双库只读 `EXPLAIN`（严禁 `ANALYZE`）+ 可选双库兼容参数探查（Oracle `NLS_*` / GaussDB `sql_compatibility` & `behavior_compat_options`）
+  - `run_dml_rollback` — 强制回滚实测 DML（统一 `writeLock` + 强校验 `WHERE` + 未传 `keys` 自动主键推断，支持临时 `newScript`/`oldScript`/`saveOnPass` 打通 DML 改写闭环，绝不提交写库）
+  - `create_dml_task` — 登记写库任务转交网页人工审核
+- **失败聚类分析、数据探查与报告**：
+  - `get_test_results` — 分页查执行历史摘要（支持 `service`、`onlyFailed`、`summaryOnly`）
+  - `analyze_failed_cases` — **根因聚类引擎**（默认 `latestPerCase=true` 消除已修复历史干扰、默认 `view="clusters"` 按错误码/归一化指纹/差异子类型输出 Top-K 根因簇及 `summaryByCategory`，支持 `view="items"` 与 `service`/`batchId`/`category`/`errorCode`/`failedSide`/`table`/`keyword` 过滤）
+  - `query_test_data` — 免凭据只读探查（支持 `service` 自动解析双库、`side="source"|"target"|"both"`、`format="compact"|"objects"`、`maxCellChars` 与生产库只读事务护栏）
+  - `export_test_report` — 导出测试报告（`xlsx`/`html`/`pdf`/`json`，支持通过 `disabledTools` 按需关闭）
+- **向下兼容旧工具名（Smart-Compact 目录默认隐藏，`tools/call` 全兼容）**：`manage_scan_task`、`get_scan_results`、`import_scan_cases`、`sample_test_data`、`update_test_cases`。
 
 ### 给内网 AI 的最短操作步骤
 
-1. **按提交一键扫测（可选）**：调用 `list_git_commits({"service":"orders"})` 获取提交区间，直接调用 `scan_sql_changes({"service":"orders","before":"...","after":"...","waitSeconds":10,"autoImport":true})` 一步完成扫描并导入用例（5 轮合 1 轮）。
-2. **定位用例与表差异**：调用 `get_pending_cases({"service":"orders"})` 分页定位，或对单条用例调用 `get_case_detail({"caseId":"用例编号","includeMeta":true})` 一次拿齐 SQL、参数、源码路径与双端表结构差异（3 轮合 1 轮）。
-3. **并发取参或批量验证一步执行**：批量自动采样可传 `generate_test_parameters({"caseIds":[...]})`（6 路并发，上限 20 条）；已知参数或用 `query_test_data(..., side="both")` 探出数据后，直接调用 `validate_test_parameters({"caseId":"...","values":{...},"runImmediately":true})`（或批量 `items`）一步完成验证、原位保存并执行比对（2 轮合 1 轮）。
-4. **改写验证与 DML 纯回滚实测**：调优/改写目标库 SQL 时调用 `compare_ad_hoc_sql({"caseId":"...","newScript":"..."})` 零污染实时比对双端结果与 `diffSamples`；DML 用例先用 `run_dml_rollback({"caseId":"..."})` 安全回滚实测双端影响行数与前后差异，确需落库再调用 `create_dml_task` 转交网页人工审核。
+1. **扫改与任务编排**：调用 `list_git_commits({"service":"orders"})` 获取提交区间，调用 `scan_sql_changes({"service":"orders","before":"...","after":"...","waitSeconds":10,"autoImport":true})` 一步扫测导入；大仓库或 `>20` 条用例批测用 `start_batch_task` + `manage_task(action="wait"|"logs")` 跟进，`list_batches` 查历史批次。
+2. **失败聚类与 1-Turn 定位**：大批量回归后先调 `analyze_failed_cases({"service":"orders"})`（默认 `view="clusters"` + `latestPerCase=true`）一眼看清 Top-K 根因簇；再对代表用例调 `get_case_detail({"caseId":"...","metaMode":"referenced"})` 一次拿齐 SQL Diff、参数、表结构差异，复杂渲染/执行计划或方言差异直接用 `render_and_explain_sql` 诊断。
+3. **并发取参或批量验证一步执行**：批量自动采样调 `generate_test_parameters({"caseIds":[...],"onlyNonPass":true})`；用 `query_test_data(..., side="both")` 探出数据后，调 `validate_test_parameters({"caseId":"...","values":{...},"runImmediately":true})` 一步验参、保存并比对。
+4. **改写验证与 DML 回滚闭环**：调优/改写 SELECT 用 `compare_ad_hoc_sql({"caseId":"...","newScript":"...","saveMode":"onPass","recordRunOnPass":true})` 原子完成验证、通过回写与记账；DML 改写先用 `run_dml_rollback({"caseId":"...","newScript":"...","saveOnPass":true})` 强制回滚实测，确需落库再调用 `create_dml_task` 转交网页人工审核。
 
-失败时优先查看 `renderedSql`、`diffSamples` 与 `nextHint` 避免循环重试；常规只读探查与验证请统一经 MCP 工具执行，无需绕过 MCP 直调 REST 接口。
+失败时优先查看 `renderedSql`、`diffSamples`、`clusters` 与 `resumeHint` 避免循环重试；如需离线查阅完整约定，可直接读取 MCP Resource `dmt://guide/workflow`。
 
 ---
 

@@ -100,6 +100,10 @@ function resolveMetadataCache(info, data) {
   }
   if (entries === undefined && hits === undefined) {
     const metaObj =
+      info?.mcp?.metaCache ||
+      info?.mcp?.metadataCache ||
+      data?.system?.mcp?.metaCache ||
+      data?.system?.mcp?.metadataCache ||
       info?.metadataCache ||
       data?.metadataCache ||
       data?.system?.metadataCache;
@@ -114,6 +118,39 @@ function resolveMetadataCache(info, data) {
   }
   if (entries === undefined && hits === undefined) return null;
   return { entries, hits };
+}
+
+function resolveMcpHealth(info, data) {
+  const raw =
+    (info?.mcp && typeof info.mcp === 'object' ? info.mcp : null) ||
+    (data?.system?.mcp && typeof data.system.mcp === 'object'
+      ? data.system.mcp
+      : null);
+  if (!raw) return null;
+  const hasAnySignal =
+    typeof raw.enabled === 'boolean' ||
+    typeof raw.activeToolCount === 'number' ||
+    typeof raw.catalogTools === 'number' ||
+    typeof raw.totalCalls === 'number' ||
+    Array.isArray(raw.pools);
+  if (!hasAnySignal) return null;
+  return raw;
+}
+
+function buildJdbcPermitMap(info) {
+  const map = new Map();
+  const list = Array.isArray(info?.pools)
+    ? info.pools
+    : Array.isArray(info?.datasources)
+      ? info.datasources
+      : [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.datasourceId) map.set(p.datasourceId, p);
+    else if (p.id) map.set(p.id, p);
+    else if (p.name) map.set(`name:${p.name}`, p);
+  }
+  return map;
 }
 
 export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) {
@@ -392,6 +429,8 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     (d) => (d.activeConnections || 0) === 0 && d.datasourceId,
   );
   const metaCache = resolveMetadataCache(sysInfo, data);
+  const mcpHealth = resolveMcpHealth(sysInfo, data);
+  const jdbcPermitMap = buildJdbcPermitMap(sysInfo);
 
   const renderPoolCard = (item, isControlPlane) => {
     const rm = roleMeta(item.role);
@@ -400,6 +439,33 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     const max = item.maxPoolSize || 0;
     const utilPct = max > 0 ? Math.round((active / max) * 100) : 0;
     const isHot = item.initialized && (awaiting > 0 || utilPct >= 80);
+    const extraPoolInfo =
+      !isControlPlane
+        ? jdbcPermitMap.get(item.datasourceId) ||
+          jdbcPermitMap.get(`name:${item.name}`) ||
+          null
+        : null;
+    const maxActivePerSource =
+      typeof item.maxActivePerSource === 'number'
+        ? item.maxActivePerSource
+        : typeof extraPoolInfo?.maxActivePerSource === 'number'
+          ? extraPoolInfo.maxActivePerSource
+          : null;
+    const availablePermits =
+      typeof item.availablePermits === 'number'
+        ? item.availablePermits
+        : typeof extraPoolInfo?.availablePermits === 'number'
+          ? extraPoolInfo.availablePermits
+          : null;
+    const hasPermitInfo =
+      !isControlPlane &&
+      (availablePermits !== null || maxActivePerSource !== null);
+    const permitLow =
+      hasPermitInfo &&
+      availablePermits !== null &&
+      (availablePermits === 0 ||
+        (maxActivePerSource > 0 &&
+          availablePermits <= Math.max(1, Math.floor(maxActivePerSource * 0.2))));
 
     return (
       <div
@@ -424,6 +490,20 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
           <div className="pool-item-actions">
             {awaiting > 0 ? (
               <span className="mon-pill pill-red mon-mono">排队 {awaiting}</span>
+            ) : null}
+            {hasPermitInfo ? (
+              <span
+                className={`mon-pill mon-mono ${
+                  availablePermits === 0
+                    ? 'pill-red'
+                    : permitLow
+                      ? 'pill-amber'
+                      : 'pill-green'
+                }`}
+                title="单源并发连接信号量剩余许可 / 并发上限"
+              >
+                许可 {availablePermits ?? '—'}/{maxActivePerSource ?? '—'}
+              </span>
             ) : null}
             {!item.initialized ? (
               <span className="mon-pill pill-neutral">未激活 · 懒加载</span>
@@ -460,6 +540,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 {' · '}已建 <strong>{item.totalConnections || 0}</strong> / 上限{' '}
                 {max}
                 {max > 0 ? ` (${utilPct}%)` : ''}
+                {hasPermitInfo
+                  ? ` · 并发许可 ${availablePermits ?? '—'}/${maxActivePerSource ?? '—'}`
+                  : ''}
               </span>
               <span className="muted">
                 {item.poolName || '-'}
@@ -473,6 +556,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
           <div className="pool-item-metrics mon-mono muted">
             <span>
               当前未建立物理连接 · 空闲上限 {max}
+              {hasPermitInfo
+                ? ` · 并发许可 ${availablePermits ?? '—'}/${maxActivePerSource ?? '—'}`
+                : ''}
               {item.url ? ` · ${item.url}` : ''}
             </span>
           </div>
@@ -682,6 +768,188 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                           ? `命中 ${metaCache.hits} 次`
                           : null}
                       </span>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* MCP 运行健康与线程池紧凑面板 */}
+              {mcpHealth ? (
+                <div className="monitor-section">
+                  <div className="monitor-section-title">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span>MCP 运行健康与线程池</span>
+                      <span
+                        className={`mon-pill ${
+                          mcpHealth.enabled ? 'pill-green' : 'pill-neutral'
+                        }`}
+                      >
+                        {mcpHealth.enabled ? '运行中' : '已停用'}
+                      </span>
+                    </div>
+                    <span className="mon-pill pill-blue mon-mono">
+                      有效工具{' '}
+                      {mcpHealth.activeToolCount ?? mcpHealth.catalogTools ?? 0}
+                      {typeof mcpHealth.totalTools === 'number'
+                        ? ` / ${mcpHealth.totalTools}`
+                        : ''}
+                    </span>
+                  </div>
+
+                  {/* 调用健康概览 */}
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-2.5 text-center">
+                    {[
+                      {
+                        label: '近期调用',
+                        val: mcpHealth.totalCalls ?? 0,
+                        cls: 'text-[#15364e]',
+                      },
+                      {
+                        label: '成功',
+                        val: mcpHealth.okCount ?? 0,
+                        cls: 'text-[#0b6b5c]',
+                      },
+                      {
+                        label: '软失败',
+                        val: mcpHealth.softFailCount ?? 0,
+                        cls:
+                          (mcpHealth.softFailCount ?? 0) > 0
+                            ? 'text-[#b45309]'
+                            : 'text-[#647b8f]',
+                      },
+                      {
+                        label: '错误',
+                        val: mcpHealth.errorCount ?? 0,
+                        cls:
+                          (mcpHealth.errorCount ?? 0) > 0
+                            ? 'text-[#b91c1c]'
+                            : 'text-[#647b8f]',
+                      },
+                      {
+                        label: '截断',
+                        val: mcpHealth.truncatedCount ?? 0,
+                        cls:
+                          (mcpHealth.truncatedCount ?? 0) > 0
+                            ? 'text-[#b45309]'
+                            : 'text-[#647b8f]',
+                      },
+                      {
+                        label: '降级',
+                        val: mcpHealth.fallbackCount ?? 0,
+                        cls:
+                          (mcpHealth.fallbackCount ?? 0) > 0
+                            ? 'text-[#b91c1c]'
+                            : 'text-[#647b8f]',
+                      },
+                    ].map((stat) => (
+                      <div
+                        key={stat.label}
+                        className="rounded-[7px] border border-[#dce6ee] bg-[#f8fafc] px-2 py-1.5"
+                      >
+                        <div className="text-[10.5px] text-[#5c7285]">
+                          {stat.label}
+                        </div>
+                        <div
+                          className={`text-sm font-bold mon-mono mt-0.5 ${stat.cls}`}
+                        >
+                          {stat.val}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* MCP 元数据缓存摘要（若有） */}
+                  {mcpHealth.metaCache || mcpHealth.metadataCache ? (
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] mon-mono text-[#466175] px-2.5 py-1.5 rounded-[7px] bg-[#f4f8fb] border border-[#dce6ee] mb-2.5">
+                      <span>MCP 表元数据缓存</span>
+                      <span>
+                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
+                          .size ?? 0}{' '}
+                        条 · 命中{' '}
+                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
+                          .hits ?? 0}{' '}
+                        / 未命中{' '}
+                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
+                          .misses ?? 0}
+                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
+                          .ttlSeconds
+                          ? ` · TTL ${(mcpHealth.metaCache || mcpHealth.metadataCache).ttlSeconds}s`
+                          : ''}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {/* MCP 线程池活跃数与有界队列深度 */}
+                  {Array.isArray(mcpHealth.pools) &&
+                  mcpHealth.pools.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {mcpHealth.pools.map((p, idx) => {
+                        const active = Number(p.active) || 0;
+                        const poolSize = Number(p.poolSize) || 0;
+                        const maxPool = Math.max(1, Number(p.maxPoolSize) || 1);
+                        const qSize = Number(p.queueSize) || 0;
+                        const qCap = Number(p.queueCapacity) || 0;
+                        const activePct = Math.min(
+                          100,
+                          Math.round((active / maxPool) * 100),
+                        );
+                        const queueHot =
+                          qCap > 0 ? qSize / qCap >= 0.75 : qSize > 0;
+                        return (
+                          <div
+                            key={p.name || `mcp-pool-${idx}`}
+                            className={`rounded-[7px] border px-2.5 py-2 text-[11px] ${
+                              queueHot
+                                ? 'border-[#fca5a5] bg-[#fef2f2]'
+                                : qSize > 0
+                                  ? 'border-[#fcd34d] bg-[#fffbeb]'
+                                  : 'border-[#dce6ee] bg-[#fbfdfe]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5 mb-1">
+                              <span
+                                className="mon-mono font-semibold text-[#132a3e] truncate"
+                                title={p.name}
+                              >
+                                {p.name}
+                              </span>
+                              <span
+                                className={`mon-mono px-1.5 py-0.5 rounded text-[10.5px] font-semibold ${
+                                  queueHot
+                                    ? 'bg-[#fee2e2] text-[#b91c1c]'
+                                    : qSize > 0
+                                      ? 'bg-[#fef3c7] text-[#92400e]'
+                                      : 'bg-[#edf2f7] text-[#4a6073]'
+                                }`}
+                              >
+                                队列 {qSize}
+                                {qCap > 0 ? `/${qCap}` : ''}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-[#e2eaef] overflow-hidden mb-1">
+                              <div
+                                style={{
+                                  width: `${active > 0 ? Math.max(6, activePct) : 0}%`,
+                                  background: queueHot
+                                    ? '#dc2626'
+                                    : activePct >= 80
+                                      ? '#d97706'
+                                      : '#006e68',
+                                }}
+                                className="h-full rounded-full transition-all"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between text-[10.5px] mon-mono text-[#52687c]">
+                              <span>
+                                活跃 <strong className="text-[#132a3e]">{active}</strong>
+                              </span>
+                              <span>
+                                线程 {poolSize}/{p.maxPoolSize ?? maxPool}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : null}
                 </div>

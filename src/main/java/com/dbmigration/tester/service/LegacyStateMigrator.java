@@ -448,6 +448,27 @@ public class LegacyStateMigrator {
     String encryptedToken =
         plainToken.isEmpty() ? "" : cryptoService.encrypt(plainToken);
 
+    int maxResponseChars =
+        cfg.has("maxResponseChars") && cfg.get("maxResponseChars").isJsonPrimitive()
+            ? cfg.get("maxResponseChars").getAsInt()
+            : 12000;
+    Boolean compactCatalog =
+        cfg.has("compactCatalog") && cfg.get("compactCatalog").isJsonPrimitive()
+            ? Boolean.valueOf(cfg.get("compactCatalog").getAsBoolean())
+            : Boolean.TRUE;
+    String disabledToolsJson =
+        cfg.has("disabledTools") && cfg.get("disabledTools").isJsonArray()
+            ? G.toJson(arr(cfg, "disabledTools"))
+            : "[]";
+    int metaCacheTtlSeconds =
+        cfg.has("metaCacheTtlSeconds") && cfg.get("metaCacheTtlSeconds").isJsonPrimitive()
+            ? cfg.get("metaCacheTtlSeconds").getAsInt()
+            : 300;
+    int auditRetentionCount =
+        cfg.has("auditRetentionCount") && cfg.get("auditRetentionCount").isJsonPrimitive()
+            ? cfg.get("auditRetentionCount").getAsInt()
+            : 1000;
+
     McpConfigEntity entity =
         new McpConfigEntity(
             1,
@@ -455,7 +476,12 @@ public class LegacyStateMigrator {
             encryptedToken,
             s(cfg, "guide"),
             G.toJson(obj(cfg, "rules")),
-            G.toJson(arr(cfg, "audit")));
+            G.toJson(arr(cfg, "audit")),
+            maxResponseChars,
+            compactCatalog,
+            disabledToolsJson,
+            metaCacheTtlSeconds,
+            auditRetentionCount);
     if (mcpConfigMapper.update(entity) == 0) {
       mcpConfigMapper.insert(entity);
     }

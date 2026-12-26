@@ -24,10 +24,17 @@
     <select id="findByIds" resultType="com.dbmigration.tester.model.TestRunEntity">
         SELECT id, seq, case_id, batch_id, summary_json, detail_json, created_at
         FROM test_runs
-        WHERE id IN
-        <foreach collection="ids" item="item" open="(" separator="," close=")">
-            #{item}
-        </foreach>
+        <choose>
+            <when test="ids != null and ids.size() &gt; 0">
+                WHERE id IN
+                <foreach collection="ids" item="item" open="(" separator="," close=")">
+                    #{item}
+                </foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
         ORDER BY seq ASC
     </select>
 
@@ -75,6 +82,18 @@
                    OR summary_json LIKE '%"retryOf": ""%')
             GROUP BY case_id
         ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
+    </select>
+
+    <select id="findLatestSummaryPerCase" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT r.id, r.seq, r.case_id, r.batch_id, r.summary_json, r.created_at
+        FROM test_runs r
+        INNER JOIN (
+            SELECT case_id, MAX(seq) AS max_seq
+            FROM test_runs
+            WHERE case_id IS NOT NULL AND case_id &lt;&gt; ''
+            GROUP BY case_id
+        ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
+        ORDER BY r.seq DESC
     </select>
 
     <sql id="runFilterWhere">

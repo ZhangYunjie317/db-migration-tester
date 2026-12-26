@@ -22,6 +22,7 @@ import com.google.gson.JsonObject;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.Date;
 import java.sql.NClob;
 import java.sql.PreparedStatement;
@@ -37,15 +38,18 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -61,6 +65,14 @@ import org.springframework.stereotype.Service;
 public class SqlExecutionEngine {
 
   public static final ThreadLocal<Integer> QUERY_LIMIT = new ThreadLocal<Integer>();
+  private static final ThreadLocal<AtomicReference<java.sql.Statement>> ACTIVE_STATEMENT =
+      new ThreadLocal<AtomicReference<java.sql.Statement>>();
+  private static final int QUERY_QUEUE_CAPACITY = 128;
+  private static final Pattern ISO_DATE_PATTERN =
+      Pattern.compile("^\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?)?$");
+  private static final Pattern ISO_TIMESTAMP_PATTERN =
+      Pattern.compile(
+          "^\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?)?[Zz]?$");
 
   private static final String TABLE_IDENT = "(?:\"[^\"\\r\\n]+\"|[a-zA-Z_][\\w$]*)";
   private static final Pattern TABLE_EXTRACT_PATTERN =
@@ -123,7 +135,7 @@ public class SqlExecutionEngine {
             24,
             60L,
             TimeUnit.SECONDS,
-            new LinkedBlockingQueue<Runnable>(),
+            new ArrayBlockingQueue<Runnable>(QUERY_QUEUE_CAPACITY),
             new ThreadFactory() {
               @Override
               public Thread newThread(Runnable r) {
@@ -131,9 +143,24 @@ public class SqlExecutionEngine {
                 t.setDaemon(true);
                 return t;
               }
+            },
+            new RejectedExecutionHandler() {
+              @Override
+              public void rejectedExecution(Runnable r, ThreadPoolExecutor executor) {
+                throw new RejectedExecutionException("SQL 执行队列已满，请降低并发后重试");
+              }
             });
     pool.allowCoreThreadTimeOut(true);
     return pool;
+  }
+
+  private static void cancelStatementQuietly(java.sql.Statement stmt) {
+    if (stmt != null) {
+      try {
+        stmt.cancel();
+      } catch (Throwable ignored) {
+      }
+    }
   }
 
   private static void closeQuietly(Connection c) {
@@ -301,76 +328,223 @@ public class SqlExecutionEngine {
   private <T> DualOutcome<T> executeDual(
       final Callable<T> oracleTask, final Callable<T> gaussTask) {
     final Integer inheritedLimit = QUERY_LIMIT.get();
-    Future<T> oracleFuture =
-        oracleTask == null
-            ? null
-            : queryExecutor.submit(
-                new Callable<T>() {
-                  @Override
-                  public T call() throws Exception {
-                    if (inheritedLimit != null) {
-                      QUERY_LIMIT.set(inheritedLimit);
-                    } else {
-                      QUERY_LIMIT.remove();
-                    }
-                    try {
-                      return oracleTask.call();
-                    } finally {
-                      QUERY_LIMIT.remove();
-                    }
-                  }
-                });
-    Future<T> gaussFuture =
-        gaussTask == null
-            ? null
-            : queryExecutor.submit(
-                new Callable<T>() {
-                  @Override
-                  public T call() throws Exception {
-                    if (inheritedLimit != null) {
-                      QUERY_LIMIT.set(inheritedLimit);
-                    } else {
-                      QUERY_LIMIT.remove();
-                    }
-                    try {
-                      return gaussTask.call();
-                    } finally {
-                      QUERY_LIMIT.remove();
-                    }
-                  }
-                });
+    final int baseTimeout =
+        inheritedLimit == null
+            ? (props != null && props.getQueryTimeoutSeconds() > 0
+                ? props.getQueryTimeoutSeconds()
+                : 30)
+            : (props != null && props.getSampleTimeoutSeconds() > 0
+                ? props.getSampleTimeoutSeconds()
+                : 8);
+    final long hardTimeoutSec = baseTimeout + 20L;
+    final long hardTimeoutMs = hardTimeoutSec * 1000L;
 
-    T x = null;
-    T y = null;
-    Exception oracleErr = null;
-    Exception gaussErr = null;
-    if (oracleFuture != null) {
+    final int expected = (oracleTask != null ? 1 : 0) + (gaussTask != null ? 1 : 0);
+    if (expected == 0) {
+      return new DualOutcome<T>(null, null, null, null);
+    }
+
+    final Object monitor = new Object();
+    final AtomicReference<T> oracleRes = new AtomicReference<T>();
+    final AtomicReference<T> gaussRes = new AtomicReference<T>();
+    final AtomicReference<Exception> oracleErrRef = new AtomicReference<Exception>();
+    final AtomicReference<Exception> gaussErrRef = new AtomicReference<Exception>();
+    final AtomicBoolean oracleDone = new AtomicBoolean(oracleTask == null);
+    final AtomicBoolean gaussDone = new AtomicBoolean(gaussTask == null);
+    final AtomicBoolean oracleCancelledByPeer = new AtomicBoolean(false);
+    final AtomicBoolean gaussCancelledByPeer = new AtomicBoolean(false);
+    final AtomicReference<java.sql.Statement> oracleStmtRef =
+        new AtomicReference<java.sql.Statement>();
+    final AtomicReference<java.sql.Statement> gaussStmtRef =
+        new AtomicReference<java.sql.Statement>();
+    final AtomicReference<Future<?>> oracleFutureRef = new AtomicReference<Future<?>>();
+    final AtomicReference<Future<?>> gaussFutureRef = new AtomicReference<Future<?>>();
+    final AtomicBoolean anyFailed = new AtomicBoolean(false);
+
+    if (oracleTask != null) {
+      Future<?> f =
+          queryExecutor.submit(
+              new Runnable() {
+                @Override
+                public void run() {
+                  if (inheritedLimit != null) {
+                    QUERY_LIMIT.set(inheritedLimit);
+                  } else {
+                    QUERY_LIMIT.remove();
+                  }
+                  ACTIVE_STATEMENT.set(oracleStmtRef);
+                  try {
+                    oracleRes.set(oracleTask.call());
+                  } catch (Throwable t) {
+                    Exception ex =
+                        t instanceof Exception ? (Exception) t : new RuntimeException(t);
+                    oracleErrRef.set(ex);
+                    if (!oracleCancelledByPeer.get()) {
+                      anyFailed.set(true);
+                      if (!gaussDone.get()) {
+                        gaussCancelledByPeer.set(true);
+                        Future<?> gf = gaussFutureRef.get();
+                        if (gf != null) {
+                          gf.cancel(true);
+                        }
+                        cancelStatementQuietly(gaussStmtRef.get());
+                      }
+                    }
+                  } finally {
+                    oracleStmtRef.set(null);
+                    ACTIVE_STATEMENT.remove();
+                    QUERY_LIMIT.remove();
+                    oracleDone.set(true);
+                    synchronized (monitor) {
+                      monitor.notifyAll();
+                    }
+                  }
+                }
+              });
+      oracleFutureRef.set(f);
+    }
+
+    if (gaussTask != null) {
       try {
-        x = oracleFuture.get();
-      } catch (ExecutionException ee) {
-        oracleErr =
-            ee.getCause() instanceof Exception
-                ? (Exception) ee.getCause()
-                : new RuntimeException(ee.getCause());
-      } catch (InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        oracleErr = ie;
+        Future<?> f =
+            queryExecutor.submit(
+                new Runnable() {
+                  @Override
+                  public void run() {
+                    if (inheritedLimit != null) {
+                      QUERY_LIMIT.set(inheritedLimit);
+                    } else {
+                      QUERY_LIMIT.remove();
+                    }
+                    ACTIVE_STATEMENT.set(gaussStmtRef);
+                    try {
+                      gaussRes.set(gaussTask.call());
+                    } catch (Throwable t) {
+                      Exception ex =
+                          t instanceof Exception ? (Exception) t : new RuntimeException(t);
+                      gaussErrRef.set(ex);
+                      if (!gaussCancelledByPeer.get()) {
+                        anyFailed.set(true);
+                        if (!oracleDone.get()) {
+                          oracleCancelledByPeer.set(true);
+                          Future<?> of = oracleFutureRef.get();
+                          if (of != null) {
+                            of.cancel(true);
+                          }
+                          cancelStatementQuietly(oracleStmtRef.get());
+                        }
+                      }
+                    } finally {
+                      gaussStmtRef.set(null);
+                      ACTIVE_STATEMENT.remove();
+                      QUERY_LIMIT.remove();
+                      gaussDone.set(true);
+                      synchronized (monitor) {
+                        monitor.notifyAll();
+                      }
+                    }
+                  }
+                });
+        gaussFutureRef.set(f);
+        // If oracle already failed while gauss was being submitted, cancel gauss promptly
+        if (anyFailed.get() && !gaussDone.get()) {
+          gaussCancelledByPeer.set(true);
+          f.cancel(true);
+          cancelStatementQuietly(gaussStmtRef.get());
+        }
+      } catch (Throwable submitErr) {
+        oracleCancelledByPeer.set(true);
+        Future<?> of = oracleFutureRef.get();
+        if (of != null) {
+          of.cancel(true);
+        }
+        cancelStatementQuietly(oracleStmtRef.get());
+        Exception ex =
+            submitErr instanceof Exception
+                ? (Exception) submitErr
+                : new RuntimeException(submitErr);
+        return new DualOutcome<T>(null, null, null, ex);
       }
     }
-    if (gaussFuture != null) {
-      try {
-        y = gaussFuture.get();
-      } catch (ExecutionException ee) {
-        gaussErr =
-            ee.getCause() instanceof Exception
-                ? (Exception) ee.getCause()
-                : new RuntimeException(ee.getCause());
-      } catch (InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        gaussErr = ie;
+
+    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(hardTimeoutMs);
+    long peerGraceDeadlineNanos = 0L;
+    boolean timedOut = false;
+    InterruptedException interrupted = null;
+
+    synchronized (monitor) {
+      while (!(oracleDone.get() && gaussDone.get())) {
+        long nowNanos = System.nanoTime();
+        long waitDeadline = deadlineNanos;
+        if (anyFailed.get()) {
+          if (peerGraceDeadlineNanos == 0L) {
+            peerGraceDeadlineNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(1000L);
+          }
+          waitDeadline = Math.min(deadlineNanos, peerGraceDeadlineNanos);
+        }
+        long remainMs = TimeUnit.NANOSECONDS.toMillis(waitDeadline - nowNanos);
+        if (remainMs <= 0L) {
+          if (!anyFailed.get()) {
+            timedOut = true;
+          }
+          break;
+        }
+        try {
+          monitor.wait(remainMs);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          interrupted = ie;
+          break;
+        }
       }
     }
-    return new DualOutcome<T>(x, y, oracleErr, gaussErr);
+
+    if (timedOut || interrupted != null || !(oracleDone.get() && gaussDone.get())) {
+      Future<?> of = oracleFutureRef.get();
+      if (of != null && !oracleDone.get()) {
+        of.cancel(true);
+      }
+      Future<?> gf = gaussFutureRef.get();
+      if (gf != null && !gaussDone.get()) {
+        gf.cancel(true);
+      }
+      if (!oracleDone.get()) {
+        cancelStatementQuietly(oracleStmtRef.get());
+      }
+      if (!gaussDone.get()) {
+        cancelStatementQuietly(gaussStmtRef.get());
+      }
+    }
+
+    Exception oracleErr = oracleErrRef.get();
+    Exception gaussErr = gaussErrRef.get();
+    if (interrupted != null) {
+      if (oracleTask != null && !oracleDone.get() && oracleErr == null) {
+        oracleErr = interrupted;
+      }
+      if (gaussTask != null && !gaussDone.get() && gaussErr == null) {
+        gaussErr = interrupted;
+      }
+    } else if (timedOut) {
+      TimeoutException te =
+          new TimeoutException("SQL 执行硬超时（超过 " + hardTimeoutSec + " 秒）");
+      if (oracleTask != null && !oracleDone.get() && oracleErr == null) {
+        oracleErr = te;
+      }
+      if (gaussTask != null && !gaussDone.get() && gaussErr == null) {
+        gaussErr = te;
+      }
+    } else {
+      // Suppress peer-triggered cancellation noise so the real root-cause side is reported cleanly
+      if (oracleCancelledByPeer.get() && gaussErr != null) {
+        oracleErr = null;
+      }
+      if (gaussCancelledByPeer.get() && oracleErr != null) {
+        gaussErr = null;
+      }
+    }
+
+    return new DualOutcome<T>(oracleRes.get(), gaussRes.get(), oracleErr, gaussErr);
   }
 
   private static void throwIfDualFailed(DualOutcome<?> out, JsonObject result) throws Exception {
@@ -399,20 +573,93 @@ public class SqlExecutionEngine {
   public static PreparedStatement prepare(
       Connection c, BoundSqlResult b, MigrationProperties props) throws Exception {
     PreparedStatement p = c.prepareStatement(b.sql);
+    AtomicReference<java.sql.Statement> activeHolder = ACTIVE_STATEMENT.get();
+    if (activeHolder != null) {
+      activeHolder.set(p);
+    }
     int timeout =
         QUERY_LIMIT.get() == null
             ? props.getQueryTimeoutSeconds()
             : props.getSampleTimeoutSeconds();
     p.setQueryTimeout(timeout);
+    boolean pgFamily = isPostgresOrOpenGauss(c);
     for (int i = 0; i < b.values.size(); i++) {
       Object v = b.values.get(i);
+      int jdbcType = i < b.types.size() ? b.types.get(i).intValue() : Types.NULL;
       if (v == null) {
-        p.setNull(i + 1, i < b.types.size() ? b.types.get(i) : Types.VARCHAR);
+        if (jdbcType == Types.NULL) {
+          if (pgFamily) {
+            p.setObject(i + 1, null);
+          } else {
+            p.setNull(i + 1, Types.VARCHAR);
+          }
+        } else {
+          p.setNull(i + 1, jdbcType);
+        }
+      } else if (v instanceof String && (jdbcType == Types.DATE || jdbcType == Types.TIMESTAMP)) {
+        Object temporal = parseIsoTemporal((String) v, jdbcType);
+        if (temporal instanceof Date) {
+          p.setDate(i + 1, (Date) temporal);
+        } else if (temporal instanceof Timestamp) {
+          p.setTimestamp(i + 1, (Timestamp) temporal);
+        } else {
+          p.setObject(i + 1, v);
+        }
       } else {
         p.setObject(i + 1, v);
       }
     }
     return p;
+  }
+
+  private static boolean isPostgresOrOpenGauss(Connection c) {
+    if (c == null) {
+      return false;
+    }
+    try {
+      DatabaseMetaData md = c.getMetaData();
+      if (md == null) {
+        return false;
+      }
+      String prod = md.getDatabaseProductName();
+      if (prod == null) {
+        return false;
+      }
+      String lower = prod.toLowerCase(Locale.ROOT);
+      return lower.contains("postgres") || lower.contains("gauss");
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  private static Object parseIsoTemporal(String raw, int jdbcType) {
+    if (raw == null) {
+      return null;
+    }
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    try {
+      if (jdbcType == Types.DATE && ISO_DATE_PATTERN.matcher(trimmed).matches()) {
+        return Date.valueOf(trimmed.substring(0, 10));
+      }
+      if (jdbcType == Types.TIMESTAMP && ISO_TIMESTAMP_PATTERN.matcher(trimmed).matches()) {
+        String normalized = trimmed;
+        if (normalized.endsWith("Z") || normalized.endsWith("z")) {
+          normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        if (normalized.length() == 10) {
+          normalized = normalized + " 00:00:00";
+        } else if (normalized.length() >= 19 && normalized.charAt(10) == 'T') {
+          normalized = normalized.substring(0, 10) + " " + normalized.substring(11);
+        }
+        return Timestamp.valueOf(normalized);
+      }
+    } catch (IllegalArgumentException ignored) {
+      return null;
+    }
+    return null;
   }
 
   public static JsonObject executeQuery(
@@ -557,7 +804,10 @@ public class SqlExecutionEngine {
     }
   }
 
-  private static String formatTimestamp(Timestamp ts) {
+  public static String formatTimestamp(Timestamp ts) {
+    if (ts == null) {
+      return null;
+    }
     String raw = ts.toString();
     if (ts.getNanos() == 0) {
       int dot = raw.indexOf('.');
@@ -572,6 +822,30 @@ public class SqlExecutionEngine {
       return raw.substring(0, end);
     }
     return raw;
+  }
+
+  public <T> T runWithWriteLock(Callable<T> action) throws Exception {
+    require(action != null, "缺少写操作任务");
+    synchronized (writeLock) {
+      return action.call();
+    }
+  }
+
+  /**
+   * 严格 DML 回滚测试入口：共享引擎全局写锁、强制回滚（commit=false）且强制 UPDATE/DELETE 包含 WHERE 条件。
+   */
+  public JsonObject runDmlRollbackStrict(JsonObject req) throws Exception {
+    require(req != null, "缺少请求参数");
+    final JsonObject strictReq = req.deepCopy();
+    strictReq.addProperty("commit", false);
+    strictReq.addProperty("requireWhereClause", true);
+    return runWithWriteLock(
+        new Callable<JsonObject>() {
+          @Override
+          public JsonObject call() throws Exception {
+            return doRun(strictReq);
+          }
+        });
   }
 
   public JsonObject query(Connection c, BoundSqlResult b) throws Exception {
@@ -688,6 +962,11 @@ public class SqlExecutionEngine {
     boolean write = !"SELECT".equals(k);
     boolean commit = b(req, "commit");
     require(!commit || !"MERGE".equals(k), "MERGE 仅支持回滚测试，请取消真实写入");
+    if (b(req, "requireWhereClause") && ("UPDATE".equals(k) || "DELETE".equals(k))) {
+      require(
+          SqlClassifier.hasWhereClause(old.sql) && SqlClassifier.hasWhereClause(ne.sql),
+          "安全拦截：UPDATE/DELETE 回滚测试必须包含明确 WHERE 条件，禁止无条件全表修改/锁表");
+    }
 
     JsonObject result =
         jo(
@@ -1018,7 +1297,11 @@ public class SqlExecutionEngine {
                   : !b(d, "rowsEqual")
                       ? (b(d, "unorderedTruncated")
                           ? "无序截断（结果超过行数上限且无 ORDER BY，建议加排序或缩小条件）"
-                          : b(d, "emptyNullOnly") ? "仅空字符串与 NULL 差异" : "字段值或顺序差异")
+                          : b(d, "emptyNullOnly")
+                              ? "仅空字符串与 NULL 差异"
+                              : b(d, "midnightTimeOnly")
+                                  ? "仅日期 00:00:00 尾缀差异"
+                                  : "字段值或顺序差异")
                       : !b(d, "rawRowsEqual") || !b(d, "rawStructureEqual")
                           ? "归一化一致，原始有差异"
                           : "一致";

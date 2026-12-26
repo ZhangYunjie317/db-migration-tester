@@ -43,9 +43,9 @@ db-migration-tester/
 │   │   ├── controller/               # PlatformApiController (/api/**)、McpController (/mcp)、GlobalExceptionHandler
 │   │   ├── service/                  # StateService、JdbcConnectionManager、TaskService、HttpTestService、LegacyStateMigrator
 │   │   ├── engine/                   # GitScanEngine、CallIndex、MyBatisSqlRenderer、SqlClassifier、SqlParameterSampler、SqlExecutionEngine、DmlVerifier、ResultComparator
-│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector / McpProbe（22 项工具，默认 128k 精简目录）
+│   │   ├── mcp/                      # McpBridgeService + McpSanitizer / McpBudgetGuard / McpMetadataInspector / McpProbe（Smart-Compact 核心工具目录 + 兼容别名）
 │   │   ├── report/                   # ReportService（HTML / XLSX / PDF / JSON 报告导出）
-│   │   ├── mapper/ & model/          # MyBatis Mapper 接口与实体类
+│   │   ├── mapper/ & model/          # MyBatis Mapper 接口与实体类（含独立审计表 McpAuditLogMapper / mcp_audit_log）
 │   │   └── util/                     # CryptoService（纯内网明文存储并兼容历史 AES-GCM 密文）、JsonUtil
 │   ├── main/resources/
 │   │   ├── application.yml           # 应用默认配置（默认 0.0.0.0:8080、开启 gzip 压缩、H2/MyBatis 配置）
@@ -66,7 +66,7 @@ db-migration-tester/
 │   ├── package.json & vite.config.js # 构建输出到 ../src/main/resources/static，开发代理 /api 和 /mcp
 │   └── src/
 │       ├── App.jsx                   # 主框架、11 个模块路由、轻量 /api/meta 与分页状态调度
-│       ├── api/client.js             # 统一请求封装（api / uploadDriver）
+│       ├── api/client.js             # 统一请求封装（api / uploadDriver / fetchMcpAudit）
 │       ├── hooks/                    # 自定义 Hooks（如 useTaskPolling.js）
 │       ├── pages/                    # 11 个业务页面（Home/Drivers/Sources/Repos/Scan/Jobs/Cases/Presets/Apis/Runs/Mcp）
 │       ├── components/               # 公共组件（Badge/DiffBox/JobList/ModalDialog/RunDetailModal）
@@ -124,7 +124,7 @@ db-migration-tester/
 
 ### 3.1 前后端接口与认证规范
 
-1. **统一接口风格**：业务 API 均挂载在 `/api/**`，统一使用 `POST` + JSON Body（文件上传 `/api/upload` 为二进制流 + Header 传参）。前端**必须**通过 `frontend/src/api/client.js` 中的 `api()`、`uploadDriver()` 调用，禁止绕过封装手写裸 `fetch`。
+1. **统一接口风格**：业务 API 均挂载在 `/api/**`，默认使用 `POST` + JSON Body（文件上传 `/api/upload` 为二进制流 + Header 传参；MCP 审计查询 `/api/mcp/audit` 与 `/api/mcp/settings`、`/api/system/info` 支持 `GET` 查询参数）。前端**必须**通过 `frontend/src/api/client.js` 中的 `api()`、`uploadDriver()`、`fetchMcpAudit()` 调用，禁止绕过封装手写裸 `fetch`。
 2. **大整数精度保护**：数据库主键（如雪花 ID）超过 JS `Number.MAX_SAFE_INTEGER` 会失真，前端解析后端 JSON 响应必须继续使用 `frontend/src/utils/jsonExact.js`（`parseExact`）。
 3. **Header 编码规范**：上传驱动文件名可能含中文或空格，必须走 `X-Driver-Name: encodeURIComponent(file.name)` + `X-Name-Encoding: uri`。
 4. **前端并发与轮询规范**：
@@ -135,14 +135,14 @@ db-migration-tester/
 ### 3.2 数据库持久化、连接池与资源清理
 
 1. **持久化模式**：所有配置与记录通过 MyBatis 写入嵌入式 H2 数据库；如需新增表或字段，同步更新 `src/main/resources/schema.sql`（使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` 保证老库平滑升级）。
-2. **敏感信息加密**：数据源密码落库前**必须**使用 `CryptoService` 加密（AES-128-GCM），绝不向前端或日志明文泄漏密码。
+2. **敏感信息与凭据保护**：本工具面向纯内网离线自用，数据源密码通过 `CryptoService` 默认明文落库并自动兼容读取历史 AES-128-GCM 密文；对外 API 响应、错误日志与 MCP 报错输出仍严禁回显数据库密码或 JDBC 凭据，公开仓库提交严格遵守 `SECURITY.md`。
 3. **内置驱动与连接池**：
    - `JdbcConnectionManager` 按数据源隔离轻量连接池，且自动兼容将 `jdbc:postgresql:` URL 回退适配给内置 `org.opengauss.Driver`；
    - 删除驱动、数据源、测试用例、执行记录或任务时，必须同步释放关联的磁盘 JAR、URLClassLoader、连接池与明细数据，避免文件句柄泄漏（尤其是 Windows 下 JAR 文件锁）。
 
 ### 3.3 SQL 解析、防呆保护与 Oracle → GaussDB 比对严谨性
 
-1. **动态 SQL 渲染**：MyBatis 动态 SQL 通过 `MyBatisSqlRenderer` 渲染，严禁 `${}` 原样拼接（需人工展开），但不再加设 OGNL 关键字黑名单拦截，避免误杀合法业务字段或表达式。
+1. **动态 SQL 渲染**：MyBatis 动态 SQL 通过 `MyBatisSqlRenderer` 渲染，严禁 `${}` 原样拼接（需人工展开），并在执行前经 XXE 禁用 DOM 解析与 OGNL AST 白名单校验阻断危险静态调用、构造器及反射表达式，同时完整放行合法业务属性与 `_constants` 静态常量绑定。
 2. **SQL 分类与语法识别**：`SqlClassifier` 判断只读/DML、多语句分号、`SELECT ... INTO`、`FOR UPDATE/SHARE`、`WHERE` 子句时，必须先剥离注释（`--`、`/* */`）与字符串字面量，并正确支持只读 `WITH` CTE。
 3. **DML 安全优先原则**：
    - 前端默认**不勾选「真实写入」**，DML 用例默认在事务内执行并自动回滚；
@@ -155,7 +155,7 @@ db-migration-tester/
 ### 3.4 纯内网直连定位与防呆边界
 
 1. **纯内网免密自用**：本工具定位于团队内网自用，默认绑定 `0.0.0.0:8080`，网页、`/api/**` 与 `/mcp` 均免鉴权直连，**不要擅自重新引入登录令牌、目录白名单、OGNL 拦截、ACL 文件锁或 HTTP SSRF 封禁等外网防攻击代码**。
-2. **保留核心防呆与数据保护**：继续保留数据源密码 AES-128-GCM 加密存储、DML 默认事务回滚与双库一致性核验、SQL 禁分号多语句、以及 MCP 严禁改码与直接写业务表的护栏。
+2. **保留核心防呆与数据保护**：继续保留 `CryptoService` 历史密文兼容与 JDBC 凭据不回显、DML 默认事务回滚与双库一致性核验、SQL 禁分号多语句、只读探查强制只读事务（Oracle/openGauss）、MyBatis OGNL AST 安全校验、以及 MCP 严禁改码与直接写业务表的护栏。
 3. **性能优化必更文档规范（强制）**：每次实施性能优化（`perf:` 或核心并发/存储/比对/扫描/前端渲染优化）后，**必须补充或运行对应性能基准测试，并将最新的实测性能表现数据同步更新到 `README.md` 的「性能表现」章节后再提交推送**。
 
 ---
@@ -209,7 +209,7 @@ db-migration-tester/
 
 除 `mvn test` 全绿外，涉及后端接口、启动参数、静态资源、启停脚本或核心引擎的改动，必须对新生成的 `target/db-migration-tester-0.9.0.jar` 做实测验证：
 - 使用独立临时数据目录与临时端口启动（例如 `java -jar target/db-migration-tester-0.9.0.jar --port=18080 --data=tmp-smoke-data`）；
-- 验证首页 `/` 返回 `200`、`/api/session` 与 `/api/state` 正常响应，以及本次修改对应的核心 API/功能按预期工作；
+- 验证首页 `/` 返回 `200`、`/api/meta`、`/api/system/info`、`/api/mcp/settings` 与 `/api/state` 正常响应，以及本次修改对应的核心 API/功能按预期工作；
 - **验证完毕后必须停止测试进程并彻底删除临时目录**（如 `tmp-smoke-data`），不留垃圾文件。
 
 ### 步骤 4：安全与仓库卫生自检（严格遵守 `SECURITY.md`）

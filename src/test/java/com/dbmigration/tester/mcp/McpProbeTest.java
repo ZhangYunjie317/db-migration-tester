@@ -407,6 +407,147 @@ class McpProbeTest {
     assertEquals(1, n(obj(after, "target"), "count", 0));
   }
 
+  @Test
+  void enforcesReadOnlyTransactionOnOracleAndPostgresConnectionsWithRollback() throws Exception {
+    for (String[] dialectCase :
+        new String[][] {
+          {"Oracle", "jdbc:oracle:thin:@10.0.0.1:1521/orcl", "ROWNUM <="},
+          {"PostgreSQL", "jdbc:opengauss://10.0.0.2:5432/appdb", "_dmt_q LIMIT"}
+        }) {
+      String product = dialectCase[0];
+      String url = dialectCase[1];
+      String expectedPushdown = dialectCase[2];
+
+      JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
+      Connection con = mock(Connection.class);
+      java.sql.DatabaseMetaData md = mock(java.sql.DatabaseMetaData.class);
+      Statement roStmt = mock(Statement.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+      java.sql.ResultSetMetaData rsmd = mock(java.sql.ResultSetMetaData.class);
+
+      when(manager.connect("prod-ds")).thenReturn(con);
+      when(con.getMetaData()).thenReturn(md);
+      when(md.getDatabaseProductName()).thenReturn(product);
+      when(md.getURL()).thenReturn(url);
+      when(con.getAutoCommit()).thenReturn(true);
+      when(con.createStatement()).thenReturn(roStmt);
+      when(con.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.getMetaData()).thenReturn(rsmd);
+      when(rsmd.getColumnCount()).thenReturn(1);
+      when(rsmd.getColumnLabel(1)).thenReturn("ID");
+      when(rs.next()).thenReturn(true, false);
+      when(rs.getObject(1)).thenReturn(Long.valueOf(1845678901234567890L));
+
+      JsonObject out =
+          McpProbe.query(
+              manager, "prod-ds", jo("sql", "SELECT id FROM demo_tbl", "limit", 10));
+
+      org.mockito.ArgumentCaptor<String> sqlCap =
+          org.mockito.ArgumentCaptor.forClass(String.class);
+      verify(con).prepareStatement(sqlCap.capture());
+      assertTrue(
+          sqlCap.getValue().contains(expectedPushdown),
+          product + " must push down row limit (" + expectedPushdown + "), got: " + sqlCap.getValue());
+
+      verify(con).setAutoCommit(false);
+      verify(roStmt).execute("SET TRANSACTION READ ONLY");
+      verify(con).rollback();
+      verify(con).setAutoCommit(true);
+
+      // 19-digit snowflake ID (> 2^53-1) must be serialized as JSON string without precision loss
+      com.google.gson.JsonElement idCell = arr(out, "rows").get(0).getAsJsonArray().get(0);
+      assertTrue(idCell.isJsonPrimitive() && idCell.getAsJsonPrimitive().isString(),
+          "19-digit Long must serialize as JSON string, got: " + idCell);
+      assertEquals("1845678901234567890", idCell.getAsString());
+    }
+  }
+
+  @Test
+  void truncatesPlainStringWithSurrogateSafetySerializesSnowflakeIdAndBindsTypedArgs()
+      throws Exception {
+    JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
+    String url = "jdbc:h2:mem:probe_v09_" + id() + ";DB_CLOSE_DELAY=-1";
+    // Build a string where a UTF-16 surrogate pair (rocket emoji U+1F680) sits right on the 64-char cut boundary:
+    // "...[truncated]" is 14 chars -> cut = 64 - 14 = 50; put 49 'A's + high surrogate at idx 49 + low at idx 50 + more
+    String surrogateStr = repeat('A', 49) + "\uD83D\uDE80" + repeat('B', 40);
+    try (Connection c = DriverManager.getConnection(url);
+        Statement st = c.createStatement()) {
+      st.execute(
+          "CREATE TABLE typed_t("
+              + "id BIGINT, safe_int INT, amt DECIMAL(20,2), d DATE, ts TIMESTAMP, "
+              + "raw_bin VARBINARY(16), txt VARCHAR(300))");
+      try (PreparedStatement ins =
+          c.prepareStatement("INSERT INTO typed_t VALUES (?, ?, ?, ?, ?, ?, ?)")) {
+        ins.setLong(1, 1845678901234567890L);
+        ins.setInt(2, 42);
+        ins.setBigDecimal(3, new java.math.BigDecimal("123456789012345678.90"));
+        ins.setDate(4, java.sql.Date.valueOf("2026-01-15"));
+        ins.setTimestamp(5, java.sql.Timestamp.valueOf("2026-01-15 10:30:00"));
+        ins.setBytes(6, new byte[] {1, 2, 3});
+        ins.setString(7, surrogateStr);
+        ins.executeUpdate();
+      }
+    }
+    when(manager.connect("ds-typed")).thenAnswer(inv -> DriverManager.getConnection(url));
+
+    JsonArray typedArgs = new JsonArray();
+    typedArgs.add(jo("$type", "long", "value", "1845678901234567890"));
+    typedArgs.add(jo("$type", "int", "value", "42"));
+    typedArgs.add(jo("$type", "decimal", "value", "123456789012345678.90"));
+    typedArgs.add(jo("$type", "date", "value", "2026-01-15"));
+    typedArgs.add(jo("$type", "timestamp", "value", "2026-01-15 10:30:00"));
+    typedArgs.add(jo("$type", "bytes", "value", "AQID"));
+
+    JsonObject res =
+        McpProbe.query(
+            manager,
+            "ds-typed",
+            jo(
+                "sql",
+                "SELECT id, safe_int, amt, txt FROM typed_t "
+                    + "WHERE id = ? AND safe_int = ? AND amt = ? AND d = ? AND ts = ? AND raw_bin = ?",
+                "args",
+                typedArgs,
+                "maxCellChars",
+                64));
+
+    assertEquals(1, n(res, "count", 0));
+    assertTrue(b(res, "cellTruncated"), "Long plain String cell must set cellTruncated=true");
+
+    JsonArray row0 = arr(res, "rows").get(0).getAsJsonArray();
+    // 19-digit snowflake ID -> JSON string; safe int -> JSON number; >15-digit decimal -> JSON string
+    assertTrue(row0.get(0).getAsJsonPrimitive().isString());
+    assertEquals("1845678901234567890", row0.get(0).getAsString());
+    assertTrue(row0.get(1).getAsJsonPrimitive().isNumber());
+    assertEquals(42, row0.get(1).getAsInt());
+    assertTrue(row0.get(2).getAsJsonPrimitive().isString());
+    assertEquals("123456789012345678.90", row0.get(2).getAsString());
+
+    String truncatedTxt = row0.get(3).getAsString();
+    assertTrue(truncatedTxt.endsWith("...[truncated]"));
+    assertTrue(truncatedTxt.length() <= 64);
+    // Ensure UTF-16 surrogate pair was NOT split in half
+    String prefix = truncatedTxt.substring(0, truncatedTxt.length() - "...[truncated]".length());
+    assertFalse(
+        prefix.length() > 0 && Character.isHighSurrogate(prefix.charAt(prefix.length() - 1)),
+        "Truncated cell must not end on an orphan UTF-16 high surrogate");
+
+    // Invalid $type is rejected cleanly before DB access
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            McpProbe.query(
+                manager,
+                "ds-typed",
+                jo(
+                    "sql",
+                    "SELECT * FROM typed_t WHERE id = ?",
+                    "args",
+                    Collections.singletonList(jo("$type", "evil", "value", "1")))));
+  }
+
   private static String repeat(char ch, int count) {
     StringBuilder sb = new StringBuilder(count);
     for (int i = 0; i < count; i++) {

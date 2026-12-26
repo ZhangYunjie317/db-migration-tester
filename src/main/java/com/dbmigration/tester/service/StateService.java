@@ -47,6 +47,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -92,6 +93,8 @@ public class StateService {
       Pattern.compile("(?i)\\b(insert|update|delete|merge)\\b");
   private static final Pattern FAIL_OR_PENDING_STATUS =
       Pattern.compile("失败|待确认|差异|跳过|需确认|部分验证|单边");
+  private static final Pattern XML_TAG_PATTERN =
+      Pattern.compile("</?[a-zA-Z_][\\w:.-]*(?:\\s[^>]*)?/?>");
 
   private final DriverMapper driverMapper;
   private final DataSourceMapper dataSourceMapper;
@@ -738,14 +741,152 @@ public class StateService {
       entities = testRunMapper.findAllFull();
     } else if (ids.isEmpty()) {
       return Collections.emptyList();
-    } else {
+    } else if (ids.size() <= 500) {
       entities = testRunMapper.findByIds(ids);
+    } else {
+      List<String> idList = new ArrayList<String>(ids);
+      entities = new ArrayList<TestRunEntity>(idList.size());
+      int chunkSize = 500;
+      for (int i = 0; i < idList.size(); i += chunkSize) {
+        List<String> chunk = idList.subList(i, Math.min(i + chunkSize, idList.size()));
+        List<TestRunEntity> part = testRunMapper.findByIds(chunk);
+        if (part != null) {
+          entities.addAll(part);
+        }
+      }
+    }
+    if (entities == null || entities.isEmpty()) {
+      return Collections.emptyList();
     }
     List<JsonObject> result = new ArrayList<JsonObject>(entities.size());
     for (TestRunEntity entity : entities) {
-      result.add(parse(entity.getDetailJson()));
+      if (entity != null && entity.getDetailJson() != null) {
+        result.add(parse(entity.getDetailJson()));
+      }
     }
     return result;
+  }
+
+  /**
+   * 批量查询完整运行记录并按 runId 映射（合并 summary_json 与 detail_json），消除 N+1 CLOB 读取。
+   */
+  public Map<String, JsonObject> getFullRunMapByIds(Collection<String> ids) {
+    if (ids == null || ids.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    LinkedHashSet<String> uniqueIds = new LinkedHashSet<String>();
+    for (String runId : ids) {
+      if (runId != null) {
+        String trimmed = runId.trim();
+        if (!trimmed.isEmpty()) {
+          uniqueIds.add(trimmed);
+        }
+      }
+    }
+    if (uniqueIds.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    List<String> idList = new ArrayList<String>(uniqueIds);
+    Map<String, JsonObject> result = new LinkedHashMap<String, JsonObject>(idList.size() * 2);
+    int chunkSize = 500;
+    for (int i = 0; i < idList.size(); i += chunkSize) {
+      List<String> chunk = idList.subList(i, Math.min(i + chunkSize, idList.size()));
+      List<TestRunEntity> rows = testRunMapper.findByIds(chunk);
+      if (rows == null) {
+        continue;
+      }
+      for (TestRunEntity entity : rows) {
+        if (entity == null || entity.getId() == null || entity.getId().isEmpty()) {
+          continue;
+        }
+        JsonObject merged = new JsonObject();
+        if (entity.getSummaryJson() != null && !entity.getSummaryJson().isEmpty()) {
+          merge(merged, parse(entity.getSummaryJson()));
+        }
+        if (entity.getDetailJson() != null && !entity.getDetailJson().isEmpty()) {
+          merge(merged, parse(entity.getDetailJson()));
+        }
+        if (!merged.has("id") || s(merged, "id").isEmpty()) {
+          merged.addProperty("id", entity.getId());
+        }
+        result.put(entity.getId(), merged);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 查询每个用例最新一条（seq 最大）执行摘要，按 seq 倒序排列。
+   */
+  public List<JsonObject> listLatestRunSummariesPerCase() {
+    List<TestRunEntity> entities = testRunMapper.findLatestSummaryPerCase();
+    if (entities == null || entities.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<JsonObject> result = new ArrayList<JsonObject>(entities.size());
+    for (TestRunEntity entity : entities) {
+      if (entity != null && entity.getSummaryJson() != null && !entity.getSummaryJson().isEmpty()) {
+        result.add(parse(entity.getSummaryJson()));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 分页查询测试批次（按最新批次倒序）。
+   */
+  public List<JsonObject> listBatches(int limit, int offset) {
+    List<BatchEntity> all = batchMapper.findAll();
+    if (all == null || all.isEmpty()) {
+      return Collections.emptyList();
+    }
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = limit <= 0 ? 50 : Math.min(limit, 1000);
+    int total = all.size();
+    if (safeOffset >= total) {
+      return Collections.emptyList();
+    }
+    int end = Math.min(total, safeOffset + safeLimit);
+    List<JsonObject> result = new ArrayList<JsonObject>(end - safeOffset);
+    for (int i = safeOffset; i < end; i++) {
+      result.add(toBatchJson(all.get(total - 1 - i)));
+    }
+    return result;
+  }
+
+  /**
+   * 支持关键词过滤与分页的测试批次查询（按最新批次倒序）。
+   */
+  public JsonObject queryBatches(String keyword, int offset, int limit) {
+    List<BatchEntity> all = batchMapper.findAll();
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = limit <= 0 ? 20 : Math.min(limit, 1000);
+    if (all == null || all.isEmpty()) {
+      return buildPage(0, safeOffset, safeLimit, new JsonArray());
+    }
+    String cleanKeyword = trimToNull(keyword);
+    String kwLower = cleanKeyword == null ? null : cleanKeyword.toLowerCase(Locale.ROOT);
+    int total = 0;
+    JsonArray items = new JsonArray();
+    for (int i = all.size() - 1; i >= 0; i--) {
+      BatchEntity entity = all.get(i);
+      if (entity == null) {
+        continue;
+      }
+      if (kwLower != null) {
+        String idVal = entity.getId() == null ? "" : entity.getId().toLowerCase(Locale.ROOT);
+        String nameVal = entity.getName() == null ? "" : entity.getName().toLowerCase(Locale.ROOT);
+        String noteVal = entity.getNote() == null ? "" : entity.getNote().toLowerCase(Locale.ROOT);
+        if (!idVal.contains(kwLower) && !nameVal.contains(kwLower) && !noteVal.contains(kwLower)) {
+          continue;
+        }
+      }
+      if (total >= safeOffset && items.size() < safeLimit) {
+        items.add(toBatchJson(entity));
+      }
+      total++;
+    }
+    return buildPage(total, safeOffset, safeLimit, items);
   }
 
   @Transactional
@@ -1131,6 +1272,167 @@ public class StateService {
       }
     }
     return buildPage(total, safeOffset, safeLimit, items);
+  }
+
+  /**
+   * 供 MCP get_pending_cases 复用的下推过滤分页查询（按最新用例倒序，避免全表加载 CLOB）。
+   * scope 支持：pending（默认）/ ai / all / ready / excluded；
+   * kind 支持：SELECT / INSERT / UPDATE / DELETE / MERGE / DML / READ / WRITE / OTHER。
+   */
+  public JsonObject queryCasesForMcp(
+      String service,
+      String scope,
+      String status,
+      String keyword,
+      String kind,
+      int offset,
+      int limit) {
+    String cleanService = trimToNull(service);
+    String cleanScope = trimToNull(scope);
+    String normalizedScope = cleanScope == null ? "pending" : cleanScope.toLowerCase(Locale.ROOT);
+    String cleanStatus = trimToNull(status);
+    String cleanKeyword = trimToNull(keyword);
+    String cleanKind = trimToNull(kind);
+    String normalizedKind = cleanKind == null ? null : cleanKind.toUpperCase(Locale.ROOT);
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = limit <= 0 ? 20 : Math.min(limit, 1000);
+
+    // scope=all 且无 kind 过滤时直接 SQL 层 COUNT + LIMIT/OFFSET 分页（零多余 CLOB 解析）
+    if ("all".equals(normalizedScope) && normalizedKind == null) {
+      int total = testCaseMapper.countCases(cleanService, cleanStatus, cleanKeyword, null);
+      JsonArray items = new JsonArray();
+      if (total > 0 && safeOffset < total) {
+        int ascEnd = total - safeOffset;
+        int ascStart = Math.max(0, ascEnd - safeLimit);
+        int ascLimit = ascEnd - ascStart;
+        List<TestCaseEntity> rows =
+            testCaseMapper.queryCases(
+                cleanService, cleanStatus, cleanKeyword, null, ascStart, ascLimit);
+        if (rows != null) {
+          for (int i = rows.size() - 1; i >= 0; i--) {
+            TestCaseEntity row = rows.get(i);
+            if (row != null && row.getPayloadJson() != null) {
+              items.add(parse(row.getPayloadJson()));
+            }
+          }
+        }
+      }
+      return buildPage(total, safeOffset, safeLimit, items);
+    }
+
+    // 其余条件先通过 SQL 下推 service/status/keyword/(pending) 缩小候选集，再按最新倒序过滤并切片
+    Boolean sqlPending = "ready".equals(normalizedScope) ? Boolean.FALSE : null;
+    List<TestCaseEntity> candidates =
+        testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, sqlPending);
+    if (candidates == null || candidates.isEmpty()) {
+      return buildPage(0, safeOffset, safeLimit, new JsonArray());
+    }
+
+    int total = 0;
+    JsonArray items = new JsonArray();
+    for (int i = candidates.size() - 1; i >= 0; i--) {
+      TestCaseEntity row = candidates.get(i);
+      if (row == null || row.getPayloadJson() == null) {
+        continue;
+      }
+      String payload = row.getPayloadJson();
+      // 快速预筛，避免对明显不命中的行执行 Gson CLOB 解析
+      if ("ai".equals(normalizedScope)) {
+        String rowStatus = row.getStatus();
+        if ((rowStatus == null || !rowStatus.startsWith("待 DevAgent"))
+            && !payload.contains("待 DevAgent")) {
+          continue;
+        }
+      } else if ("pending".equals(normalizedScope)) {
+        String rowStatus = row.getStatus();
+        if (!Boolean.TRUE.equals(row.getPending())
+            && (rowStatus == null || !rowStatus.startsWith("待 DevAgent"))
+            && !payload.contains("待 DevAgent")) {
+          continue;
+        }
+      }
+
+      JsonObject parsed = parse(payload);
+      if (!matchesMcpScope(parsed, normalizedScope)) {
+        continue;
+      }
+      if (normalizedKind != null) {
+        String caseKind = classifyCaseSqlKind(s(parsed, "oldScript"), s(parsed, "newScript"));
+        if (!matchesCaseKind(caseKind, normalizedKind)) {
+          continue;
+        }
+      }
+      if (total >= safeOffset && items.size() < safeLimit) {
+        items.add(parsed);
+      }
+      total++;
+    }
+    return buildPage(total, safeOffset, safeLimit, items);
+  }
+
+  private static boolean matchesMcpScope(JsonObject x, String scope) {
+    if ("all".equals(scope)) {
+      return true;
+    }
+    boolean isExcluded = excluded(x);
+    if ("excluded".equals(scope)) {
+      return isExcluded;
+    }
+    boolean ai =
+        s(x, "status").startsWith("待 DevAgent") || s(x, "review").startsWith("待 DevAgent");
+    if ("ai".equals(scope)) {
+      return ai && !isExcluded;
+    }
+    if ("ready".equals(scope)) {
+      return !b(x, "pending") && !isExcluded;
+    }
+    // 默认 pending
+    return (b(x, "pending") || ai) && !isExcluded;
+  }
+
+  private static String classifyCaseSqlKind(String oldSql, String newSql) {
+    String kind = tryClassifySqlKind(oldSql);
+    if (!kind.isEmpty()) {
+      return kind;
+    }
+    return tryClassifySqlKind(newSql);
+  }
+
+  private static String tryClassifySqlKind(String sql) {
+    if (sql == null || sql.trim().isEmpty()) {
+      return "";
+    }
+    try {
+      String cleaned = sql.replace("<![CDATA[", " ").replace("]]>", " ");
+      cleaned = XML_COMMENT_ANY.matcher(cleaned).replaceAll(" ");
+      cleaned = XML_TAG_PATTERN.matcher(cleaned).replaceAll(" ");
+      cleaned =
+          cleaned
+              .replace("&lt;", "<")
+              .replace("&gt;", ">")
+              .replace("&quot;", "\"")
+              .replace("&apos;", "'")
+              .replace("&amp;", "&");
+      return SqlClassifier.kind(cleaned);
+    } catch (Exception e) {
+      return "";
+    }
+  }
+
+  private static boolean matchesCaseKind(String caseKind, String filterKind) {
+    if ("DML".equals(filterKind) || "WRITE".equals(filterKind)) {
+      return "INSERT".equals(caseKind)
+          || "UPDATE".equals(caseKind)
+          || "DELETE".equals(caseKind)
+          || "MERGE".equals(caseKind);
+    }
+    if ("READ".equals(filterKind) || "SELECT".equals(filterKind)) {
+      return "SELECT".equals(caseKind);
+    }
+    if ("OTHER".equals(filterKind) || "UNKNOWN".equals(filterKind)) {
+      return caseKind == null || caseKind.isEmpty();
+    }
+    return filterKind.equals(caseKind);
   }
 
   private static JsonObject buildPage(int total, int offset, int limit, JsonArray items) {

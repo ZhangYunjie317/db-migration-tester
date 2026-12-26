@@ -4,10 +4,12 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.sql.Date;
 import java.sql.Timestamp;
@@ -17,10 +19,16 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
 public final class JsonUtil {
+
+  public static final long JS_MAX_SAFE_INTEGER = 9007199254740991L;
+  private static final BigInteger JS_MAX_SAFE_BIGINT = BigInteger.valueOf(JS_MAX_SAFE_INTEGER);
+  private static final BigInteger JS_MIN_SAFE_BIGINT = BigInteger.valueOf(-JS_MAX_SAFE_INTEGER);
+  private static final BigDecimal JS_MAX_SAFE_DECIMAL = BigDecimal.valueOf(JS_MAX_SAFE_INTEGER);
 
   public static final Gson G =
       new GsonBuilder().serializeNulls().disableHtmlEscaping().setPrettyPrinting().create();
@@ -136,13 +144,29 @@ public final class JsonUtil {
     if (e.isJsonObject()) {
       JsonObject typed = e.getAsJsonObject();
       if (typed.has("$type") && typed.has("value")) {
-        String t = s(typed, "$type");
+        if (typed.get("value").isJsonNull()) {
+          return null;
+        }
+        String t = s(typed, "$type").trim().toLowerCase(Locale.ROOT);
         String v = s(typed, "value");
         if ("date".equals(t)) {
-          return Date.valueOf(v);
+          String trimmed = v.trim();
+          if (trimmed.length() > 10 && (trimmed.charAt(10) == ' ' || trimmed.charAt(10) == 'T')) {
+            return Date.valueOf(trimmed.substring(0, 10));
+          }
+          return Date.valueOf(trimmed);
         }
         if ("timestamp".equals(t)) {
-          return Timestamp.valueOf(v);
+          String trimmed = v.trim();
+          if (trimmed.endsWith("Z") || trimmed.endsWith("z")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+          }
+          if (trimmed.length() == 10) {
+            trimmed = trimmed + " 00:00:00";
+          } else if (trimmed.length() >= 19 && trimmed.charAt(10) == 'T') {
+            trimmed = trimmed.substring(0, 10) + " " + trimmed.substring(11);
+          }
+          return Timestamp.valueOf(trimmed);
         }
         if ("bytes".equals(t)) {
           return Base64.getDecoder().decode(v);
@@ -152,6 +176,15 @@ public final class JsonUtil {
         }
         if ("long".equals(t)) {
           return Long.valueOf(v);
+        }
+        if ("int".equals(t) || "integer".equals(t)) {
+          return Integer.valueOf(v);
+        }
+        if ("string".equals(t)) {
+          return v;
+        }
+        if ("boolean".equals(t) || "bool".equals(t)) {
+          return Boolean.valueOf(v);
         }
       }
       Map<String, Object> m = new LinkedHashMap<String, Object>();
@@ -172,9 +205,115 @@ public final class JsonUtil {
       return p.getAsBoolean();
     }
     if (p.isNumber()) {
+      String raw = p.getAsString();
+      if (raw != null
+          && raw.indexOf('.') < 0
+          && raw.indexOf('e') < 0
+          && raw.indexOf('E') < 0) {
+        try {
+          long lv = Long.parseLong(raw);
+          if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
+            return Integer.valueOf((int) lv);
+          }
+          if (lv >= -JS_MAX_SAFE_INTEGER && lv <= JS_MAX_SAFE_INTEGER) {
+            return Long.valueOf(lv);
+          }
+          return new BigDecimal(raw);
+        } catch (NumberFormatException ignored) {
+          return p.getAsBigDecimal();
+        }
+      }
       return p.getAsBigDecimal();
     }
     return p.getAsString();
+  }
+
+  /**
+   * 面向 MCP JSON 输出的精度安全转换：对超出 JS 安全整数范围（|v| > 2^53-1）的 Long/BigInteger，
+   * 或有效数字 > 15 位（及超大整型）的 BigDecimal 转为 String 输出，防止 JS JSON.parse 静默截断。
+   */
+  public static JsonElement toSafeMcpElement(Object value) {
+    if (value == null) {
+      return JsonNull.INSTANCE;
+    }
+    if (value instanceof JsonElement) {
+      JsonElement el = (JsonElement) value;
+      if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+        String raw = el.getAsJsonPrimitive().getAsString();
+        try {
+          return toSafeMcpElement(new BigDecimal(raw));
+        } catch (NumberFormatException ignored) {
+          return el;
+        }
+      }
+      return el;
+    }
+    if (value instanceof Long) {
+      long lv = ((Long) value).longValue();
+      if (lv > JS_MAX_SAFE_INTEGER || lv < -JS_MAX_SAFE_INTEGER) {
+        return new JsonPrimitive(Long.toString(lv));
+      }
+      return new JsonPrimitive((Long) value);
+    }
+    if (value instanceof BigInteger) {
+      BigInteger bi = (BigInteger) value;
+      if (bi.compareTo(JS_MAX_SAFE_BIGINT) > 0 || bi.compareTo(JS_MIN_SAFE_BIGINT) < 0) {
+        return new JsonPrimitive(bi.toString());
+      }
+      return new JsonPrimitive(bi);
+    }
+    if (value instanceof BigDecimal) {
+      BigDecimal bd = (BigDecimal) value;
+      if (bd.compareTo(BigDecimal.ZERO) == 0) {
+        return new JsonPrimitive(bd);
+      }
+      BigDecimal stripped = bd.stripTrailingZeros();
+      boolean exceedsPrecision = stripped.precision() > 15;
+      boolean exceedsSafeInt =
+          stripped.scale() <= 0 && bd.abs().compareTo(JS_MAX_SAFE_DECIMAL) > 0;
+      if (exceedsPrecision || exceedsSafeInt) {
+        String text = (bd.scale() < -10 || bd.scale() > 100) ? bd.toString() : bd.toPlainString();
+        return new JsonPrimitive(text);
+      }
+      return new JsonPrimitive(bd);
+    }
+    if (value instanceof Double) {
+      Double d = (Double) value;
+      if (d.isNaN() || d.isInfinite()) {
+        return new JsonPrimitive(d.toString());
+      }
+      return new JsonPrimitive(d);
+    }
+    if (value instanceof Float) {
+      Float f = (Float) value;
+      if (f.isNaN() || f.isInfinite()) {
+        return new JsonPrimitive(f.toString());
+      }
+      return new JsonPrimitive(f);
+    }
+    if (value instanceof Number) {
+      return new JsonPrimitive((Number) value);
+    }
+    if (value instanceof Boolean) {
+      return new JsonPrimitive((Boolean) value);
+    }
+    if (value instanceof String) {
+      return new JsonPrimitive((String) value);
+    }
+    if (value instanceof Character) {
+      return new JsonPrimitive((Character) value);
+    }
+    if (value instanceof java.sql.Timestamp) {
+      String ts = value.toString();
+      if (ts.endsWith(".0")) {
+        ts = ts.substring(0, ts.length() - 2);
+      }
+      return new JsonPrimitive(ts);
+    }
+    if (value instanceof java.sql.Date || value instanceof java.sql.Time) {
+      return new JsonPrimitive(value.toString());
+    }
+    return G_COMPACT.toJsonTree(value);
   }
 
   public static boolean has(JsonObject p, String name) {

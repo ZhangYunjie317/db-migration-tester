@@ -143,6 +143,8 @@ public class SystemController {
       if (mcpStats != null) {
         if (mcpStats.has("catalogTools")) {
           caches.add("mcpCatalogTools", mcpStats.get("catalogTools"));
+        } else if (mcpStats.has("activeToolCount")) {
+          caches.add("mcpCatalogTools", mcpStats.get("activeToolCount"));
         }
         if (mcpStats.has("compactCatalog")) {
           caches.add("mcpCompactCatalog", mcpStats.get("compactCatalog"));
@@ -180,11 +182,14 @@ public class SystemController {
     int max = ctrl.get("maxPoolSize").getAsInt();
     int awaiting = ctrl.get("threadsAwaitingConnection").getAsInt();
 
+    int maxActivePerSource = jdbcConnectionManager.getMaxActivePerSource();
+    int totalAvailablePermits = 0;
     for (JdbcConnectionManager.PoolStats s : dynMap.values()) {
       active += s.activeConnections;
       idle += s.idleConnections;
       total += s.totalConnections;
       max += s.maxPoolSize;
+      totalAvailablePermits += s.availablePermits;
     }
 
     return jo(
@@ -202,6 +207,10 @@ public class SystemController {
         total,
         "maxPoolSize",
         max,
+        "maxActivePerSource",
+        maxActivePerSource,
+        "availablePermits",
+        dynamicPoolCount == 0 ? maxActivePerSource : totalAvailablePermits,
         "threadsAwaitingConnection",
         awaiting);
   }
@@ -245,6 +254,8 @@ public class SystemController {
           item.addProperty("idleConnections", st.idleConnections);
           item.addProperty("totalConnections", st.totalConnections);
           item.addProperty("maxPoolSize", st.maxPoolSize);
+          item.addProperty("maxActivePerSource", st.maxActivePerSource);
+          item.addProperty("availablePermits", st.availablePermits);
           item.addProperty("threadsAwaitingConnection", 0);
           item.addProperty("idleTimeoutMs", st.idleTtlMs);
         } else {
@@ -254,6 +265,8 @@ public class SystemController {
           item.addProperty("idleConnections", 0);
           item.addProperty("totalConnections", 0);
           item.addProperty("maxPoolSize", jdbcConnectionManager.getMaxIdlePerSource());
+          item.addProperty("maxActivePerSource", jdbcConnectionManager.getMaxActivePerSource());
+          item.addProperty("availablePermits", jdbcConnectionManager.getAvailablePermits(ds.getId()));
           item.addProperty("threadsAwaitingConnection", 0);
           item.addProperty("idleTimeoutMs", jdbcConnectionManager.getIdleTtlMs());
         }
@@ -304,6 +317,8 @@ public class SystemController {
             total,
             "maxPoolSize",
             max,
+            "maxActivePerSource",
+            jdbcConnectionManager.getMaxActivePerSource(),
             "threadsAwaitingConnection",
             awaiting);
 

@@ -112,7 +112,42 @@ CREATE TABLE IF NOT EXISTS mcp_config (
     guide CLOB,
     rules_json CLOB,
     audit_json CLOB,
-    max_response_chars INT DEFAULT 12000
+    max_response_chars INT DEFAULT 12000,
+    compact_catalog BOOLEAN DEFAULT TRUE,
+    disabled_tools_json CLOB,
+    meta_cache_ttl_seconds INT DEFAULT 300,
+    audit_retention_count INT DEFAULT 1000
 );
 
 ALTER TABLE mcp_config ADD COLUMN IF NOT EXISTS max_response_chars INT DEFAULT 12000;
+ALTER TABLE mcp_config ADD COLUMN IF NOT EXISTS compact_catalog BOOLEAN DEFAULT TRUE;
+ALTER TABLE mcp_config ADD COLUMN IF NOT EXISTS disabled_tools_json CLOB;
+ALTER TABLE mcp_config ADD COLUMN IF NOT EXISTS meta_cache_ttl_seconds INT DEFAULT 300;
+ALTER TABLE mcp_config ADD COLUMN IF NOT EXISTS audit_retention_count INT DEFAULT 1000;
+
+CREATE TABLE IF NOT EXISTS mcp_audit_log (
+    seq BIGINT AUTO_INCREMENT PRIMARY KEY,
+    created_at VARCHAR(32) NOT NULL,
+    tool VARCHAR(128) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    ok BOOLEAN NOT NULL DEFAULT TRUE,
+    ms BIGINT NOT NULL DEFAULT 0,
+    response_chars INT NOT NULL DEFAULT 0,
+    raw_chars INT NOT NULL DEFAULT 0,
+    budget_chars INT NOT NULL DEFAULT 0,
+    approx_tokens INT NOT NULL DEFAULT 0,
+    truncated BOOLEAN NOT NULL DEFAULT FALSE,
+    fallback_used BOOLEAN NOT NULL DEFAULT FALSE,
+    omitted_items INT NOT NULL DEFAULT 0,
+    cache_hit BOOLEAN,
+    client_ip VARCHAR(64),
+    protocol_version VARCHAR(32),
+    args_summary VARCHAR(512),
+    error_code VARCHAR(64),
+    error_category VARCHAR(64),
+    error_message VARCHAR(512)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_seq ON mcp_audit_log(seq DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_tool ON mcp_audit_log(tool, status);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at DESC);

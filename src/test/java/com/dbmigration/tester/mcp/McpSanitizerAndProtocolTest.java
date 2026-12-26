@@ -368,16 +368,16 @@ class McpSanitizerAndProtocolTest {
     assertEquals(HttpStatus.OK, pingResp.getStatusCode());
     assertTrue(parse(new String(pingResp.getBody(), StandardCharsets.UTF_8)).has("result"));
 
-    // tools/list: default compactCatalog=true exposes 19 core tools (hides sample_test_data & update_test_cases)
-    // and shrinks JSON size significantly; compactCatalog=false exposes all 21 tools.
+    // tools/list: default compactCatalog=true exposes 21 core tools (hides 5 legacy aliases)
+    // with strict JSON Schema hygiene (no array-typed "type", no empty items:{}) and explicit annotations.
     assertTrue(b(settings, "compactCatalog"));
     assertFalse(obj(settings, "rules").has("_compactCatalog"), "Internal key must never leak into rules");
     JsonObject compactStats = obj(settings, "catalogStats");
-    assertEquals(20, n(compactStats, "exposedTools", 0));
-    assertEquals(22, n(compactStats, "totalTools", 0));
+    assertEquals(21, n(compactStats, "exposedTools", 0));
+    assertEquals(26, n(compactStats, "totalTools", 0));
     int compactCatalogChars = n(compactStats, "catalogChars", 0);
-    assertTrue(compactCatalogChars > 0 && compactCatalogChars < 6000,
-        "Compact catalog must be tightly compressed (>50% vs legacy ~12KB), actual chars=" + compactCatalogChars);
+    assertTrue(compactCatalogChars > 0 && compactCatalogChars < 12000,
+        "Smart-Compact catalog must stay compact (<12k chars), actual chars=" + compactCatalogChars);
     assertTrue(n(compactStats, "approxTokens", 0) > 0);
 
     ResponseEntity<byte[]> listResp =
@@ -387,19 +387,27 @@ class McpSanitizerAndProtocolTest {
     assertEquals(HttpStatus.OK, listResp.getStatusCode());
     String compactListBody = new String(listResp.getBody(), StandardCharsets.UTF_8);
     JsonArray tools = arr(obj(parse(compactListBody), "result"), "tools");
-    assertEquals(20, tools.size());
+    assertEquals(21, tools.size());
     Set<String> compactNames = new HashSet<String>();
     JsonObject queryTool = null;
     for (int i = 0; i < tools.size(); i++) {
       JsonObject t = tools.get(i).getAsJsonObject();
       String name = s(t, "name");
       compactNames.add(name);
+      assertToolSchemaHygieneAndAnnotations(t);
       if ("query_test_data".equals(name)) {
         queryTool = t;
       }
     }
     assertFalse(compactNames.contains("sample_test_data"));
     assertFalse(compactNames.contains("update_test_cases"));
+    assertFalse(compactNames.contains("manage_scan_task"));
+    assertFalse(compactNames.contains("get_scan_results"));
+    assertFalse(compactNames.contains("import_scan_cases"));
+    assertTrue(compactNames.contains("manage_task"));
+    assertTrue(compactNames.contains("start_batch_task"));
+    assertTrue(compactNames.contains("list_batches"));
+    assertTrue(compactNames.contains("render_and_explain_sql"));
     assertTrue(compactNames.contains("compare_ad_hoc_sql"));
     assertTrue(compactNames.contains("run_dml_rollback"));
     assertTrue(compactNames.contains("list_git_commits"));
@@ -411,28 +419,34 @@ class McpSanitizerAndProtocolTest {
     assertTrue(queryProps.has("sourceId"));
     assertTrue(queryProps.has("side"));
     assertEquals(200, n(obj(queryProps, "limit"), "maximum", 0));
-    JsonArray argTypes = arr(obj(obj(queryProps, "args"), "items"), "type");
-    assertTrue(argTypes.toString().contains("string"));
-    assertTrue(argTypes.toString().contains("number"));
-    assertTrue(argTypes.toString().contains("boolean"));
-    assertTrue(argTypes.toString().contains("null"));
+    JsonObject argsItems = obj(obj(queryProps, "args"), "items");
+    assertFalse(argsItems.has("type"), "args.items must use anyOf rather than array-typed type");
+    JsonArray argAnyOf = arr(argsItems, "anyOf");
+    assertEquals(4, argAnyOf.size());
+    assertTrue(argAnyOf.toString().contains("\"string\""));
+    assertTrue(argAnyOf.toString().contains("\"number\""));
+    assertTrue(argAnyOf.toString().contains("\"boolean\""));
+    assertTrue(argAnyOf.toString().contains("\"null\""));
     assertEquals("[\"sql\"]", arr(querySchema, "required").toString());
 
-    // Switch compactCatalog=false -> all 21 tools exposed & compact shrinks size by >50%
+    // Switch compactCatalog=false -> all 26 tools exposed & Smart-Compact saves >=35% chars/tokens vs full
     JsonObject fullSettings = service.getOrUpdateSettings(jo("compactCatalog", false));
     assertFalse(b(fullSettings, "compactCatalog"));
-    assertEquals(22, n(obj(fullSettings, "catalogStats"), "exposedTools", 0));
+    assertEquals(26, n(obj(fullSettings, "catalogStats"), "exposedTools", 0));
     int fullCatalogChars = n(obj(fullSettings, "catalogStats"), "catalogChars", 0);
     assertTrue(
-        compactCatalogChars * 2 <= fullCatalogChars,
-        "Compact catalog (" + compactCatalogChars + ") must shrink >=50% vs full (" + fullCatalogChars + ")");
+        compactCatalogChars * 100 <= fullCatalogChars * 65,
+        "Smart-Compact catalog (" + compactCatalogChars + ") must save >=35% vs full (" + fullCatalogChars + ")");
     ResponseEntity<byte[]> fullListResp =
         service.handleMcp(
             new MockHttpServletRequest("POST", "/mcp"),
             "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/list\"}");
     JsonArray fullTools =
         arr(obj(parse(new String(fullListResp.getBody(), StandardCharsets.UTF_8)), "result"), "tools");
-    assertEquals(22, fullTools.size());
+    assertEquals(26, fullTools.size());
+    for (int i = 0; i < fullTools.size(); i++) {
+      assertToolSchemaHygieneAndAnnotations(fullTools.get(i).getAsJsonObject());
+    }
     // Restore default compactCatalog=true
     service.getOrUpdateSettings(jo("compactCatalog", true));
 
@@ -490,7 +504,7 @@ class McpSanitizerAndProtocolTest {
     JsonObject ctrlJson = parse(new String((byte[]) ctrlResp.getBody(), StandardCharsets.UTF_8));
     assertEquals(-32603, n(obj(ctrlJson, "error"), "code", 0));
 
-    // GET -> 405 Method Not Allowed with Allow header; DELETE -> 200 OK
+    // GET -> 405 Method Not Allowed with Allow header; DELETE -> 204 NO_CONTENT (Streamable HTTP)
     ResponseEntity<byte[]> getResp =
         service.handleMcp(new MockHttpServletRequest("GET", "/mcp"), "");
     assertEquals(HttpStatus.METHOD_NOT_ALLOWED, getResp.getStatusCode());
@@ -498,7 +512,7 @@ class McpSanitizerAndProtocolTest {
 
     ResponseEntity<byte[]> delResp =
         service.handleMcp(new MockHttpServletRequest("DELETE", "/mcp"), "");
-    assertEquals(HttpStatus.OK, delResp.getStatusCode());
+    assertEquals(HttpStatus.NO_CONTENT, delResp.getStatusCode());
   }
 
   @Test
@@ -570,14 +584,24 @@ class McpSanitizerAndProtocolTest {
         callToolExpectOk(service, "sample_test_data", jo("caseId", "case-1", "includeValues", false));
     assertEquals("6222021234567890", s(obj(sampleCompat, "params"), "acctNo"));
 
-    // M-04: analyze_failed_cases exempts "归一化一致，原始有差异" and "响应一致"
+    // M-04: analyze_failed_cases exempts "归一化一致，原始有差异" and "响应一致"; defaults view="clusters" and supports view="items"
     JsonObject passNorm =
         jo("id", "run-1", "status", "执行通过", "difference", "归一化一致，原始有差异", "brief", "");
     JsonObject passApi = jo("id", "run-2", "status", "响应一致", "difference", "", "brief", "");
     JsonObject realFail =
         jo("id", "run-3", "status", "数据差异", "difference", "行数不同", "brief", "");
     when(fx.stateService.listItems("runs")).thenReturn(Arrays.asList(passNorm, passApi, realFail));
-    JsonObject failRes = callToolExpectOk(service, "analyze_failed_cases", jo("limit", 10));
+    JsonObject failClusters = callToolExpectOk(service, "analyze_failed_cases", jo("limit", 10));
+    assertEquals("clusters", s(failClusters, "view"));
+    assertEquals(1, n(failClusters, "totalFailed", -1));
+    assertEquals(1, n(failClusters, "clusterCount", -1));
+    JsonArray clusters = arr(failClusters, "clusters");
+    assertEquals(1, clusters.size());
+    assertEquals("run-3", arr(clusters.get(0).getAsJsonObject(), "sampleRunIds").get(0).getAsString());
+
+    JsonObject failRes =
+        callToolExpectOk(service, "analyze_failed_cases", jo("view", "items", "limit", 10));
+    assertEquals("items", s(failRes, "view"));
     assertEquals(1, n(failRes, "total", -1));
     assertEquals("run-3", s(arr(failRes, "items").get(0).getAsJsonObject(), "id"));
 
@@ -1020,7 +1044,7 @@ class McpSanitizerAndProtocolTest {
       assertEquals(2, arr(scanRes, "importedCaseIds").size());
       verify(fx.taskService, times(1)).importScanCases(any());
 
-      // 3. list_git_commits returns branches + commits with shortId & parent
+      // 3. list_git_commits defaults includeBranches=false to save tokens, and returns 2 branches when includeBranches=true
       when(fx.gitScanEngine.branches("/repos/acct-svc"))
           .thenReturn(
               arr(
@@ -1046,11 +1070,19 @@ class McpSanitizerAndProtocolTest {
           callToolExpectOk(
               service, "list_git_commits", jo("service", "acct-svc", "ref", "main", "limit", 5));
       assertEquals("acct-svc", s(gitRes, "service"));
-      assertEquals(2, arr(gitRes, "branches").size());
+      assertFalse(gitRes.has("branches"), "Default list_git_commits must omit branches to save tokens");
       assertEquals(1, arr(gitRes, "commits").size());
       JsonObject firstCommit = arr(gitRes, "commits").get(0).getAsJsonObject();
       assertEquals("abcdef12", s(firstCommit, "shortId"));
       assertEquals("1234567890abcdef", s(firstCommit, "parent"));
+
+      JsonObject gitResWithBranches =
+          callToolExpectOk(
+              service,
+              "list_git_commits",
+              jo("service", "acct-svc", "ref", "main", "limit", 5, "includeBranches", true));
+      assertEquals(2, arr(gitResWithBranches, "branches").size());
+      assertEquals(1, arr(gitResWithBranches, "commits").size());
 
       // 4. compare_ad_hoc_sql rejects DML, runs SELECT in memory via doRun (never execute/persistRun),
       //    returns diffSamples, and supports saveNewScript=true
@@ -1109,7 +1141,20 @@ class McpSanitizerAndProtocolTest {
       assertEquals(1, n(adHocRes, "oracleCount", 0));
       assertEquals(1, n(adHocRes, "gaussCount", 0));
       assertEquals(1, arr(adHocRes, "diffSamples").size());
-      assertTrue(b(adHocRes, "savedNewScript"));
+      // Legacy saveNewScript=true now maps safely to saveMode="onPass", protecting case on diff
+      assertFalse(b(adHocRes, "savedNewScript"));
+      verify(fx.stateService, never()).updateCaseParams(any(), any());
+
+      // Explicit saveMode="force" persists rewrite even when data differs
+      JsonObject adHocForceRes =
+          callToolExpectOk(
+              service,
+              "compare_ad_hoc_sql",
+              jo(
+                  "caseId", "c-meta",
+                  "newScript", "SELECT id, UPPER(name) AS name FROM users WHERE id = #{id}",
+                  "saveMode", "force"));
+      assertTrue(b(adHocForceRes, "savedNewScript"));
       verify(fx.sqlEngine, never()).execute(any());
       verify(fx.stateService, times(1)).updateCaseParams(any(), any());
 
@@ -1493,7 +1538,8 @@ class McpSanitizerAndProtocolTest {
 
   @Test
   void diffSamplesGaussKeyResolutionFailureBothSidesAndJsonRpcStrictness() throws Exception {
-    // 1. extractDiffSamplesLocal: onlyIn="gauss" must resolve key columns from gauCols
+    // 1. extractDiffSamplesLocal delegates to McpSanitizer.extractDiffSamples: key="ID=99" & CLOB truncated <= 200 chars
+    String longClob = repeat('C', 450);
     JsonObject ora =
         jo(
             "columns", Arrays.asList("ID", "NAME"),
@@ -1501,7 +1547,7 @@ class McpSanitizerAndProtocolTest {
     JsonObject gau =
         jo(
             "columns", Arrays.asList("NAME", "ID"),
-            "rows", Collections.singletonList(Arrays.asList("bob", 99)));
+            "rows", Collections.singletonList(Arrays.asList(longClob, 99)));
     JsonArray pairs = new JsonArray();
     pairs.add(jo("a", -1, "b", 0, "fields", Collections.emptyList()));
     JsonObject align = jo("keys", "ID", "pairs", pairs);
@@ -1509,8 +1555,31 @@ class McpSanitizerAndProtocolTest {
         McpBridgeService.extractDiffSamplesLocal(
             ora, gau, align, 5, ResultComparator.CompareOptions.defaults());
     assertEquals(1, samples.size());
-    assertEquals("gauss", s(samples.get(0).getAsJsonObject(), "onlyIn"));
-    assertEquals("99", s(samples.get(0).getAsJsonObject(), "key"));
+    JsonObject sample0 = samples.get(0).getAsJsonObject();
+    assertEquals("gauss", s(sample0, "onlyIn"));
+    assertEquals("ID=99", s(sample0, "key"));
+    String previewName = s(obj(sample0, "row"), "NAME");
+    assertTrue(previewName.length() <= 200, "Long CLOB in diffSample must be <=200 chars: " + previewName.length());
+    assertTrue(previewName.endsWith("...(truncated)"), "Got: " + previewName);
+
+    // Also verify long CLOB in matched-row column diffs is truncated <= 200 chars
+    JsonObject oraClob =
+        jo(
+            "columns", Arrays.asList("ID", "MEMO"),
+            "rows", Collections.singletonList(Arrays.asList(1, repeat('A', 350))));
+    JsonObject gauClob =
+        jo(
+            "columns", Arrays.asList("ID", "MEMO"),
+            "rows", Collections.singletonList(Arrays.asList(1, repeat('B', 350))));
+    JsonArray clobSamples =
+        McpBridgeService.extractDiffSamplesLocal(
+            oraClob, gauClob, null, 5, ResultComparator.CompareOptions.defaults());
+    assertEquals(1, clobSamples.size());
+    JsonObject memoDiff = arr(clobSamples.get(0).getAsJsonObject(), "diffs").get(0).getAsJsonObject();
+    assertTrue(s(memoDiff, "oracle").length() <= 200);
+    assertTrue(s(memoDiff, "gauss").length() <= 200);
+    assertTrue(s(memoDiff, "oracle").endsWith("...(truncated)"));
+    assertTrue(s(memoDiff, "gauss").endsWith("...(truncated)"));
 
     // 2. extractDiffSamplesLocal positional fallback respects CompareOptions
     JsonObject oraPos =
@@ -1717,6 +1786,48 @@ class McpSanitizerAndProtocolTest {
       this.sampler = sampler;
       this.gitScanEngine = gitScanEngine;
       this.service = service;
+    }
+  }
+
+  private static void assertToolSchemaHygieneAndAnnotations(JsonObject tool) {
+    String name = s(tool, "name");
+    assertFalse(name.isEmpty());
+    assertFalse(s(tool, "description").isEmpty(), "Tool description must not be empty: " + name);
+    assertTrue(tool.has("annotations") && tool.get("annotations").isJsonObject(),
+        "Every tool must carry explicit annotations: " + name);
+    JsonObject ann = obj(tool, "annotations");
+    assertTrue(ann.has("readOnlyHint") && ann.get("readOnlyHint").getAsJsonPrimitive().isBoolean(), name);
+    assertTrue(ann.has("destructiveHint") && ann.get("destructiveHint").getAsJsonPrimitive().isBoolean(), name);
+    assertTrue(ann.has("idempotentHint") && ann.get("idempotentHint").getAsJsonPrimitive().isBoolean(), name);
+    assertTrue(ann.has("openWorldHint") && ann.get("openWorldHint").getAsJsonPrimitive().isBoolean(), name);
+    assertTrue(tool.has("inputSchema") && tool.get("inputSchema").isJsonObject(), name);
+    assertStrictSchemaNode(tool.getAsJsonObject("inputSchema"), name + ".inputSchema");
+  }
+
+  private static void assertStrictSchemaNode(com.google.gson.JsonElement node, String path) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return;
+    }
+    if (node.isJsonArray()) {
+      JsonArray arrEl = node.getAsJsonArray();
+      for (int i = 0; i < arrEl.size(); i++) {
+        assertStrictSchemaNode(arrEl.get(i), path + "[" + i + "]");
+      }
+      return;
+    }
+    JsonObject o = node.getAsJsonObject();
+    if (o.has("type")) {
+      assertFalse(
+          o.get("type").isJsonArray(),
+          "JSON Schema must not contain array-typed 'type' at " + path + ": " + o);
+    }
+    if (o.has("items")) {
+      com.google.gson.JsonElement itemsEl = o.get("items");
+      assertTrue(itemsEl.isJsonObject() && itemsEl.getAsJsonObject().size() > 0,
+          "JSON Schema must not contain empty items:{} at " + path + ": " + o);
+    }
+    for (java.util.Map.Entry<String, com.google.gson.JsonElement> e : o.entrySet()) {
+      assertStrictSchemaNode(e.getValue(), path + "." + e.getKey());
     }
   }
 

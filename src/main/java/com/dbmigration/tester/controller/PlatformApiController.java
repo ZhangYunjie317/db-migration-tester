@@ -35,8 +35,12 @@ import java.util.regex.Pattern;
 import javax.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -361,10 +365,51 @@ public class PlatformApiController {
         return json(jo("removed", removed, "state", stateService.publicState()));
     }
 
+    @GetMapping("/api/mcp/settings")
+    public ResponseEntity<byte[]> getMcpSettings(
+            @RequestParam(value = "includeSchemas", required = false) Boolean includeSchemas)
+            throws Exception {
+        JsonObject q =
+                includeSchemas != null ? jo("includeSchemas", includeSchemas.booleanValue()) : null;
+        return json(mcpBridgeService.getOrUpdateSettings(q));
+    }
+
     @PostMapping("/api/mcp/settings")
     public ResponseEntity<byte[]> mcpSettings(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
+        String incParam = request.getParameter("includeSchemas");
+        if (!q.has("includeSchemas") && incParam != null && !incParam.trim().isEmpty()) {
+            q.addProperty("includeSchemas", Boolean.parseBoolean(incParam.trim()));
+        }
         return json(mcpBridgeService.getOrUpdateSettings(q));
+    }
+
+    @RequestMapping(
+            value = "/api/mcp/audit",
+            method = {RequestMethod.GET, RequestMethod.POST})
+    public ResponseEntity<byte[]> mcpAudit(HttpServletRequest request) throws Exception {
+        JsonObject q =
+                "POST".equalsIgnoreCase(request.getMethod())
+                        ? parseBody(request)
+                        : new JsonObject();
+        String tool = firstNonBlank(request.getParameter("tool"), s(q, "tool"));
+        String status = firstNonBlank(request.getParameter("status"), s(q, "status"));
+        String keyword = firstNonBlank(request.getParameter("keyword"), s(q, "keyword"));
+        Long minMs = parseOptionalLong(request.getParameter("minMs"), q, "minMs");
+        Boolean truncatedOnly =
+                parseOptionalBoolean(request.getParameter("truncatedOnly"), q, "truncatedOnly");
+        String sortBy = firstNonBlank(request.getParameter("sortBy"), s(q, "sortBy"));
+        String sortDir = firstNonBlank(request.getParameter("sortDir"), s(q, "sortDir"));
+        int limit = parseOptionalInt(request.getParameter("limit"), q, "limit", 50);
+        int offset = parseOptionalInt(request.getParameter("offset"), q, "offset", 0);
+        return json(
+                mcpBridgeService.queryAudit(
+                        tool, status, keyword, minMs, truncatedOnly, sortBy, sortDir, limit, offset));
+    }
+
+    @PostMapping("/api/mcp/audit/clear")
+    public ResponseEntity<byte[]> clearMcpAudit() {
+        return json(mcpBridgeService.clearAuditAndGetSummary());
     }
 
     @PostMapping("/api/report/{format}")
@@ -401,6 +446,64 @@ public class PlatformApiController {
             return new JsonObject();
         }
         return parse(text);
+    }
+
+    private static String firstNonBlank(String param, String fallback) {
+        if (param != null && !param.trim().isEmpty()) {
+            return param.trim();
+        }
+        return fallback == null ? "" : fallback.trim();
+    }
+
+    private static Long parseOptionalLong(String param, JsonObject q, String key) {
+        if (param != null && !param.trim().isEmpty()) {
+            try {
+                return Long.valueOf(Long.parseLong(param.trim()));
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("字段类型无效: " + key);
+            }
+        }
+        if (q != null && q.has(key) && !q.get(key).isJsonNull()) {
+            JsonElement el = q.get(key);
+            require(el.isJsonPrimitive(), "字段类型无效: " + key);
+            try {
+                return Long.valueOf(el.getAsLong());
+            } catch (Exception e) {
+                throw new IllegalArgumentException("字段类型无效: " + key);
+            }
+        }
+        return null;
+    }
+
+    private static Boolean parseOptionalBoolean(String param, JsonObject q, String key) {
+        if (param != null && !param.trim().isEmpty()) {
+            String trimmed = param.trim().toLowerCase(java.util.Locale.ROOT);
+            if ("true".equals(trimmed) || "1".equals(trimmed)) {
+                return Boolean.TRUE;
+            }
+            if ("false".equals(trimmed) || "0".equals(trimmed)) {
+                return Boolean.FALSE;
+            }
+            throw new IllegalArgumentException("字段类型无效: " + key);
+        }
+        if (q != null && q.has(key) && !q.get(key).isJsonNull()) {
+            JsonElement el = q.get(key);
+            require(el.isJsonPrimitive(), "字段类型无效: " + key);
+            return Boolean.valueOf(el.getAsBoolean());
+        }
+        return null;
+    }
+
+    private static int parseOptionalInt(
+            String param, JsonObject q, String key, int defaultValue) {
+        if (param != null && !param.trim().isEmpty()) {
+            try {
+                return Integer.parseInt(param.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("字段类型无效: " + key);
+            }
+        }
+        return n(q, key, defaultValue);
     }
 
     private static byte[] readBytes(InputStream in, int maxBytes) throws IOException {

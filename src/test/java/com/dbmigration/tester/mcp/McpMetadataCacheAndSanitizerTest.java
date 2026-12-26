@@ -874,6 +874,247 @@ class McpMetadataCacheAndSanitizerTest {
     assertEquals(0, filteredSamples.size(), "Positional fallback must honor CompareOptions");
   }
 
+  @Test
+  void gMcpPreservesNullsInDataRegionsStripsSecondaryEmptyArraysAndHandlesSurrogateTruncation() {
+    // 1. G_MCP serializes explicit JsonNull inside diffSamples, params, and rows
+    JsonObject diffEntry = new JsonObject();
+    diffEntry.addProperty("col", "REMARK");
+    diffEntry.addProperty("oracle", "");
+    diffEntry.add("gauss", JsonNull.INSTANCE);
+    JsonArray diffs = new JsonArray();
+    diffs.add(diffEntry);
+    JsonArray diffSamples = new JsonArray();
+    diffSamples.add(jo("key", "ID=1", "diffs", diffs));
+
+    JsonObject params = new JsonObject();
+    params.addProperty("emptyStr", "");
+    params.add("nullParam", JsonNull.INSTANCE);
+
+    JsonArray row0 = new JsonArray();
+    row0.add(1);
+    row0.add("");
+    row0.add(JsonNull.INSTANCE);
+    JsonArray rows = new JsonArray();
+    rows.add(row0);
+
+    JsonObject payload = new JsonObject();
+    payload.add("diffSamples", diffSamples);
+    payload.add("params", params);
+    payload.add("rows", rows);
+    // Primary empty arrays MUST be preserved; secondary decorative empty arrays MUST be stripped
+    payload.add("items", new JsonArray());
+    payload.add("results", new JsonArray());
+    payload.add("onlyInOracle", new JsonArray());
+    payload.add("onlyInGauss", new JsonArray());
+    payload.add("typeDiffs", new JsonArray());
+    payload.add("columnMetaDiffs", new JsonArray());
+    payload.add("attempts", new JsonArray());
+    payload.add("reviewHistory", new JsonArray());
+    payload.add("branches", new JsonArray());
+    payload.add("commonColumns", new JsonArray());
+
+    JsonObject cleaned = McpBudgetGuard.stripEmptyObject(payload);
+    String json = McpBudgetGuard.G_MCP.toJson(cleaned);
+    assertTrue(json.contains("\"oracle\":\"\""), "Oracle empty string must survive: " + json);
+    assertTrue(json.contains("\"gauss\":null"), "GaussDB null must NOT evaporate in G_MCP: " + json);
+    assertTrue(json.contains("\"nullParam\":null"), "Null param must survive: " + json);
+    assertTrue(json.contains("[1,\"\",null]"), "Null cell in rows must survive: " + json);
+    assertTrue(cleaned.has("items") && cleaned.has("results"), "Primary empty arrays must be kept");
+    assertFalse(cleaned.has("onlyInOracle"));
+    assertFalse(cleaned.has("onlyInGauss"));
+    assertFalse(cleaned.has("typeDiffs"));
+    assertFalse(cleaned.has("columnMetaDiffs"));
+    assertFalse(cleaned.has("attempts"));
+    assertFalse(cleaned.has("reviewHistory"));
+    assertFalse(cleaned.has("branches"));
+    assertFalse(cleaned.has("commonColumns"));
+
+    // 2. UTF-16 surrogate pair boundary truncation safety (truncatePlain & truncateHeadTail)
+    // Put rocket emoji (U+1F680 = \uD83D\uDE80) across BOTH plain cut and head/tail cuts
+    String rocket = "\uD83D\uDE80";
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < 80; i++) {
+      sb.append(rocket).append('x');
+    }
+    String emojiText = sb.toString();
+    for (int cap : new int[] {31, 32, 33, 45, 46, 47, 60, 61, 80, 81}) {
+      String plainCut = McpBudgetGuard.truncatePlain(emojiText, cap);
+      assertTrue(plainCut.length() <= cap, "truncatePlain exceeded cap " + cap);
+      assertValidUtf16(plainCut, "truncatePlain cap=" + cap);
+
+      String htCut = McpBudgetGuard.truncateHeadTail(emojiText, cap);
+      assertTrue(htCut.length() <= cap, "truncateHeadTail exceeded cap " + cap);
+      assertValidUtf16(htCut, "truncateHeadTail cap=" + cap);
+    }
+  }
+
+  @Test
+  void budgetGuardBatch20NoFallbackPaginationContinuationAndSymmetricBothSideTrimming() {
+    // 1. 20 batch diff results (>35k chars) trimmed to 12,000 -> fallbackUsed == false, no "preview"
+    JsonArray batchResults = new JsonArray();
+    for (int i = 1; i <= 20; i++) {
+      JsonArray ds = new JsonArray();
+      for (int s = 1; s <= 5; s++) {
+        JsonObject colDiff = new JsonObject();
+        colDiff.addProperty("col", "MEMO_" + s);
+        colDiff.addProperty("oracle", "ORA_" + i + "_" + s + "_" + repeat('A', 125));
+        colDiff.addProperty("gauss", "GAU_" + i + "_" + s + "_" + repeat('B', 125));
+        JsonArray dArr = new JsonArray();
+        dArr.add(colDiff);
+        ds.add(jo("key", "ID=" + (i * 100 + s), "diffs", dArr));
+      }
+      batchResults.add(
+          jo(
+              "caseId", "case-" + i,
+              "name", "select_order_detail_" + i,
+              "status", "数据差异",
+              "difference", "字段值或顺序差异",
+              "diffSamples", ds,
+              "renderedSql", "SELECT id, memo_1, memo_2 FROM orders WHERE tenant_id = " + i));
+    }
+    JsonObject batchPayload =
+        jo("total", 20, "passed", 0, "review", 20, "failed", 0, "results", batchResults);
+    int rawLen = McpBudgetGuard.G_MCP.toJson(batchPayload).length();
+    assertTrue(rawLen > 35000, "Expected >35k chars raw payload, got: " + rawLen);
+
+    McpBudgetGuard.BudgetOutcome batchOut =
+        McpBudgetGuard.enforceBudget(batchPayload, 12000, "run_select_tests");
+    assertTrue(batchOut.truncated);
+    assertFalse(batchOut.fallbackUsed, "20-item batch diff must NOT fall back to skeleton/preview");
+    assertTrue(batchOut.finalChars <= 12000, "Final chars=" + batchOut.finalChars);
+    JsonObject batchParsed = parse(batchOut.serializedJson);
+    assertFalse(batchParsed.has("preview"));
+    assertTrue(batchParsed.has("results") && arr(batchParsed, "results").size() >= 1);
+
+    // 2. Paginated trimming strong continuation contract (total=45, limit=50 -> trimmed < 45 -> hasMore=true, nextOffset=returnedCount)
+    JsonArray pageItems = new JsonArray();
+    for (int i = 0; i < 45; i++) {
+      pageItems.add(
+          jo(
+              "caseId", "pg-" + i,
+              "name", "query_customer_ledger_entry_" + i,
+              "service", "ledger-service",
+              "path", "src/main/resources/mapper/LedgerMapper_" + i + ".xml",
+              "status", "待验证",
+              "note", repeat('N', 280)));
+    }
+    JsonObject pagePayload =
+        jo(
+            "total", 45,
+            "offset", 0,
+            "limit", 50,
+            "hasMore", false,
+            "items", pageItems);
+    McpBudgetGuard.BudgetOutcome pageOut =
+        McpBudgetGuard.enforceBudget(pagePayload, 12000, "get_pending_cases");
+    assertTrue(pageOut.truncated);
+    assertFalse(pageOut.fallbackUsed);
+    assertTrue(pageOut.finalChars <= 12000);
+    JsonObject pageParsed = parse(pageOut.serializedJson);
+    int returned = arr(pageParsed, "items").size();
+    assertTrue(returned > 0 && returned < 45, "Expected trimmed page items, got: " + returned);
+    assertEquals(returned, n(pageParsed, "returnedCount", -1));
+    assertTrue(b(pageParsed, "hasMore"), "Trimmed page must flip hasMore=true");
+    assertEquals(returned, n(pageParsed, "nextOffset", -1));
+    assertTrue(
+        s(pageParsed, "resumeHint").contains("offset=" + returned),
+        "resumeHint must guide continuation offset: " + s(pageParsed, "resumeHint"));
+
+    // 3. query_test_data(side=both) symmetric dual-side trimming (neither side starved!)
+    JsonArray srcRows = new JsonArray();
+    JsonArray tgtRows = new JsonArray();
+    for (int i = 0; i < 120; i++) {
+      JsonArray r = new JsonArray();
+      r.add(i);
+      r.add("ACCT_" + i);
+      r.add(repeat('V', 140));
+      srcRows.add(r);
+      tgtRows.add(r.deepCopy());
+    }
+    JsonObject bothPayload =
+        jo(
+            "side", "both",
+            "format", "compact",
+            "source", jo("sourceId", "ora-1", "columns", Arrays.asList("ID", "ACCT", "VAL"), "rows", srcRows, "count", 120),
+            "target", jo("sourceId", "gau-1", "columns", Arrays.asList("id", "acct", "val"), "rows", tgtRows, "count", 120));
+    McpBudgetGuard.BudgetOutcome bothOut =
+        McpBudgetGuard.enforceBudget(bothPayload, 12000, "query_test_data");
+    assertTrue(bothOut.truncated);
+    assertFalse(bothOut.fallbackUsed);
+    assertTrue(bothOut.finalChars <= 12000);
+    JsonObject bothParsed = parse(bothOut.serializedJson);
+    int srcKept = arr(obj(bothParsed, "source"), "rows").size();
+    int tgtKept = arr(obj(bothParsed, "target"), "rows").size();
+    assertTrue(srcKept > 10 && tgtKept > 10, "Neither side may be starved: src=" + srcKept + ", tgt=" + tgtKept);
+    assertTrue(
+        Math.abs(srcKept - tgtKept) <= 2,
+        "Dual sides must trim symmetrically: src=" + srcKept + ", tgt=" + tgtKept);
+    assertEquals(srcKept, n(obj(bothParsed, "source"), "returnedCount", -1));
+    assertEquals(tgtKept, n(obj(bothParsed, "target"), "returnedCount", -1));
+  }
+
+  @Test
+  void sanitizerExtractsHttpFieldDiffsAndErrorsCleanly() {
+    JsonObject httpRun =
+        jo(
+            "id", "http-run-1",
+            "type", "HTTP",
+            "name", "get-order-api",
+            "status", "响应差异",
+            "difference", "响应体字段差异",
+            "oracle", jo("code", 200),
+            "gauss", jo("code", 200),
+            "comparison",
+                jo(
+                    "fieldDiffs",
+                    Arrays.asList(
+                        jo("path", "$.data.custName", "oracle", "Alice", "gauss", "Alicia"),
+                        jo("path", "$.data.memo", "oracle", repeat('O', 300), "gauss", JsonNull.INSTANCE))));
+
+    JsonObject compact = McpSanitizer.compact(httpRun, true, null);
+    assertEquals(200, n(compact, "oracleCode", -1));
+    assertEquals(200, n(compact, "gaussCode", -1));
+    assertEquals(2, n(compact, "fieldDiffCount", -1));
+    JsonArray fds = arr(compact, "fieldDiffs");
+    assertEquals(2, fds.size());
+    assertEquals("$.data.custName", s(fds.get(0).getAsJsonObject(), "path"));
+    assertEquals("Alice", s(fds.get(0).getAsJsonObject(), "oracle"));
+    assertEquals("Alicia", s(fds.get(0).getAsJsonObject(), "gauss"));
+    JsonObject fd1 = fds.get(1).getAsJsonObject();
+    assertTrue(s(fd1, "oracle").length() <= 200 && s(fd1, "oracle").endsWith("...(truncated)"));
+    assertTrue(fd1.get("gauss").isJsonNull());
+    assertTrue(s(compact, "diffHint").contains("2"));
+
+    // HTTP connection error on target side
+    JsonObject httpErr =
+        jo(
+            "id", "http-run-2",
+            "type", "HTTP",
+            "status", "执行失败",
+            "oracle", jo("code", 200),
+            "gauss", jo("error", "ConnectException: Connection refused 10.0.0.5:8080"));
+    JsonObject compactErr = McpSanitizer.compact(httpErr, true, null);
+    assertEquals("GaussDB", s(compactErr, "failedSide"));
+    assertTrue(s(compactErr, "gaussError").contains("Connection refused"));
+    assertEquals("数据库连接异常", s(compactErr, "category"));
+  }
+
+  private static void assertValidUtf16(String s, String label) {
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (Character.isHighSurrogate(c)) {
+        assertTrue(
+            i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1)),
+            label + " has orphan high surrogate at index " + i);
+        i++;
+      } else {
+        assertFalse(
+            Character.isLowSurrogate(c),
+            label + " has orphan low surrogate at index " + i);
+      }
+    }
+  }
+
   private static Connection wrapFailingDictProxy(final Connection real, final String fakeProduct)
       throws SQLException {
     final DatabaseMetaData realMd = real.getMetaData();

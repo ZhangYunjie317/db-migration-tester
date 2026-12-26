@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -75,6 +76,15 @@ public class TaskService {
   private static final int SCAN_ANALYZE_CHUNK_SIZE = 32;
   private static final long PERSIST_INTERVAL_MS = 500L;
   private static final int PERSIST_BATCH_COUNT = 10;
+  private static final int MAX_JOB_LOGS = 200;
+  private static final String[] COMPARE_OPTION_KEYS =
+      new String[] {
+        "emptyStringAsNull",
+        "ignoreMidnightTime",
+        "numericTolerance",
+        "ignoreColumns",
+        "strictColumnNames"
+      };
 
   private final TaskMapper taskMapper;
   private final StateService stateService;
@@ -83,6 +93,8 @@ public class TaskService {
   private final SqlParameterSampler sqlParameterSampler;
 
   private final Map<String, Job> jobs = new ConcurrentHashMap<String, Job>();
+  private final ConcurrentHashMap<String, Object> taskWaitLocks =
+      new ConcurrentHashMap<String, Object>();
   private final Object caseUpdateLock = new Object();
   private final ExecutorService pool;
   private final ExecutorService batchItemPool;
@@ -166,9 +178,136 @@ public class TaskService {
   public void shutdown() {
     for (Job j : jobs.values()) {
       j.stop = true;
+      notifyTaskWaiters(j.uid);
+    }
+    for (String taskId : taskWaitLocks.keySet()) {
+      notifyTaskWaiters(taskId);
     }
     pool.shutdownNow();
     batchItemPool.shutdownNow();
+  }
+
+  public JsonObject getTask(String taskId) {
+    return find(taskId).snapshot();
+  }
+
+  /**
+   * 事件驱动等待任务进入终态或超时（无忙轮询），返回与 getTask(taskId) 一致的最新任务快照。
+   */
+  public JsonObject waitForTask(String taskId, long waitMs) {
+    Job j = find(taskId);
+    if (waitMs <= 0L || isJobTerminal(j)) {
+      return j.snapshot();
+    }
+    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+    Object lock = getTaskWaitLock(j.uid);
+    synchronized (lock) {
+      while (!isJobTerminal(j)) {
+        if (jobs.get(j.uid) != j) {
+          break;
+        }
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L) {
+          break;
+        }
+        long waitMillis = remainingNanos / 1_000_000L;
+        int waitNanos = (int) (remainingNanos % 1_000_000L);
+        if (waitMillis == 0L && waitNanos == 0) {
+          break;
+        }
+        try {
+          lock.wait(waitMillis, waitNanos);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          break;
+        }
+      }
+    }
+    return j.snapshot();
+  }
+
+  /**
+   * 按单调递增日志游标增量拉取任务日志，返回 {logs, cursor, nextCursor, totalLogs, droppedBefore}。
+   */
+  public JsonObject getTaskLogsSince(String taskId, int cursor) {
+    return find(taskId).logsSince(cursor);
+  }
+
+  /**
+   * 列出最近异步任务摘要（支持按类型过滤与上限控制）。
+   */
+  public JsonObject listTasksSummary(String type, int limit) {
+    String normalizedType = normalizeTaskTypeFilter(type);
+    int safeLimit = limit <= 0 ? 20 : Math.min(limit, 100);
+    List<Job> sorted = new ArrayList<Job>(jobs.values());
+    Collections.sort(
+        sorted,
+        new Comparator<Job>() {
+          @Override
+          public int compare(Job a, Job b) {
+            return Long.compare(a.epoch(), b.epoch()) * -1;
+          }
+        });
+    int total = 0;
+    JsonArray items = new JsonArray();
+    for (Job j : sorted) {
+      JsonObject snap = j.snapshot();
+      if (normalizedType != null && !normalizedType.equals(s(snap, "type"))) {
+        continue;
+      }
+      total++;
+      if (items.size() < safeLimit) {
+        items.add(snap);
+      }
+    }
+    return jo(
+        "total",
+        total,
+        "limit",
+        safeLimit,
+        "hasMore",
+        items.size() < total,
+        "items",
+        items);
+  }
+
+  /**
+   * 供 MCP start_batch_task 调用的异步批量任务入口（强制禁用自动提交写操作），
+   * 返回 {taskId, batchId, type, state, total, name}。
+   */
+  public JsonObject startMcpBatchTask(String type, JsonObject request) throws Exception {
+    String normalizedType = normalizeMcpBatchType(type);
+    JsonObject req = request == null ? new JsonObject() : request.deepCopy();
+    if (arr(req, "ids").size() == 0 && arr(req, "caseIds").size() > 0) {
+      req.add("ids", arr(req, "caseIds").deepCopy());
+    }
+    req.addProperty("confirmWrite", false);
+    req.addProperty("commit", false);
+
+    JsonObject snap = startTask(normalizedType, req);
+    String taskId = s(snap, "id");
+    String batchId = "执行".equals(normalizedType) ? taskId : "";
+    if ("执行".equals(normalizedType) && !taskId.isEmpty()) {
+      String customName = s(req, "batchName").trim();
+      String customNote = s(req, "note").trim();
+      if (!customName.isEmpty() || !customNote.isEmpty()) {
+        String effectiveName = customName.isEmpty() ? s(snap, "name") : customName;
+        stateService.updateBatch(taskId, effectiveName, customNote);
+      }
+    }
+    return jo(
+        "taskId",
+        taskId,
+        "batchId",
+        batchId,
+        "type",
+        normalizedType,
+        "state",
+        s(snap, "state"),
+        "total",
+        n(snap, "total", 0),
+        "name",
+        s(snap, "name"));
   }
 
   public JsonArray listTasks() {
@@ -296,6 +435,7 @@ public class TaskService {
         j.stop = true;
       }
     }
+    notifyTaskWaiters(j.uid);
     return j.snapshot();
   }
 
@@ -354,6 +494,8 @@ public class TaskService {
       taskMapper.deleteTaskById(j.uid);
       jobs.remove(j.uid, j);
     }
+    notifyTaskWaiters(j.uid);
+    taskWaitLocks.remove(j.uid);
   }
 
   @Transactional
@@ -398,6 +540,10 @@ public class TaskService {
             taskMapper.deleteTasksByIds(chunk);
           }
           deleted = idsToDelete.size();
+          for (String removedId : idsToDelete) {
+            notifyTaskWaiters(removedId);
+            taskWaitLocks.remove(removedId);
+          }
         } catch (RuntimeException e) {
           for (Job restored : removedJobs) {
             jobs.putIfAbsent(restored.uid, restored);
@@ -446,38 +592,49 @@ public class TaskService {
       }
     }
 
-    pool.submit(
-        new Runnable() {
-          @Override
-          public void run() {
-            // Local reference to request payload is released automatically when this worker finishes.
-            JsonObject req = requestPayload;
-            try {
-              j.set("state", "运行中");
-              persistJob(j, persistedRequestJson);
-              if ("扫描".equals(s(j.info, "type"))) {
-                scanJob(j, req, persistedRequestJson);
-              } else {
-                batchJob(j, req, persistedRequestJson);
-              }
-              j.set("state", j.stop ? "已中止" : "完成", "current", "");
-            } catch (CancellationException e) {
-              j.set("state", "已中止", "current", "");
-            } catch (Throwable e) {
-              j.set("state", "失败", "error", e.toString(), "current", "");
-              j.log(e.toString());
-            } finally {
-              synchronized (j) {
-                j.active = false;
-                try {
-                  persistJob(j, persistedRequestJson);
-                } catch (Exception e) {
-                  j.set("state", "保存失败", "error", e.toString());
+    try {
+      pool.submit(
+          new Runnable() {
+            @Override
+            public void run() {
+              // Local reference to request payload is released automatically when this worker finishes.
+              JsonObject req = requestPayload;
+              try {
+                j.set("state", "运行中");
+                persistJob(j, persistedRequestJson);
+                notifyTaskWaiters(j.uid);
+                if ("扫描".equals(s(j.info, "type"))) {
+                  scanJob(j, req, persistedRequestJson);
+                } else {
+                  batchJob(j, req, persistedRequestJson);
                 }
+                j.set("state", j.stop ? "已中止" : "完成", "current", "");
+              } catch (CancellationException e) {
+                j.set("state", "已中止", "current", "");
+              } catch (Throwable e) {
+                j.set("state", "失败", "error", e.toString(), "current", "");
+                j.log(e.toString());
+              } finally {
+                synchronized (j) {
+                  j.active = false;
+                  try {
+                    persistJob(j, persistedRequestJson);
+                  } catch (Exception e) {
+                    j.set("state", "保存失败", "error", e.toString());
+                  }
+                }
+                notifyTaskWaiters(j.uid);
               }
             }
-          }
-        });
+          });
+    } catch (RuntimeException e) {
+      synchronized (j) {
+        j.active = false;
+        j.set("state", "失败", "error", e.toString());
+      }
+      notifyTaskWaiters(j.uid);
+      throw e;
+    }
   }
 
   private void scanJob(final Job j, JsonObject q, String persistedRequestJson) throws Exception {
@@ -890,6 +1047,7 @@ public class TaskService {
         runCase.addProperty("confirmWrite", b(q, "confirmWrite"));
         runCase.addProperty("commit", !b(q, "autoSample") && b(q, "commit"));
         runCase.addProperty("confirmRisk", false);
+        applyBatchCompareOptions(runCase, q);
         String why = sqlExecutionEngine.batchSkipReason(runCase);
         if (!why.isEmpty()) {
           j.tally("skipped");
@@ -984,6 +1142,106 @@ public class TaskService {
     return j;
   }
 
+  private Object getTaskWaitLock(String taskId) {
+    Object existing = taskWaitLocks.get(taskId);
+    if (existing != null) {
+      return existing;
+    }
+    Object created = new Object();
+    Object raced = taskWaitLocks.putIfAbsent(taskId, created);
+    return raced != null ? raced : created;
+  }
+
+  private void notifyTaskWaiters(String taskId) {
+    if (taskId == null || taskId.isEmpty()) {
+      return;
+    }
+    Object lock = taskWaitLocks.get(taskId);
+    if (lock != null) {
+      synchronized (lock) {
+        lock.notifyAll();
+      }
+    }
+  }
+
+  private static boolean isJobTerminal(Job j) {
+    synchronized (j) {
+      if (j.active) {
+        return false;
+      }
+      return !ACTIVE_STATES.contains(s(j.info, "state"));
+    }
+  }
+
+  private static String normalizeTaskTypeFilter(String type) {
+    if (type == null) {
+      return null;
+    }
+    String trimmed = type.trim();
+    if (trimmed.isEmpty() || "all".equalsIgnoreCase(trimmed)) {
+      return null;
+    }
+    if (ALLOWED_TYPES.contains(trimmed)) {
+      return trimmed;
+    }
+    String lower = trimmed.toLowerCase(Locale.ROOT);
+    if ("scan".equals(lower)) {
+      return "扫描";
+    }
+    if ("exec".equals(lower)
+        || "execute".equals(lower)
+        || "run".equals(lower)
+        || "select".equals(lower)
+        || "batch_exec".equals(lower)
+        || "batch_run".equals(lower)) {
+      return "执行";
+    }
+    if ("param".equals(lower)
+        || "params".equals(lower)
+        || "sample".equals(lower)
+        || "generate".equals(lower)
+        || "batch_param".equals(lower)) {
+      return "参数";
+    }
+    return trimmed;
+  }
+
+  private static String normalizeMcpBatchType(String type) {
+    String normalized = normalizeTaskTypeFilter(type);
+    require(
+        "执行".equals(normalized) || "参数".equals(normalized),
+        "批量任务类型仅支持 执行/参数 (exec/param)");
+    return normalized;
+  }
+
+  private static void applyBatchCompareOptions(JsonObject target, JsonObject src) {
+    if (target == null || src == null) {
+      return;
+    }
+    JsonObject merged =
+        (target.has("compareOptions") && target.get("compareOptions").isJsonObject())
+            ? obj(target, "compareOptions").deepCopy()
+            : new JsonObject();
+    if (src.has("compareOptions") && src.get("compareOptions").isJsonObject()) {
+      JsonObject co = src.getAsJsonObject("compareOptions");
+      for (String key : COMPARE_OPTION_KEYS) {
+        if (co.has(key) && !co.get(key).isJsonNull()) {
+          merged.add(key, co.get(key).deepCopy());
+          target.add(key, co.get(key).deepCopy());
+        }
+      }
+    }
+    for (String key : COMPARE_OPTION_KEYS) {
+      if (src.has(key) && !src.get(key).isJsonNull()) {
+        merged.add(key, src.get(key).deepCopy());
+        target.add(key, src.get(key).deepCopy());
+      }
+    }
+    if (merged.size() > 0) {
+      target.add("compareOptions", merged);
+    }
+  }
+
   private static final class Job {
     final JsonObject info;
     final String uid;
@@ -992,10 +1250,12 @@ public class TaskService {
     volatile boolean active;
     long lastPersistMs;
     int dirtyCount;
+    int logBaseIndex;
 
     Job(JsonObject o) {
       this.info = o;
       this.uid = s(o, "id");
+      this.logBaseIndex = Math.max(0, n(o, "logBaseIndex", 0));
       for (JsonElement el : arr(o, "done")) {
         if (el != null && el.isJsonPrimitive()) {
           this.doneSet.add(el.getAsString());
@@ -1017,7 +1277,10 @@ public class TaskService {
       JsonObject q = new JsonObject();
       for (Map.Entry<String, JsonElement> e : info.entrySet()) {
         String k = e.getKey();
-        if (!"request".equals(k) && !"done".equals(k) && !"log".equals(k)) {
+        if (!"request".equals(k)
+            && !"done".equals(k)
+            && !"log".equals(k)
+            && !"logBaseIndex".equals(k)) {
           q.add(k, e.getValue().deepCopy());
         }
       }
@@ -1037,9 +1300,11 @@ public class TaskService {
         info.add("log", l);
       }
       l.add(now() + "  " + msg);
-      while (l.size() > 100) {
+      while (l.size() > MAX_JOB_LOGS) {
         l.remove(0);
+        logBaseIndex++;
       }
+      info.addProperty("logBaseIndex", logBaseIndex);
     }
 
     void check() {
@@ -1071,6 +1336,33 @@ public class TaskService {
 
     synchronized JsonObject logs() {
       return jo("log", arr(info, "log").deepCopy(), "task", snapshot());
+    }
+
+    synchronized JsonObject logsSince(int cursor) {
+      JsonArray l = arr(info, "log");
+      int size = l.size();
+      int base = Math.max(0, logBaseIndex);
+      int totalLogs = base + size;
+      int requested = Math.max(0, cursor);
+      int effectiveCursor = Math.min(Math.max(requested, base), totalLogs);
+      JsonArray outLogs = new JsonArray();
+      if (effectiveCursor < totalLogs) {
+        int localStart = effectiveCursor - base;
+        for (int i = localStart; i < size; i++) {
+          outLogs.add(l.get(i).deepCopy());
+        }
+      }
+      return jo(
+          "logs",
+          outLogs,
+          "cursor",
+          effectiveCursor,
+          "nextCursor",
+          totalLogs,
+          "totalLogs",
+          totalLogs,
+          "droppedBefore",
+          base);
     }
   }
 }

@@ -1,0 +1,235 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.dbmigration.tester.mapper.McpAuditLogMapper">
+
+    <resultMap id="toolAggregateMap" type="java.util.LinkedHashMap">
+        <result column="tool" property="tool" javaType="java.lang.String"/>
+        <result column="calls" property="calls" javaType="java.lang.Long"/>
+        <result column="ok_count" property="okCount" javaType="java.lang.Long"/>
+        <result column="soft_fail_count" property="softFailCount" javaType="java.lang.Long"/>
+        <result column="error_count" property="errorCount" javaType="java.lang.Long"/>
+        <result column="truncated_count" property="truncatedCount" javaType="java.lang.Long"/>
+        <result column="fallback_count" property="fallbackCount" javaType="java.lang.Long"/>
+        <result column="total_response_chars" property="totalResponseChars" javaType="java.lang.Long"/>
+        <result column="total_tokens" property="totalTokens" javaType="java.lang.Long"/>
+        <result column="avg_response_chars" property="avgResponseChars" javaType="java.lang.Double"/>
+        <result column="avg_ms" property="avgMs" javaType="java.lang.Double"/>
+        <result column="max_ms" property="maxMs" javaType="java.lang.Long"/>
+        <result column="cache_hits" property="cacheHits" javaType="java.lang.Long"/>
+        <result column="last_called_at" property="lastCalledAt" javaType="java.lang.String"/>
+    </resultMap>
+
+    <resultMap id="auditSummaryMap" type="java.util.LinkedHashMap">
+        <result column="total" property="total" javaType="java.lang.Long"/>
+        <result column="ok_count" property="okCount" javaType="java.lang.Long"/>
+        <result column="soft_fail_count" property="softFailCount" javaType="java.lang.Long"/>
+        <result column="error_count" property="errorCount" javaType="java.lang.Long"/>
+        <result column="truncated_count" property="truncatedCount" javaType="java.lang.Long"/>
+        <result column="fallback_count" property="fallbackCount" javaType="java.lang.Long"/>
+        <result column="total_response_chars" property="totalResponseChars" javaType="java.lang.Long"/>
+        <result column="total_tokens" property="totalTokens" javaType="java.lang.Long"/>
+        <result column="avg_ms" property="avgMs" javaType="java.lang.Double"/>
+        <result column="max_ms" property="maxMs" javaType="java.lang.Long"/>
+        <result column="cache_hits" property="cacheHits" javaType="java.lang.Long"/>
+        <result column="last_called_at" property="lastCalledAt" javaType="java.lang.String"/>
+    </resultMap>
+
+    <sql id="auditColumns">
+        seq, created_at, tool, status, ok, ms,
+        response_chars, raw_chars, budget_chars, approx_tokens,
+        truncated, fallback_used, omitted_items, cache_hit,
+        client_ip, protocol_version, args_summary,
+        error_code, error_category, error_message
+    </sql>
+
+    <sql id="auditFilterWhere">
+        <where>
+            <if test="tool != null and tool != ''">
+                AND LOWER(tool) = LOWER(#{tool})
+            </if>
+            <if test="status != null and status != ''">
+                AND LOWER(status) = LOWER(#{status})
+            </if>
+            <if test="keyword != null and keyword != ''">
+                AND (
+                    LOWER(COALESCE(tool, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                    OR LOWER(COALESCE(args_summary, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                    OR LOWER(COALESCE(error_code, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                    OR LOWER(COALESCE(error_category, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                    OR LOWER(COALESCE(error_message, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                )
+            </if>
+            <if test="minMs != null">
+                AND ms &gt;= #{minMs}
+            </if>
+            <if test="truncatedOnly != null and truncatedOnly">
+                AND truncated = TRUE
+            </if>
+        </where>
+    </sql>
+
+    <insert id="insert" parameterType="com.dbmigration.tester.model.McpAuditLogEntity"
+            useGeneratedKeys="true" keyProperty="seq" keyColumn="seq">
+        INSERT INTO mcp_audit_log (
+            created_at, tool, status, ok, ms,
+            response_chars, raw_chars, budget_chars, approx_tokens,
+            truncated, fallback_used, omitted_items, cache_hit,
+            client_ip, protocol_version, args_summary,
+            error_code, error_category, error_message
+        )
+        VALUES (
+            #{createdAt}, #{tool}, #{status}, #{ok,jdbcType=BOOLEAN}, #{ms,jdbcType=BIGINT},
+            #{responseChars,jdbcType=INTEGER}, #{rawChars,jdbcType=INTEGER},
+            #{budgetChars,jdbcType=INTEGER}, #{approxTokens,jdbcType=INTEGER},
+            #{truncated,jdbcType=BOOLEAN}, #{fallbackUsed,jdbcType=BOOLEAN},
+            #{omittedItems,jdbcType=INTEGER}, #{cacheHit,jdbcType=BOOLEAN},
+            #{clientIp,jdbcType=VARCHAR}, #{protocolVersion,jdbcType=VARCHAR},
+            #{argsSummary,jdbcType=VARCHAR}, #{errorCode,jdbcType=VARCHAR},
+            #{errorCategory,jdbcType=VARCHAR}, #{errorMessage,jdbcType=VARCHAR}
+        )
+    </insert>
+
+    <insert id="insertBatch">
+        INSERT INTO mcp_audit_log (
+            created_at, tool, status, ok, ms,
+            response_chars, raw_chars, budget_chars, approx_tokens,
+            truncated, fallback_used, omitted_items, cache_hit,
+            client_ip, protocol_version, args_summary,
+            error_code, error_category, error_message
+        )
+        VALUES
+        <foreach collection="list" item="item" separator=",">
+            (
+                #{item.createdAt}, #{item.tool}, #{item.status},
+                #{item.ok,jdbcType=BOOLEAN}, #{item.ms,jdbcType=BIGINT},
+                #{item.responseChars,jdbcType=INTEGER}, #{item.rawChars,jdbcType=INTEGER},
+                #{item.budgetChars,jdbcType=INTEGER}, #{item.approxTokens,jdbcType=INTEGER},
+                #{item.truncated,jdbcType=BOOLEAN}, #{item.fallbackUsed,jdbcType=BOOLEAN},
+                #{item.omittedItems,jdbcType=INTEGER}, #{item.cacheHit,jdbcType=BOOLEAN},
+                #{item.clientIp,jdbcType=VARCHAR}, #{item.protocolVersion,jdbcType=VARCHAR},
+                #{item.argsSummary,jdbcType=VARCHAR}, #{item.errorCode,jdbcType=VARCHAR},
+                #{item.errorCategory,jdbcType=VARCHAR}, #{item.errorMessage,jdbcType=VARCHAR}
+            )
+        </foreach>
+    </insert>
+
+    <select id="query" resultType="com.dbmigration.tester.model.McpAuditLogEntity">
+        SELECT <include refid="auditColumns"/>
+        FROM mcp_audit_log
+        <include refid="auditFilterWhere"/>
+        ORDER BY
+        <choose>
+            <when test="sortBy == 'ms'">
+                ms
+                <choose>
+                    <when test="sortDir != null and sortDir.equalsIgnoreCase('asc')">ASC</when>
+                    <otherwise>DESC</otherwise>
+                </choose>
+                , seq DESC
+            </when>
+            <when test="sortBy == 'responseChars' or sortBy == 'response_chars'">
+                response_chars
+                <choose>
+                    <when test="sortDir != null and sortDir.equalsIgnoreCase('asc')">ASC</when>
+                    <otherwise>DESC</otherwise>
+                </choose>
+                , seq DESC
+            </when>
+            <when test="sortBy == 'rawChars' or sortBy == 'raw_chars'">
+                raw_chars
+                <choose>
+                    <when test="sortDir != null and sortDir.equalsIgnoreCase('asc')">ASC</when>
+                    <otherwise>DESC</otherwise>
+                </choose>
+                , seq DESC
+            </when>
+            <when test="sortBy == 'approxTokens' or sortBy == 'approx_tokens'">
+                approx_tokens
+                <choose>
+                    <when test="sortDir != null and sortDir.equalsIgnoreCase('asc')">ASC</when>
+                    <otherwise>DESC</otherwise>
+                </choose>
+                , seq DESC
+            </when>
+            <otherwise>
+                seq
+                <choose>
+                    <when test="sortDir != null and sortDir.equalsIgnoreCase('asc')">ASC</when>
+                    <otherwise>DESC</otherwise>
+                </choose>
+            </otherwise>
+        </choose>
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="count" resultType="long">
+        SELECT COUNT(*)
+        FROM mcp_audit_log
+        <include refid="auditFilterWhere"/>
+    </select>
+
+    <select id="aggregateByTool" resultMap="toolAggregateMap">
+        SELECT
+            tool,
+            COUNT(*) AS calls,
+            COALESCE(SUM(CASE WHEN LOWER(status) = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+            COALESCE(SUM(CASE WHEN LOWER(status) IN ('soft_fail', 'softfail', 'soft-fail', 'partial') THEN 1 ELSE 0 END), 0) AS soft_fail_count,
+            COALESCE(SUM(CASE WHEN LOWER(status) = 'error' OR (LOWER(status) NOT IN ('ok', 'soft_fail', 'softfail', 'soft-fail', 'partial') AND ok = FALSE) THEN 1 ELSE 0 END), 0) AS error_count,
+            COALESCE(SUM(CASE WHEN truncated = TRUE THEN 1 ELSE 0 END), 0) AS truncated_count,
+            COALESCE(SUM(CASE WHEN fallback_used = TRUE THEN 1 ELSE 0 END), 0) AS fallback_count,
+            COALESCE(SUM(CAST(response_chars AS BIGINT)), 0) AS total_response_chars,
+            COALESCE(SUM(CAST(approx_tokens AS BIGINT)), 0) AS total_tokens,
+            ROUND(COALESCE(AVG(CAST(response_chars AS DOUBLE)), 0), 2) AS avg_response_chars,
+            ROUND(COALESCE(AVG(CAST(ms AS DOUBLE)), 0), 2) AS avg_ms,
+            COALESCE(MAX(ms), 0) AS max_ms,
+            COALESCE(SUM(CASE WHEN cache_hit = TRUE THEN 1 ELSE 0 END), 0) AS cache_hits,
+            COALESCE(MAX(created_at), '') AS last_called_at
+        FROM mcp_audit_log
+        GROUP BY tool
+        ORDER BY total_tokens DESC, calls DESC, tool ASC
+    </select>
+
+    <select id="summaryStats" resultMap="auditSummaryMap">
+        SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN LOWER(status) = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+            COALESCE(SUM(CASE WHEN LOWER(status) IN ('soft_fail', 'softfail', 'soft-fail', 'partial') THEN 1 ELSE 0 END), 0) AS soft_fail_count,
+            COALESCE(SUM(CASE WHEN LOWER(status) = 'error' OR (LOWER(status) NOT IN ('ok', 'soft_fail', 'softfail', 'soft-fail', 'partial') AND ok = FALSE) THEN 1 ELSE 0 END), 0) AS error_count,
+            COALESCE(SUM(CASE WHEN truncated = TRUE THEN 1 ELSE 0 END), 0) AS truncated_count,
+            COALESCE(SUM(CASE WHEN fallback_used = TRUE THEN 1 ELSE 0 END), 0) AS fallback_count,
+            COALESCE(SUM(CAST(response_chars AS BIGINT)), 0) AS total_response_chars,
+            COALESCE(SUM(CAST(approx_tokens AS BIGINT)), 0) AS total_tokens,
+            ROUND(COALESCE(AVG(CAST(ms AS DOUBLE)), 0), 2) AS avg_ms,
+            COALESCE(MAX(ms), 0) AS max_ms,
+            COALESCE(SUM(CASE WHEN cache_hit = TRUE THEN 1 ELSE 0 END), 0) AS cache_hits,
+            COALESCE(MAX(created_at), '') AS last_called_at
+        FROM mcp_audit_log
+    </select>
+
+    <delete id="pruneKeepLatest">
+        <choose>
+            <when test="keepCount &lt;= 0">
+                DELETE FROM mcp_audit_log
+            </when>
+            <otherwise>
+                DELETE FROM mcp_audit_log
+                WHERE seq NOT IN (
+                    SELECT seq FROM mcp_audit_log
+                    ORDER BY seq DESC
+                    LIMIT #{keepCount}
+                )
+            </otherwise>
+        </choose>
+    </delete>
+
+    <delete id="deleteAll">
+        DELETE FROM mcp_audit_log
+    </delete>
+
+    <select id="countAll" resultType="long">
+        SELECT COUNT(*)
+        FROM mcp_audit_log
+    </select>
+
+</mapper>

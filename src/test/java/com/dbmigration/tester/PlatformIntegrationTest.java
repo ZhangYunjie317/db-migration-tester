@@ -645,7 +645,7 @@ class PlatformIntegrationTest {
         JsonObject mcpResult = obj(parse(mcpResp.getBody()), "result");
         assertEquals("0.9.0", s(obj(mcpResult, "serverInfo"), "version"));
 
-        // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 200
+        // 9b. Malformed JSON -> JSON-RPC -32700 with id:null; GET -> 405 Allow; DELETE -> 204 NO_CONTENT
         ResponseEntity<String> parseErrResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
@@ -664,9 +664,9 @@ class PlatformIntegrationTest {
 
         ResponseEntity<String> delMcpResp =
                 restTemplate.exchange(baseUrl() + "/mcp", HttpMethod.DELETE, new HttpEntity<String>(mcpHeaders), String.class);
-        assertEquals(HttpStatus.OK, delMcpResp.getStatusCode());
+        assertEquals(HttpStatus.NO_CONTENT, delMcpResp.getStatusCode());
 
-        // 9c. tools/list returns 19 compact tools by default (21 when compactCatalog=false) with annotations
+        // 9c. tools/list returns 21 compact core tools by default (26 when compactCatalog=false) with annotations
         ResponseEntity<String> listToolsResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
@@ -674,20 +674,20 @@ class PlatformIntegrationTest {
                         new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 2, "method", "tools/list")), mcpHeaders),
                         String.class);
         JsonArray toolsArr = arr(obj(parse(listToolsResp.getBody()), "result"), "tools");
-        assertEquals(20, toolsArr.size());
+        assertEquals(21, toolsArr.size());
         assertTrue(toolsArr.get(0).getAsJsonObject().has("annotations"));
         int compactLen = listToolsResp.getBody().length();
 
         JsonObject fullCatSettings = postApi("mcp/settings", jo("compactCatalog", false));
         assertFalse(b(fullCatSettings, "compactCatalog"));
-        assertEquals(22, n(obj(fullCatSettings, "catalogStats"), "exposedTools", 0));
+        assertEquals(26, n(obj(fullCatSettings, "catalogStats"), "exposedTools", 0));
         ResponseEntity<String> fullToolsResp =
                 restTemplate.exchange(
                         baseUrl() + "/mcp",
                         HttpMethod.POST,
                         new HttpEntity<String>(G.toJson(jo("jsonrpc", "2.0", "id", 21, "method", "tools/list")), mcpHeaders),
                         String.class);
-        assertEquals(22, arr(obj(parse(fullToolsResp.getBody()), "result"), "tools").size());
+        assertEquals(26, arr(obj(parse(fullToolsResp.getBody()), "result"), "tools").size());
         assertTrue(compactLen < fullToolsResp.getBody().length());
         postApi("mcp/settings", jo("compactCatalog", true));
 
@@ -714,7 +714,13 @@ class PlatformIntegrationTest {
         JsonObject detailRes = callMcpTool(mcpHeaders, "get_case_detail", jo("caseId", s(pendingCase, "id")));
         assertEquals("mapper/UserMapper.xml", s(detailRes, "path"));
         assertTrue(arr(detailRes, "tables").size() >= 1);
-        assertTrue(s(detailRes, "oldScript").contains("SELECT id, name FROM users"));
+        assertEquals("diff", s(detailRes, "sqlView"));
+        assertTrue(b(detailRes, "scriptsIdentical"));
+        assertTrue(s(detailRes, "sql").contains("SELECT id, name FROM users"));
+
+        JsonObject detailFullSql =
+                callMcpTool(mcpHeaders, "get_case_detail", jo("caseId", s(pendingCase, "id"), "sqlView", "full"));
+        assertTrue(s(detailFullSql, "oldScript").contains("SELECT id, name FROM users"));
 
         // Add an extra column in GaussSim to verify diff-first table metadata
         try (Connection c2 = DriverManager.getConnection(gauUrl, "sa", "");
@@ -726,12 +732,19 @@ class PlatformIntegrationTest {
         assertEquals(1, arr(metaDiff, "onlyInGauss").size());
         assertTrue(arr(metaDiff, "commonColumns").size() >= 3);
 
-        // 9d2. get_case_detail(includeMeta=true) returns embedded tableMetadata in one round-trip
+        // 9d2. get_case_detail(includeMeta=true) defaults metaMode=referenced, and supports metaMode=diff
         JsonObject detailWithMeta =
                 callMcpTool(mcpHeaders, "get_case_detail", jo("caseId", s(pendingCase, "id"), "includeMeta", true));
         assertTrue(detailWithMeta.has("tableMetadata"));
-        assertEquals("diff", s(obj(detailWithMeta, "tableMetadata"), "mode"));
-        assertEquals(1, arr(obj(detailWithMeta, "tableMetadata"), "onlyInGauss").size());
+        assertEquals("referenced", s(obj(detailWithMeta, "tableMetadata"), "mode"));
+        assertTrue(arr(obj(detailWithMeta, "tableMetadata"), "referencedColumns").size() >= 2);
+        JsonObject detailWithMetaDiff =
+                callMcpTool(
+                        mcpHeaders,
+                        "get_case_detail",
+                        jo("caseId", s(pendingCase, "id"), "includeMeta", true, "metaMode", "diff"));
+        assertEquals("diff", s(obj(detailWithMetaDiff, "tableMetadata"), "mode"));
+        assertEquals(1, arr(obj(detailWithMetaDiff, "tableMetadata"), "onlyInGauss").size());
 
         // 9d3. compare_ad_hoc_sql runs SELECT rewrite in memory without polluting runs table
         int runsCountBeforeSandbox = stateService.listItems("runs").size();
@@ -855,8 +868,15 @@ class PlatformIntegrationTest {
         assertEquals(1, n(batchRunRes, "passed", 0));
         assertEquals(1, n(batchRunRes, "review", 0));
 
-        // 9f. analyze_failed_cases returns summaryByCategory + diffSamples for instant AI root-cause diagnosis
-        JsonObject failAnalysis = callMcpTool(mcpHeaders, "analyze_failed_cases", jo("limit", 10));
+        // 9f. analyze_failed_cases defaults to view="clusters" and supports view="items" with diffSamples
+        JsonObject failClusters = callMcpTool(mcpHeaders, "analyze_failed_cases", jo("limit", 10));
+        assertEquals("clusters", s(failClusters, "view"));
+        assertTrue(obj(failClusters, "summaryByCategory").size() >= 1);
+        assertTrue(arr(failClusters, "clusters").size() >= 1);
+
+        JsonObject failAnalysis =
+                callMcpTool(mcpHeaders, "analyze_failed_cases", jo("view", "items", "limit", 10));
+        assertEquals("items", s(failAnalysis, "view"));
         assertTrue(obj(failAnalysis, "summaryByCategory").size() >= 1);
         assertTrue(arr(failAnalysis, "items").size() >= 1);
         String failJson = G_COMPACT.toJson(failAnalysis);
@@ -969,19 +989,25 @@ class PlatformIntegrationTest {
         assertTrue(commits.size() >= 1);
         assertTrue(commits.get(0).getAsJsonObject().has("parents"));
 
-        // 11b. MCP list_git_commits tool works end-to-end against real local repo (including trimmed repo name)
+        // 11b. MCP list_git_commits defaults includeBranches=false and returns branches when includeBranches=true
         stateService.saveItem(
                 "repos",
                 jo("name", "  it-git-svc  ", "project", "demo", "path", gitRepoPath, "source", s(s1, "id"), "target", s(s2, "id")));
         JsonObject mcpGitCommits =
                 callMcpTool(mcpHeaders, "list_git_commits", jo("service", "it-git-svc", "limit", 5));
         assertEquals("it-git-svc", s(mcpGitCommits, "service"));
-        assertTrue(arr(mcpGitCommits, "branches").size() >= 1);
+        assertFalse(mcpGitCommits.has("branches"), "Default list_git_commits must omit branches to save tokens");
         assertTrue(arr(mcpGitCommits, "commits").size() >= 1);
         assertFalse(s(arr(mcpGitCommits, "commits").get(0).getAsJsonObject(), "shortId").isEmpty());
         assertTrue(
                 s(arr(mcpGitCommits, "commits").get(0).getAsJsonObject(), "time").endsWith("Z"),
                 "MCP commit time should be ISO-8601 UTC");
+        JsonObject mcpGitWithBranches =
+                callMcpTool(
+                        mcpHeaders,
+                        "list_git_commits",
+                        jo("service", "it-git-svc", "limit", 5, "includeBranches", true));
+        assertTrue(arr(mcpGitWithBranches, "branches").size() >= 1);
 
         // 12. Open POST to /api/cleanup
         int runsBeforeCleanup = stateService.listItems("runs").size();
@@ -998,7 +1024,7 @@ class PlatformIntegrationTest {
         assertTrue(n(sysInfo, "threadCount", 0) > 0);
         assertTrue(n(obj(sysInfo, "poolSummary"), "poolCount", 0) >= 1);
         assertTrue(sysInfo.has("caches") && sysInfo.get("caches").isJsonObject());
-        assertEquals(20, n(obj(sysInfo, "caches"), "mcpCatalogTools", 0));
+        assertEquals(21, n(obj(sysInfo, "caches"), "mcpCatalogTools", 0));
         assertTrue(b(obj(sysInfo, "caches"), "mcpCompactCatalog"));
 
         JsonObject poolsSnap = postApi("system/pools", new JsonObject());

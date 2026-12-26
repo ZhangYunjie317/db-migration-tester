@@ -14,6 +14,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -31,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,11 +50,19 @@ public class JdbcConnectionManager {
   public static final String BUILTIN_CLASSPATH_FILE = "builtin:classpath";
   private static final Logger log = LoggerFactory.getLogger(JdbcConnectionManager.class);
   private static final int MAX_POOL_SIZE = 16;
+  private static final int MAX_ACTIVE_PER_SOURCE = MAX_POOL_SIZE;
   private static final int MAX_IDLE_PER_SOURCE = MAX_POOL_SIZE;
+  private static final long PERMIT_ACQUIRE_TIMEOUT_SEC = 5L;
   private static final long IDLE_TTL_MS = 5L * 60L * 1000L;
   private static final long VERIFY_GRACE_MS = 30L * 1000L;
   private static final long EVICT_INTERVAL_SEC = 60L;
   private static final int VALID_TIMEOUT_SEC = 3;
+  private static final Pattern DANGEROUS_DRAFT_URL_PARAM_PATTERN =
+      Pattern.compile(
+          "(?i)(?:[?&;]|^)(socketFactory|socketFactoryArg|sslfactory|sslfactoryarg"
+              + "|loggerFile|loggerLevel|authenticationPluginClassName|autoDeserialize"
+              + "|queryInterceptors|statementInterceptors|allowLoadLocalInfile"
+              + "|allowUrlInLocalInfile)\\s*=");
 
   private final DataSourceMapper dataSourceMapper;
   private final DriverMapper driverMapper;
@@ -68,6 +79,8 @@ public class JdbcConnectionManager {
       new ConcurrentHashMap<String, String>();
   private final ConcurrentHashMap<String, AtomicInteger> activeCounts =
       new ConcurrentHashMap<String, AtomicInteger>();
+  private final ConcurrentHashMap<String, Semaphore> sourceSemaphores =
+      new ConcurrentHashMap<String, Semaphore>();
   private final AtomicLong zeroRttReuseCount = new AtomicLong(0L);
   private final ScheduledExecutorService evictor;
   private final Object driverLoadLock = new Object();
@@ -110,88 +123,128 @@ public class JdbcConnectionManager {
     JsonUtil.require(ds != null, "记录不存在: sources");
     sourceToDriver.put(sourceId, ds.getDriverId());
 
-    String normalizedSchema = ds.getSchemaName() == null ? "" : ds.getSchemaName().trim();
-    AtomicLong epochCounter = getOrCreateEpoch(sourceId);
-    long capturedEpoch = epochCounter.get();
-    LinkedBlockingDeque<PooledConn> deque = getOrCreatePool(sourceId);
-
-    PooledConn pooled;
-    while ((pooled = deque.pollFirst()) != null) {
-      long now = System.currentTimeMillis();
-      long age = now - pooled.returnedAt;
-      if (age > IDLE_TTL_MS) {
-        closeQuietly(pooled.physical);
-        continue;
-      }
-      try {
-        boolean withinGrace = (now - pooled.lastVerifiedAt) <= VERIFY_GRACE_MS;
-        long verifiedAt = pooled.lastVerifiedAt;
-        if (withinGrace) {
-          if (pooled.physical.isClosed()) {
-            closeQuietly(pooled.physical);
-            continue;
-          }
-        } else {
-          if (!isHealthy(pooled.physical)) {
-            closeQuietly(pooled.physical);
-            continue;
-          }
-          verifiedAt = System.currentTimeMillis();
-        }
-
-        if (!pooled.physical.getAutoCommit()) {
-          pooled.physical.setAutoCommit(true);
-        }
-        if (pooled.physical.isReadOnly()) {
-          pooled.physical.setReadOnly(false);
-        }
-
-        String appliedSchema = pooled.appliedSchema;
-        boolean schemaMatched = normalizedSchema.equals(appliedSchema);
-        if (!schemaMatched) {
-          if (normalizedSchema.isEmpty()) {
-            closeQuietly(pooled.physical);
-            continue;
-          }
-          applySchema(pooled.physical, normalizedSchema);
-          appliedSchema = normalizedSchema;
-          verifiedAt = System.currentTimeMillis();
-        }
-
-        if (withinGrace && schemaMatched) {
-          zeroRttReuseCount.incrementAndGet();
-        }
-        return wrapConnection(
-            sourceId, pooled.physical, deque, capturedEpoch, verifiedAt, appliedSchema);
-      } catch (Throwable t) {
-        closeQuietly(pooled.physical);
-        if (t instanceof VirtualMachineError) {
-          throw (VirtualMachineError) t;
-        }
-      }
+    final Semaphore semaphore = getOrCreateSemaphore(sourceId);
+    boolean acquired;
+    try {
+      acquired = semaphore.tryAcquire(PERMIT_ACQUIRE_TIMEOUT_SEC, TimeUnit.SECONDS);
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("等待数据源连接许可被中断", ie);
+    }
+    if (!acquired) {
+      throw new IllegalStateException("数据源活跃连接已达上限，请降低并发后重试");
     }
 
-    LoadedDriver loaded = getOrLoadDriver(ds.getDriverId());
-    String jdbcUrl = ds.getUrl() == null ? "" : ds.getUrl().trim();
-    Properties props = new Properties();
-    props.setProperty("user", ds.getUsername() == null ? "" : ds.getUsername());
-    String encrypted = ds.getEncryptedPassword();
-    String password =
-        (encrypted == null || encrypted.isEmpty()) ? "" : cryptoService.decrypt(encrypted);
-    props.setProperty("password", password);
-    applyDefaultConnectTimeouts(props, jdbcUrl);
-
-    Connection physical = openPhysicalConnection(loaded.driver, jdbcUrl, props);
-    JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
+    final AtomicBoolean permitReleased = new AtomicBoolean(false);
+    boolean handedOff = false;
     try {
-      applySchema(physical, normalizedSchema);
-      long verifiedAt = System.currentTimeMillis();
-      return wrapConnection(
-          sourceId, physical, deque, capturedEpoch, verifiedAt, normalizedSchema);
-    } catch (Throwable t) {
-      closeQuietly(physical);
-      rethrowDriverThrowable(t);
-      throw new IllegalStateException(t);
+      String normalizedSchema = ds.getSchemaName() == null ? "" : ds.getSchemaName().trim();
+      AtomicLong epochCounter = getOrCreateEpoch(sourceId);
+      long capturedEpoch = epochCounter.get();
+      LinkedBlockingDeque<PooledConn> deque = getOrCreatePool(sourceId);
+
+      PooledConn pooled;
+      while ((pooled = deque.pollFirst()) != null) {
+        long now = System.currentTimeMillis();
+        long age = now - pooled.returnedAt;
+        if (age > IDLE_TTL_MS) {
+          closeQuietly(pooled.physical);
+          continue;
+        }
+        try {
+          boolean withinGrace = (now - pooled.lastVerifiedAt) <= VERIFY_GRACE_MS;
+          long verifiedAt = pooled.lastVerifiedAt;
+          if (withinGrace) {
+            if (pooled.physical.isClosed()) {
+              closeQuietly(pooled.physical);
+              continue;
+            }
+          } else {
+            if (!isHealthy(pooled.physical)) {
+              closeQuietly(pooled.physical);
+              continue;
+            }
+            verifiedAt = System.currentTimeMillis();
+          }
+
+          if (!pooled.physical.getAutoCommit()) {
+            pooled.physical.setAutoCommit(true);
+          }
+          if (pooled.physical.isReadOnly()) {
+            pooled.physical.setReadOnly(false);
+          }
+
+          String appliedSchema = pooled.appliedSchema;
+          boolean schemaMatched = normalizedSchema.equals(appliedSchema);
+          if (!schemaMatched) {
+            if (normalizedSchema.isEmpty()) {
+              closeQuietly(pooled.physical);
+              continue;
+            }
+            applySchema(pooled.physical, normalizedSchema);
+            appliedSchema = normalizedSchema;
+            verifiedAt = System.currentTimeMillis();
+          }
+
+          if (withinGrace && schemaMatched) {
+            zeroRttReuseCount.incrementAndGet();
+          }
+          Connection wrapped =
+              wrapConnection(
+                  sourceId,
+                  pooled.physical,
+                  deque,
+                  capturedEpoch,
+                  verifiedAt,
+                  appliedSchema,
+                  semaphore,
+                  permitReleased);
+          handedOff = true;
+          return wrapped;
+        } catch (Throwable t) {
+          closeQuietly(pooled.physical);
+          if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
+          }
+        }
+      }
+
+      LoadedDriver loaded = getOrLoadDriver(ds.getDriverId());
+      String jdbcUrl = ds.getUrl() == null ? "" : ds.getUrl().trim();
+      Properties props = new Properties();
+      props.setProperty("user", ds.getUsername() == null ? "" : ds.getUsername());
+      String encrypted = ds.getEncryptedPassword();
+      String password =
+          (encrypted == null || encrypted.isEmpty()) ? "" : cryptoService.decrypt(encrypted);
+      props.setProperty("password", password);
+      applyDefaultConnectTimeouts(props, jdbcUrl, resolveQueryTimeoutSeconds());
+
+      Connection physical = openPhysicalConnection(loaded.driver, jdbcUrl, props);
+      JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
+      try {
+        applySchema(physical, normalizedSchema);
+        long verifiedAt = System.currentTimeMillis();
+        Connection wrapped =
+            wrapConnection(
+                sourceId,
+                physical,
+                deque,
+                capturedEpoch,
+                verifiedAt,
+                normalizedSchema,
+                semaphore,
+                permitReleased);
+        handedOff = true;
+        return wrapped;
+      } catch (Throwable t) {
+        closeQuietly(physical);
+        rethrowDriverThrowable(t);
+        throw new IllegalStateException(t);
+      }
+    } finally {
+      if (!handedOff && permitReleased.compareAndSet(false, true)) {
+        semaphore.release();
+      }
     }
   }
 
@@ -254,6 +307,7 @@ public class JdbcConnectionManager {
         JsonUtil.require(
             sameJdbcEndpoint(existing.getUrl(), jdbcUrl),
             "连接地址或数据库类型已变更，请重新输入密码后再测试连接");
+        validateDraftUrlForStoredPassword(jdbcUrl);
         password = cryptoService.decrypt(existing.getEncryptedPassword());
       }
     }
@@ -262,7 +316,7 @@ public class JdbcConnectionManager {
     Properties props = new Properties();
     props.setProperty("user", username == null ? "" : username);
     props.setProperty("password", password);
-    applyDefaultConnectTimeouts(props, jdbcUrl);
+    applyDefaultConnectTimeouts(props, jdbcUrl, resolveQueryTimeoutSeconds());
 
     Connection physical = openPhysicalConnection(loaded.driver, jdbcUrl, props);
     JsonUtil.require(physical != null, "驱动不接受 JDBC URL");
@@ -299,8 +353,24 @@ public class JdbcConnectionManager {
     return MAX_IDLE_PER_SOURCE;
   }
 
+  public int getMaxActivePerSource() {
+    return MAX_ACTIVE_PER_SOURCE;
+  }
+
+  public int getAvailablePermits(String sourceId) {
+    if (sourceId == null) {
+      return MAX_ACTIVE_PER_SOURCE;
+    }
+    Semaphore sem = sourceSemaphores.get(sourceId);
+    return sem == null ? MAX_ACTIVE_PER_SOURCE : sem.availablePermits();
+  }
+
   public long getIdleTtlMs() {
     return IDLE_TTL_MS;
+  }
+
+  public Map<String, PoolStats> poolStats() {
+    return snapshotPools();
   }
 
   public Map<String, PoolStats> snapshotPools() {
@@ -313,7 +383,19 @@ public class JdbcConnectionManager {
       int idle = deque == null ? 0 : deque.size();
       int active = activeCounter == null ? 0 : Math.max(0, activeCounter.get());
       if (deque != null || active > 0) {
-        out.put(sid, new PoolStats(true, active, idle, active + idle, MAX_IDLE_PER_SOURCE, IDLE_TTL_MS));
+        Semaphore sem = sourceSemaphores.get(sid);
+        int avail = sem == null ? MAX_ACTIVE_PER_SOURCE : sem.availablePermits();
+        out.put(
+            sid,
+            new PoolStats(
+                true,
+                active,
+                idle,
+                active + idle,
+                MAX_IDLE_PER_SOURCE,
+                IDLE_TTL_MS,
+                MAX_ACTIVE_PER_SOURCE,
+                avail));
       }
     }
     return out;
@@ -326,6 +408,8 @@ public class JdbcConnectionManager {
     public final int totalConnections;
     public final int maxPoolSize;
     public final long idleTtlMs;
+    public final int maxActivePerSource;
+    public final int availablePermits;
 
     public PoolStats(
         boolean initialized,
@@ -334,12 +418,34 @@ public class JdbcConnectionManager {
         int totalConnections,
         int maxPoolSize,
         long idleTtlMs) {
+      this(
+          initialized,
+          activeConnections,
+          idleConnections,
+          totalConnections,
+          maxPoolSize,
+          idleTtlMs,
+          MAX_ACTIVE_PER_SOURCE,
+          Math.max(0, MAX_ACTIVE_PER_SOURCE - activeConnections));
+    }
+
+    public PoolStats(
+        boolean initialized,
+        int activeConnections,
+        int idleConnections,
+        int totalConnections,
+        int maxPoolSize,
+        long idleTtlMs,
+        int maxActivePerSource,
+        int availablePermits) {
       this.initialized = initialized;
       this.activeConnections = activeConnections;
       this.idleConnections = idleConnections;
       this.totalConnections = totalConnections;
       this.maxPoolSize = maxPoolSize;
       this.idleTtlMs = idleTtlMs;
+      this.maxActivePerSource = maxActivePerSource;
+      this.availablePermits = availablePermits;
     }
   }
 
@@ -545,9 +651,18 @@ public class JdbcConnectionManager {
     String name = oracle || h2 ? schema.toUpperCase(java.util.Locale.ROOT)
         : schema.toLowerCase(java.util.Locale.ROOT);
     try (java.sql.Statement st = c.createStatement()) {
-      String prefix = oracle ? "ALTER SESSION SET CURRENT_SCHEMA = "
-          : h2 ? "SET SCHEMA " : "SET search_path TO ";
-      st.execute(prefix + "\"" + name + "\"");
+      String sql;
+      if (oracle) {
+        sql = "ALTER SESSION SET CURRENT_SCHEMA = \"" + name + "\"";
+      } else if (h2) {
+        sql = "SET SCHEMA \"" + name + "\"";
+      } else {
+        sql =
+            "public".equals(name)
+                ? "SET search_path TO \"public\""
+                : "SET search_path TO \"" + name + "\", public";
+      }
+      st.execute(sql);
       // GaussDB can accept a search path even when the schema is inaccessible.
       String check = oracle ? "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL"
           : "SELECT CURRENT_SCHEMA";
@@ -559,14 +674,46 @@ public class JdbcConnectionManager {
     }
   }
 
-  private static void applyDefaultConnectTimeouts(Properties props, String jdbcUrl) {
+  private int resolveQueryTimeoutSeconds() {
+    return (properties != null && properties.getQueryTimeoutSeconds() > 0)
+        ? properties.getQueryTimeoutSeconds()
+        : 30;
+  }
+
+  static void validateDraftUrlForStoredPassword(String jdbcUrl) {
     if (jdbcUrl == null || jdbcUrl.isEmpty()) {
       return;
     }
+    String decoded = jdbcUrl;
+    try {
+      decoded = URLDecoder.decode(jdbcUrl, StandardCharsets.UTF_8.name());
+    } catch (Exception ignored) {
+    }
+    if (DANGEROUS_DRAFT_URL_PARAM_PATTERN.matcher(jdbcUrl).find()
+        || DANGEROUS_DRAFT_URL_PARAM_PATTERN.matcher(decoded).find()) {
+      throw new IllegalArgumentException(
+          "复用已存密码时禁止在连接串中附加危险驱动参数（如 socketFactory/sslfactory/loggerFile），请移除或重新输入密码");
+    }
+  }
+
+  private static void applyDefaultConnectTimeouts(Properties props, String jdbcUrl) {
+    applyDefaultConnectTimeouts(props, jdbcUrl, 30);
+  }
+
+  private static void applyDefaultConnectTimeouts(
+      Properties props, String jdbcUrl, int queryTimeoutSeconds) {
+    if (jdbcUrl == null || jdbcUrl.isEmpty()) {
+      return;
+    }
+    int effectiveQueryTimeout = queryTimeoutSeconds > 0 ? queryTimeoutSeconds : 30;
+    int readTimeoutSec = effectiveQueryTimeout + 15;
     String lowerUrl = jdbcUrl.toLowerCase(java.util.Locale.ROOT);
     if (lowerUrl.startsWith("jdbc:oracle:")) {
       if (!lowerUrl.contains("oracle.net.connect_timeout")) {
         props.setProperty("oracle.net.CONNECT_TIMEOUT", "10000");
+      }
+      if (!lowerUrl.contains("oracle.jdbc.readtimeout")) {
+        props.setProperty("oracle.jdbc.ReadTimeout", String.valueOf(readTimeoutSec * 1000L));
       }
     } else if (lowerUrl.startsWith("jdbc:opengauss:") || lowerUrl.startsWith("jdbc:postgresql:")) {
       if (!lowerUrl.contains("connecttimeout")) {
@@ -575,9 +722,15 @@ public class JdbcConnectionManager {
       if (!lowerUrl.contains("logintimeout")) {
         props.setProperty("loginTimeout", "10");
       }
+      if (!lowerUrl.contains("sockettimeout")) {
+        props.setProperty("socketTimeout", String.valueOf(readTimeoutSec));
+      }
     } else if (lowerUrl.startsWith("jdbc:mysql:") || lowerUrl.startsWith("jdbc:mariadb:")) {
       if (!lowerUrl.contains("connecttimeout")) {
         props.setProperty("connectTimeout", "10000");
+      }
+      if (!lowerUrl.contains("sockettimeout")) {
+        props.setProperty("socketTimeout", String.valueOf(readTimeoutSec * 1000L));
       }
     } else if (lowerUrl.startsWith("jdbc:sqlserver:") || lowerUrl.startsWith("jdbc:dm:")) {
       if (!lowerUrl.contains("logintimeout")) {
@@ -645,6 +798,10 @@ public class JdbcConnectionManager {
     AtomicInteger active = activeCounts.get(sourceId);
     if (active == null || active.get() <= 0) {
       sourceEpochs.remove(sourceId);
+      Semaphore sem = sourceSemaphores.get(sourceId);
+      if (sem != null && sem.availablePermits() == MAX_ACTIVE_PER_SOURCE) {
+        sourceSemaphores.remove(sourceId, sem);
+      }
     }
   }
 
@@ -758,7 +915,9 @@ public class JdbcConnectionManager {
       final LinkedBlockingDeque<PooledConn> deque,
       final long capturedEpoch,
       final long lastVerifiedAt,
-      final String appliedSchema) {
+      final String appliedSchema,
+      final Semaphore semaphore,
+      final AtomicBoolean permitReleased) {
     final AtomicBoolean closed = new AtomicBoolean(false);
     final AtomicInteger activeCounter = getOrCreateActiveCounter(sourceId);
     activeCounter.incrementAndGet();
@@ -778,11 +937,17 @@ public class JdbcConnectionManager {
             }
             if ("close".equals(name) && method.getParameterTypes().length == 0) {
               if (closed.compareAndSet(false, true)) {
-                int remaining = activeCounter.decrementAndGet();
-                returnToPool(
-                    sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
-                if (remaining <= 0 && !pools.containsKey(sourceId)) {
-                  activeCounts.remove(sourceId, activeCounter);
+                try {
+                  returnToPool(
+                      sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
+                } finally {
+                  int remaining = activeCounter.decrementAndGet();
+                  if (permitReleased.compareAndSet(false, true)) {
+                    semaphore.release();
+                  }
+                  if (remaining <= 0 && !pools.containsKey(sourceId)) {
+                    activeCounts.remove(sourceId, activeCounter);
+                  }
                 }
               }
               return null;
@@ -851,6 +1016,16 @@ public class JdbcConnectionManager {
     } catch (Throwable t) {
       return false;
     }
+  }
+
+  private Semaphore getOrCreateSemaphore(String sourceId) {
+    Semaphore existing = sourceSemaphores.get(sourceId);
+    if (existing != null) {
+      return existing;
+    }
+    Semaphore created = new Semaphore(MAX_ACTIVE_PER_SOURCE, true);
+    Semaphore prev = sourceSemaphores.putIfAbsent(sourceId, created);
+    return prev != null ? prev : created;
   }
 
   private AtomicInteger getOrCreateActiveCounter(String sourceId) {

@@ -7,21 +7,52 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
+/**
+ * 128k 上下文 MCP 响应预算守卫：
+ * - G_MCP 保留显式 JsonNull（修复 Oracle "" vs GaussDB null 右侧蒸发问题）
+ * - stripEmptyObject 剔除非数据区 null/空串/次级装饰空数组
+ * - estimateTokens 提供零依赖 BPE 加权 Token 估算
+ * - 四级语义优先级裁剪 + 同级多数组对称缩容 + 强一致续读契约 + 结构化骨架兜底（废除双重转义 preview）
+ */
 public final class McpBudgetGuard {
 
   public static final int DEFAULT_MAX_RESPONSE_CHARS = 12000;
   public static final int MIN_RESPONSE_CHARS = 2000;
   public static final int MAX_RESPONSE_CHARS = 60000;
 
-  // Compact Gson without pretty-printing, without HTML escaping (<, >, =, &), and without nulls
-  public static final Gson G_MCP = new GsonBuilder().disableHtmlEscaping().create();
+  // Compact Gson without pretty-printing, without HTML escaping (<, >, =, &), WITH nulls serialized
+  // so JsonNull preserved inside PRESERVE_DATA_KEYS is never silently dropped.
+  public static final Gson G_MCP =
+      new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
 
-  private static final Set<String> TRIMMABLE_ARRAY_KEYS =
+  // Tier 1: low-value / noisy / secondary arrays — trimmed or cleared first
+  private static final Set<String> TIER1_ARRAY_KEYS =
+      new HashSet<String>(
+          Arrays.asList(
+              "commonColumns",
+              "referencedCommonColumns",
+              "attempts",
+              "reviewHistory",
+              "branches",
+              "importedCaseIds",
+              "candidates"));
+
+  // Top-level paginated / batch arrays trimmed outer-first in Tier 2A
+  private static final Set<String> OUTER_PAGE_ARRAY_KEYS =
+      new HashSet<String>(Arrays.asList("items", "results", "commits", "clusters"));
+
+  // Tier 2: primary and structural arrays subject to proportional / symmetric trimming
+  private static final Set<String> TIER2_ARRAY_KEYS =
       new HashSet<String>(
           Arrays.asList(
               "items",
@@ -29,22 +60,39 @@ public final class McpBudgetGuard {
               "rows",
               "tables",
               "columns",
-              "commonColumns",
               "referencedColumns",
-              "referencedCommonColumns",
               "onlyInOracle",
               "onlyInGauss",
               "typeDiffs",
               "columnMetaDiffs",
-              "candidates",
               "diffSamples",
               "beforeDiffSamples",
               "afterDiffSamples",
-              "commits"));
+              "diffs",
+              "fieldDiffs",
+              "commits",
+              "clusters",
+              "indexes",
+              "logs"));
 
-  private static final Set<String> TRUNCATABLE_STRING_KEYS =
+  // Arrays whose string cells may be truncated in Tier 3 if still over budget
+  private static final Set<String> CELL_TRUNCATE_ARRAY_KEYS =
       new HashSet<String>(
-          Arrays.asList("oldScript", "newScript", "sanitizedError", "error", "renderedSql"));
+          Arrays.asList(
+              "rows",
+              "diffSamples",
+              "beforeDiffSamples",
+              "afterDiffSamples",
+              "diffs",
+              "fieldDiffs",
+              "bindValues"));
+
+  private static final Set<String> SQL_STRING_KEYS =
+      new HashSet<String>(
+          Arrays.asList("oldScript", "newScript", "renderedSql", "sql", "targetSql", "sqlDiff"));
+
+  private static final Set<String> ERROR_STRING_KEYS =
+      new HashSet<String>(Arrays.asList("sanitizedError", "error"));
 
   private static final Set<String> PRESERVE_DATA_KEYS =
       new HashSet<String>(
@@ -57,122 +105,924 @@ public final class McpBudgetGuard {
               "afterDiffSamples",
               "bindValues"));
 
-  private static final int INNER_ARRAY_PREFER_MIN_CHARS = 300;
-  private static final int MAX_TRIM_ROUNDS = 32;
-  private static final String FALLBACK_HINT =
-      "单条对象超出 128k 响应预算，请缩小查询范围或调大 maxResponseChars";
+  // Primary data arrays preserved even when empty so callers never hit missing-key issues;
+  // secondary decorative arrays (onlyInOracle/onlyInGauss/typeDiffs/columnMetaDiffs/attempts/
+  // reviewHistory/branches/commonColumns/referencedCommonColumns/errors etc.) are stripped when empty.
+  private static final Set<String> PRESERVE_EMPTY_ARRAY_KEYS =
+      new HashSet<String>(
+          Arrays.asList(
+              "items",
+              "results",
+              "rows",
+              "columns",
+              "tables",
+              "services",
+              "commits",
+              "clusters",
+              "logs",
+              "batches"));
+
+  private static final Set<String> FALLBACK_PROTECTED_KEYS =
+      new HashSet<String>(
+          Arrays.asList(
+              "id",
+              "caseId",
+              "taskId",
+              "batchId",
+              "status",
+              "ok",
+              "errorCode",
+              "failedSide",
+              "category",
+              "service",
+              "name",
+              "type",
+              "mode",
+              "side",
+              "sourceId",
+              "resumeHint",
+              "nextHint"));
+
+  private static final String[] FALLBACK_SCALAR_KEYS =
+      new String[] {
+        "status",
+        "ok",
+        "caseId",
+        "taskId",
+        "batchId",
+        "service",
+        "name",
+        "type",
+        "mode",
+        "side",
+        "sourceId",
+        "errorCode",
+        "failedSide",
+        "category",
+        "difference",
+        "total",
+        "returnedCount",
+        "offset",
+        "limit",
+        "hasMore",
+        "nextOffset",
+        "count",
+        "passed",
+        "failed",
+        "review",
+        "diff",
+        "validCount",
+        "readyCount",
+        "oracleCount",
+        "gaussCount",
+        "oracleAffected",
+        "gaussAffected"
+      };
+
+  private static final int MAX_TRIM_ROUNDS = 64;
+  private static final int MAX_TRUNCATED_ARRAY_REPORT = 12;
+  private static final int INNER_GROUP_PREFER_MIN_CHARS = 180;
+  private static final String TRUNCATED_SUFFIX = "...(truncated)";
+  private static final String HEAD_TAIL_MARKER = "...[已省略]...";
+
+  private static final Pattern INDEX_SEGMENT_PATTERN = Pattern.compile("\\[\\d+\\]");
+  private static final Pattern SIDE_SEGMENT_PATTERN =
+      Pattern.compile("(^|\\.)(source|target)(?=\\.|$)");
+  private static final Pattern ENGINE_SIDE_SEGMENT_PATTERN =
+      Pattern.compile("(^|\\.)(oracle|gauss)(?=\\.|$)");
+  private static final Pattern PHASE_SIDE_PATTERN =
+      Pattern.compile("(^|\\.)(beforeOracle|beforeGauss|afterOracle|afterGauss)(?=\\.|$)");
+  private static final Pattern PHASE_COMP_PATTERN =
+      Pattern.compile("(^|\\.)(beforeComparison|afterComparison)(?=\\.|$)");
+  private static final Pattern PHASE_SAMPLES_PATTERN =
+      Pattern.compile("(^|\\.)(beforeDiffSamples|afterDiffSamples)(?=\\.|$)");
+  private static final Pattern ONLY_IN_SIDE_PATTERN =
+      Pattern.compile("(^|\\.)(onlyInOracle|onlyInGauss)(?=\\.|$)");
 
   private McpBudgetGuard() {}
 
+  /**
+   * 零依赖 BPE 加权 Token 估算器（适配 128k 中英文+JSON/SQL 混排）：
+   * CJK (>= 0x2E80) * 0.75 + JSON 标点 ({}[]":,) * 0.55 + 其余 ASCII * 0.28，向上取整。
+   */
+  public static int estimateTokens(String text) {
+    if (text == null || text.isEmpty()) {
+      return 0;
+    }
+    double sum = 0.0d;
+    int len = text.length();
+    for (int i = 0; i < len; i++) {
+      char c = text.charAt(i);
+      if (c >= 0x2E80) {
+        sum += 0.75d;
+      } else if (c == '{'
+          || c == '}'
+          || c == '['
+          || c == ']'
+          || c == '"'
+          || c == ':'
+          || c == ',') {
+        sum += 0.55d;
+      } else {
+        sum += 0.28d;
+      }
+    }
+    return (int) Math.ceil(sum);
+  }
+
   public static BudgetOutcome enforceBudget(JsonObject payload, int maxChars) {
-    String serialized = G_MCP.toJson(payload);
+    return enforceBudget(payload, maxChars, null);
+  }
+
+  public static BudgetOutcome enforceBudget(JsonObject payload, int maxChars, String toolName) {
+    JsonObject safePayload = payload == null ? new JsonObject() : payload;
+    String serialized = G_MCP.toJson(safePayload);
     int rawChars = serialized.length();
     if (rawChars <= maxChars) {
-      return new BudgetOutcome(serialized, false, rawChars);
+      return new BudgetOutcome(serialized, false, rawChars, 0, false);
+    }
+    if (maxChars <= 0) {
+      return new BudgetOutcome("", true, rawChars, 0, true);
     }
 
-    JsonObject working = payload.deepCopy();
-    int omitted = 0;
-    int targetBudget = Math.max(0, maxChars - 180);
-    int currentLen = serialized.length();
-
-    // 1. Recursively trim largest trimmable array tails using overage / avg-element-length
-    //    estimation so large payloads converge in 1~3 rounds instead of O(N^2) serializations.
-    int rounds = 0;
-    while (currentLen > targetBudget && rounds < MAX_TRIM_ROUNDS) {
-      rounds++;
-      ArrayCandidate best = findBestCandidate(working, null);
-      if (best == null || best.array.size() <= 1) {
-        break;
-      }
-      JsonArray target = best.array;
-      int size = target.size();
-      int overage = currentLen - targetBudget;
-      int avgElemLen = Math.max(1, best.serializedLength / size);
-      int estimatedRemove = (overage + avgElemLen - 1) / avgElemLen;
-      int removeCount = Math.max(1, Math.min(size - 1, estimatedRemove));
-      int before = size;
-      for (int i = 0; i < removeCount && target.size() > 1; i++) {
-        target.remove(target.size() - 1);
-        omitted++;
-      }
-      if (target.size() == before) {
-        break;
-      }
-      currentLen = G_MCP.toJson(working).length();
+    JsonObject working = safePayload.deepCopy();
+    if (maxChars < 120) {
+      String hint = buildResumeHint(toolName, working);
+      return buildStructuredFallback(working, maxChars, rawChars, 0, hint);
     }
 
-    // 2. Recursively truncate long string fields if still over budget
+    Map<String, TrimRecord> trimRecords = new LinkedHashMap<String, TrimRecord>();
+    int[] omittedRef = new int[] {0};
+    int metaReserve = Math.min(380, Math.max(80, maxChars / 6));
+    int targetBudget = Math.max(40, maxChars - metaReserve);
+    int currentLen = rawChars;
+
+    // Tier 1: Priority cleanup / shrinking of low-value decorative & noisy arrays
+    currentLen = runTier1Cleanup(working, targetBudget, currentLen, trimRecords, omittedRef);
+
+    // Tier 2A: Outer-first shrinking for top-level paginated / batch arrays
     if (currentLen > targetBudget) {
-      truncateLongStrings(working, 600);
+      currentLen = runTier2OuterPages(working, targetBudget, currentLen, trimRecords, omittedRef);
     }
 
-    working.addProperty("truncated", true);
-    if (omitted > 0) {
-      working.addProperty("omittedItems", omitted);
+    // Tier 2B: Sibling-symmetric proportional shrinking across remaining arrays
+    if (currentLen > targetBudget) {
+      currentLen = runTier2Symmetric(working, targetBudget, currentLen, trimRecords, omittedRef);
     }
-    working.addProperty("budgetChars", maxChars);
-    working.addProperty("nextHint", "响应已按 128k 上下文预算裁剪，请减小 limit、增加过滤条件或翻页查询");
+
+    // Tier 3: Oversized array cell truncation + proportional SQL scaling + head/tail error trim
+    if (currentLen > targetBudget) {
+      currentLen = runTier3Strings(working, targetBudget, currentLen);
+    }
+
+    // Continuation contract: keep pagination / side counts consistent & attach tailored resumeHint
+    applyContinuationContract(working, trimRecords, rawChars, maxChars, omittedRef[0], toolName);
 
     String finalJson = G_MCP.toJson(working);
     if (finalJson.length() <= maxChars) {
-      return new BudgetOutcome(finalJson, true, rawChars);
+      return new BudgetOutcome(finalJson, true, rawChars, omittedRef[0], false);
     }
 
-    // 3. Hard ceiling fallback — binary search on actual serialized length so output is
-    //    strictly guaranteed <= maxChars regardless of JSON/Unicode escaping expansion.
-    return new BudgetOutcome(buildBoundedFallback(finalJson, maxChars), true, rawChars);
+    // Polish pass before Tier 4: shed residual small overage caused by injected continuation metadata
+    finalJson = runFinalPolish(working, maxChars, rawChars, trimRecords, omittedRef, toolName);
+    if (finalJson != null && finalJson.length() <= maxChars) {
+      return new BudgetOutcome(finalJson, true, rawChars, omittedRef[0], false);
+    }
+
+    // Tier 4: Structured compact skeleton fallback (NEVER double-escaped "preview" string)
+    String resumeHint = buildResumeHint(toolName, working);
+    return buildStructuredFallback(working, maxChars, rawChars, omittedRef[0], resumeHint);
   }
 
-  private static ArrayCandidate findBestCandidate(JsonElement node, String currentKey) {
-    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
-      return null;
-    }
-    if (node.isJsonObject()) {
-      ArrayCandidate best = null;
-      for (Map.Entry<String, JsonElement> entry : node.getAsJsonObject().entrySet()) {
-        ArrayCandidate child = findBestCandidate(entry.getValue(), entry.getKey());
-        if (isBetterCandidate(child, best)) {
-          best = child;
+  private static int runTier1Cleanup(
+      JsonObject working,
+      int targetBudget,
+      int currentLen,
+      Map<String, TrimRecord> trimRecords,
+      int[] omittedRef) {
+    int rounds = 0;
+    while (currentLen > targetBudget && rounds < 12) {
+      rounds++;
+      List<ArrayEntry> entries = new ArrayList<ArrayEntry>();
+      collectArrays(working, "", null, null, TIER1_ARRAY_KEYS, 1, entries);
+      if (entries.isEmpty()) {
+        break;
+      }
+      int totalBytes = 0;
+      for (ArrayEntry e : entries) {
+        totalBytes += e.serializedLength;
+      }
+      int overage = currentLen - targetBudget;
+      boolean clearAll = overage >= (int) (totalBytes * 0.85d);
+      double keepRatio =
+          clearAll
+              ? 0.0d
+              : Math.max(0.0d, ((double) (totalBytes - overage) / (double) Math.max(1, totalBytes)) * 0.90d);
+
+      int removedThisRound = 0;
+      for (ArrayEntry e : entries) {
+        int size = e.array.size();
+        int targetSize = clearAll ? 0 : (int) Math.floor(size * keepRatio);
+        if (targetSize >= size) {
+          targetSize = size - 1;
+        }
+        if (targetSize < 0) {
+          targetSize = 0;
+        }
+        int removed = trimArrayToSize(e, targetSize, trimRecords);
+        removedThisRound += removed;
+        if (e.array.size() == 0 && e.parentObject != null && e.key != null) {
+          e.parentObject.remove(e.key);
         }
       }
-      return best;
+      if (removedThisRound == 0) {
+        break;
+      }
+      omittedRef[0] += removedThisRound;
+      currentLen = G_MCP.toJson(working).length();
     }
-    if (node.isJsonArray()) {
-      JsonArray arr = node.getAsJsonArray();
-      ArrayCandidate bestChild = null;
-      for (JsonElement elem : arr) {
-        ArrayCandidate child = findBestCandidate(elem, null);
-        if (isBetterCandidate(child, bestChild)) {
-          bestChild = child;
+    return currentLen;
+  }
+
+  private static int runTier2OuterPages(
+      JsonObject working,
+      int targetBudget,
+      int currentLen,
+      Map<String, TrimRecord> trimRecords,
+      int[] omittedRef) {
+    int rounds = 0;
+    while (currentLen > targetBudget && rounds < 16) {
+      rounds++;
+      ArrayEntry bestOuter = null;
+      for (Map.Entry<String, JsonElement> entry : working.entrySet()) {
+        String key = entry.getKey();
+        if (!OUTER_PAGE_ARRAY_KEYS.contains(key)) {
+          continue;
+        }
+        JsonElement val = entry.getValue();
+        if (val == null || !val.isJsonArray()) {
+          continue;
+        }
+        JsonArray arr = val.getAsJsonArray();
+        if (arr.size() <= 1) {
+          continue;
+        }
+        int len = G_MCP.toJson(arr).length();
+        if (bestOuter == null || len > bestOuter.serializedLength) {
+          bestOuter = new ArrayEntry(key, key, working, arr, len);
         }
       }
-      // Prefer trimming large nested arrays (e.g. tables[*].source.columns) before dropping outer entries
-      if (bestChild != null && bestChild.serializedLength >= INNER_ARRAY_PREFER_MIN_CHARS) {
-        return bestChild;
+      if (bestOuter == null) {
+        break;
       }
-      if (arr.size() > 1 && currentKey != null && TRIMMABLE_ARRAY_KEYS.contains(currentKey)) {
-        return new ArrayCandidate(arr, G_MCP.toJson(arr).length());
+      int size = bestOuter.array.size();
+      int overage = currentLen - targetBudget;
+      int arrayBytes = Math.max(1, bestOuter.serializedLength);
+      int targetSize;
+      if (overage >= arrayBytes) {
+        targetSize = 1;
+      } else {
+        double keepRatio = ((double) (arrayBytes - overage) / (double) arrayBytes) * 0.94d;
+        targetSize = Math.max(1, (int) Math.floor(size * keepRatio));
+        if (targetSize >= size) {
+          targetSize = size - 1;
+        }
       }
-      return bestChild;
+      int removed = trimArrayToSize(bestOuter, targetSize, trimRecords);
+      if (removed == 0) {
+        break;
+      }
+      omittedRef[0] += removed;
+      currentLen = G_MCP.toJson(working).length();
+    }
+    return currentLen;
+  }
+
+  private static int runTier2Symmetric(
+      JsonObject working,
+      int targetBudget,
+      int currentLen,
+      Map<String, TrimRecord> trimRecords,
+      int[] omittedRef) {
+    int rounds = 0;
+    while (currentLen > targetBudget && rounds < MAX_TRIM_ROUNDS) {
+      rounds++;
+      List<ArrayEntry> all = new ArrayList<ArrayEntry>();
+      collectArrays(working, "", null, null, TIER2_ARRAY_KEYS, 2, all);
+      if (all.isEmpty()) {
+        break;
+      }
+
+      // Group sibling arrays by normalized symmetry pattern (e.g. source.rows & target.rows,
+      // tables[*].source.columns & tables[*].target.columns, tables[*].typeDiffs)
+      Map<String, List<ArrayEntry>> groups = new LinkedHashMap<String, List<ArrayEntry>>();
+      for (ArrayEntry entry : all) {
+        String gk = symmetryGroupKey(entry.path);
+        List<ArrayEntry> list = groups.get(gk);
+        if (list == null) {
+          list = new ArrayList<ArrayEntry>();
+          groups.put(gk, list);
+        }
+        list.add(entry);
+      }
+
+      List<ArrayEntry> chosenGroup = pickBestSymmetricGroup(groups);
+      if (chosenGroup == null || chosenGroup.isEmpty()) {
+        break;
+      }
+
+      int groupBytes = 0;
+      for (ArrayEntry e : chosenGroup) {
+        groupBytes += e.serializedLength;
+      }
+      int overage = currentLen - targetBudget;
+      double keepRatio;
+      if (overage >= groupBytes) {
+        keepRatio = 0.0d;
+      } else {
+        keepRatio = ((double) (groupBytes - overage) / (double) Math.max(1, groupBytes)) * 0.92d;
+      }
+
+      int removedThisRound = 0;
+      for (ArrayEntry e : chosenGroup) {
+        int size = e.array.size();
+        if (size <= 1) {
+          continue;
+        }
+        int targetSize = Math.max(1, (int) Math.floor(size * keepRatio));
+        if (targetSize >= size) {
+          targetSize = size - 1;
+        }
+        removedThisRound += trimArrayToSize(e, targetSize, trimRecords);
+      }
+      if (removedThisRound == 0) {
+        break;
+      }
+      omittedRef[0] += removedThisRound;
+      currentLen = G_MCP.toJson(working).length();
+    }
+    return currentLen;
+  }
+
+  private static List<ArrayEntry> pickBestSymmetricGroup(Map<String, List<ArrayEntry>> groups) {
+    List<ArrayEntry> bestNonContainer = null;
+    int bestNonContainerBytes = -1;
+    List<ArrayEntry> bestFallback = null;
+    int bestFallbackBytes = -1;
+
+    for (Map.Entry<String, List<ArrayEntry>> entry : groups.entrySet()) {
+      String groupKey = entry.getKey();
+      List<ArrayEntry> list = entry.getValue();
+      int totalBytes = 0;
+      for (ArrayEntry ae : list) {
+        totalBytes += ae.serializedLength;
+      }
+      boolean isContainer = "tables".equals(groupKey);
+      if (!isContainer && totalBytes > bestNonContainerBytes) {
+        bestNonContainer = list;
+        bestNonContainerBytes = totalBytes;
+      }
+      if (totalBytes > bestFallbackBytes) {
+        bestFallback = list;
+        bestFallbackBytes = totalBytes;
+      }
+    }
+
+    if (bestNonContainer != null && bestNonContainerBytes >= INNER_GROUP_PREFER_MIN_CHARS) {
+      return bestNonContainer;
+    }
+    return bestFallback != null ? bestFallback : bestNonContainer;
+  }
+
+  private static int runTier3Strings(JsonObject working, int targetBudget, int currentLen) {
+    // 3A. Truncate oversized cells inside data/diff arrays (300 chars) before shrinking SQL
+    if (truncateArrayCells(working, null, 300)) {
+      currentLen = G_MCP.toJson(working).length();
+      if (currentLen <= targetBudget) {
+        return currentLen;
+      }
+    }
+
+    // 3B. Dynamically scale SQL strings proportionally to current overage (no 600-char cliff!)
+    int sqlTotal = sumStringLengths(working, SQL_STRING_KEYS);
+    if (sqlTotal > 0 && currentLen > targetBudget) {
+      int overage = currentLen - targetBudget;
+      if (overage < sqlTotal) {
+        double ratio =
+            Math.max(0.15d, ((double) (sqlTotal - overage) / (double) sqlTotal) * 0.94d);
+        if (scaleSqlStringsProportionally(working, ratio, 200)) {
+          currentLen = G_MCP.toJson(working).length();
+          if (currentLen <= targetBudget) {
+            return currentLen;
+          }
+        }
+      }
+      int[] sqlCaps = new int[] {2000, 1200, 800, 400, 200};
+      for (int cap : sqlCaps) {
+        if (truncateKeyedStrings(working, SQL_STRING_KEYS, cap, false)) {
+          currentLen = G_MCP.toJson(working).length();
+          if (currentLen <= targetBudget) {
+            return currentLen;
+          }
+        }
+      }
+    }
+
+    // 3C. Head-and-tail truncation for error strings (keep 45% head + ...[已省略]... + 45% tail)
+    if (currentLen > targetBudget) {
+      int[] errCaps = new int[] {1200, 800, 500, 300, 160};
+      for (int cap : errCaps) {
+        if (truncateKeyedStrings(working, ERROR_STRING_KEYS, cap, true)) {
+          currentLen = G_MCP.toJson(working).length();
+          if (currentLen <= targetBudget) {
+            return currentLen;
+          }
+        }
+      }
+    }
+
+    // 3D. Tighten array cell strings to 120 chars & trim other unusually long string fields (>400 -> 240)
+    if (currentLen > targetBudget) {
+      if (truncateArrayCells(working, null, 120)) {
+        currentLen = G_MCP.toJson(working).length();
+        if (currentLen <= targetBudget) {
+          return currentLen;
+        }
+      }
+      if (truncateOtherLongStrings(working, 400, 240)) {
+        currentLen = G_MCP.toJson(working).length();
+      }
+    }
+    return currentLen;
+  }
+
+  private static String runFinalPolish(
+      JsonObject working,
+      int maxChars,
+      int rawChars,
+      Map<String, TrimRecord> trimRecords,
+      int[] omittedRef,
+      String toolName) {
+    // Attempt 1-2 extra rounds of trimming targeting maxChars directly
+    int currentLen = G_MCP.toJson(working).length();
+    int polishTarget = Math.max(40, maxChars - 24);
+    if (currentLen > maxChars) {
+      currentLen = runTier2OuterPages(working, polishTarget, currentLen, trimRecords, omittedRef);
+      if (currentLen > polishTarget) {
+        currentLen = runTier2Symmetric(working, polishTarget, currentLen, trimRecords, omittedRef);
+      }
+      if (currentLen > polishTarget) {
+        currentLen = runTier3Strings(working, polishTarget, currentLen);
+      }
+      applyContinuationContract(working, trimRecords, rawChars, maxChars, omittedRef[0], toolName);
+      String candidate = G_MCP.toJson(working);
+      if (candidate.length() <= maxChars) {
+        return candidate;
+      }
+    }
+
+    // Drop optional truncatedArrays map if that alone fits cleanly
+    if (working.has("truncatedArrays")) {
+      working.remove("truncatedArrays");
+      String candidate = G_MCP.toJson(working);
+      if (candidate.length() <= maxChars) {
+        return candidate;
+      }
+    }
+
+    // Shorten resumeHint if needed
+    if (working.has("resumeHint")) {
+      working.addProperty("resumeHint", "已按预算裁剪，请分页或缩小范围");
+      String candidate = G_MCP.toJson(working);
+      if (candidate.length() <= maxChars) {
+        return candidate;
+      }
     }
     return null;
   }
 
-  private static boolean isBetterCandidate(ArrayCandidate cand, ArrayCandidate currentBest) {
-    if (cand == null) {
-      return false;
+  private static void applyContinuationContract(
+      JsonObject working,
+      Map<String, TrimRecord> trimRecords,
+      int rawChars,
+      int maxChars,
+      int totalOmitted,
+      String toolName) {
+    // 1. Paginated top-level arrays: sync returnedCount, recompute hasMore, set nextOffset
+    for (String pageKey : OUTER_PAGE_ARRAY_KEYS) {
+      if (trimRecords.containsKey(pageKey)
+          && working.has(pageKey)
+          && working.get(pageKey).isJsonArray()) {
+        JsonArray arr = working.getAsJsonArray(pageKey);
+        int returned = arr.size();
+        working.addProperty("returnedCount", returned);
+        int offset = getIntOrDefault(working, "offset", 0);
+        int origSize = trimRecords.get(pageKey).before;
+        int total = getIntOrDefault(working, "total", offset + origSize);
+        if (total < offset + origSize) {
+          total = offset + origSize;
+        }
+        boolean hasMore = (offset + returned) < total;
+        if (working.has("total")
+            || working.has("hasMore")
+            || working.has("offset")
+            || working.has("limit")) {
+          working.addProperty("hasMore", hasMore);
+          if (hasMore) {
+            working.addProperty("nextOffset", offset + returned);
+          } else {
+            working.remove("nextOffset");
+          }
+        }
+        break;
+      }
     }
-    if (currentBest == null) {
-      return true;
+
+    // 2. Sync row counts on top-level rows & dual-side source.rows / target.rows
+    if (trimRecords.containsKey("rows")
+        && working.has("rows")
+        && working.get("rows").isJsonArray()) {
+      working.addProperty("returnedCount", working.getAsJsonArray("rows").size());
     }
-    return cand.serializedLength > currentBest.serializedLength;
+    syncSideReturnedCount(working, "source", trimRecords);
+    syncSideReturnedCount(working, "target", trimRecords);
+
+    // 3. Detailed per-path truncatedArrays map
+    if (!trimRecords.isEmpty()) {
+      JsonObject truncMap = new JsonObject();
+      int added = 0;
+      for (TrimRecord rec : trimRecords.values()) {
+        if (added >= MAX_TRUNCATED_ARRAY_REPORT) {
+          break;
+        }
+        JsonObject info = new JsonObject();
+        info.addProperty("returned", rec.returned);
+        info.addProperty("before", rec.before);
+        truncMap.add(rec.path, info);
+        added++;
+      }
+      if (truncMap.size() > 0) {
+        working.add("truncatedArrays", truncMap);
+      }
+    }
+
+    working.addProperty("truncated", true);
+    if (totalOmitted > 0) {
+      working.addProperty("omittedItems", totalOmitted);
+    }
+    working.addProperty("budgetChars", maxChars);
+    working.addProperty("rawChars", rawChars);
+    working.addProperty("resumeHint", buildResumeHint(toolName, working));
   }
 
-  private static void truncateLongStrings(JsonElement node, int maxLen) {
+  private static void syncSideReturnedCount(
+      JsonObject working, String sideKey, Map<String, TrimRecord> trimRecords) {
+    String path = sideKey + ".rows";
+    if (!trimRecords.containsKey(path)) {
+      return;
+    }
+    if (working.has(sideKey) && working.get(sideKey).isJsonObject()) {
+      JsonObject sideObj = working.getAsJsonObject(sideKey);
+      if (sideObj.has("rows") && sideObj.get("rows").isJsonArray()) {
+        sideObj.addProperty("returnedCount", sideObj.getAsJsonArray("rows").size());
+        sideObj.addProperty("truncated", true);
+      }
+    }
+  }
+
+  private static String buildResumeHint(String toolName, JsonObject working) {
+    String tool = toolName == null ? "" : toolName.trim();
+
+    if (working.has("nextOffset") && isNumberPrimitive(working.get("nextOffset"))) {
+      int nextOffset = working.get("nextOffset").getAsInt();
+      int returned = getIntOrDefault(working, "returnedCount", 10);
+      int suggestedLimit = Math.max(5, returned);
+      String base =
+          "已按预算裁剪，续读请传 offset=" + nextOffset + ", limit=" + suggestedLimit;
+      if ("analyze_failed_cases".equals(tool)) {
+        return base + "；或传 view='clusters' / summaryOnly=true 聚合查看";
+      }
+      return base;
+    }
+
+    if ("get_case_detail".equals(tool)) {
+      return "已按预算裁剪，可传 sqlView='diff' 或 includeMeta=false 缩减返回体积";
+    }
+    if ("get_table_metadata".equals(tool)) {
+      return "已按预算裁剪，可传 mode='referenced' 或减少 tables 数量";
+    }
+    if ("run_select_tests".equals(tool)
+        || "validate_test_parameters".equals(tool)
+        || "generate_test_parameters".equals(tool)
+        || "run_dml_rollback".equals(tool)
+        || "run_api_tests".equals(tool)) {
+      return "已按预算裁剪，可传 onlyNonPass=true 或减少 caseIds 数量";
+    }
+    if ("query_test_data".equals(tool)) {
+      return "已按预算裁剪，可减小 limit、精简查询列或调小 maxCellChars";
+    }
+    if ("compare_ad_hoc_sql".equals(tool) || "render_and_explain_sql".equals(tool)) {
+      return "已按预算裁剪，请缩小查询列或结果行数后重试";
+    }
+    if ("analyze_failed_cases".equals(tool)) {
+      return "已按预算裁剪，可传 view='clusters'、summaryOnly=true 或按 category/errorCode 过滤";
+    }
+    if ("scan_sql_changes".equals(tool)) {
+      return "已按预算裁剪，请调 get_scan_results 分页读取扫描结果";
+    }
+
+    // Shape-based inference when toolName is omitted
+    if (working.has("oldScript") || working.has("newScript")) {
+      return "已按预算裁剪，可传 sqlView='diff' 或 includeMeta=false 缩减返回体积";
+    }
+    if (working.has("tables")) {
+      return "已按预算裁剪，可传 mode='referenced' 或减少 tables 数量";
+    }
+    if (working.has("rows")
+        || (working.has("source")
+            && working.get("source").isJsonObject()
+            && working.getAsJsonObject("source").has("rows"))) {
+      return "已按预算裁剪，可减小 limit、精简查询列或调小 maxCellChars";
+    }
+    if (working.has("results")) {
+      return "已按预算裁剪，可传 onlyNonPass=true 或减少 caseIds 数量";
+    }
+    return "已按预算裁剪，请增加过滤条件或缩小查询范围";
+  }
+
+  /**
+   * Tier 4: Structured compact skeleton fallback (NO double-escaped "preview" string).
+   * Guarantees valid JSON strictly <= maxChars (minimal JSON fallback only when maxChars < 120).
+   */
+  private static BudgetOutcome buildStructuredFallback(
+      JsonObject source, int maxChars, int rawChars, int omittedItems, String resumeHint) {
+    JsonObject skel = new JsonObject();
+    skel.addProperty("truncated", true);
+    skel.addProperty("fallbackUsed", true);
+    skel.addProperty("budgetChars", maxChars);
+    skel.addProperty("rawChars", rawChars);
+
+    if (G_MCP.toJson(skel).length() > maxChars) {
+      JsonObject compact = jo("truncated", true, "fallbackUsed", true, "budgetChars", maxChars);
+      String cJson = G_MCP.toJson(compact);
+      if (cJson.length() <= maxChars) {
+        return new BudgetOutcome(cJson, true, rawChars, omittedItems, true);
+      }
+      String tiny = "{\"truncated\":true,\"fallbackUsed\":true}";
+      if (tiny.length() <= maxChars) {
+        return new BudgetOutcome(tiny, true, rawChars, omittedItems, true);
+      }
+      String bare = "{\"truncated\":true}";
+      if (bare.length() <= maxChars) {
+        return new BudgetOutcome(bare, true, rawChars, omittedItems, true);
+      }
+      String emptyObj = "{}";
+      String out =
+          emptyObj.length() <= maxChars ? emptyObj : emptyObj.substring(0, Math.max(0, maxChars));
+      return new BudgetOutcome(out, true, rawChars, omittedItems, true);
+    }
+
+    if (omittedItems > 0) {
+      tryAdd(skel, "omittedItems", new JsonPrimitive(omittedItems), maxChars);
+    }
+
+    // Preserve tailored resumeHint (or shortened version if budget is very tight)
+    if (resumeHint != null && !resumeHint.isEmpty()) {
+      if (!tryAdd(skel, "resumeHint", new JsonPrimitive(resumeHint), maxChars)) {
+        tryAdd(skel, "resumeHint", new JsonPrimitive("已触发骨架兜底，请缩小范围"), maxChars);
+      }
+    }
+
+    // Preserve top-level high-value scalar & pagination fields
+    for (String key : FALLBACK_SCALAR_KEYS) {
+      if (!source.has(key)) {
+        continue;
+      }
+      JsonElement el = source.get(key);
+      if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) {
+        continue;
+      }
+      JsonElement val = el;
+      if (el.getAsJsonPrimitive().isString()) {
+        String sv = el.getAsString();
+        if (sv.length() > 160) {
+          val = new JsonPrimitive(truncatePlain(sv, 160));
+        }
+      }
+      tryAdd(skel, key, val, maxChars);
+    }
+
+    // Preserve truncated sanitizedError / error (head + tail) within remaining budget
+    String errKey =
+        source.has("sanitizedError")
+            ? "sanitizedError"
+            : (source.has("error") ? "error" : null);
+    if (errKey != null
+        && source.get(errKey) != null
+        && source.get(errKey).isJsonPrimitive()
+        && source.get(errKey).getAsJsonPrimitive().isString()) {
+      String errText = source.get(errKey).getAsString();
+      int[] errCaps = new int[] {400, 240, 140, 80};
+      for (int cap : errCaps) {
+        if (tryAdd(skel, errKey, new JsonPrimitive(truncateHeadTail(errText, cap)), maxChars)) {
+          break;
+        }
+      }
+    }
+
+    // Preserve summaryByCategory (all or top entries that fit)
+    if (source.has("summaryByCategory") && source.get("summaryByCategory").isJsonObject()) {
+      JsonObject summarySrc = source.getAsJsonObject("summaryByCategory");
+      if (!tryAdd(skel, "summaryByCategory", summarySrc.deepCopy(), maxChars)) {
+        JsonObject partial = new JsonObject();
+        for (Map.Entry<String, JsonElement> e : summarySrc.entrySet()) {
+          partial.add(e.getKey(), e.getValue().deepCopy());
+          skel.add("summaryByCategory", partial);
+          if (G_MCP.toJson(skel).length() > maxChars) {
+            partial.remove(e.getKey());
+            break;
+          }
+        }
+        if (partial.size() == 0) {
+          skel.remove("summaryByCategory");
+        }
+      }
+    }
+
+    // Preserve first few compact clusters items if present
+    if (source.has("clusters") && source.get("clusters").isJsonArray()) {
+      JsonArray srcClusters = source.getAsJsonArray("clusters");
+      JsonArray compactClusters = new JsonArray();
+      int maxClusterPreview = Math.min(srcClusters.size(), 5);
+      for (int i = 0; i < maxClusterPreview; i++) {
+        JsonElement el = srcClusters.get(i);
+        if (el == null || !el.isJsonObject()) {
+          continue;
+        }
+        JsonObject compactItem = compactClusterForFallback(el.getAsJsonObject());
+        compactClusters.add(compactItem);
+        skel.add("clusters", compactClusters);
+        if (G_MCP.toJson(skel).length() > maxChars) {
+          compactClusters.remove(compactClusters.size() - 1);
+          break;
+        }
+      }
+      if (compactClusters.size() == 0) {
+        skel.remove("clusters");
+      }
+    }
+
+    // Include truncatedArrays if it still fits
+    if (source.has("truncatedArrays") && source.get("truncatedArrays").isJsonObject()) {
+      tryAdd(skel, "truncatedArrays", source.get("truncatedArrays").deepCopy(), maxChars);
+    }
+
+    String outJson = G_MCP.toJson(skel);
+    return new BudgetOutcome(outJson, true, rawChars, omittedItems, true);
+  }
+
+  private static JsonObject compactClusterForFallback(JsonObject cluster) {
+    JsonObject out = new JsonObject();
+    String[] keys = new String[] {"category", "errorCode", "failedSide", "count", "fingerprint"};
+    for (String k : keys) {
+      if (cluster.has(k) && cluster.get(k).isJsonPrimitive()) {
+        JsonPrimitive p = cluster.get(k).getAsJsonPrimitive();
+        if (p.isString() && p.getAsString().length() > 80) {
+          out.addProperty(k, truncatePlain(p.getAsString(), 80));
+        } else {
+          out.add(k, p.deepCopy());
+        }
+      }
+    }
+    if (cluster.has("sampleCaseIds") && cluster.get("sampleCaseIds").isJsonArray()) {
+      JsonArray srcIds = cluster.getAsJsonArray("sampleCaseIds");
+      JsonArray ids = new JsonArray();
+      for (int i = 0; i < Math.min(srcIds.size(), 2); i++) {
+        ids.add(srcIds.get(i).deepCopy());
+      }
+      if (ids.size() > 0) {
+        out.add("sampleCaseIds", ids);
+      }
+    }
+    return out;
+  }
+
+  private static boolean tryAdd(JsonObject target, String key, JsonElement val, int maxChars) {
+    JsonElement prev = target.get(key);
+    target.add(key, val);
+    if (G_MCP.toJson(target).length() <= maxChars) {
+      return true;
+    }
+    if (prev == null) {
+      target.remove(key);
+    } else {
+      target.add(key, prev);
+    }
+    return false;
+  }
+
+  private static void collectArrays(
+      JsonElement node,
+      String path,
+      String currentKey,
+      JsonObject parentObj,
+      Set<String> allowedKeys,
+      int minSize,
+      List<ArrayEntry> out) {
     if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
       return;
     }
+    if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+        String key = entry.getKey();
+        String childPath = path.isEmpty() ? key : (path + "." + key);
+        collectArrays(entry.getValue(), childPath, key, obj, allowedKeys, minSize, out);
+      }
+      return;
+    }
+    if (node.isJsonArray()) {
+      JsonArray arr = node.getAsJsonArray();
+      if (currentKey != null
+          && allowedKeys.contains(currentKey)
+          && arr.size() >= minSize) {
+        out.add(new ArrayEntry(path, currentKey, parentObj, arr, G_MCP.toJson(arr).length()));
+      }
+      for (int i = 0; i < arr.size(); i++) {
+        JsonElement elem = arr.get(i);
+        if (elem != null && (elem.isJsonObject() || elem.isJsonArray())) {
+          collectArrays(elem, path + "[" + i + "]", null, null, allowedKeys, minSize, out);
+        }
+      }
+    }
+  }
+
+  private static int trimArrayToSize(
+      ArrayEntry entry, int targetSize, Map<String, TrimRecord> trimRecords) {
+    int size = entry.array.size();
+    int safeTarget = Math.max(0, Math.min(size, targetSize));
+    if (safeTarget >= size) {
+      return 0;
+    }
+    TrimRecord rec = trimRecords.get(entry.path);
+    if (rec == null) {
+      rec = new TrimRecord(entry.path, size, size);
+      trimRecords.put(entry.path, rec);
+    }
+    int removed = 0;
+    while (entry.array.size() > safeTarget) {
+      entry.array.remove(entry.array.size() - 1);
+      removed++;
+    }
+    rec.returned = entry.array.size();
+    return removed;
+  }
+
+  private static String symmetryGroupKey(String path) {
+    if (path == null || path.isEmpty()) {
+      return "";
+    }
+    String g = INDEX_SEGMENT_PATTERN.matcher(path).replaceAll("[*]");
+    g = PHASE_SIDE_PATTERN.matcher(g).replaceAll("$1<side>");
+    g = PHASE_COMP_PATTERN.matcher(g).replaceAll("$1<phase>Comparison");
+    g = PHASE_SAMPLES_PATTERN.matcher(g).replaceAll("$1<phase>DiffSamples");
+    g = ONLY_IN_SIDE_PATTERN.matcher(g).replaceAll("$1onlyIn<Side>");
+    g = SIDE_SEGMENT_PATTERN.matcher(g).replaceAll("$1<side>");
+    g = ENGINE_SIDE_SEGMENT_PATTERN.matcher(g).replaceAll("$1<side>");
+    return g;
+  }
+
+  private static int sumStringLengths(JsonElement node, Set<String> targetKeys) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return 0;
+    }
+    int total = 0;
+    if (node.isJsonObject()) {
+      for (Map.Entry<String, JsonElement> e : node.getAsJsonObject().entrySet()) {
+        JsonElement val = e.getValue();
+        if (val != null
+            && val.isJsonPrimitive()
+            && val.getAsJsonPrimitive().isString()
+            && targetKeys.contains(e.getKey())) {
+          total += val.getAsString().length();
+        } else {
+          total += sumStringLengths(val, targetKeys);
+        }
+      }
+    } else if (node.isJsonArray()) {
+      for (JsonElement elem : node.getAsJsonArray()) {
+        total += sumStringLengths(elem, targetKeys);
+      }
+    }
+    return total;
+  }
+
+  private static boolean scaleSqlStringsProportionally(
+      JsonElement node, double keepRatio, int minChars) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return false;
+    }
+    boolean changed = false;
     if (node.isJsonObject()) {
       JsonObject obj = node.getAsJsonObject();
       for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
@@ -180,72 +1030,233 @@ public final class McpBudgetGuard {
         if (val != null
             && val.isJsonPrimitive()
             && val.getAsJsonPrimitive().isString()
-            && TRUNCATABLE_STRING_KEYS.contains(entry.getKey())) {
+            && SQL_STRING_KEYS.contains(entry.getKey())) {
           String str = val.getAsString();
-          if (str.length() > maxLen) {
-            obj.addProperty(entry.getKey(), str.substring(0, maxLen) + "...(truncated)");
+          if (str.length() > minChars) {
+            int cap = Math.max(minChars, (int) Math.floor(str.length() * keepRatio));
+            if (cap < str.length()) {
+              obj.addProperty(entry.getKey(), truncatePlain(str, cap));
+              changed = true;
+            }
           }
-        } else {
-          truncateLongStrings(val, maxLen);
+        } else if (scaleSqlStringsProportionally(val, keepRatio, minChars)) {
+          changed = true;
         }
       }
     } else if (node.isJsonArray()) {
       for (JsonElement elem : node.getAsJsonArray()) {
-        truncateLongStrings(elem, maxLen);
+        if (scaleSqlStringsProportionally(elem, keepRatio, minChars)) {
+          changed = true;
+        }
       }
     }
+    return changed;
   }
 
-  private static String buildBoundedFallback(String sourceJson, int maxChars) {
-    JsonObject base =
-        jo(
-            "truncated",
-            true,
-            "budgetChars",
-            maxChars,
-            "preview",
-            "",
-            "nextHint",
-            FALLBACK_HINT);
-    String baseJson = G_MCP.toJson(base);
-    if (baseJson.length() > maxChars) {
-      JsonObject minimal = jo("truncated", true, "budgetChars", maxChars);
-      String minJson = G_MCP.toJson(minimal);
-      if (minJson.length() <= maxChars) {
-        return minJson;
-      }
-      String bare = "{\"truncated\":true}";
-      return bare.length() <= maxChars ? bare : bare.substring(0, Math.max(0, maxChars));
+  private static boolean truncateKeyedStrings(
+      JsonElement node, Set<String> targetKeys, int maxLen, boolean headTail) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return false;
     }
+    boolean changed = false;
+    if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+        JsonElement val = entry.getValue();
+        if (val != null
+            && val.isJsonPrimitive()
+            && val.getAsJsonPrimitive().isString()
+            && targetKeys.contains(entry.getKey())) {
+          String str = val.getAsString();
+          if (str.length() > maxLen) {
+            obj.addProperty(
+                entry.getKey(),
+                headTail ? truncateHeadTail(str, maxLen) : truncatePlain(str, maxLen));
+            changed = true;
+          }
+        } else if (truncateKeyedStrings(val, targetKeys, maxLen, headTail)) {
+          changed = true;
+        }
+      }
+    } else if (node.isJsonArray()) {
+      for (JsonElement elem : node.getAsJsonArray()) {
+        if (truncateKeyedStrings(elem, targetKeys, maxLen, headTail)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
 
-    int lo = 0;
-    int hi = Math.min(sourceJson.length(), maxChars);
-    String best = baseJson;
-    while (lo <= hi) {
-      int mid = (lo + hi) >>> 1;
-      int end = mid;
-      if (end > 0 && Character.isHighSurrogate(sourceJson.charAt(end - 1))) {
-        end--;
+  private static boolean truncateArrayCells(JsonElement node, String currentKey, int maxCellLen) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return false;
+    }
+    boolean changed = false;
+    if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+        String key = entry.getKey();
+        JsonElement val = entry.getValue();
+        if (val != null && val.isJsonArray() && CELL_TRUNCATE_ARRAY_KEYS.contains(key)) {
+          if (truncateStringsInsideDataSubtree(val, maxCellLen)) {
+            changed = true;
+          }
+        } else if (truncateArrayCells(val, key, maxCellLen)) {
+          changed = true;
+        }
       }
-      JsonObject candidate =
-          jo(
-              "truncated",
-              true,
-              "budgetChars",
-              maxChars,
-              "preview",
-              sourceJson.substring(0, end),
-              "nextHint",
-              FALLBACK_HINT);
-      String serialized = G_MCP.toJson(candidate);
-      if (serialized.length() <= maxChars) {
-        best = serialized;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
+    } else if (node.isJsonArray()) {
+      for (JsonElement elem : node.getAsJsonArray()) {
+        if (truncateArrayCells(elem, currentKey, maxCellLen)) {
+          changed = true;
+        }
       }
     }
-    return best;
+    return changed;
+  }
+
+  private static boolean truncateStringsInsideDataSubtree(JsonElement node, int maxCellLen) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return false;
+    }
+    boolean changed = false;
+    if (node.isJsonArray()) {
+      JsonArray arr = node.getAsJsonArray();
+      for (int i = 0; i < arr.size(); i++) {
+        JsonElement el = arr.get(i);
+        if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+          String s = el.getAsString();
+          if (s.length() > maxCellLen) {
+            arr.set(i, new JsonPrimitive(truncatePlain(s, maxCellLen)));
+            changed = true;
+          }
+        } else if (truncateStringsInsideDataSubtree(el, maxCellLen)) {
+          changed = true;
+        }
+      }
+    } else if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+        JsonElement el = e.getValue();
+        if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+          String s = el.getAsString();
+          if (s.length() > maxCellLen) {
+            obj.addProperty(e.getKey(), truncatePlain(s, maxCellLen));
+            changed = true;
+          }
+        } else if (truncateStringsInsideDataSubtree(el, maxCellLen)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  private static boolean truncateOtherLongStrings(
+      JsonElement node, int thresholdChars, int maxLen) {
+    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
+      return false;
+    }
+    boolean changed = false;
+    if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+        String key = e.getKey();
+        JsonElement val = e.getValue();
+        if (val != null
+            && val.isJsonPrimitive()
+            && val.getAsJsonPrimitive().isString()
+            && !SQL_STRING_KEYS.contains(key)
+            && !ERROR_STRING_KEYS.contains(key)
+            && !FALLBACK_PROTECTED_KEYS.contains(key)) {
+          String s = val.getAsString();
+          if (s.length() > thresholdChars) {
+            obj.addProperty(key, truncatePlain(s, maxLen));
+            changed = true;
+          }
+        } else if (truncateOtherLongStrings(val, thresholdChars, maxLen)) {
+          changed = true;
+        }
+      }
+    } else if (node.isJsonArray()) {
+      for (JsonElement el : node.getAsJsonArray()) {
+        if (truncateOtherLongStrings(el, thresholdChars, maxLen)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  static String truncatePlain(String text, int maxLen) {
+    if (text == null) {
+      return "";
+    }
+    if (text.length() <= maxLen) {
+      return text;
+    }
+    if (maxLen <= TRUNCATED_SUFFIX.length()) {
+      return safeSubstringEnd(text, Math.max(0, maxLen));
+    }
+    int cut = maxLen - TRUNCATED_SUFFIX.length();
+    return safeSubstringEnd(text, cut) + TRUNCATED_SUFFIX;
+  }
+
+  /**
+   * 首尾保留截断：保留前 45% + ...[已省略]... + 后 45%，保护尾部 GaussDB 报错与 Detail:/Hint:/Position:。
+   */
+  public static String truncateHeadTail(String text, int maxLen) {
+    if (text == null) {
+      return "";
+    }
+    if (text.length() <= maxLen) {
+      return text;
+    }
+    if (maxLen <= HEAD_TAIL_MARKER.length() + 4) {
+      return safeSubstringEnd(text, Math.max(0, maxLen));
+    }
+    int headLen = Math.max(1, (int) Math.floor(maxLen * 0.45d));
+    int tailLen = Math.max(1, (int) Math.floor(maxLen * 0.45d));
+    int available = maxLen - HEAD_TAIL_MARKER.length();
+    if (headLen + tailLen > available) {
+      headLen = Math.max(1, available / 2);
+      tailLen = Math.max(1, available - headLen);
+    }
+    String head = safeSubstringEnd(text, headLen);
+    int tailStart = Math.max(head.length(), text.length() - tailLen);
+    if (tailStart < text.length() && Character.isLowSurrogate(text.charAt(tailStart))) {
+      tailStart++;
+    }
+    String tail = tailStart < text.length() ? text.substring(tailStart) : "";
+    return head + HEAD_TAIL_MARKER + tail;
+  }
+
+  private static String safeSubstringEnd(String s, int end) {
+    int clamped = Math.max(0, Math.min(s.length(), end));
+    if (clamped > 0 && Character.isHighSurrogate(s.charAt(clamped - 1))) {
+      clamped--;
+    }
+    return s.substring(0, clamped);
+  }
+
+  private static boolean isNumberPrimitive(JsonElement el) {
+    return el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber();
+  }
+
+  private static int getIntOrDefault(JsonObject obj, String key, int defaultVal) {
+    if (obj == null || !obj.has(key)) {
+      return defaultVal;
+    }
+    JsonElement el = obj.get(key);
+    if (!isNumberPrimitive(el)) {
+      return defaultVal;
+    }
+    try {
+      return el.getAsInt();
+    } catch (Exception ignored) {
+      return defaultVal;
+    }
   }
 
   public static JsonObject stripEmptyObject(JsonObject obj) {
@@ -254,12 +1265,13 @@ public final class McpBudgetGuard {
     }
     JsonObject cleaned = new JsonObject();
     for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+      String key = e.getKey();
       JsonElement val = e.getValue();
       if (val == null || val.isJsonNull()) {
         continue;
       }
-      if (PRESERVE_DATA_KEYS.contains(e.getKey())) {
-        cleaned.add(e.getKey(), val.deepCopy());
+      if (PRESERVE_DATA_KEYS.contains(key)) {
+        cleaned.add(key, val.deepCopy());
         continue;
       }
       if (val.isJsonPrimitive()
@@ -270,7 +1282,7 @@ public final class McpBudgetGuard {
       if (val.isJsonObject()) {
         JsonObject sub = stripEmptyObject(val.getAsJsonObject());
         if (sub.size() > 0) {
-          cleaned.add(e.getKey(), sub);
+          cleaned.add(key, sub);
         }
       } else if (val.isJsonArray()) {
         JsonArray arrOut = new JsonArray();
@@ -281,12 +1293,14 @@ public final class McpBudgetGuard {
           if (item.isJsonObject()) {
             arrOut.add(stripEmptyObject(item.getAsJsonObject()));
           } else {
-            arrOut.add(item);
+            arrOut.add(item.deepCopy());
           }
         }
-        cleaned.add(e.getKey(), arrOut);
+        if (arrOut.size() > 0 || PRESERVE_EMPTY_ARRAY_KEYS.contains(key)) {
+          cleaned.add(key, arrOut);
+        }
       } else {
-        cleaned.add(e.getKey(), val);
+        cleaned.add(key, val.deepCopy());
       }
     }
     return cleaned;
@@ -296,13 +1310,36 @@ public final class McpBudgetGuard {
     return Math.max(min, Math.min(max, value));
   }
 
-  private static final class ArrayCandidate {
+  private static final class ArrayEntry {
+    final String path;
+    final String key;
+    final JsonObject parentObject;
     final JsonArray array;
     final int serializedLength;
 
-    ArrayCandidate(JsonArray array, int serializedLength) {
+    ArrayEntry(
+        String path,
+        String key,
+        JsonObject parentObject,
+        JsonArray array,
+        int serializedLength) {
+      this.path = path;
+      this.key = key;
+      this.parentObject = parentObject;
       this.array = array;
       this.serializedLength = serializedLength;
+    }
+  }
+
+  private static final class TrimRecord {
+    final String path;
+    final int before;
+    int returned;
+
+    TrimRecord(String path, int before, int returned) {
+      this.path = path;
+      this.before = before;
+      this.returned = returned;
     }
   }
 
@@ -310,15 +1347,60 @@ public final class McpBudgetGuard {
     public final String serializedJson;
     public final boolean truncated;
     public final int rawChars;
+    public final int finalChars;
+    public final int approxTokens;
+    public final int omittedItems;
+    public final boolean fallbackUsed;
 
     public BudgetOutcome(String serializedJson, boolean truncated) {
       this(serializedJson, truncated, serializedJson != null ? serializedJson.length() : 0);
     }
 
     public BudgetOutcome(String serializedJson, boolean truncated, int rawChars) {
-      this.serializedJson = serializedJson;
+      this(serializedJson, truncated, rawChars, 0, false);
+    }
+
+    public BudgetOutcome(
+        String serializedJson,
+        boolean truncated,
+        int rawChars,
+        int omittedItems,
+        boolean fallbackUsed) {
+      this.serializedJson = serializedJson == null ? "" : serializedJson;
       this.truncated = truncated;
       this.rawChars = rawChars;
+      this.finalChars = this.serializedJson.length();
+      this.approxTokens = estimateTokens(this.serializedJson);
+      this.omittedItems = Math.max(0, omittedItems);
+      this.fallbackUsed = fallbackUsed;
+    }
+
+    public String getSerializedJson() {
+      return serializedJson;
+    }
+
+    public boolean isTruncated() {
+      return truncated;
+    }
+
+    public int getRawChars() {
+      return rawChars;
+    }
+
+    public int getFinalChars() {
+      return finalChars;
+    }
+
+    public int getApproxTokens() {
+      return approxTokens;
+    }
+
+    public int getOmittedItems() {
+      return omittedItems;
+    }
+
+    public boolean isFallbackUsed() {
+      return fallbackUsed;
     }
   }
 }

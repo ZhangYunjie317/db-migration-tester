@@ -9,6 +9,10 @@ public class McpConfigEntity {
   private String rulesJson;
   private String auditJson;
   private Integer maxResponseChars;
+  private Boolean compactCatalog = Boolean.TRUE;
+  private String disabledToolsJson = "[]";
+  private Integer metaCacheTtlSeconds = 300;
+  private Integer auditRetentionCount = 1000;
 
   public McpConfigEntity() {}
 
@@ -30,6 +34,32 @@ public class McpConfigEntity {
       String rulesJson,
       String auditJson,
       Integer maxResponseChars) {
+    this(
+        id,
+        enabled,
+        encryptedToken,
+        guide,
+        rulesJson,
+        auditJson,
+        maxResponseChars,
+        Boolean.TRUE,
+        "[]",
+        300,
+        1000);
+  }
+
+  public McpConfigEntity(
+      Integer id,
+      Boolean enabled,
+      String encryptedToken,
+      String guide,
+      String rulesJson,
+      String auditJson,
+      Integer maxResponseChars,
+      Boolean compactCatalog,
+      String disabledToolsJson,
+      Integer metaCacheTtlSeconds,
+      Integer auditRetentionCount) {
     this.id = id;
     this.enabled = enabled;
     this.encryptedToken = encryptedToken;
@@ -37,6 +67,10 @@ public class McpConfigEntity {
     this.rulesJson = rulesJson;
     this.auditJson = auditJson;
     this.maxResponseChars = maxResponseChars;
+    this.compactCatalog = compactCatalog;
+    this.disabledToolsJson = disabledToolsJson;
+    this.metaCacheTtlSeconds = metaCacheTtlSeconds;
+    this.auditRetentionCount = auditRetentionCount;
   }
 
   public Integer getId() {
@@ -93,5 +127,37 @@ public class McpConfigEntity {
 
   public void setMaxResponseChars(Integer maxResponseChars) {
     this.maxResponseChars = maxResponseChars;
+  }
+
+  public Boolean getCompactCatalog() {
+    return compactCatalog;
+  }
+
+  public void setCompactCatalog(Boolean compactCatalog) {
+    this.compactCatalog = compactCatalog;
+  }
+
+  public String getDisabledToolsJson() {
+    return disabledToolsJson;
+  }
+
+  public void setDisabledToolsJson(String disabledToolsJson) {
+    this.disabledToolsJson = disabledToolsJson;
+  }
+
+  public Integer getMetaCacheTtlSeconds() {
+    return metaCacheTtlSeconds;
+  }
+
+  public void setMetaCacheTtlSeconds(Integer metaCacheTtlSeconds) {
+    this.metaCacheTtlSeconds = metaCacheTtlSeconds;
+  }
+
+  public Integer getAuditRetentionCount() {
+    return auditRetentionCount;
+  }
+
+  public void setAuditRetentionCount(Integer auditRetentionCount) {
+    this.auditRetentionCount = auditRetentionCount;
   }
 }

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased（128k MCP 深度优化）
+
+- **Streamable HTTP 协议合规与 JetBrains IDEA 插件原生适配**：
+  - 完善 MCP 版本协商（`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）、`OPTIONS` CORS 预检、浏览器 `Origin` 简单请求 `Content-Type` CSRF 拦截（不伤 IDEA/CLI）、`Mcp-Session-Id` 会话追踪、`notifications/cancelled` / `DELETE /mcp` 实时取消在途任务、长耗时工具按需 SSE 心跳保活，以及 `GlobalExceptionHandler` `/mcp` 标准 JSON-RPC 2.0 错误兜底；
+  - 补齐 0 常驻 Token 税的 `resources/*`（`dmt://guide/workflow`、`dmt://services`、`dmt://cases/{caseId}`）与 `prompts/*`（`triage-failed-cases`、`fix-sql-case`、`scan-and-verify-commit`）。
+- **Smart-Compact 工具目录收口、新诊断工作流与 128k BPE 预算引擎**：
+  - 将重叠/碎片化入口收口为精炼核心目录（保留全部旧工具名静默兼容路由），新增统一任务管理 `manage_task`、异步批测 `start_batch_task`、批次查询 `list_batches` 与只读 SQL 渲染/执行计划/方言参数诊断 `render_and_explain_sql`；
+  - 升级 `analyze_failed_cases` 为默认 `latestPerCase=true` + `view="clusters"` 根因聚类引擎并消除 N+1 CLOB 查询；增强 `compare_ad_hoc_sql`（`saveMode` / `recordRunOnPass` / 差异子类型自动识别）与 `run_dml_rollback`（临时改写回滚闭环 + 自动主键推断 + 强校验 `WHERE`）；
+  - 重构 `McpBudgetGuard`：新增 BPE 加权 Token 估算（CJK `0.75` / JSON 标点 `0.55` / ASCII `0.28`）、数据区保留显式 `null`、四级语义裁剪 + 双端对称缩容 + 结构化骨架兜底（废除双重转义 `preview`）。
+- **核心引擎、元数据探查与持久审计加固**：
+  - 加固多方言 SQL 词法扫描（嵌套块注释、美元引号、Oracle `q'...'`、只读探查函数黑名单与安全 `EXPLAIN` 校验）、MyBatis OGNL AST 安全解析、单数据源并发信号量（`maxActivePerSource`/`availablePermits`）与 Socket 读超时、`McpProbe` 生产库只读事务与 SQL 行数下推；
+  - 升级 `McpMetadataInspector`（JSqlParser 表提取、Oracle 同义词/DBLink/合并 PK+索引查询、GaussDB `search_path`/`pg_catalog`/`pg_synonym`、等价类型归一化、Single-Flight 并发合并、30s 负缓存与动态可调 TTL）；
+  - 新建独立审计表 `mcp_audit_log` 与 `mcp_config` 原生扩展列，精准识别业务软失败（`soft_fail`）与异常（`error`），暴露 `GET /api/mcp/audit` 服务端分页检索排序与 `auditByTool` 聚合诊断。
+- **前端 MCP 工作台重构、系统监控抽屉增强与文档同步**：
+  - `McpPage.jsx` 全面升级：接入 BPE 实时 128k 常驻 Token 估算条、阶梯式响应预算推荐、可编辑元数据缓存 TTL（30~3600s）与审计保留条数（100~10000）、只读 `instructionsSuffix` 透明展示、每工具及按分组启用/禁用开关（`disabledTools`）、Tab 2 与弹窗「AI 实际所见 / 完整 Schema」切换、基于 `auditByTool` 的按工具聚合诊断看板（含软失败/兜底降级/高频重试告警与点击联动筛选）、服务端分页排序审计表（`r.seq` 稳定主键 + 一键复制/导出诊断 JSON）；
+  - Modal 1 置顶 JetBrains IDEA 插件（Streamable HTTP）接入卡片，新增 Windows PowerShell 5.1 / curl 命令行切换与本机回环内网提醒，重构为带 10s 超时与响应头校验的标准 Streamable HTTP 四步探活（`initialize` → `notifications/initialized` → `tools/list` → `ping`）；
+  - `App.jsx` 新增 `mcpDirty` 导航离开与 `beforeunload` 草稿防丢保护；`ResourceMonitorDrawer.jsx` 新增「MCP 运行健康与线程池」紧凑面板及 JDBC 连接池并发许可（`availablePermits / maxActivePerSource`）展示；同步修正 `AI_DEV_GUIDE.md` 与 `README.md`。
+
 ## 0.9.0
 
 - **核心业务工作台全面升级（React 18 + shadcn/ui + Radix UI + Tailwind CSS 离线重构）**：

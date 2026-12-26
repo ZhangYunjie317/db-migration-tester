@@ -1,0 +1,1741 @@
+import React, { useState } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+const { mockApi } = vi.hoisted(() => ({
+  mockApi: vi.fn(),
+}));
+
+vi.mock('../src/api/client', async () => {
+  const actual = await vi.importActual('../src/api/client');
+  return {
+    ...actual,
+    api: mockApi,
+  };
+});
+
+import { ConfirmProvider } from '../src/components/ui';
+import McpPage, { estimateTokens, getNextBudgetStep } from '../src/pages/McpPage';
+import ResourceMonitorDrawer from '../src/components/ResourceMonitorDrawer';
+
+const noopRunAction = async (_key, fn) => fn();
+
+function renderWithConfirm(ui) {
+  return render(<ConfirmProvider>{ui}</ConfirmProvider>);
+}
+
+function formatLocalTimestamp(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function createSampleMcp(overrides = {}) {
+  const defaultGuide = '优先使用 analyze_failed_cases 聚类排障，单次查询受 128k 预算护栏保护。';
+  const defaultRules = {
+    list_services: '列出所有已配置微服务、数据源绑定状态与待补参计数（完整描述）。',
+    scan_sql_changes: '扫描指定微服务 Git 提交之间的 MyBatis SQL 变更（完整描述）。',
+    get_pending_cases: '分页检索待补充参数的 SQL 用例，支持 compact 紧凑摘要（完整描述）。',
+    get_table_metadata: '读取 Oracle 与 GaussDB 双端表结构元数据与类型兼容差异（完整描述）。',
+    run_select_tests: '并发执行多条 SELECT SQL 双库比对，返回精确差异样本（完整描述）。',
+    run_dml_rollback: '双库 DML 强制回滚实测，绝不提交任何真实数据变更（完整描述）。',
+    sample_test_data: '旧版采样入口（Smart-Compact 默认隐藏但仍兼容调用）。',
+  };
+
+  const toolSchemas = [
+    {
+      name: 'list_services',
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '按服务名模糊过滤' },
+        },
+      },
+    },
+    {
+      name: 'scan_sql_changes',
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        required: ['service'],
+        properties: {
+          service: { type: 'string', description: '微服务名' },
+          deep: { type: 'boolean', description: '是否深度解析 include 片段' },
+        },
+      },
+    },
+    {
+      name: 'get_pending_cases',
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          service: { type: 'string', description: '微服务名' },
+          format: { type: 'string', enum: ['compact', 'full'], description: '输出格式' },
+        },
+      },
+    },
+    {
+      name: 'get_table_metadata',
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: 'object',
+        required: ['table'],
+        properties: {
+          table: { type: 'string', description: '表名' },
+          mode: { type: 'string', enum: ['diff', 'full'], description: '输出模式' },
+        },
+      },
+    },
+    {
+      name: 'run_select_tests',
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        required: ['ids'],
+        properties: {
+          ids: { type: 'array', items: { type: 'string' }, description: '完整：待执行的用例 ID 列表' },
+          format: { type: 'string', enum: ['compact', 'full'], description: '完整：结果格式' },
+          maxRows: { type: 'integer', minimum: 1, maximum: 500, description: '完整：单用例最大返回行数' },
+          timeoutSec: { type: 'integer', minimum: 5, maximum: 300, description: '完整：单查询超时秒数' },
+        },
+      },
+    },
+    {
+      name: 'run_dml_rollback',
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: 'DML 用例 ID' },
+        },
+      },
+    },
+    {
+      name: 'sample_test_data',
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          service: { type: 'string', description: '服务名' },
+        },
+      },
+    },
+  ];
+
+  const effectiveCatalogPreview = {
+    list_services: {
+      description: '精简：列微服务与绑库状态',
+      compactChars: 96,
+      fullChars: 240,
+      legacy: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '过滤关键词' },
+        },
+      },
+    },
+    scan_sql_changes: {
+      description: '精简：扫描 Git SQL 变更',
+      compactChars: 112,
+      fullChars: 280,
+      legacy: false,
+      inputSchema: {
+        type: 'object',
+        required: ['service'],
+        properties: {
+          service: { type: 'string', description: '微服务名' },
+        },
+      },
+    },
+    get_pending_cases: {
+      description: '精简：查待补参用例',
+      compactChars: 108,
+      fullChars: 260,
+      legacy: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          service: { type: 'string', description: '微服务名' },
+        },
+      },
+    },
+    get_table_metadata: {
+      description: '精简：比对双库表结构差异',
+      compactChars: 120,
+      fullChars: 310,
+      legacy: false,
+      inputSchema: {
+        type: 'object',
+        required: ['table'],
+        properties: {
+          table: { type: 'string', description: '表名' },
+        },
+      },
+    },
+    run_select_tests: {
+      description: '精简：批量 SELECT 双库比对',
+      compactChars: 140,
+      fullChars: 420,
+      legacy: false,
+      inputSchema: {
+        type: 'object',
+        required: ['ids'],
+        properties: {
+          ids: { type: 'array', items: { type: 'string' }, description: '精简：用例 ID 列表' },
+          format: { type: 'string', enum: ['compact', 'full'], description: '精简：compact 优先' },
+        },
+      },
+    },
+    run_dml_rollback: {
+      description: '精简：DML 回滚实测（0 提交）',
+      compactChars: 105,
+      fullChars: 250,
+      legacy: false,
+      inputSchema: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: 'DML 用例 ID' },
+        },
+      },
+    },
+    sample_test_data: {
+      description: '精简：旧版采样入口',
+      compactChars: 80,
+      fullChars: 200,
+      legacy: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          service: { type: 'string', description: '服务名' },
+        },
+      },
+    },
+  };
+
+  return {
+    enabled: true,
+    compactCatalog: true,
+    defaultCompactCatalog: true,
+    maxResponseChars: 12000,
+    defaultMaxResponseChars: 12000,
+    minResponseChars: 2000,
+    maxResponseCharsLimit: 60000,
+    metaCacheTtlSeconds: 300,
+    auditRetentionCount: 1000,
+    disabledTools: [],
+    hiddenTools: ['sample_test_data'],
+    guide: defaultGuide,
+    defaultGuide,
+    instructionsSuffix:
+      '[Server-Appended Guardrail] 严禁直接提交 DML；截断时请按 resumeHint 续读。',
+    rules: { ...defaultRules },
+    defaultRules: { ...defaultRules },
+    toolSchemas,
+    effectiveCatalogPreview,
+    catalogStats: {
+      exposedTools: 6,
+      totalTools: 7,
+      approxTokens: 820,
+    },
+    catalogStatsCompact: {
+      exposedTools: 6,
+      totalTools: 7,
+      approxTokens: 820,
+    },
+    catalogStatsFull: {
+      exposedTools: 7,
+      totalTools: 7,
+      approxTokens: 1640,
+    },
+    metadataCache: {
+      size: 6,
+      hits: 18,
+      misses: 6,
+      hitRate: 0.75,
+      ttlSeconds: 300,
+    },
+    audit: [],
+    auditByTool: [],
+    ...overrides,
+  };
+}
+
+function StatefulMcpHost({
+  initialMcp,
+  onEditSpy,
+  onRefreshMcp,
+  onFetchMcpAudit,
+  onDirtyChange,
+  setNotice,
+}) {
+  const [mcp, setMcp] = useState(initialMcp);
+
+  const handleEditMcp = async (patch) => {
+    onEditSpy?.(patch);
+    let next;
+    setMcp((prev) => {
+      const updated = { ...prev };
+      if (typeof patch.enabled === 'boolean') updated.enabled = patch.enabled;
+      if (typeof patch.guide === 'string') updated.guide = patch.guide;
+      if (typeof patch.maxResponseChars === 'number') {
+        updated.maxResponseChars = patch.maxResponseChars;
+      }
+      if (typeof patch.compactCatalog === 'boolean') {
+        updated.compactCatalog = patch.compactCatalog;
+      }
+      if (Array.isArray(patch.disabledTools)) {
+        updated.disabledTools = [...patch.disabledTools];
+      }
+      if (typeof patch.metaCacheTtlSeconds === 'number') {
+        updated.metaCacheTtlSeconds = patch.metaCacheTtlSeconds;
+        if (updated.metadataCache) {
+          updated.metadataCache = {
+            ...updated.metadataCache,
+            ttlSeconds: patch.metaCacheTtlSeconds,
+          };
+        }
+      }
+      if (typeof patch.auditRetentionCount === 'number') {
+        updated.auditRetentionCount = patch.auditRetentionCount;
+      }
+      if (patch.rules && typeof patch.rules === 'object') {
+        updated.rules = { ...prev.rules, ...patch.rules };
+      }
+      if (patch.resetGuide) updated.guide = prev.defaultGuide || '';
+      if (patch.resetRules) updated.rules = { ...(prev.defaultRules || {}) };
+      if (patch.resetPolicy) {
+        updated.compactCatalog = prev.defaultCompactCatalog ?? true;
+        updated.maxResponseChars = prev.defaultMaxResponseChars ?? 12000;
+        updated.metaCacheTtlSeconds = 300;
+        updated.auditRetentionCount = 1000;
+        updated.disabledTools = [];
+      }
+      if (patch.clearMetadataCache) {
+        updated.metadataCache = {
+          size: 0,
+          hits: 0,
+          misses: 0,
+          hitRate: 0,
+          ttlSeconds: updated.metaCacheTtlSeconds,
+        };
+      }
+      if (patch.clearAudit) {
+        updated.audit = [];
+        updated.auditByTool = [];
+        updated.auditSummary = {
+          total: 0,
+          okCount: 0,
+          softFailCount: 0,
+          errorCount: 0,
+          truncatedCount: 0,
+          fallbackCount: 0,
+          avgMs: 0,
+          maxMs: 0,
+          totalTokens: 0,
+          totalResponseChars: 0,
+          cacheHits: 0,
+        };
+      }
+      next = updated;
+      return updated;
+    });
+    return next;
+  };
+
+  return (
+    <ConfirmProvider>
+      <McpPage
+        mcp={mcp}
+        busyKey=""
+        runAction={noopRunAction}
+        setNotice={setNotice}
+        onEditMcp={handleEditMcp}
+        onRefreshMcp={onRefreshMcp}
+        onFetchMcpAudit={onFetchMcpAudit}
+        onDirtyChange={onDirtyChange}
+      />
+    </ConfirmProvider>
+  );
+}
+
+const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  mockApi.mockReset();
+  globalThis.fetch = originalFetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  vi.restoreAllMocks();
+});
+
+describe('McpPage 纯函数：BPE Token 估算与阶梯预算升级', () => {
+  it('estimateTokens 精确对齐后端 BPE 权重（CJK 0.75 / JSON 标点 0.55 / ASCII 0.28）', () => {
+    expect(estimateTokens('')).toBe(0);
+    expect(estimateTokens(null)).toBe(0);
+    expect(estimateTokens(undefined)).toBe(0);
+
+    // 22 ASCII chars -> ceil(22 * 0.28) = ceil(6.16) = 7
+    const asciiSql = 'SELECT id FROM t_order';
+    expect(estimateTokens(asciiSql)).toBe(7);
+
+    // 8 CJK chars -> ceil(8 * 0.75) = 6
+    const pureCjk = '双库迁移比对测试';
+    expect(estimateTokens(pureCjk)).toBe(6);
+
+    // JSON punctuation ({}[]":,) * 0.55 + ASCII * 0.28
+    // {"a":[1,2]} -> 8 punct (4.4) + 3 ascii (0.84) = 5.24 -> 6
+    expect(estimateTokens('{"a":[1,2]}')).toBe(6);
+
+    // Mixed Chinese + English + JSON payload
+    // {"tool":"run_select_tests","msg":"双库比对成功"}
+    // Let's verify exact weighted sum
+    const mixed = '{"tool":"run_select_tests","msg":"双库比对成功"}';
+    let expectedSum = 0;
+    for (let i = 0; i < mixed.length; i += 1) {
+      const code = mixed.charCodeAt(i);
+      if (code >= 0x2e80) expectedSum += 0.75;
+      else if ('{}[]":,'.includes(mixed[i])) expectedSum += 0.55;
+      else expectedSum += 0.28;
+    }
+    expect(estimateTokens(mixed)).toBe(Math.ceil(expectedSum));
+
+    // Equal-length CJK string costs significantly more tokens than pure ASCII
+    const tenAscii = 'abcdefghij';
+    const tenCjk = '一二三四五六七八九十';
+    expect(estimateTokens(tenCjk)).toBeGreaterThan(estimateTokens(tenAscii) * 2);
+  });
+
+  it('getNextBudgetStep 严格按 12k -> 24k -> 36k -> 48k -> 60k 阶梯升级并遵守上限', () => {
+    expect(getNextBudgetStep(8000)).toBe(24000);
+    expect(getNextBudgetStep(12000)).toBe(24000);
+    expect(getNextBudgetStep(24000)).toBe(36000);
+    expect(getNextBudgetStep(36000)).toBe(48000);
+    expect(getNextBudgetStep(48000)).toBe(60000);
+    expect(getNextBudgetStep(60000)).toBeNull();
+
+    // Respects custom maxLimit
+    expect(getNextBudgetStep(12000, 30000)).toBe(24000);
+    expect(getNextBudgetStep(24000, 30000)).toBe(30000);
+    expect(getNextBudgetStep(30000, 30000)).toBeNull();
+  });
+});
+
+describe('McpPage Tab 1：BPE 预算调优、缓存 TTL / 审计保留与 onDirtyChange 状态回调', () => {
+  it('支持阶梯式预算升级（12k → 24k → 36k）、TTL（30~3600）与审计保留（100~10000）校验保存、instructionsSuffix 只读展示与 onDirtyChange 回调', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const onDirtyChange = vi.fn();
+    const setNotice = vi.fn();
+
+    const initialMcp = createSampleMcp({
+      auditSummary: {
+        total: 5,
+        okCount: 4,
+        softFailCount: 0,
+        errorCount: 1,
+        truncatedCount: 2,
+        fallbackCount: 0,
+        avgMs: 120,
+        maxMs: 420,
+        totalTokens: 6400,
+      },
+    });
+
+    render(
+      <StatefulMcpHost
+        initialMcp={initialMcp}
+        onEditSpy={onEditSpy}
+        onDirtyChange={onDirtyChange}
+        setNotice={setNotice}
+      />,
+    );
+
+    // Initial dirty state callback
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    // 1. instructionsSuffix read-only display & 128k resident bar
+    expect(
+      screen.getByText(/服务端自动追加指令后缀（initialize\.instructions 只读拼接）/),
+    ).toBeInTheDocument();
+    const suffixPre = screen.getByText(/\[Server-Appended Guardrail\]/);
+    expect(suffixPre.tagName).toBe('PRE');
+    expect(screen.getByText(/自动后缀 ~/)).toBeInTheDocument();
+
+    // 2. Tiered budget upgrade banner: 12k -> 24k -> 36k
+    const budgetInput = document.getElementById('mcp-budget');
+    expect(budgetInput).toHaveValue('12000');
+
+    await user.click(screen.getByRole('button', { name: '设为 24k' }));
+    expect(budgetInput).toHaveValue('24000');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    await user.click(screen.getByRole('button', { name: '设为 36k' }));
+    expect(budgetInput).toHaveValue('36000');
+    expect(screen.getByRole('button', { name: '设为 48k' })).toBeInTheDocument();
+
+    // 3. metaCacheTtlSeconds (30~3600) range clamping + preset selection
+    const ttlInput = document.getElementById('mcp-meta-cache-ttl');
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '10');
+    await user.tab();
+    expect(ttlInput).toHaveValue('30');
+
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '9999');
+    await user.tab();
+    expect(ttlInput).toHaveValue('3600');
+
+    await user.click(screen.getByRole('button', { name: '15m' }));
+    expect(ttlInput).toHaveValue('900');
+
+    // 4. auditRetentionCount (100~10000) range clamping + preset selection
+    const retentionInput = document.getElementById('mcp-audit-retention');
+    await user.clear(retentionInput);
+    await user.type(retentionInput, '50');
+    await user.tab();
+    expect(retentionInput).toHaveValue('100');
+
+    await user.clear(retentionInput);
+    await user.type(retentionInput, '25000');
+    await user.tab();
+    expect(retentionInput).toHaveValue('10000');
+
+    await user.click(screen.getByRole('button', { name: '3,000' }));
+    expect(retentionInput).toHaveValue('3000');
+
+    // Sticky dirty bar lists all modified categories
+    expect(
+      screen.getByText('响应字符预算 · 元数据缓存 TTL · 审计保留条数'),
+    ).toBeInTheDocument();
+
+    // 5. Discard resets all draft fields and fires onDirtyChange(false)
+    await user.click(screen.getByRole('button', { name: '放弃修改' }));
+    expect(budgetInput).toHaveValue('12000');
+    expect(ttlInput).toHaveValue('300');
+    expect(retentionInput).toHaveValue('1000');
+    await waitFor(() => {
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    });
+    expect(screen.queryByRole('button', { name: /保存并生效/ })).not.toBeInTheDocument();
+
+    // 6. Re-edit and save -> persists via onEditMcp and clears dirty state
+    await user.click(screen.getByRole('button', { name: '设为 24k' }));
+    await user.click(screen.getByRole('button', { name: '设为 36k' }));
+    await user.click(screen.getByRole('button', { name: '15m' }));
+    await user.click(screen.getByRole('button', { name: '3,000' }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          maxResponseChars: 36000,
+          metaCacheTtlSeconds: 900,
+          auditRetentionCount: 3000,
+        }),
+      );
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    });
+    expect(setNotice).toHaveBeenCalledWith(
+      'MCP 运行策略与工具规则已保存并实时生效',
+      'success',
+    );
+  });
+
+  it('覆盖 Modal 5（AI 指引对照默认 Diff）、Modal 6（能力与安全说明）与 Modal 3（按范围恢复默认策略）', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const setNotice = vi.fn();
+    const initialMcp = createSampleMcp({
+      maxResponseChars: 24000,
+      metaCacheTtlSeconds: 900,
+    });
+
+    render(
+      <StatefulMcpHost
+        initialMcp={initialMcp}
+        onEditSpy={onEditSpy}
+        setNotice={setNotice}
+      />,
+    );
+
+    // Modal 6: Capabilities & Safety Guardrails
+    await user.click(screen.getByRole('button', { name: /能力与安全说明/ }));
+    const infoDialog = screen.getByRole('dialog');
+    expect(
+      within(infoDialog).getByText('MCP 能力全景与安全护栏说明'),
+    ).toBeInTheDocument();
+    expect(
+      within(infoDialog).getByText(/DML 回滚实测 · 0 提交红线/),
+    ).toBeInTheDocument();
+    await user.click(within(infoDialog).getByRole('button', { name: '知道了' }));
+
+    // Modal 5: AI Guide Diff vs System Default
+    await user.click(screen.getByRole('button', { name: /对照默认 Diff/ }));
+    const diffDialog = screen.getByRole('dialog');
+    expect(
+      within(diffDialog).getByText('AI 分析指引 · 与系统默认对照'),
+    ).toBeInTheDocument();
+    const diffEditor = document.getElementById('mcp-guide-diff-editor');
+    await user.type(diffEditor, '\n额外自定义排障准则');
+    await user.click(
+      within(diffDialog).getByRole('button', { name: '应用到草稿' }),
+    );
+    expect(document.getElementById('guide').value).toContain('额外自定义排障准则');
+
+    // Modal 3: Granular Reset including resetPolicy
+    await user.click(screen.getByRole('button', { name: /恢复默认配置/ }));
+    const resetDialog = screen.getByRole('dialog');
+    await user.click(document.getElementById('reset-policy'));
+    await user.click(
+      within(resetDialog).getByRole('button', { name: /确认恢复选中项/ }),
+    );
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          resetGuide: true,
+          resetPolicy: true,
+        }),
+      );
+    });
+    expect(document.getElementById('mcp-budget')).toHaveValue('12000');
+    expect(document.getElementById('mcp-meta-cache-ttl')).toHaveValue('300');
+  });
+});
+
+describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所见预览与服务启停', () => {
+  it('支持单个工具启停、分组筛选与批量启停、Smart-Compact 视图切换及自定义描述实时更新草稿 Token', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const setNotice = vi.fn();
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp()}
+        onEditSpy={onEditSpy}
+        setNotice={setNotice}
+      />,
+    );
+
+    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+
+    // 1. Smart-Compact default view shows AI-effective compact description
+    expect(screen.getByText('精简：批量 SELECT 双库比对')).toBeInTheDocument();
+    expect(screen.queryByText(/并发执行多条 SELECT SQL 双库比对/)).not.toBeInTheDocument();
+
+    // Switch Tab 2 banner view to 「完整 Schema」
+    const viewSwitch = screen.getByRole('radiogroup', { name: '目录契约视图切换' });
+    await user.click(within(viewSwitch).getByRole('radio', { name: '完整 Schema' }));
+    expect(screen.getByText(/并发执行多条 SELECT SQL 双库比对/)).toBeInTheDocument();
+
+    // Switch back to 「AI 实际所见」
+    await user.click(within(viewSwitch).getByRole('radio', { name: 'AI 实际所见' }));
+    expect(screen.getByText('精简：批量 SELECT 双库比对')).toBeInTheDocument();
+
+    // 2. Toggle single tool disabled -> updates disabledTools draft, badges & exposed count
+    const scanSwitch = document.getElementById('mcp-tool-enable-scan_sql_changes');
+    expect(scanSwitch).toHaveAttribute('data-state', 'checked');
+    await user.click(scanSwitch);
+    expect(scanSwitch).toHaveAttribute('data-state', 'unchecked');
+    expect(screen.getByText('已禁用 · 调用拦截')).toBeInTheDocument();
+
+    // Filter to 「已禁用 (1)」 verifies only scan_sql_changes is listed
+    const toolFilterGroup = screen.getByRole('radiogroup', { name: '工具筛选' });
+    await user.click(within(toolFilterGroup).getByRole('radio', { name: /已禁用 \(1\)/ }));
+    expect(screen.getByText('scan_sql_changes')).toBeInTheDocument();
+    expect(screen.queryByText('run_select_tests')).not.toBeInTheDocument();
+    await user.click(within(toolFilterGroup).getByRole('radio', { name: /全部 \(7\)/ }));
+
+    // 3. Group filter & batch disable/enable within 「用例与参数治理」
+    await user.click(screen.getByRole('button', { name: /用例与参数治理 \(2\)/ }));
+    expect(screen.getByText('get_pending_cases')).toBeInTheDocument();
+    expect(screen.getByText('get_table_metadata')).toBeInTheDocument();
+    expect(screen.queryByText('run_select_tests')).not.toBeInTheDocument();
+
+    expect(screen.getByText('启用 2/2')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '全禁用' }));
+    expect(screen.getByText('启用 0/2')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全禁用' })).toBeDisabled();
+    expect(document.getElementById('mcp-tool-enable-get_pending_cases')).toHaveAttribute(
+      'data-state',
+      'unchecked',
+    );
+    expect(document.getElementById('mcp-tool-enable-get_table_metadata')).toHaveAttribute(
+      'data-state',
+      'unchecked',
+    );
+
+    await user.click(screen.getByRole('button', { name: '全启用' }));
+    expect(screen.getByText('启用 2/2')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全启用' })).toBeDisabled();
+
+    // Return to all groups
+    await user.click(screen.getByRole('button', { name: /全部分组 \(7\)/ }));
+
+    // 4. Modal 4: Smart-Compact 「AI 实际所见 / 完整 Schema」 param preview + custom description live Token update
+    const getRunSelectRowTokens = () => {
+      const row = screen.getByText('run_select_tests').closest('div.px-4.py-3');
+      const m = row.textContent.match(/~(\d+)\s*Tok/);
+      return m ? Number(m[1]) : 0;
+    };
+    const tokensBefore = getRunSelectRowTokens();
+    expect(tokensBefore).toBeGreaterThan(0);
+
+    await user.click(screen.getByText('run_select_tests'));
+    const toolDialog = screen.getByRole('dialog');
+    expect(
+      within(toolDialog).getByText('入参 Schema 速览（AI 实际所见 · Smart-Compact）'),
+    ).toBeInTheDocument();
+    expect(within(toolDialog).getByText('2 个参数')).toBeInTheDocument();
+    expect(within(toolDialog).queryByText('maxRows')).not.toBeInTheDocument();
+
+    // Toggle modal schema view to 「完整 Schema」
+    const modalSchemaSeg = within(toolDialog).getByRole('radiogroup', {
+      name: '弹窗 Schema 视图切换',
+    });
+    await user.click(within(modalSchemaSeg).getByRole('radio', { name: '完整 Schema' }));
+    expect(
+      within(toolDialog).getByText('入参 Schema 速览（完整 Schema）'),
+    ).toBeInTheDocument();
+    expect(within(toolDialog).getByText('4 个参数')).toBeInTheDocument();
+    expect(within(toolDialog).getByText('maxRows')).toBeInTheDocument();
+    expect(within(toolDialog).getByText('timeoutSec')).toBeInTheDocument();
+
+    // Customize description -> live Token readout increases in modal and in Tab 2 row / KPI card
+    const descBox = document.getElementById('mcp-modal-tool-desc');
+    const extraChinesePrompt =
+      ' 必须优先开启 format=compact 并在批量执行前核对参数映射与双库字符集精度差异避免超预算。';
+    await user.type(descBox, extraChinesePrompt);
+    const expectedDescTokens = estimateTokens(descBox.value);
+    expect(
+      within(toolDialog).getByText(new RegExp(`~${expectedDescTokens} Tokens`)),
+    ).toBeInTheDocument();
+
+    await user.click(within(toolDialog).getByRole('button', { name: '应用到草稿' }));
+
+    const tokensAfter = getRunSelectRowTokens();
+    expect(tokensAfter).toBeGreaterThan(tokensBefore);
+    expect(screen.getByText(/草稿 ~\d+/)).toBeInTheDocument();
+
+    // Save draft -> verifies disabledTools + customized rule persisted together
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          disabledTools: ['scan_sql_changes'],
+          rules: expect.objectContaining({
+            run_select_tests: expect.stringContaining('format=compact'),
+          }),
+        }),
+      );
+    });
+  });
+
+  it('服务停用时检测近 5 分钟活跃调用并弹出风险确认框，启停状态正确切换', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const setNotice = vi.fn();
+
+    const now = Date.now();
+    const recent1 = formatLocalTimestamp(new Date(now - 60 * 1000));
+    const recent2 = formatLocalTimestamp(new Date(now - 2 * 60 * 1000));
+    const oldCall = formatLocalTimestamp(new Date(now - 25 * 60 * 1000));
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp({
+          enabled: true,
+          audit: [
+            { seq: 1, time: oldCall, tool: 'list_services', ok: true, ms: 18 },
+            { seq: 2, time: recent2, tool: 'run_select_tests', ok: true, ms: 95 },
+            { seq: 3, time: recent1, tool: 'get_table_metadata', ok: true, ms: 44 },
+          ],
+        })}
+        onEditSpy={onEditSpy}
+        setNotice={setNotice}
+      />,
+    );
+
+    // Click stop -> confirm dialog warns about 2 active calls within 5 minutes
+    await user.click(screen.getByRole('button', { name: /停用服务/ }));
+    const alertDialog = screen.getByRole('alertdialog');
+    expect(
+      within(alertDialog).getByText('确认停用 MCP 服务？'),
+    ).toBeInTheDocument();
+    expect(
+      within(alertDialog).getByText(/检测到最近 5 分钟内有 2 次 AI 客户端调用/),
+    ).toBeInTheDocument();
+
+    // Cancel does NOT invoke onEditMcp
+    await user.click(within(alertDialog).getByRole('button', { name: '取消' }));
+    expect(onEditSpy).not.toHaveBeenCalled();
+
+    // Confirm stop -> calls onEditMcp({ enabled: false })
+    await user.click(screen.getByRole('button', { name: /停用服务/ }));
+    const confirmDialog = screen.getByRole('alertdialog');
+    await user.click(
+      within(confirmDialog).getByRole('button', { name: '确认停用服务' }),
+    );
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith({ enabled: false });
+      expect(screen.getByText('服务已停用')).toBeInTheDocument();
+    });
+
+    // Re-enable -> directly calls onEditMcp({ enabled: true }) without dialog
+    onEditSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: /启用服务/ }));
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith({ enabled: true });
+      expect(screen.getByText('服务运行中')).toBeInTheDocument();
+    });
+  });
+
+  it('无近 5 分钟活跃调用时，停用服务确认框不展示活跃调用告警', async () => {
+    const user = userEvent.setup();
+    const oldCall = formatLocalTimestamp(new Date(Date.now() - 30 * 60 * 1000));
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp({
+          enabled: true,
+          audit: [{ seq: 1, time: oldCall, tool: 'list_services', ok: true, ms: 12 }],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /停用服务/ }));
+    const alertDialog = screen.getByRole('alertdialog');
+    expect(
+      within(alertDialog).getByText('确认停用 MCP 服务？'),
+    ).toBeInTheDocument();
+    expect(
+      within(alertDialog).queryByText(/检测到最近 5 分钟内/),
+    ).not.toBeInTheDocument();
+  });
+
+  it('Modal 4 支持弹窗内切换启用状态、恢复单工具默认说明与「应用并立即保存」', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const setNotice = vi.fn();
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp()}
+        onEditSpy={onEditSpy}
+        setNotice={setNotice}
+      />,
+    );
+
+    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+    await user.click(screen.getByText('list_services'));
+    const toolDialog = screen.getByRole('dialog');
+
+    // Toggle tool disabled inside Modal 4
+    const modalSwitch = document.getElementById('mcp-modal-tool-enable');
+    expect(modalSwitch).toHaveAttribute('data-state', 'checked');
+    await user.click(modalSwitch);
+    expect(modalSwitch).toHaveAttribute('data-state', 'unchecked');
+    expect(within(toolDialog).getByText('已禁用（调用拦截）')).toBeInTheDocument();
+    await user.click(modalSwitch);
+    expect(within(toolDialog).getByText('当前对 AI 暴露')).toBeInTheDocument();
+
+    // Edit description -> shows 「恢复此项默认」 button -> click restores default -> edit again and save immediately
+    const descBox = document.getElementById('mcp-modal-tool-desc');
+    const origDefault = descBox.value;
+    await user.clear(descBox);
+    await user.type(descBox, '临时自定义服务检索说明');
+    const restoreBtn = within(toolDialog).getByRole('button', { name: '恢复此项默认' });
+    await user.click(restoreBtn);
+    expect(descBox).toHaveValue(origDefault);
+
+    await user.clear(descBox);
+    await user.type(descBox, '立即保存的自定义 list_services 说明');
+    await user.click(within(toolDialog).getByRole('button', { name: /应用并立即保存/ }));
+
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith({
+        rules: { list_services: '立即保存的自定义 list_services 说明' },
+      });
+    });
+    expect(setNotice).toHaveBeenCalledWith(
+      '已保存 list_services 调用说明并立即生效',
+      'success',
+    );
+  });
+});
+
+describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选排序与运维确认', () => {
+  it('渲染 auditByTool 聚合诊断看板（软失败/兜底降级/高频重试告警/联动筛选）、onFetchMcpAudit 多维筛选排序与手动刷新传 includeSchemas: false', async () => {
+    const user = userEvent.setup();
+    const onRefreshMcp = vi.fn().mockResolvedValue(undefined);
+    const setNotice = vi.fn();
+
+    const sampleAuditByTool = [
+      {
+        tool: 'run_select_tests',
+        calls: 12,
+        okCount: 8,
+        softFailCount: 3,
+        errorCount: 1,
+        truncatedCount: 4,
+        fallbackCount: 1,
+        totalTokens: 18400,
+        avgMs: 860,
+        maxMs: 2450,
+        cacheHits: 0,
+        retryAlert: true,
+      },
+      {
+        tool: 'get_table_metadata',
+        calls: 6,
+        okCount: 6,
+        softFailCount: 0,
+        errorCount: 0,
+        truncatedCount: 0,
+        fallbackCount: 0,
+        totalTokens: 2100,
+        avgMs: 42,
+        maxMs: 110,
+        cacheHits: 5,
+        retryAlert: false,
+      },
+    ];
+
+    const sampleServerItems = [
+      {
+        seq: 103,
+        time: '2026-12-26 14:20:03',
+        tool: 'run_select_tests',
+        status: 'soft_fail',
+        ok: false,
+        ms: 2450,
+        responseChars: 11920,
+        rawChars: 38200,
+        budgetChars: 12000,
+        approxTokens: 5120,
+        truncated: true,
+        omittedItems: 12,
+        fallbackUsed: true,
+        errorCode: 'ORA-00942',
+        errorCategory: 'SQL_SYNTAX_OR_OBJECT',
+        error: 'ORA-00942: table or view does not exist',
+        argsSummary: 'ids=[c-1,c-2], format=compact',
+        clientIp: '10.20.1.9',
+        protocolVersion: '2025-03-26',
+      },
+      {
+        seq: 102,
+        time: '2026-12-26 14:19:40',
+        tool: 'get_table_metadata',
+        status: 'ok',
+        ok: true,
+        ms: 35,
+        responseChars: 1280,
+        approxTokens: 480,
+        truncated: false,
+        cacheHit: true,
+        argsSummary: 'table=T_ORDER, mode=diff',
+        clientIp: '10.20.1.9',
+      },
+      {
+        seq: 101,
+        time: '2026-12-26 14:18:10',
+        tool: 'run_select_tests',
+        status: 'error',
+        ok: false,
+        ms: 310,
+        responseChars: 420,
+        approxTokens: 190,
+        truncated: false,
+        errorCode: 'MCP_TOOL_DISABLED',
+        error: 'Tool disabled by policy',
+      },
+    ];
+
+    const summary = {
+      total: 18,
+      okCount: 14,
+      softFailCount: 3,
+      errorCount: 1,
+      truncatedCount: 4,
+      fallbackCount: 1,
+      totalTokens: 20500,
+      avgMs: 580,
+      maxMs: 2450,
+      cacheHits: 5,
+    };
+
+    const onFetchMcpAudit = vi.fn().mockImplementation(async (params) => {
+      const filtered = sampleServerItems.filter((item) => {
+        if (params.tool && item.tool !== params.tool) return false;
+        if (params.status && item.status !== params.status) return false;
+        if (params.truncatedOnly && !item.truncated) return false;
+        if (params.minMs && item.ms < params.minMs) return false;
+        if (params.keyword) {
+          const hay = `${item.tool} ${item.errorCode || ''} ${item.error || ''} ${item.argsSummary || ''}`.toLowerCase();
+          if (!hay.includes(params.keyword.toLowerCase())) return false;
+        }
+        return true;
+      });
+      return {
+        items: filtered,
+        total: filtered.length,
+        summary,
+        byTool: sampleAuditByTool,
+      };
+    });
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp({
+          auditByTool: sampleAuditByTool,
+          auditSummary: summary,
+        })}
+        onRefreshMcp={onRefreshMcp}
+        onFetchMcpAudit={onFetchMcpAudit}
+        setNotice={setNotice}
+      />,
+    );
+
+    await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+
+    // Initial server audit fetch on Tab 3 activation
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalledWith({
+        sortBy: 'seq',
+        sortDir: 'desc',
+        limit: 20,
+        offset: 0,
+      });
+    });
+
+    // 1. Aggregate diagnostic board renders retryAlert, amber soft_fail badge & fallbackUsed alert
+    expect(screen.getByText('高频重试告警')).toBeInTheDocument();
+    const aggSoftFailBadge = screen.getByText('软失败 3');
+    expect(aggSoftFailBadge.className).toContain('bg-[#fff7e0]');
+    expect(aggSoftFailBadge.className).toContain('text-[#9a5b00]');
+    expect(screen.getByText('兜底降级 1')).toBeInTheDocument();
+    expect(screen.getByText('83%')).toBeInTheDocument(); // 5/6 cache hit rate for get_table_metadata
+
+    // 2. Detail table renders amber soft_fail badge, fallbackUsed, omittedItems & slow call ms
+    const detailSoftBadge = screen.getByText('软失败');
+    expect(detailSoftBadge.className).toContain('bg-[#fff7e0]');
+    expect(detailSoftBadge.className).toContain('text-[#9a5b00]');
+    expect(screen.getByText('兜底降级')).toBeInTheDocument();
+    expect(screen.getByText('略 12 项')).toBeInTheDocument();
+    expect(screen.getByText('ORA-00942')).toBeInTheDocument();
+
+    // 3. Click tool row in aggregate board -> linked filter
+    const aggRow = screen.getByText('高频重试告警').closest('tr');
+    await user.click(aggRow);
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ tool: 'run_select_tests' }),
+      );
+    });
+    const clearToolFilterBtn = screen.getByRole('button', {
+      name: /已按 run_select_tests 筛选/,
+    });
+    expect(clearToolFilterBtn).toBeInTheDocument();
+    await user.click(clearToolFilterBtn);
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ tool: expect.anything() }),
+      );
+    });
+
+    // 4. Multi-dimensional filters: ok / soft_fail / error / truncated / slow (>=2s)
+    const statusFilterGroup = screen.getByRole('radiogroup', { name: '审计状态筛选' });
+
+    await user.click(within(statusFilterGroup).getByRole('radio', { name: /业务软失败/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: 'soft_fail' }),
+      );
+    });
+
+    await user.click(within(statusFilterGroup).getByRole('radio', { name: /异常/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: 'error' }),
+      );
+    });
+
+    await user.click(within(statusFilterGroup).getByRole('radio', { name: /仅截断/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ truncatedOnly: true }),
+      );
+    });
+
+    await user.click(within(statusFilterGroup).getByRole('radio', { name: /慢调用 ≥2s/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ minMs: 2000 }),
+      );
+    });
+
+    await user.click(within(statusFilterGroup).getByRole('radio', { name: /全部/ }));
+
+    // 5. Debounced keyword search
+    const searchBox = document.getElementById('mcp-audit-search');
+    await user.type(searchBox, 'ORA-00942');
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ keyword: 'ORA-00942' }),
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '清空输入' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ keyword: expect.anything() }),
+      );
+    });
+
+    // 6. Column header sorting: ms (desc -> asc), responseChars, approxTokens
+    await user.click(screen.getByRole('button', { name: '耗时' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sortBy: 'ms', sortDir: 'desc' }),
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '耗时' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sortBy: 'ms', sortDir: 'asc' }),
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '响应字符' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sortBy: 'responseChars', sortDir: 'desc' }),
+      );
+    });
+    await user.click(screen.getByRole('button', { name: 'Token' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sortBy: 'approxTokens', sortDir: 'desc' }),
+      );
+    });
+
+    // 7. Manual refresh sends { includeSchemas: false }
+    onRefreshMcp.mockClear();
+    onFetchMcpAudit.mockClear();
+    await user.click(screen.getByRole('button', { name: /^刷新$/ }));
+    await waitFor(() => {
+      expect(onRefreshMcp).toHaveBeenCalledWith({ includeSchemas: false });
+      expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+    });
+
+    // 8. Open Modal 7 for soft_fail + fallbackUsed row
+    const diagBtn = screen.getAllByRole('button', { name: /诊断详情/ })[0];
+    await user.click(diagBtn);
+    const detailDialog = screen.getByRole('dialog');
+    expect(within(detailDialog).getByText('业务软失败')).toBeInTheDocument();
+    expect(
+      within(detailDialog).getByText(/Tier 4 紧凑骨架兜底降级/),
+    ).toBeInTheDocument();
+    expect(within(detailDialog).getByText('ORA-00942')).toBeInTheDocument();
+    expect(
+      within(detailDialog).getByRole('button', { name: /一键调大预算至 24,000/ }),
+    ).toBeInTheDocument();
+    await user.click(within(detailDialog).getByRole('button', { name: '关闭' }));
+  });
+
+  it('未传 onFetchMcpAudit 时自动请求 GET /api/mcp/audit，且清空审计与清空元数据缓存弹出确认框', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const setNotice = vi.fn();
+
+    const fetchMock = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          items: [
+            {
+              seq: 1,
+              time: '2026-12-26 14:30:00',
+              tool: 'query_test_data',
+              status: 'ok',
+              ok: true,
+              ms: 2300,
+              responseChars: 4200,
+              approxTokens: 1800,
+            },
+          ],
+          total: 1,
+          summary: {
+            total: 1,
+            okCount: 1,
+            softFailCount: 0,
+            errorCount: 0,
+            truncatedCount: 0,
+            fallbackCount: 0,
+            avgMs: 2300,
+            maxMs: 2300,
+            totalTokens: 1800,
+          },
+          byTool: [],
+        }),
+    }));
+    globalThis.fetch = fetchMock;
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp()}
+        onEditSpy={onEditSpy}
+        setNotice={setNotice}
+      />,
+    );
+
+    // 1. Clear metadata cache confirmation dialog
+    await user.click(screen.getByRole('button', { name: '清空缓存' }));
+    const cacheConfirm = screen.getByRole('alertdialog');
+    expect(
+      within(cacheConfirm).getByText('确认清空表元数据缓存？'),
+    ).toBeInTheDocument();
+    await user.click(within(cacheConfirm).getByRole('button', { name: '取消' }));
+    expect(onEditSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '清空缓存' }));
+    const cacheConfirm2 = screen.getByRole('alertdialog');
+    await user.click(
+      within(cacheConfirm2).getByRole('button', { name: '确认清空缓存' }),
+    );
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith({ clearMetadataCache: true });
+    });
+
+    // 2. Tab 3 triggers real GET /api/mcp/audit with query params
+    await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringMatching(/^\/api\/mcp\/audit\?sortBy=seq&sortDir=desc&limit=20&offset=0$/),
+        expect.objectContaining({ method: 'GET' }),
+      );
+    });
+
+    // Trigger slow filter + keyword to verify query string serialization
+    const statusGroup = screen.getByRole('radiogroup', { name: '审计状态筛选' });
+    await user.click(within(statusGroup).getByRole('radio', { name: /慢调用 ≥2s/ }));
+    await user.type(document.getElementById('mcp-audit-search'), 'timeout');
+    await waitFor(() => {
+      const lastUrl = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0];
+      expect(lastUrl).toContain('/api/mcp/audit?');
+      expect(lastUrl).toContain('minMs=2000');
+      expect(lastUrl).toContain('keyword=timeout');
+    });
+
+    // 3. Clear audit confirmation dialog
+    onEditSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: /清空审计/ }));
+    const auditConfirm = screen.getByRole('alertdialog');
+    expect(
+      within(auditConfirm).getByText('确认清空 MCP 调用审计记录？'),
+    ).toBeInTheDocument();
+    await user.click(within(auditConfirm).getByRole('button', { name: '取消' }));
+    expect(onEditSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /清空审计/ }));
+    const auditConfirm2 = screen.getByRole('alertdialog');
+    await user.click(
+      within(auditConfirm2).getByRole('button', { name: '确认清空审计' }),
+    );
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith({ clearAudit: true });
+    });
+  });
+});
+
+describe('McpPage Modal 1：IDEA 插件接入与标准 4 步 Streamable HTTP 探针', () => {
+  it('默认选中 JetBrains IDEA 插件卡片、支持 PowerShell 5.1 / curl 切换、展示 localhost 内网提醒并完成 4 步握手探活', async () => {
+    const user = userEvent.setup();
+
+    const makeHeaders = (map) => ({
+      get: (key) => {
+        const lower = String(key).toLowerCase();
+        const found = Object.entries(map).find(([k]) => k.toLowerCase() === lower);
+        return found ? found[1] : null;
+      },
+    });
+
+    const fetchMock = vi
+      .fn()
+      // Step 1: initialize
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({
+          'Content-Type': 'application/json; charset=utf-8',
+          'MCP-Protocol-Version': '2025-03-26',
+          'Mcp-Session-Id': 'sess-idea-12345678',
+        }),
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            protocolVersion: '2025-03-26',
+            serverInfo: { name: 'db-migration-tester', version: '0.9.0' },
+          },
+        }),
+      })
+      // Step 2: notifications/initialized -> HTTP 202
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 202,
+        headers: makeHeaders({}),
+      })
+      // Step 3: tools/list
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({
+          'Content-Type': 'application/json',
+          'MCP-Protocol-Version': '2025-03-26',
+        }),
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 2,
+          result: {
+            tools: [
+              { name: 'list_services' },
+              { name: 'run_select_tests' },
+              { name: 'analyze_failed_cases' },
+            ],
+          },
+        }),
+      })
+      // Step 4: ping
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ 'Content-Type': 'application/json' }),
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 3,
+          result: {},
+        }),
+      });
+    globalThis.fetch = fetchMock;
+
+    render(<StatefulMcpHost initialMcp={createSampleMcp()} />);
+
+    await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
+    const dialog = screen.getByRole('dialog');
+
+    // 1. Default selected JetBrains IDEA plugin card + IDEA instructions + streamable-http JSON
+    const clientGroup = within(dialog).getByRole('radiogroup', { name: '客户端类型' });
+    const ideaRadio = within(clientGroup).getByRole('radio', {
+      name: 'JetBrains IDEA 插件（推荐）',
+    });
+    expect(ideaRadio).toHaveAttribute('aria-checked', 'true');
+    expect(
+      within(dialog).getByText(/JetBrains IDEA（Streamable HTTP）接入步骤/),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText(/"type": "streamable-http"/)).toBeInTheDocument();
+
+    // 2. localhost intranet sharing warning (jsdom hostname defaults to localhost)
+    expect(within(dialog).getByText(/内网共享提醒/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/分享给同事的 IDEA 插件时请将地址替换为本机内网 IP/),
+    ).toBeInTheDocument();
+
+    // 3. Switch to CLI tab -> default PowerShell 5.1, toggle to curl
+    await user.click(within(clientGroup).getByRole('radio', { name: '命令行探测' }));
+    const cliGroup = within(dialog).getByRole('radiogroup', { name: '命令行语法' });
+    expect(
+      within(cliGroup).getByRole('radio', { name: 'Windows PowerShell 5.1' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    const snippetPre = dialog.querySelector('pre');
+    expect(snippetPre).not.toBeNull();
+    expect(snippetPre.textContent).toContain('Invoke-WebRequest');
+    expect(snippetPre.textContent).toContain('Invoke-RestMethod');
+
+    await user.click(within(cliGroup).getByRole('radio', { name: 'Linux / macOS curl' }));
+    expect(snippetPre.textContent).toContain('curl -sS -i -X POST');
+    expect(snippetPre.textContent).not.toContain('Invoke-RestMethod');
+
+    // 4. Execute standard 4-step Streamable HTTP probe
+    await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByText(/握手成功/)).toBeInTheDocument();
+    });
+
+    // Verify all 4 fetch requests in sequence with propagated session & protocol headers
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    const req1 = JSON.parse(fetchMock.mock.calls[0][1].body);
+    const req2 = JSON.parse(fetchMock.mock.calls[1][1].body);
+    const req3 = JSON.parse(fetchMock.mock.calls[2][1].body);
+    const req4 = JSON.parse(fetchMock.mock.calls[3][1].body);
+    expect(req1.method).toBe('initialize');
+    expect(req2.method).toBe('notifications/initialized');
+    expect(req3.method).toBe('tools/list');
+    expect(req4.method).toBe('ping');
+
+    expect(fetchMock.mock.calls[1][1].headers['MCP-Protocol-Version']).toBe('2025-03-26');
+    expect(fetchMock.mock.calls[1][1].headers['Mcp-Session-Id']).toBe('sess-idea-12345678');
+    expect(fetchMock.mock.calls[2][1].headers['Mcp-Session-Id']).toBe('sess-idea-12345678');
+    expect(fetchMock.mock.calls[3][1].headers['Mcp-Session-Id']).toBe('sess-idea-12345678');
+
+    // Verify all 4 step cards & summary readout
+    expect(within(dialog).getByText(/① initialize/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Session sess-ide/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/② notifications\/initialized/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/HTTP 202 Accepted/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/③ tools\/list/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/3 项工具/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/④ ping/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/RTT \d+ ms/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/v0\.9\.0/)).toBeInTheDocument();
+  });
+
+  it('4 步探针覆盖 404 停用分支、网络异常分支与停用横幅一键启用', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+
+    const fetchMock = vi
+      .fn()
+      // 1st probe: HTTP 404 Disabled
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        text: async () => 'Disabled',
+      })
+      // 2nd probe: network exception
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    globalThis.fetch = fetchMock;
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp({ enabled: false })}
+        onEditSpy={onEditSpy}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
+    const dialog = screen.getByRole('dialog');
+
+    // Disabled notice banner in Modal 1
+    expect(within(dialog).getByText(/404 Disabled/)).toBeInTheDocument();
+
+    // Branch A: 404 Disabled
+    await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
+    await waitFor(() => {
+      expect(within(dialog).getByText(/探测失败/)).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(
+          /MCP 服务当前已停用（HTTP 404 Disabled），请先启用服务后再探测/,
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(within(dialog).getByText('HTTP 404')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Branch B: Network exception
+    await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
+    await waitFor(() => {
+      expect(within(dialog).getByText(/Failed to fetch/)).toBeInTheDocument();
+    });
+    expect(within(dialog).queryByText(/握手成功/)).not.toBeInTheDocument();
+
+    // One-click enable service inside Modal 1 banner
+    await user.click(within(dialog).getByRole('button', { name: '立即启用服务' }));
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledWith({ enabled: true });
+    });
+  });
+});
+
+describe('ResourceMonitorDrawer：MCP 运行健康面板、有界线程池队列与 JDBC 并发许可', () => {
+  it('完整渲染 sysInfo.mcp 健康摘要、4 个有界线程池队列深度告警与 JDBC availablePermits / maxActivePerSource', async () => {
+    mockApi.mockImplementation(async (endpoint) => {
+      if (endpoint === 'system/pools') {
+        return {
+          system: {
+            heapPct: 38,
+            heapUsedMb: 196,
+            heapMaxMb: 512,
+            javaVersion: '1.8.0_402',
+            processors: 8,
+            threadCount: 42,
+            uptimeSec: 3725,
+            dataDir: './migration-data',
+            zeroRttReuseCount: 14,
+            xmlCacheSize: 28,
+            astCacheSize: 19,
+          },
+          summary: {
+            poolCount: 3,
+            activeConnections: 9,
+            idleConnections: 3,
+            totalConnections: 12,
+            maxPoolSize: 52,
+            threadsAwaitingConnection: 0,
+            dynamicPoolCount: 2,
+            configuredDatasourceCount: 3,
+          },
+          controlPlane: {
+            name: 'H2 管控库',
+            role: 'CONTROL_PLANE',
+            dbType: 'H2',
+            initialized: true,
+            activeConnections: 1,
+            idleConnections: 2,
+            totalConnections: 3,
+            maxPoolSize: 20,
+          },
+          datasources: [
+            {
+              datasourceId: 'ds-ora',
+              name: 'Oracle-SIT-主库',
+              role: 'source',
+              dbType: 'Oracle',
+              initialized: true,
+              activeConnections: 8,
+              idleConnections: 0,
+              totalConnections: 8,
+              maxPoolSize: 16,
+              availablePermits: 0,
+              maxActivePerSource: 8,
+              poolName: 'JdbcPool-ds-ora',
+            },
+            {
+              datasourceId: 'ds-gs',
+              name: 'GaussDB-UAT-目标库',
+              role: 'target',
+              dbType: 'GaussDB',
+              initialized: true,
+              activeConnections: 0,
+              idleConnections: 1,
+              totalConnections: 1,
+              maxPoolSize: 16,
+              poolName: 'JdbcPool-ds-gs',
+            },
+            {
+              datasourceId: 'ds-bak',
+              name: 'Oracle-备库',
+              role: 'source',
+              dbType: 'Oracle',
+              initialized: false,
+              activeConnections: 0,
+              idleConnections: 0,
+              totalConnections: 0,
+              maxPoolSize: 8,
+              availablePermits: 8,
+              maxActivePerSource: 8,
+              url: 'jdbc:oracle:thin:@//10.0.0.9:1521/ORCL',
+            },
+          ],
+        };
+      }
+      if (endpoint === 'system/info') {
+        return {
+          caches: {
+            metadataCacheEntries: 12,
+            metadataCacheHits: 86,
+          },
+          pools: [
+            {
+              datasourceId: 'ds-gs',
+              availablePermits: 1,
+              maxActivePerSource: 8,
+            },
+          ],
+          mcp: {
+            enabled: true,
+            compactCatalog: true,
+            activeToolCount: 21,
+            totalTools: 26,
+            totalCalls: 48,
+            okCount: 40,
+            softFailCount: 5,
+            errorCount: 3,
+            truncatedCount: 4,
+            fallbackCount: 1,
+            metaCache: {
+              size: 12,
+              hits: 86,
+              misses: 14,
+              ttlSeconds: 300,
+            },
+            pools: [
+              {
+                name: 'mcp-rpc-batch',
+                active: 2,
+                poolSize: 4,
+                maxPoolSize: 4,
+                queueSize: 0,
+                queueCapacity: 64,
+              },
+              {
+                name: 'mcp-exec',
+                active: 4,
+                poolSize: 4,
+                maxPoolSize: 4,
+                queueSize: 52,
+                queueCapacity: 64,
+              },
+              {
+                name: 'mcp-sample',
+                active: 1,
+                poolSize: 2,
+                maxPoolSize: 4,
+                queueSize: 8,
+                queueCapacity: 64,
+              },
+              {
+                name: 'mcp-conn',
+                active: 0,
+                poolSize: 1,
+                maxPoolSize: 4,
+                queueSize: 0,
+                queueCapacity: 64,
+              },
+            ],
+          },
+        };
+      }
+      return {};
+    });
+
+    renderWithConfirm(
+      <ResourceMonitorDrawer open onClose={vi.fn()} onPoolChanged={vi.fn()} />,
+    );
+
+    const drawer = await screen.findByRole('dialog', {
+      name: '系统资源与连接池实时监控',
+    });
+
+    await waitFor(() => {
+      expect(within(drawer).getByText('MCP 运行健康与线程池')).toBeInTheDocument();
+    });
+
+    // 1. MCP health summary header & 6 metrics
+    expect(within(drawer).getByText('运行中')).toBeInTheDocument();
+    expect(within(drawer).getByText(/有效工具\s*21\s*\/\s*26/)).toBeInTheDocument();
+
+    const checkMetric = (label, expectedVal) => {
+      const card = within(drawer).getByText(label).parentElement;
+      expect(within(card).getByText(String(expectedVal))).toBeInTheDocument();
+    };
+    checkMetric('近期调用', 48);
+    checkMetric('成功', 40);
+    checkMetric('软失败', 5);
+    checkMetric('错误', 3);
+    checkMetric('截断', 4);
+    checkMetric('降级', 1);
+
+    // Metadata cache strip inside MCP section
+    expect(within(drawer).getByText(/12\s*条\s*·\s*命中\s*86\s*\/\s*未命中\s*14\s*·\s*TTL\s*300s/)).toBeInTheDocument();
+
+    // 2. Bounded MCP thread pools & queue depth alerts
+    expect(within(drawer).getByText('mcp-rpc-batch')).toBeInTheDocument();
+    expect(within(drawer).getByText('mcp-exec')).toBeInTheDocument();
+    expect(within(drawer).getByText('mcp-sample')).toBeInTheDocument();
+    expect(within(drawer).getByText('mcp-conn')).toBeInTheDocument();
+
+    // mcp-exec queue 52/64 (>= 75%) -> hot red card
+    const execPoolCard = within(drawer).getByText('mcp-exec').closest('div.rounded-\\[7px\\]');
+    expect(within(execPoolCard).getByText('队列 52/64')).toBeInTheDocument();
+    expect(within(execPoolCard).getByText('线程 4/4')).toBeInTheDocument();
+    expect(execPoolCard.className).toContain('bg-[#fef2f2]');
+
+    // mcp-sample queue 8/64 (> 0, < 75%) -> amber card
+    const samplePoolCard = within(drawer).getByText('mcp-sample').closest('div.rounded-\\[7px\\]');
+    expect(within(samplePoolCard).getByText('队列 8/64')).toBeInTheDocument();
+    expect(within(samplePoolCard).getByText('线程 2/4')).toBeInTheDocument();
+    expect(samplePoolCard.className).toContain('bg-[#fffbeb]');
+
+    // 3. JDBC per-datasource semaphore permits (availablePermits / maxActivePerSource)
+    // Oracle-SIT: 0/8 -> red badge
+    const oraCard = within(drawer).getByText('Oracle-SIT-主库').closest('.pool-item-card');
+    const oraPermitPill = within(oraCard).getByText('许可 0/8');
+    expect(oraPermitPill.className).toContain('pill-red');
+    expect(within(oraCard).getByText(/并发许可 0\/8/)).toBeInTheDocument();
+
+    // GaussDB-UAT: merged from sysInfo.pools -> 1/8 -> amber badge
+    const gsCard = within(drawer).getByText('GaussDB-UAT-目标库').closest('.pool-item-card');
+    const gsPermitPill = within(gsCard).getByText('许可 1/8');
+    expect(gsPermitPill.className).toContain('pill-amber');
+    expect(within(gsCard).getByText(/并发许可 1\/8/)).toBeInTheDocument();
+
+    // Oracle-备库 (standby uninitialized): 8/8 -> green badge
+    const bakCard = within(drawer).getByText('Oracle-备库').closest('.pool-item-card');
+    const bakPermitPill = within(bakCard).getByText('许可 8/8');
+    expect(bakPermitPill.className).toContain('pill-green');
+    expect(within(bakCard).getByText(/并发许可 8\/8/)).toBeInTheDocument();
+  });
+
+  it('MCP 停用态显示「已停用」，且 system/info 失败时抽屉仍优雅降级展示连接池', async () => {
+    mockApi.mockImplementation(async (endpoint) => {
+      if (endpoint === 'system/pools') {
+        return {
+          system: { heapPct: 15, heapUsedMb: 80, heapMaxMb: 512, javaVersion: '1.8', processors: 4, threadCount: 16, uptimeSec: 30 },
+          summary: { poolCount: 1, activeConnections: 0, idleConnections: 1, totalConnections: 1, maxPoolSize: 20, threadsAwaitingConnection: 0, dynamicPoolCount: 0, configuredDatasourceCount: 0 },
+          controlPlane: { name: 'H2', role: 'CONTROL_PLANE', dbType: 'H2', initialized: true, activeConnections: 0, idleConnections: 1, totalConnections: 1, maxPoolSize: 20 },
+          datasources: [],
+        };
+      }
+      if (endpoint === 'system/info') {
+        return {
+          mcp: {
+            enabled: false,
+            activeToolCount: 0,
+            totalTools: 26,
+            totalCalls: 0,
+            okCount: 0,
+            softFailCount: 0,
+            errorCount: 0,
+            truncatedCount: 0,
+            fallbackCount: 0,
+            pools: [],
+          },
+        };
+      }
+      return {};
+    });
+
+    const { unmount } = renderWithConfirm(
+      <ResourceMonitorDrawer open onClose={vi.fn()} onPoolChanged={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('MCP 运行健康与线程池')).toBeInTheDocument();
+      expect(screen.getByText('已停用')).toBeInTheDocument();
+    });
+    unmount();
+
+    // Now simulate system/info error -> drawer still renders without MCP panel
+    mockApi.mockImplementation(async (endpoint) => {
+      if (endpoint === 'system/pools') {
+        return {
+          system: { heapPct: 12, heapUsedMb: 60, heapMaxMb: 512, javaVersion: '1.8', processors: 4, threadCount: 12, uptimeSec: 10 },
+          summary: { poolCount: 1, activeConnections: 0, idleConnections: 1, totalConnections: 1, maxPoolSize: 20, threadsAwaitingConnection: 0, dynamicPoolCount: 0, configuredDatasourceCount: 0 },
+          controlPlane: { name: 'H2', role: 'CONTROL_PLANE', dbType: 'H2', initialized: true, activeConnections: 0, idleConnections: 1, totalConnections: 1, maxPoolSize: 20 },
+          datasources: [],
+        };
+      }
+      throw new Error('info endpoint unavailable');
+    });
+
+    renderWithConfirm(
+      <ResourceMonitorDrawer open onClose={vi.fn()} onPoolChanged={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('平台内置库连接池')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('MCP 运行健康与线程池')).not.toBeInTheDocument();
+  });
+});

@@ -6,25 +6,46 @@ import static com.dbmigration.tester.util.JsonUtil.require;
 import static com.dbmigration.tester.util.JsonUtil.value;
 
 import com.dbmigration.tester.model.BoundSqlResult;
+import com.dbmigration.tester.util.JsonUtil;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.io.StringReader;
 import java.sql.Types;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
 import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.mapping.ParameterMapping;
+import org.apache.ibatis.ognl.ASTAssign;
+import org.apache.ibatis.ognl.ASTConst;
+import org.apache.ibatis.ognl.ASTCtor;
+import org.apache.ibatis.ognl.ASTEval;
+import org.apache.ibatis.ognl.ASTMethod;
+import org.apache.ibatis.ognl.ASTProperty;
+import org.apache.ibatis.ognl.ASTStaticField;
+import org.apache.ibatis.ognl.ASTStaticMethod;
+import org.apache.ibatis.ognl.ASTVarRef;
+import org.apache.ibatis.ognl.Node;
+import org.apache.ibatis.ognl.Ognl;
 import org.apache.ibatis.reflection.MetaObject;
 import org.apache.ibatis.scripting.xmltags.XMLLanguageDriver;
 import org.apache.ibatis.session.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 
 /**
  * MyBatis 动态 SQL 渲染器与参数名提取器。
@@ -33,6 +54,7 @@ import org.springframework.stereotype.Component;
 public class MyBatisSqlRenderer {
 
   private static final Logger log = LoggerFactory.getLogger(MyBatisSqlRenderer.class);
+  private static final int MAX_OGNL_AST_DEPTH = 64;
   private static final Pattern HASH_PARAM_PATTERN =
       Pattern.compile("#\\{\\s*([a-zA-Z_][\\w.]*)");
   private static final Pattern TEST_ATTR_PATTERN =
@@ -47,11 +69,69 @@ public class MyBatisSqlRenderer {
       Pattern.compile("(?is)<foreach\\b[^>]*>");
   private static final Pattern FOREACH_ATTR_PATTERN =
       Pattern.compile("(?i)\\b(collection|item|index)\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')");
+  private static final Pattern BIND_TAG_PATTERN = Pattern.compile("(?i)<bind\\b");
   private static final Pattern MYBATIS_DYNAMIC_TAG_PATTERN =
       Pattern.compile(
-          "(?is)<(if|where|foreach|choose|when|otherwise|trim|set)\\b[^>]*>[\\s\\S]*?</\\1\\s*>"
+          "(?is)<(if|where|foreach|choose|when|otherwise|trim|set|bind)\\b[^>]*>[\\s\\S]*?</\\1\\s*>"
               + "|<bind\\b[^>]*/>"
               + "|<!\\[CDATA\\[");
+  private static final Pattern DANGEROUS_OGNL_KEYWORD_PATTERN =
+      Pattern.compile("(?i)\\b(Runtime|ProcessBuilder|ClassLoader|ScriptEngine)\\b");
+  private static final Set<String> DANGEROUS_OGNL_METHODS =
+      new HashSet<String>(
+          Arrays.asList(
+              "getclass",
+              "forname",
+              "exec",
+              "getenv",
+              "getproperty",
+              "getproperties",
+              "setproperty",
+              "exit",
+              "halt",
+              "load",
+              "loadlibrary",
+              "loadclass",
+              "defineclass",
+              "invoke",
+              "newinstance",
+              "getruntime",
+              "start",
+              "openconnection",
+              "openstream",
+              "newproxyinstance",
+              "getmethod",
+              "getdeclaredmethod",
+              "getmethods",
+              "getdeclaredmethods",
+              "getfield",
+              "getdeclaredfield",
+              "getconstructor",
+              "getdeclaredconstructor",
+              "getclassloader",
+              "getresource",
+              "getresourceasstream",
+              "setaccessible",
+              "eval",
+              "getenginebyname"));
+  private static final Set<String> DANGEROUS_OGNL_PROPERTIES =
+      new HashSet<String>(
+          Arrays.asList(
+              "class",
+              "classloader",
+              "declaringclass",
+              "enclosingclass",
+              "protectiondomain",
+              "superclass",
+              "constructors",
+              "declaredconstructors",
+              "methods",
+              "declaredmethods",
+              "fields",
+              "declaredfields",
+              "runtime",
+              "processbuilder",
+              "scriptengine"));
   private static final Set<String> OGNL_KEYWORDS =
       new HashSet<String>(
           Arrays.asList(
@@ -149,14 +229,21 @@ public class MyBatisSqlRenderer {
     return matcher.appendTail(sql).toString();
   }
 
-  @SuppressWarnings("unchecked")
   public BoundSqlResult render(String script, JsonObject params) {
+    return render(script, params, true);
+  }
+
+  @SuppressWarnings("unchecked")
+  public BoundSqlResult render(String script, JsonObject params, boolean allowBind) {
     require(script != null && !script.trim().isEmpty(), "缺少 SQL");
     JsonObject safeParams = params == null ? new JsonObject() : params;
     if (script.contains("${")) {
       safeParams = safeParams.deepCopy();
       script = bindConstants(script, safeParams);
       require(!script.contains("${"), "仅支持已配置的静态常量，动态 SQL 片段需人工展开");
+    }
+    if (!allowBind && BIND_TAG_PATTERN.matcher(script).find()) {
+      throw new IllegalArgumentException("当前模式禁止使用 <bind> 动态标签");
     }
     script = ensureScriptWrapper(script);
     BoundSqlResult b = new BoundSqlResult();
@@ -174,26 +261,218 @@ public class MyBatisSqlRenderer {
       return b;
     }
 
+    if (trimmed.startsWith("<script>")) {
+      validateDynamicScriptOgnl(trimmed, allowBind);
+    }
+
     Configuration c = new Configuration();
     Object converted = value(safeParams);
     Map<String, Object> map =
         converted instanceof Map
             ? (Map<String, Object>) converted
             : new LinkedHashMap<String, Object>();
+    return renderWithMap(c, script, map, safeParams);
+  }
+
+  public BoundSqlResult render(String script, Map<String, Object> params, boolean allowBind) {
+    require(script != null && !script.trim().isEmpty(), "缺少 SQL");
+    JsonObject jsonParams = new JsonObject();
+    if (params != null && !params.isEmpty()) {
+      JsonElement tree = JsonUtil.G_COMPACT.toJsonTree(params);
+      if (tree != null && tree.isJsonObject()) {
+        jsonParams = tree.getAsJsonObject();
+      }
+    }
+    if (script.contains("${")) {
+      script = bindConstants(script, jsonParams);
+      require(!script.contains("${"), "仅支持已配置的静态常量，动态 SQL 片段需人工展开");
+    }
+    if (!allowBind && BIND_TAG_PATTERN.matcher(script).find()) {
+      throw new IllegalArgumentException("当前模式禁止使用 <bind> 动态标签");
+    }
+    script = ensureScriptWrapper(script);
+    String trimmed = script.trim();
+    if (!trimmed.contains("#{") && !trimmed.startsWith("<script>")) {
+      return render(script, jsonParams, allowBind);
+    }
+    if (trimmed.startsWith("<script>")) {
+      validateDynamicScriptOgnl(trimmed, allowBind);
+    }
+
+    Map<String, Object> map = new LinkedHashMap<String, Object>();
+    if (params != null) {
+      map.putAll(params);
+    }
+    for (Map.Entry<String, JsonElement> entry : jsonParams.entrySet()) {
+      if (entry.getKey().startsWith("__dbmtConstant")) {
+        map.put(entry.getKey(), value(entry.getValue()));
+      }
+    }
+    Configuration c = new Configuration();
+    return renderWithMap(c, script, map, jsonParams);
+  }
+
+  private BoundSqlResult renderWithMap(
+      Configuration c, String script, Map<String, Object> map, JsonObject safeParams) {
+    BoundSqlResult b = new BoundSqlResult();
     BoundSql bs = new XMLLanguageDriver().createSqlSource(c, script, Map.class).getBoundSql(map);
     b.sql = bs.getSql().trim();
     MetaObject m = c.newMetaObject(map);
     for (ParameterMapping p : bs.getParameterMappings()) {
       String name = p.getProperty();
-      if (!bs.hasAdditionalParameter(name) && !has(safeParams, name)) {
+      if (!bs.hasAdditionalParameter(name) && !has(safeParams, name) && !hasMapPath(map, name)) {
         b.missing.add(name);
       }
       b.names.add(name);
-      b.types.add(p.getJdbcType() == null ? Types.VARCHAR : p.getJdbcType().TYPE_CODE);
+      b.types.add(p.getJdbcType() == null ? Types.NULL : p.getJdbcType().TYPE_CODE);
       b.values.add(
           bs.hasAdditionalParameter(name) ? bs.getAdditionalParameter(name) : m.getValue(name));
     }
     return b;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static boolean hasMapPath(Map<String, Object> map, String name) {
+    if (map == null || name == null || name.isEmpty()) {
+      return false;
+    }
+    if (map.containsKey(name)) {
+      return true;
+    }
+    String[] parts = name.split("\\.");
+    Object cur = map;
+    for (int i = 0; i < parts.length; i++) {
+      if (!(cur instanceof Map)) {
+        return false;
+      }
+      Map<String, Object> curMap = (Map<String, Object>) cur;
+      if (!curMap.containsKey(parts[i])) {
+        return false;
+      }
+      cur = curMap.get(parts[i]);
+    }
+    return true;
+  }
+
+  private static void validateDynamicScriptOgnl(String scriptXml, boolean allowBind) {
+    Document doc;
+    try {
+      DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+      dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+      dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+      dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+      dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+      dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+      dbf.setXIncludeAware(false);
+      dbf.setExpandEntityReferences(false);
+      DocumentBuilder builder = dbf.newDocumentBuilder();
+      doc = builder.parse(new InputSource(new StringReader(scriptXml)));
+    } catch (Exception e) {
+      throw new IllegalArgumentException("MyBatis 动态 SQL XML 语法非法: " + e.getMessage(), e);
+    }
+
+    NodeList allElements = doc.getElementsByTagName("*");
+    for (int i = 0; i < allElements.getLength(); i++) {
+      org.w3c.dom.Node domNode = allElements.item(i);
+      if (!(domNode instanceof Element)) {
+        continue;
+      }
+      Element el = (Element) domNode;
+      String tag = el.getTagName().toLowerCase(Locale.ROOT);
+      if ("bind".equals(tag)) {
+        if (!allowBind) {
+          throw new IllegalArgumentException("当前模式禁止使用 <bind> 动态标签");
+        }
+        String valExpr = el.getAttribute("value");
+        validateOgnlExpression(valExpr, "<bind value>");
+      } else if ("if".equals(tag) || "when".equals(tag)) {
+        String testExpr = el.getAttribute("test");
+        validateOgnlExpression(testExpr, "<" + tag + " test>");
+      } else if ("foreach".equals(tag)) {
+        String colExpr = el.getAttribute("collection");
+        validateOgnlExpression(colExpr, "<foreach collection>");
+      }
+    }
+  }
+
+  private static void validateOgnlExpression(String expr, String contextTag) {
+    if (expr == null || expr.trim().isEmpty()) {
+      return;
+    }
+    if (DANGEROUS_OGNL_KEYWORD_PATTERN.matcher(expr).find()) {
+      throw new IllegalArgumentException(
+          "安全拦截：" + contextTag + " 表达式包含禁止的系统/反射关键字");
+    }
+    Object parsed;
+    try {
+      parsed = Ognl.parseExpression(expr);
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          contextTag + " OGNL 表达式语法非法: " + e.getMessage(), e);
+    }
+    if (parsed instanceof Node) {
+      validateOgnlAstNode((Node) parsed, contextTag, 0);
+    }
+  }
+
+  private static void validateOgnlAstNode(Node node, String contextTag, int depth) {
+    if (node == null) {
+      return;
+    }
+    if (depth > MAX_OGNL_AST_DEPTH) {
+      throw new IllegalArgumentException("安全拦截：" + contextTag + " OGNL 表达式嵌套过深");
+    }
+    if (node instanceof ASTStaticMethod
+        || node instanceof ASTStaticField
+        || node instanceof ASTCtor
+        || node instanceof ASTEval
+        || node instanceof ASTAssign
+        || node instanceof ASTVarRef) {
+      throw new IllegalArgumentException(
+          "安全拦截：" + contextTag + " 禁止使用静态调用、构造器、赋值或上下文变量表达式 ("
+              + node.getClass().getSimpleName()
+              + ")");
+    }
+    if (node instanceof ASTMethod) {
+      String methodName = ((ASTMethod) node).getMethodName();
+      if (methodName != null
+          && DANGEROUS_OGNL_METHODS.contains(methodName.toLowerCase(Locale.ROOT))) {
+        throw new IllegalArgumentException(
+            "安全拦截：" + contextTag + " 禁止调用危险方法: " + methodName);
+      }
+    }
+    if (node instanceof ASTProperty) {
+      checkDangerousProperty((ASTProperty) node, contextTag);
+    }
+    int count = node.jjtGetNumChildren();
+    for (int i = 0; i < count; i++) {
+      validateOgnlAstNode(node.jjtGetChild(i), contextTag, depth + 1);
+    }
+  }
+
+  private static void checkDangerousProperty(ASTProperty prop, String contextTag) {
+    int count = prop.jjtGetNumChildren();
+    for (int i = 0; i < count; i++) {
+      Node child = prop.jjtGetChild(i);
+      if (child instanceof ASTConst) {
+        Object val = ((ASTConst) child).getValue();
+        if (val != null) {
+          String propName = String.valueOf(val).trim().toLowerCase(Locale.ROOT);
+          if (DANGEROUS_OGNL_PROPERTIES.contains(propName)) {
+            throw new IllegalArgumentException(
+                "安全拦截：" + contextTag + " 禁止访问反射或危险属性: " + val);
+          }
+        }
+      }
+    }
+    String raw = prop.toString();
+    if (raw != null) {
+      String cleaned = raw.trim().toLowerCase(Locale.ROOT);
+      if (DANGEROUS_OGNL_PROPERTIES.contains(cleaned)) {
+        throw new IllegalArgumentException(
+            "安全拦截：" + contextTag + " 禁止访问反射或危险属性: " + raw);
+      }
+    }
   }
 
   public void checkRequired(BoundSqlResult... bounds) {

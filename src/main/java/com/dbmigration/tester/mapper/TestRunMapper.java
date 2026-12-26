@@ -27,6 +27,8 @@ public interface TestRunMapper {
 
   List<TestRunEntity> findLatestSummariesByCaseIds(@Param("caseIds") Collection<String> caseIds);
 
+  List<TestRunEntity> findLatestSummaryPerCase();
+
   List<TestRunEntity> findSummariesFiltered(
       @Param("caseId") String caseId,
       @Param("batchId") String batchId,

@@ -942,6 +942,17 @@ public class ResultComparator {
       }
     }
 
+    boolean midnightTimeOnly = false;
+    if (!same
+        && !emptyNullOnly
+        && !opts.isIgnoreMidnightTime()
+        && oracleRows.size() == gaussRows.size()) {
+      CompareOptions withMidnight = opts.copy().ignoreMidnightTime(true);
+      if (compareRows(oracleRows, gaussRows, ordered, withMidnight, aKeep, zKeep)) {
+        midnightTimeOnly = true;
+      }
+    }
+
     String status =
         !structure
             ? "结构差异"
@@ -960,6 +971,9 @@ public class ResultComparator {
     res.add("columnMetaDiffs", columnMetaDiffs);
     if (emptyNullOnly) {
       res.addProperty("emptyNullOnly", true);
+    }
+    if (midnightTimeOnly) {
+      res.addProperty("midnightTimeOnly", true);
     }
     if (unorderedTruncated) {
       res.addProperty("unorderedTruncated", true);

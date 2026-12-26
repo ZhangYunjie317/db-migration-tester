@@ -13,7 +13,7 @@ import {
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
-import { api } from './api/client';
+import { api, fetchMcpAudit } from './api/client';
 import { prettyJson } from './utils/jsonExact';
 import { enqueueNotice, inferNoticeMeta } from './utils/noticeClassifier';
 import { buildLatestRunMap, isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
@@ -104,6 +104,7 @@ function AppContent() {
   const [state, setState] = useState(EMPTY_META);
   const [tasks, setTasks] = useState([]);
   const [mcp, setMcp] = useState(null);
+  const [mcpDirty, setMcpDirty] = useState(false);
 
   const [notices, setNotices] = useState([]);
   const [busyKey, setBusyKey] = useState('');
@@ -169,6 +170,7 @@ function AppContent() {
   const casesReqSeqRef = useRef(0);
   const runsReqSeqRef = useRef(0);
   const draftsRef = useRef(drafts);
+  const mcpDirtyRef = useRef(mcpDirty);
   const pinnedCaseRef = useRef(pinnedCase);
   const runningActionsRef = useRef(new Set());
   const activeScanTaskIdRef = useRef(activeScanTaskId);
@@ -179,6 +181,7 @@ function AppContent() {
   tasksRef.current = tasks;
   modalOpenRef.current = modal.open;
   draftsRef.current = drafts;
+  mcpDirtyRef.current = mcpDirty;
   pinnedCaseRef.current = pinnedCase;
   activeScanTaskIdRef.current = activeScanTaskId;
   caseIdsRef.current = useMemo(() => {
@@ -283,10 +286,10 @@ function AppContent() {
     setModal((prev) => (prev.error ? { ...prev, error: '' } : prev));
   }, []);
 
-  // Warn user before leaving if unsaved case drafts exist
+  // Warn user before leaving if unsaved case or MCP drafts exist
   useEffect(() => {
     const handler = (e) => {
-      if (draftsRef.current.size > 0) {
+      if (draftsRef.current.size > 0 || mcpDirtyRef.current) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -310,6 +313,9 @@ function AppContent() {
               toolSchemas: data?.toolSchemas ?? prev.toolSchemas,
               defaultGuide: data?.defaultGuide ?? prev.defaultGuide,
               defaultRules: data?.defaultRules ?? prev.defaultRules,
+              defaultTools: data?.defaultTools ?? prev.defaultTools,
+              effectiveCatalogPreview:
+                data?.effectiveCatalogPreview ?? prev.effectiveCatalogPreview,
             }
           : data,
       );
@@ -560,7 +566,24 @@ function AppContent() {
   );
 
   const navigate = useCallback(
-    (nextPage) => {
+    async (nextPage) => {
+      if (
+        pageRef.current === 'mcp' &&
+        nextPage !== 'mcp' &&
+        mcpDirtyRef.current
+      ) {
+        const ok = await confirm({
+          title: '离开 MCP 配置页？',
+          description:
+            '当前 MCP 运行策略、工具开关或指引文案有未保存的更改，切换页面后未保存草稿将会丢失。',
+          confirmText: '放弃并离开',
+          cancelText: '留在当前页',
+          variant: 'warning',
+        });
+        if (!ok) return;
+        mcpDirtyRef.current = false;
+        setMcpDirty(false);
+      }
       pageRef.current = nextPage;
       setPage(nextPage);
       setNotice('', false);
@@ -573,7 +596,7 @@ function AppContent() {
       }
       window.scrollTo(0, 0);
     },
-    [setNotice, runAction, loadMcp, poll, refresh],
+    [confirm, setNotice, runAction, loadMcp, poll, refresh],
   );
 
   const saveItem = useCallback(
@@ -1490,7 +1513,11 @@ function AppContent() {
               >
                 <Icon className="h-4 w-4 shrink-0 opacity-85" />
                 <span className="truncate flex-1">{label}</span>
-                {badgeNum > 0 ? (
+                {key === 'mcp' && mcpDirty ? (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-full leading-none shrink-0 bg-amber-500/20 text-amber-300">
+                    未保存
+                  </span>
+                ) : badgeNum > 0 ? (
                   <span
                     className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-full leading-none shrink-0 ${badgeCls}`}
                   >
@@ -1775,6 +1802,8 @@ function AppContent() {
                   setNotice={setNotice}
                   onEditMcp={handleEditMcp}
                   onRefreshMcp={loadMcp}
+                  onFetchMcpAudit={fetchMcpAudit}
+                  onDirtyChange={setMcpDirty}
                 />
               ) : null}
             </Suspense>

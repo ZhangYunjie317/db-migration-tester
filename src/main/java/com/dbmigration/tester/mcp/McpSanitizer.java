@@ -29,31 +29,163 @@ public final class McpSanitizer {
   private static final int MAX_ERROR_CHARS = 2000;
   private static final int MAX_DIFF_SAMPLES = 5;
   private static final int MAX_DIFF_COLS_PER_ROW = 20;
+  private static final int MAX_HTTP_FIELD_DIFFS = 10;
   private static final int MAX_SAMPLE_CELL_CHARS = 200;
   private static final int MAX_ONLY_IN_PREVIEW_COLS = 6;
   private static final int MAX_RENDERED_SQL_CHARS = 1000;
   private static final int MAX_BIND_VALUES = 20;
   private static final int MAX_HINT_COL_NAMES = 10;
+  private static final int MAX_FINGERPRINT_CHARS = 120;
+  private static final int MAX_PG_ERROR_CODE_CHARS = 64;
   private static final String TRUNCATED_SUFFIX = "...(truncated)";
 
   private static final ResultComparator COMPARATOR = new ResultComparator();
 
-  private static final Pattern ERROR_CODE_PATTERN =
-      Pattern.compile("(?i)\\b(ORA-\\d{5}|GAUSS-\\d{5}|OG-\\d{5}|SQLSTATE[:\\s=]*[0-9A-Z]{5})\\b");
+  // Structured DB error codes (ORA / GAUSS / OG / PLS / SQLSTATE)
+  private static final Pattern STRUCTURED_ERROR_CODE_PATTERN =
+      Pattern.compile(
+          "(?i)\\b(ORA-\\d{5}|GAUSS-\\d{5}|OG-\\d{5}|PLS-\\d{5})\\b"
+              + "|\\bSQLSTATE\\s*[:=]?\\s*([0-9A-Z]{5})\\b");
+  private static final Pattern PG_ERROR_PREFIX_PATTERN =
+      Pattern.compile("(?i)\\bERROR\\s*:\\s*([^\\r\\n;]+)");
+  private static final Pattern PG_ERROR_CLAUSE_SPLIT =
+      Pattern.compile("(?i)\\s+(?:Detail|Hint|Where|Position|Line|Context)\\s*:");
   private static final Pattern REFERENCED_COLUMN_TAIL =
       Pattern.compile("(?is)(?:\\bwhere\\s*:\\s*)?\\breferenced\\s+column\\s*:.*$");
 
+  // Credential-only redaction (business data / IPs / hosts / literals remain intact for intranet)
+  private static final Pattern ORACLE_URL_CRED_PATTERN =
+      Pattern.compile("(?i)(jdbc:oracle:thin:[^/@\\s]+)/([^@\\s]+)@");
+  private static final Pattern URL_USERINFO_CRED_PATTERN =
+      Pattern.compile("(?i)((?:jdbc:[a-z0-9_+.-]+:)?//[^/\\s:@]+:)([^@\\s/]+)(@)");
+  private static final Pattern KV_PASSWORD_PATTERN =
+      Pattern.compile("(?i)\\b(password|passwd|pwd)\\s*=\\s*[^\\s&;,\"']+");
+  private static final Pattern AUTH_HEADER_PATTERN =
+      Pattern.compile(
+          "(?i)\\b(authorization\\s*[:=]\\s*)(?:(?:bearer|basic|token)\\s+)?[^\\s;,\"')}\\]]+");
+
+  // Error fingerprint normalization patterns for root-cause clustering
+  private static final Pattern UUID_PATTERN =
+      Pattern.compile(
+          "(?i)\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b");
+  private static final Pattern SINGLE_QUOTED_LITERAL_PATTERN =
+      Pattern.compile("'(?:''|[^'])*'");
+  private static final Pattern TEMP_TABLE_PATTERN =
+      Pattern.compile("(?i)\\b(?:pg_temp_\\d+|tmp_[a-z0-9_]+|temp_[a-z0-9_]+|dmt_tmp_[a-z0-9_]+)\\b");
+  private static final Pattern SUFFIXED_TEMP_IDENT_PATTERN =
+      Pattern.compile("(?i)\\b([a-z][a-z0-9_]*?)_(?:\\d{4,}|[0-9a-f]{8,})\\b");
+  private static final Pattern POSITION_LINE_PATTERN =
+      Pattern.compile("(?i)\\b(position|line|character|col|column)\\s*[:=#]?\\s*\\d+\\b");
+  private static final Pattern NUMBER_OR_CODE_PATTERN =
+      Pattern.compile(
+          "(?i)(?:ORA|GAUSS|OG|PLS)-\\d{4,5}|SQLSTATE[:\\s=]*[0-9A-Z]{5}|\\b\\d+(?:\\.\\d+)?\\b");
+  private static final Pattern DOUBLE_QUOTED_VALUE_IN_ERROR_CODE =
+      Pattern.compile("\"[^\"]*\"|'[^']*'");
+
   private McpSanitizer() {}
 
-  public static String extractErrorCode(String msg) {
-    if (msg == null || msg.trim().isEmpty()) {
+  /**
+   * 仅脱敏 JDBC URL 内嵌密码、password/passwd/pwd 键值以及 Authorization 头，
+   * 绝不脱敏业务表数据、IP、主机名或 SQL 参数字面量（纯内网排障需要原值）。
+   */
+  private static String maskCredentials(String text) {
+    if (text == null || text.isEmpty()) {
       return "";
     }
-    Matcher m = ERROR_CODE_PATTERN.matcher(msg);
+    String out = ORACLE_URL_CRED_PATTERN.matcher(text).replaceAll("$1/***@");
+    out = URL_USERINFO_CRED_PATTERN.matcher(out).replaceAll("$1***$3");
+    out = KV_PASSWORD_PATTERN.matcher(out).replaceAll("$1=***");
+    out = AUTH_HEADER_PATTERN.matcher(out).replaceAll("$1***");
+    return out;
+  }
+
+  /**
+   * 提取规范错误码：优先 ORA-xxxxx / GAUSS-xxxxx / OG-xxxxx / PLS-xxxxx / SQLSTATE:XXXXX，
+   * 其次提取 openGauss/PG 规范 `ERROR: ...` 摘要头供聚类与审计使用。
+   */
+  public static String extractErrorCode(String error) {
+    if (error == null || error.trim().isEmpty()) {
+      return "";
+    }
+    Matcher m = STRUCTURED_ERROR_CODE_PATTERN.matcher(error);
     if (m.find()) {
-      return m.group(1).toUpperCase(Locale.ROOT);
+      String code = m.group(1);
+      if (code != null && !code.isEmpty()) {
+        return code.toUpperCase(Locale.ROOT);
+      }
+      String sqlState = m.group(2);
+      if (sqlState != null && !sqlState.isEmpty()) {
+        return "SQLSTATE:" + sqlState.toUpperCase(Locale.ROOT);
+      }
+    }
+    Matcher pg = PG_ERROR_PREFIX_PATTERN.matcher(error);
+    if (pg.find()) {
+      String body = pg.group(1);
+      if (body != null) {
+        body = PG_ERROR_CLAUSE_SPLIT.split(body)[0];
+        int detailColon = body.indexOf(':');
+        if (detailColon > 0) {
+          body = body.substring(0, detailColon);
+        }
+        body = DOUBLE_QUOTED_VALUE_IN_ERROR_CODE.matcher(body).replaceAll("");
+        body = body.replaceAll("\\s{2,}", " ").trim();
+        if (!body.isEmpty()) {
+          String prefix = "ERROR: " + body;
+          if (prefix.length() > MAX_PG_ERROR_CODE_CHARS) {
+            int cut = MAX_PG_ERROR_CODE_CHARS;
+            int lastSpace = prefix.lastIndexOf(' ', cut);
+            if (lastSpace > 24) {
+              cut = lastSpace;
+            }
+            return prefix.substring(0, cut).trim();
+          }
+          return prefix;
+        }
+      }
     }
     return "";
+  }
+
+  /**
+   * 归一化报错文本为稳定聚类指纹（前 120 字符），将具体数字字面量、单引号值、UUID、行号/位置号、
+   * 临时表名归一化为 &lt;N&gt;/&lt;STR&gt;/&lt;UUID&gt;/&lt;TMP_TBL&gt;，同时保留 ORA/GAUSS/SQLSTATE 错误码。
+   */
+  public static String normalizeErrorFingerprint(String error) {
+    if (error == null || error.trim().isEmpty()) {
+      return "";
+    }
+    String text = sanitizeError(error);
+    if (text.isEmpty()) {
+      return "";
+    }
+    text = UUID_PATTERN.matcher(text).replaceAll("<UUID>");
+    text = SINGLE_QUOTED_LITERAL_PATTERN.matcher(text).replaceAll("'<STR>'");
+    text = TEMP_TABLE_PATTERN.matcher(text).replaceAll("<TMP_TBL>");
+    text = SUFFIXED_TEMP_IDENT_PATTERN.matcher(text).replaceAll("$1_<N>");
+    text = POSITION_LINE_PATTERN.matcher(text).replaceAll("$1:<N>");
+
+    Matcher m = NUMBER_OR_CODE_PATTERN.matcher(text);
+    StringBuffer sb = new StringBuffer(text.length());
+    while (m.find()) {
+      String tok = m.group();
+      String upper = tok.toUpperCase(Locale.ROOT);
+      if (upper.startsWith("ORA-")
+          || upper.startsWith("GAUSS-")
+          || upper.startsWith("OG-")
+          || upper.startsWith("PLS-")
+          || upper.startsWith("SQLSTATE")) {
+        m.appendReplacement(sb, Matcher.quoteReplacement(tok));
+      } else {
+        m.appendReplacement(sb, "<N>");
+      }
+    }
+    m.appendTail(sb);
+
+    String normalized = sb.toString().replaceAll("\\s{2,}", " ").trim();
+    if (normalized.length() > MAX_FINGERPRINT_CHARS) {
+      normalized = normalized.substring(0, MAX_FINGERPRINT_CHARS).trim();
+    }
+    return normalized;
   }
 
   public static String sanitizeError(String raw) {
@@ -61,11 +193,12 @@ public final class McpSanitizer {
       return "";
     }
     String text = raw.trim();
-    // Keep full error details before Java stack trace lines without masking literals/IPs/URLs
+    // Keep full error details before Java stack trace lines without masking business data/IPs
     text = text.split("(?i)[\\r\\n]+\\s*at\\s+[a-zA-Z0-9_$.]+\\(")[0];
     text = text.replaceFirst("^[\\w.$]+(?:Exception|Error):\\s*", "");
     text = text.replaceAll("[\\r\\n\\t]+", " ");
     text = text.replaceAll("\\s{2,}", " ").trim();
+    text = maskCredentials(text);
     if (text.length() > MAX_ERROR_CHARS) {
       text = text.substring(0, MAX_ERROR_CHARS) + "...";
     }
@@ -77,6 +210,7 @@ public final class McpSanitizer {
       return "参数校验失败";
     }
     String text = raw.trim().replaceAll("[\\r\\n\\t]+", " ").replaceAll("\\s{2,}", " ").trim();
+    text = maskCredentials(text);
     return text.length() > MAX_ERROR_CHARS ? text.substring(0, MAX_ERROR_CHARS) + "..." : text;
   }
 
@@ -126,6 +260,9 @@ public final class McpSanitizer {
       }
       return "SQL 执行异常";
     }
+    if ("响应差异".equals(status) || "相同错误响应，待确认".equals(status)) {
+      return "HTTP 响应差异";
+    }
     if ("数据差异".equals(status) || !isPassDifference(diff)) {
       return "数据或结构差异";
     }
@@ -134,6 +271,22 @@ public final class McpSanitizer {
 
   public static JsonObject compact(
       JsonObject r, boolean enrichStructuralDiff, StateService stateService) {
+    return compactInternal(r, null, enrichStructuralDiff, stateService);
+  }
+
+  /**
+   * 配合批量预取的 fullRun（如 StateService.getFullRunsByIds）压缩单条执行记录，避免 N+1 CLOB 查询。
+   */
+  public static JsonObject compactWithFullRun(
+      JsonObject summaryOrRun, JsonObject preloadedFullRun, boolean enrichStructuralDiff) {
+    return compactInternal(summaryOrRun, preloadedFullRun, enrichStructuralDiff, null);
+  }
+
+  private static JsonObject compactInternal(
+      JsonObject r,
+      JsonObject preloadedFullRun,
+      boolean enrichStructuralDiff,
+      StateService stateService) {
     JsonObject x = SqlExecutionEngine.summary(r);
     String rawErr = !s(r, "error").isEmpty() ? s(r, "error") : s(x, "brief");
     x.remove("brief");
@@ -156,11 +309,234 @@ public final class McpSanitizer {
     }
 
     if (enrichStructuralDiff) {
-      attachStructuralDiffHint(x, r, stateService);
+      attachStructuralDiffHint(x, r, preloadedFullRun, stateService);
+    } else if ("HTTP".equalsIgnoreCase(s(r, "type"))
+        && (r.has("oracle") || r.has("gauss") || r.has("comparison"))) {
+      attachHttpDiffHint(x, r);
     }
     return x;
   }
 
+  /**
+   * 统一 DML 回滚摘要（供 McpBridgeService.run_dml_rollback 直接调用）：
+   * 保留 verificationStage / verificationHint / beforeComparison / afterComparison /
+   * customComparison / oracleRollbackError / gaussRollbackError，并确保 diffSamples 与 bindValues
+   * 均经过 sanitizeSampleCell(200) 截断，杜绝大字段泄露。
+   */
+  public static JsonObject compactDmlRollbackSummary(
+      String caseId,
+      String dmlKind,
+      JsonObject run,
+      ResultComparator.CompareOptions opts,
+      String keys) {
+    JsonObject out = new JsonObject();
+    if (run == null) {
+      return out;
+    }
+    ResultComparator.CompareOptions effectiveOpts =
+        opts != null ? opts : ResultComparator.CompareOptions.fromJson(run);
+    String resolvedCaseId = (caseId != null && !caseId.isEmpty()) ? caseId : s(run, "caseId");
+    if (!resolvedCaseId.isEmpty()) {
+      out.addProperty("caseId", resolvedCaseId);
+    }
+    if (!s(run, "name").isEmpty()) {
+      out.addProperty("name", s(run, "name"));
+    }
+    String kind = (dmlKind != null && !dmlKind.isEmpty()) ? dmlKind : s(run, "type");
+    if (kind.isEmpty()) {
+      kind = inferSqlKind(run);
+    }
+    if (!kind.isEmpty()) {
+      out.addProperty("type", kind);
+    }
+    String stage = s(run, "verificationStage");
+    if (!stage.isEmpty()) {
+      out.addProperty("verificationStage", stage);
+    }
+    String hint = s(run, "verificationHint");
+    if (!hint.isEmpty()) {
+      out.addProperty("verificationHint", hint);
+    }
+    String mode = s(run, "mode");
+    out.addProperty("mode", mode.isEmpty() ? "回滚" : mode);
+
+    String status = s(run, "status");
+    String diff = s(run, "difference");
+    if (!status.isEmpty()) {
+      out.addProperty("status", status);
+    }
+    if (!diff.isEmpty()) {
+      out.addProperty("difference", diff);
+    }
+    if (run.has("oracleAffected") && !run.get("oracleAffected").isJsonNull()) {
+      out.add("oracleAffected", run.get("oracleAffected").deepCopy());
+    }
+    if (run.has("gaussAffected") && !run.get("gaussAffected").isJsonNull()) {
+      out.add("gaussAffected", run.get("gaussAffected").deepCopy());
+    }
+    out.addProperty("oracleCommitted", b(run, "oracleCommitted"));
+    out.addProperty("gaussCommitted", b(run, "gaussCommitted"));
+
+    String oraRbErr = sanitizeError(s(run, "oracleRollbackError"));
+    if (!oraRbErr.isEmpty()) {
+      out.addProperty("oracleRollbackError", oraRbErr);
+    }
+    String gauRbErr = sanitizeError(s(run, "gaussRollbackError"));
+    if (!gauRbErr.isEmpty()) {
+      out.addProperty("gaussRollbackError", gauRbErr);
+    }
+
+    String verifyKeys =
+        (keys != null && !keys.trim().isEmpty()) ? keys.trim() : s(run, "verificationKeys");
+    if (!verifyKeys.isEmpty()) {
+      out.addProperty("verificationKeys", verifyKeys);
+    }
+
+    if (run.has("beforeComparison") && run.get("beforeComparison").isJsonObject()) {
+      JsonObject beforeComp = obj(run, "beforeComparison");
+      JsonObject compactBefore = compactComparisonSummary(beforeComp);
+      if (!b(beforeComp, "rowsEqual")
+          && run.has("beforeOracle")
+          && run.get("beforeOracle").isJsonObject()
+          && run.has("beforeGauss")
+          && run.get("beforeGauss").isJsonObject()) {
+        JsonObject bo = obj(run, "beforeOracle");
+        JsonObject bg = obj(run, "beforeGauss");
+        JsonObject align =
+            run.has("beforeAlignment") && run.get("beforeAlignment").isJsonObject()
+                ? obj(run, "beforeAlignment")
+                : safeAlign(bo, bg, verifyKeys, effectiveOpts);
+        JsonArray samples = extractDiffSamples(bo, bg, align, MAX_DIFF_SAMPLES, effectiveOpts);
+        if (samples.size() > 0) {
+          compactBefore.add("diffSamples", samples);
+        }
+      }
+      out.add("beforeComparison", compactBefore);
+    }
+
+    JsonObject afterComp = null;
+    if (run.has("afterComparison") && run.get("afterComparison").isJsonObject()) {
+      afterComp = obj(run, "afterComparison");
+    } else if ("DELETE".equalsIgnoreCase(kind)) {
+      if (run.has("afterOracle")
+          && run.get("afterOracle").isJsonObject()
+          && run.has("afterGauss")
+          && run.get("afterGauss").isJsonObject()) {
+        afterComp =
+            COMPARATOR.compare(obj(run, "afterOracle"), obj(run, "afterGauss"), false, effectiveOpts);
+      }
+    } else if (run.has("comparison") && run.get("comparison").isJsonObject()) {
+      afterComp = obj(run, "comparison");
+    }
+    if (afterComp != null) {
+      JsonObject compactAfter = compactComparisonSummary(afterComp);
+      if (!b(afterComp, "rowsEqual")
+          && run.has("afterOracle")
+          && run.get("afterOracle").isJsonObject()
+          && run.has("afterGauss")
+          && run.get("afterGauss").isJsonObject()) {
+        JsonObject ao = obj(run, "afterOracle");
+        JsonObject ag = obj(run, "afterGauss");
+        JsonObject align =
+            run.has("afterAlignment") && run.get("afterAlignment").isJsonObject()
+                ? obj(run, "afterAlignment")
+                : safeAlign(ao, ag, verifyKeys, effectiveOpts);
+        JsonArray samples = extractDiffSamples(ao, ag, align, MAX_DIFF_SAMPLES, effectiveOpts);
+        if (samples.size() > 0) {
+          compactAfter.add("diffSamples", samples);
+        }
+      }
+      out.add("afterComparison", compactAfter);
+    }
+
+    if (run.has("customComparison") && run.get("customComparison").isJsonObject()) {
+      JsonObject customComp = obj(run, "customComparison");
+      JsonObject compactCustom = compactComparisonSummary(customComp);
+      if (!b(customComp, "rowsEqual")
+          && run.has("customOracle")
+          && run.get("customOracle").isJsonObject()
+          && run.has("customGauss")
+          && run.get("customGauss").isJsonObject()) {
+        JsonObject co = obj(run, "customOracle");
+        JsonObject cg = obj(run, "customGauss");
+        JsonObject align = safeAlign(co, cg, verifyKeys, effectiveOpts);
+        JsonArray samples = extractDiffSamples(co, cg, align, MAX_DIFF_SAMPLES, effectiveOpts);
+        if (samples.size() > 0) {
+          compactCustom.add("diffSamples", samples);
+        }
+      }
+      out.add("customComparison", compactCustom);
+    }
+
+    String rawErr = s(run, "error");
+    if (!rawErr.isEmpty()) {
+      String failedSide = s(run, "side");
+      if (!failedSide.isEmpty()) {
+        out.addProperty("failedSide", failedSide);
+      }
+      String code = extractErrorCode(rawErr);
+      if (!code.isEmpty()) {
+        out.addProperty("errorCode", code);
+      }
+      String sanitized = sanitizeError(rawErr);
+      if (!sanitized.isEmpty()) {
+        out.addProperty("sanitizedError", sanitized);
+      }
+      String category = classify(rawErr, status, diff);
+      if (!category.isEmpty()) {
+        out.addProperty("category", category);
+      }
+      attachRenderedSqlOnError(out, run);
+    } else if ("测试通过".equals(status)) {
+      out.addProperty(
+          "nextHint", "双库回滚验证通过（0 提交未修改业务库）；如需正式落库请调 create_dml_task 转交网页人工审核");
+    } else {
+      out.addProperty("nextHint", "回滚验证存在差异或待确认项（均已自动回滚未写库），请核查 beforeComparison/afterComparison");
+    }
+    return out;
+  }
+
+  public static JsonObject compactComparisonSummary(JsonObject comp) {
+    JsonObject out =
+        jo(
+            "status",
+            s(comp, "status"),
+            "structureEqual",
+            b(comp, "structureEqual"),
+            "rowsEqual",
+            b(comp, "rowsEqual"),
+            "countEqual",
+            b(comp, "countEqual"));
+    if (b(comp, "truncated")) {
+      out.addProperty("truncated", true);
+    }
+    if (b(comp, "emptyNullOnly")) {
+      out.addProperty("emptyNullOnly", true);
+    }
+    if (b(comp, "midnightTimeOnly")) {
+      out.addProperty("midnightTimeOnly", true);
+    }
+    if (b(comp, "unorderedTruncated")) {
+      out.addProperty("unorderedTruncated", true);
+      String warn = s(comp, "warning");
+      if (!warn.isEmpty()) {
+        out.addProperty("warning", warn);
+      }
+    }
+    JsonArray diffs = arr(comp, "columnMetaDiffs");
+    if (diffs.size() > 0) {
+      JsonArray capped = compactColumnMetaDiffs(diffs, 8);
+      out.addProperty("columnDiffCount", diffs.size());
+      if (capped.size() > 0) {
+        out.add("columnMetaDiffs", capped);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 向后兼容的 DML 回滚精简摘要（保留 beforeDiffSamples / afterDiffSamples 扁平字段结构）。
+   */
   public static JsonObject compactDmlRollback(JsonObject run) {
     JsonObject out = new JsonObject();
     if (run == null) {
@@ -212,7 +588,7 @@ public final class McpSanitizer {
       JsonObject beforeAlign =
           run.has("beforeAlignment") && run.get("beforeAlignment").isJsonObject()
               ? obj(run, "beforeAlignment")
-              : safeAlign(beforeOra, beforeGau, verifyKeys);
+              : safeAlign(beforeOra, beforeGau, verifyKeys, runOpts);
       JsonArray beforeSamples =
           extractDiffSamples(beforeOra, beforeGau, beforeAlign, MAX_DIFF_SAMPLES, runOpts);
       if (beforeSamples.size() > 0) {
@@ -231,7 +607,7 @@ public final class McpSanitizer {
       JsonObject afterAlign =
           run.has("afterAlignment") && run.get("afterAlignment").isJsonObject()
               ? obj(run, "afterAlignment")
-              : safeAlign(afterOra, afterGau, verifyKeys);
+              : safeAlign(afterOra, afterGau, verifyKeys, runOpts);
       JsonArray afterSamples =
           extractDiffSamples(afterOra, afterGau, afterAlign, MAX_DIFF_SAMPLES, runOpts);
       if (afterSamples.size() > 0) {
@@ -329,8 +705,10 @@ public final class McpSanitizer {
             }
             int colIdx = fEl.getAsInt();
             String colName = resolveColName(oraCols, gauCols, colIdx);
-            JsonElement valA = colIdx >= 0 && colIdx < rowA.size() ? rowA.get(colIdx) : JsonNull.INSTANCE;
-            JsonElement valB = colIdx >= 0 && colIdx < rowB.size() ? rowB.get(colIdx) : JsonNull.INSTANCE;
+            JsonElement valA =
+                colIdx >= 0 && colIdx < rowA.size() ? rowA.get(colIdx) : JsonNull.INSTANCE;
+            JsonElement valB =
+                colIdx >= 0 && colIdx < rowB.size() ? rowB.get(colIdx) : JsonNull.INSTANCE;
             diffs.add(buildColDiff(colName, valA, valB));
           }
           if (diffs.size() > 0) {
@@ -442,15 +820,22 @@ public final class McpSanitizer {
   }
 
   private static void attachStructuralDiffHint(
-      JsonObject target, JsonObject runOrSummary, StateService stateService) {
+      JsonObject target,
+      JsonObject runOrSummary,
+      JsonObject preloadedFullRun,
+      StateService stateService) {
     try {
-      JsonObject full = runOrSummary;
+      JsonObject full =
+          (preloadedFullRun != null && preloadedFullRun.size() > 0)
+              ? preloadedFullRun
+              : runOrSummary;
       boolean hasFullDetail =
-          runOrSummary.has("oracle")
-              || runOrSummary.has("gauss")
-              || runOrSummary.has("old")
-              || runOrSummary.has("new");
-      if (stateService != null
+          full.has("oracle")
+              || full.has("gauss")
+              || full.has("old")
+              || full.has("new");
+      if (preloadedFullRun == null
+          && stateService != null
           && (b(runOrSummary, "stored") || !hasFullDetail)
           && !s(runOrSummary, "id").isEmpty()) {
         try {
@@ -460,6 +845,12 @@ public final class McpSanitizer {
           }
         } catch (Exception ignored) {
         }
+      }
+
+      if ("HTTP".equalsIgnoreCase(s(full, "type"))
+          || "HTTP".equalsIgnoreCase(s(runOrSummary, "type"))) {
+        attachHttpDiffHint(target, full);
+        return;
       }
 
       if (!s(full, "side").isEmpty()) {
@@ -488,10 +879,36 @@ public final class McpSanitizer {
       }
 
       boolean emptyNullOnly = b(full, "emptyNullOnly") || b(comparison, "emptyNullOnly");
+      boolean midnightTimeOnly = b(full, "midnightTimeOnly") || b(comparison, "midnightTimeOnly");
       if (emptyNullOnly) {
         target.addProperty("emptyNullOnly", true);
+      }
+      if (midnightTimeOnly) {
+        target.addProperty("midnightTimeOnly", true);
+      }
+      if (emptyNullOnly && midnightTimeOnly) {
         target.addProperty(
-            "diffHint", "仅存在 Oracle 空串与 GaussDB NULL 表达差异，可在网页勾选「Oracle 空串按 NULL 对比」复核");
+            "diffHint",
+            "仅存在空串/NULL 及日期 00:00:00 尾缀差异，可传 compareOptions:{\"emptyStringAsNull\":true,\"ignoreMidnightTime\":true} 复核");
+      } else if (emptyNullOnly) {
+        target.addProperty(
+            "diffHint",
+            "仅存在 Oracle 空串与 GaussDB NULL 表达差异，可传 compareOptions:{\"emptyStringAsNull\":true} 复核");
+      } else if (midnightTimeOnly) {
+        target.addProperty(
+            "diffHint",
+            "仅日期 00:00:00 尾缀差异，可传 compareOptions:{\"ignoreMidnightTime\":true} 复核");
+      }
+
+      boolean unorderedTruncated =
+          b(full, "unorderedTruncated") || b(comparison, "unorderedTruncated");
+      if (unorderedTruncated) {
+        target.addProperty("unorderedTruncated", true);
+        String warn = s(comparison, "warning");
+        if (warn.isEmpty()) {
+          warn = "结果集达到行数上限且未包含 ORDER BY，两侧截断子集可能不同；建议补充 ORDER BY 或传 keys 对齐";
+        }
+        target.addProperty("warning", warn);
       }
 
       JsonObject ora = obj(full, "oracle");
@@ -506,7 +923,8 @@ public final class McpSanitizer {
         if (!oraUpper.equals(gauUpper)) {
           colStructureMismatch = true;
           if (!target.has("diffHint")) {
-            target.addProperty("diffHint", buildColumnStructureDiffHint(oraNames, gauNames, oraUpper, gauUpper));
+            target.addProperty(
+                "diffHint", buildColumnStructureDiffHint(oraNames, gauNames, oraUpper, gauUpper));
           }
         }
       }
@@ -546,7 +964,110 @@ public final class McpSanitizer {
     }
   }
 
-  private static void attachRenderedSqlOnError(JsonObject target, JsonObject full) {
+  /**
+   * 识别 HTTP 执行记录：提取 oracle.code / gauss.code、oracle.error / gauss.error 与
+   * comparison.fieldDiffs（复用 sanitizeSampleCell 截断），消除 HTTP 观测黑洞。
+   */
+  private static void attachHttpDiffHint(JsonObject target, JsonObject full) {
+    JsonObject ora = obj(full, "oracle");
+    JsonObject gau = obj(full, "gauss");
+
+    if (ora.has("code") && !ora.get("code").isJsonNull()) {
+      target.add("oracleCode", ora.get("code").deepCopy());
+    }
+    if (gau.has("code") && !gau.get("code").isJsonNull()) {
+      target.add("gaussCode", gau.get("code").deepCopy());
+    }
+
+    String oraErrRaw = s(ora, "error").trim();
+    String gauErrRaw = s(gau, "error").trim();
+    String oraErr = sanitizeError(oraErrRaw);
+    String gauErr = sanitizeError(gauErrRaw);
+
+    if (!oraErr.isEmpty() || !gauErr.isEmpty()) {
+      if (!oraErr.isEmpty()) {
+        target.addProperty("oracleError", oraErr);
+      }
+      if (!gauErr.isEmpty()) {
+        target.addProperty("gaussError", gauErr);
+      }
+      String failedSide;
+      String combinedRaw;
+      String combinedSanitized;
+      if (!oraErr.isEmpty() && !gauErr.isEmpty()) {
+        failedSide = "Oracle / GaussDB";
+        combinedRaw = "[Oracle] " + oraErrRaw + " | [GaussDB] " + gauErrRaw;
+        combinedSanitized = "[Oracle] " + oraErr + " | [GaussDB] " + gauErr;
+      } else if (!oraErr.isEmpty()) {
+        failedSide = "Oracle";
+        combinedRaw = oraErrRaw;
+        combinedSanitized = oraErr;
+      } else {
+        failedSide = "GaussDB";
+        combinedRaw = gauErrRaw;
+        combinedSanitized = gauErr;
+      }
+      target.addProperty("failedSide", failedSide);
+      if (!target.has("sanitizedError")) {
+        target.addProperty("sanitizedError", combinedSanitized);
+      }
+      String code = extractErrorCode(combinedRaw);
+      if (!code.isEmpty() && !target.has("errorCode")) {
+        target.addProperty("errorCode", code);
+      }
+      String category = classify(combinedRaw, s(full, "status"), "");
+      if ("SQL 执行异常".equals(category)) {
+        category = "HTTP 执行异常";
+      }
+      if (!category.isEmpty()) {
+        target.addProperty("category", category);
+      }
+    }
+
+    JsonObject comparison = obj(full, "comparison");
+    JsonArray rawFieldDiffs = arr(comparison, "fieldDiffs");
+    if (rawFieldDiffs.size() > 0) {
+      JsonArray compactDiffs = new JsonArray();
+      int cap = Math.min(rawFieldDiffs.size(), MAX_HTTP_FIELD_DIFFS);
+      for (int i = 0; i < cap; i++) {
+        JsonElement el = rawFieldDiffs.get(i);
+        if (el == null || !el.isJsonObject()) {
+          continue;
+        }
+        JsonObject fd = el.getAsJsonObject();
+        JsonObject slim = new JsonObject();
+        String path = s(fd, "path");
+        if (!path.isEmpty()) {
+          slim.addProperty("path", path);
+        }
+        if (fd.has("oracle")) {
+          slim.add("oracle", sanitizeSampleCell(fd.get("oracle")));
+        }
+        if (fd.has("gauss")) {
+          slim.add("gauss", sanitizeSampleCell(fd.get("gauss")));
+        }
+        if (slim.size() > 0) {
+          compactDiffs.add(slim);
+        }
+      }
+      target.addProperty("fieldDiffCount", rawFieldDiffs.size());
+      if (compactDiffs.size() > 0) {
+        target.add("fieldDiffs", compactDiffs);
+      }
+    }
+
+    if (!target.has("diffHint")) {
+      int oc = n(ora, "code", -1);
+      int gc = n(gau, "code", -1);
+      if (oc >= 0 && gc >= 0 && oc != gc) {
+        target.addProperty("diffHint", "HTTP 状态码不同(Oracle=" + oc + ", GaussDB=" + gc + ")");
+      } else if (rawFieldDiffs.size() > 0) {
+        target.addProperty("diffHint", "HTTP 响应存在 " + rawFieldDiffs.size() + " 处字段差异");
+      }
+    }
+  }
+
+  public static void attachRenderedSqlOnError(JsonObject target, JsonObject full) {
     JsonObject oldBound = obj(full, "old");
     JsonObject newBound = obj(full, "new");
     String oldSql = s(oldBound, "sql").trim();
@@ -874,14 +1395,26 @@ public final class McpSanitizer {
     return (el != null && el.isJsonArray()) ? el.getAsJsonArray() : null;
   }
 
-  private static JsonElement sanitizeSampleCell(JsonElement el) {
+  public static JsonElement sanitizeSampleCell(JsonElement el) {
+    return sanitizeSampleCell(el, MAX_SAMPLE_CELL_CHARS);
+  }
+
+  public static JsonElement sanitizeSampleCell(JsonElement el, int maxChars) {
     if (el == null || el.isJsonNull()) {
       return JsonNull.INSTANCE;
     }
+    int cap = Math.max(16, maxChars);
     if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
       String v = el.getAsString();
-      if (v.length() > MAX_SAMPLE_CELL_CHARS) {
-        return new JsonPrimitive(truncateText(v, MAX_SAMPLE_CELL_CHARS));
+      if (v.length() > cap) {
+        return new JsonPrimitive(truncateText(v, cap));
+      }
+      return el.deepCopy();
+    }
+    if (el.isJsonObject() || el.isJsonArray()) {
+      String serialized = McpBudgetGuard.G_MCP.toJson(el);
+      if (serialized.length() > cap) {
+        return new JsonPrimitive(truncateText(serialized, cap));
       }
     }
     return el.deepCopy();
@@ -917,9 +1450,10 @@ public final class McpSanitizer {
         || !arr(ora, "rows").equals(arr(gau, "rows"));
   }
 
-  private static JsonObject safeAlign(JsonObject ora, JsonObject gau, String keys) {
+  private static JsonObject safeAlign(
+      JsonObject ora, JsonObject gau, String keys, ResultComparator.CompareOptions opts) {
     try {
-      return COMPARATOR.align(ora, gau, keys);
+      return COMPARATOR.align(ora, gau, keys, opts);
     } catch (Exception ignored) {
       return new JsonObject();
     }

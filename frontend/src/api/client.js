@@ -133,3 +133,42 @@ export async function uploadDriver(file, driverClass, options = {}) {
   }
   return result;
 }
+
+export async function fetchMcpAudit(params = {}, options = {}) {
+  const qs = new URLSearchParams();
+  if (params && typeof params === 'object') {
+    Object.entries(params).forEach(([key, val]) => {
+      if (val === undefined || val === null) return;
+      if (typeof val === 'boolean') {
+        if (val) qs.set(key, 'true');
+        return;
+      }
+      const str = String(val).trim();
+      if (!str) return;
+      qs.set(key, str);
+    });
+  }
+  const query = qs.toString();
+  const url = query ? `/api/mcp/audit?${query}` : '/api/mcp/audit';
+  const fetchInit = {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  };
+  if (options?.signal) {
+    fetchInit.signal = options.signal;
+  }
+  const r = await fetch(url, fetchInit);
+  const text = await r.text();
+  let result = {};
+  if (text) {
+    try {
+      result = parseExact(text);
+    } catch {
+      result = {};
+    }
+  }
+  if (!r.ok) {
+    throw new Error(result.error || r.statusText || '加载 MCP 审计记录失败');
+  }
+  return result;
+}
