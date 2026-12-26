@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
@@ -98,6 +99,18 @@ final class McpSettingsManager {
       ThreadPoolExecutor mcpSamplePool,
       ThreadPoolExecutor mcpConnPool,
       int queueCapacity) {
+    return getRuntimeStats(
+        mcpSsePool, mcpRpcBatchPool, mcpExecPool, mcpSamplePool, mcpConnPool, null, queueCapacity);
+  }
+
+  JsonObject getRuntimeStats(
+      ThreadPoolExecutor mcpSsePool,
+      ThreadPoolExecutor mcpRpcBatchPool,
+      ThreadPoolExecutor mcpExecPool,
+      ThreadPoolExecutor mcpSamplePool,
+      ThreadPoolExecutor mcpConnPool,
+      ScheduledThreadPoolExecutor sseKeepalivePool,
+      int queueCapacity) {
     RuntimeSnapshot snap = getRuntimeSnapshot();
     JsonObject stats = snap.activeCatalogStats();
     int activeTools = n(stats, "exposedTools", 0);
@@ -128,6 +141,9 @@ final class McpSettingsManager {
 
     JsonArray poolsArr = new JsonArray();
     poolsArr.add(poolMetrics("mcp-sse", mcpSsePool, queueCapacity));
+    if (sseKeepalivePool != null) {
+      poolsArr.add(poolMetrics("mcp-sse-keepalive", sseKeepalivePool, 0));
+    }
     poolsArr.add(poolMetrics("mcp-rpc-batch", mcpRpcBatchPool, queueCapacity));
     poolsArr.add(poolMetrics("mcp-exec", mcpExecPool, queueCapacity));
     poolsArr.add(poolMetrics("mcp-sample", mcpSamplePool, queueCapacity));
@@ -775,6 +791,10 @@ final class McpSettingsManager {
 
   private static JsonObject poolMetrics(String name, ThreadPoolExecutor pool, int queueCapacity) {
     int queueSize = pool.getQueue() == null ? 0 : pool.getQueue().size();
+    int maxPoolSize =
+        (pool instanceof ScheduledThreadPoolExecutor)
+            ? pool.getCorePoolSize()
+            : pool.getMaximumPoolSize();
     return jo(
         "name",
         name,
@@ -783,7 +803,7 @@ final class McpSettingsManager {
         "poolSize",
         pool.getPoolSize(),
         "maxPoolSize",
-        pool.getMaximumPoolSize(),
+        maxPoolSize,
         "queueSize",
         queueSize,
         "queueCapacity",

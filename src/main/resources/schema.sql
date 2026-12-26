@@ -65,6 +65,11 @@ CREATE INDEX IF NOT EXISTS idx_runs_seq ON test_runs(seq);
 CREATE INDEX IF NOT EXISTS idx_runs_case ON test_runs(case_id);
 CREATE INDEX IF NOT EXISTS idx_runs_case_seq ON test_runs(case_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_batch ON test_runs(batch_id);
+ALTER TABLE test_runs ADD COLUMN IF NOT EXISTS service VARCHAR(256);
+ALTER TABLE test_runs ADD COLUMN IF NOT EXISTS status VARCHAR(128);
+ALTER TABLE test_runs ADD COLUMN IF NOT EXISTS passed BOOLEAN;
+CREATE INDEX IF NOT EXISTS idx_runs_service_seq ON test_runs(service, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_status_seq ON test_runs(status, seq DESC);
 
 CREATE TABLE IF NOT EXISTS api_cases (
     id VARCHAR(64) PRIMARY KEY,

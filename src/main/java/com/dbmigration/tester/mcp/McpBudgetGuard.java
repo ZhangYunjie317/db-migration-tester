@@ -262,6 +262,16 @@ public final class McpBudgetGuard {
   }
 
   public static BudgetOutcome enforceBudget(JsonObject payload, int maxChars, String toolName) {
+    return enforceBudgetInternal(payload, maxChars, toolName, true);
+  }
+
+  static BudgetOutcome enforceBudgetInPlace(
+      JsonObject ownedPayload, int maxChars, String toolName) {
+    return enforceBudgetInternal(ownedPayload, maxChars, toolName, false);
+  }
+
+  private static BudgetOutcome enforceBudgetInternal(
+      JsonObject payload, int maxChars, String toolName, boolean copyBeforeMutate) {
     JsonObject safePayload = payload == null ? new JsonObject() : payload;
     int estimatedRawChars = jsonLength(safePayload);
     if (estimatedRawChars <= maxChars) {
@@ -280,7 +290,7 @@ public final class McpBudgetGuard {
     }
 
     FallbackSnapshot fallbackSnap = captureFallbackSnapshot(safePayload);
-    JsonObject working = safePayload.deepCopy();
+    JsonObject working = copyBeforeMutate ? safePayload.deepCopy() : safePayload;
     Map<String, TrimRecord> trimRecords = new LinkedHashMap<String, TrimRecord>();
     if (maxChars < 120) {
       String hint = buildResumeHint(toolName, working);

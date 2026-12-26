@@ -3,6 +3,12 @@
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.dbmigration.tester.mapper.TestRunMapper">
 
+    <resultMap id="mcpStatusCountMap" type="java.util.LinkedHashMap">
+        <result column="status" property="status" javaType="java.lang.String"/>
+        <result column="cnt" property="cnt" javaType="java.lang.Integer"/>
+        <result column="passed_cnt" property="passedCnt" javaType="java.lang.Integer"/>
+    </resultMap>
+
     <select id="findAllSummaries" resultType="com.dbmigration.tester.model.TestRunEntity">
         SELECT id, seq, case_id, batch_id, summary_json, created_at
         FROM test_runs
@@ -112,6 +118,84 @@
         ORDER BY r.seq DESC
     </select>
 
+    <select id="findLatestSummaryPerCaseByService" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT r.id, r.seq, r.case_id, r.batch_id, r.summary_json, r.created_at, r.service, r.status, r.passed
+        FROM test_runs r
+        INNER JOIN (
+            SELECT case_id, MAX(seq) AS max_seq
+            FROM test_runs
+            WHERE case_id IS NOT NULL AND case_id &lt;&gt; ''
+            GROUP BY case_id
+        ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
+        <where>
+            <if test="service != null and service != ''">
+                AND LOWER(COALESCE(r.service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+            </if>
+        </where>
+        ORDER BY r.seq DESC
+    </select>
+
+    <select id="findRunsMissingIndexMeta" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, summary_json
+        FROM test_runs
+        WHERE passed IS NULL OR status IS NULL OR service IS NULL
+        ORDER BY seq ASC
+        LIMIT #{limit}
+    </select>
+
+    <update id="updateIndexMeta">
+        UPDATE test_runs
+        SET service = #{service,jdbcType=VARCHAR},
+            status = #{status,jdbcType=VARCHAR},
+            passed = #{passed,jdbcType=BOOLEAN}
+        WHERE id = #{id}
+    </update>
+
+    <sql id="mcpRunFilterWhere">
+        <where>
+            <if test="caseId != null and caseId != ''">
+                AND case_id = #{caseId}
+            </if>
+            <if test="batchId != null and batchId != ''">
+                AND batch_id = #{batchId}
+            </if>
+            <if test="service != null and service != ''">
+                AND LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+            </if>
+            <if test="status != null and status != ''">
+                AND LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{status}), '%')
+            </if>
+            <if test="onlyFailed">
+                AND (passed IS NULL OR passed = FALSE)
+            </if>
+        </where>
+    </sql>
+
+    <select id="countSummariesForMcp" resultType="int">
+        SELECT COUNT(*)
+        FROM test_runs
+        <include refid="mcpRunFilterWhere"/>
+    </select>
+
+    <select id="findSummariesForMcp" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, seq, case_id, batch_id, summary_json, created_at, service, status, passed
+        FROM test_runs
+        <include refid="mcpRunFilterWhere"/>
+        ORDER BY seq DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="aggregateStatusCountsForMcp" resultMap="mcpStatusCountMap">
+        SELECT
+            COALESCE(status, '') AS status,
+            COUNT(*) AS cnt,
+            COALESCE(SUM(CASE WHEN passed = TRUE THEN 1 ELSE 0 END), 0) AS passed_cnt
+        FROM test_runs
+        <include refid="mcpRunFilterWhere"/>
+        GROUP BY COALESCE(status, '')
+        ORDER BY cnt DESC, COALESCE(status, '') ASC
+    </select>
+
     <sql id="runFilterWhere">
         <where>
             <if test="caseId != null and caseId != ''">
@@ -165,8 +249,9 @@
     </select>
 
     <insert id="insert" parameterType="com.dbmigration.tester.model.TestRunEntity">
-        INSERT INTO test_runs (id, case_id, batch_id, summary_json, detail_json, created_at)
-        VALUES (#{id}, #{caseId}, #{batchId}, #{summaryJson}, #{detailJson}, #{createdAt})
+        INSERT INTO test_runs (id, case_id, batch_id, summary_json, detail_json, created_at, service, status, passed)
+        VALUES (#{id}, #{caseId}, #{batchId}, #{summaryJson}, #{detailJson}, #{createdAt},
+                #{service,jdbcType=VARCHAR}, #{status,jdbcType=VARCHAR}, #{passed,jdbcType=BOOLEAN})
     </insert>
 
     <update id="update" parameterType="com.dbmigration.tester.model.TestRunEntity">
@@ -175,7 +260,10 @@
             batch_id = #{batchId},
             summary_json = #{summaryJson},
             detail_json = #{detailJson},
-            created_at = #{createdAt}
+            created_at = #{createdAt},
+            service = #{service,jdbcType=VARCHAR},
+            status = #{status,jdbcType=VARCHAR},
+            passed = #{passed,jdbcType=BOOLEAN}
         WHERE id = #{id}
     </update>
 

@@ -873,7 +873,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
       });
     });
     expect(setNotice).toHaveBeenCalledWith(
-      '已保存 list_services 调用说明并立即生效',
+      '已保存 list_services 调用说明并立即生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录',
       'success',
     );
   });
@@ -2475,22 +2475,49 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
         expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
       });
 
-      // 2. Enable 5s auto-refresh -> timer tick sends { includeSchemas: false, includeAudit: false }
+      // 2. Enable 5s auto-refresh -> auditFetcher runs every 5s while onRefreshMcp throttles to every 3rd tick (15s)
       onRefreshMcp.mockClear();
       onFetchMcpAudit.mockClear();
       await user.click(document.getElementById('mcp-audit-auto'));
 
+      // Tick 1 (5s): only onFetchMcpAudit runs
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(5100);
+        await vi.advanceTimersByTimeAsync(5000);
       });
-
       await waitFor(() => {
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+      });
+      expect(onRefreshMcp).toHaveBeenCalledTimes(0);
+
+      // Tick 2 (10s): only onFetchMcpAudit runs
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() => {
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(2);
+      });
+      expect(onRefreshMcp).toHaveBeenCalledTimes(0);
+
+      // Tick 3 (15s): both onFetchMcpAudit and onRefreshMcp({ includeSchemas: false, includeAudit: false }) run
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      await waitFor(() => {
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(3);
         expect(onRefreshMcp).toHaveBeenCalledTimes(1);
         expect(onRefreshMcp).toHaveBeenCalledWith({
           includeSchemas: false,
           includeAudit: false,
         });
-        expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+      });
+
+      // Ticks 4-6 (30s total): onFetchMcpAudit reaches 6, onRefreshMcp reaches 2
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15000);
+      });
+      await waitFor(() => {
+        expect(onFetchMcpAudit).toHaveBeenCalledTimes(6);
+        expect(onRefreshMcp).toHaveBeenCalledTimes(2);
       });
     } finally {
       vi.useRealTimers();
@@ -2568,5 +2595,302 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
       ).toBeInTheDocument();
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('[P3.3] Tab 3 筛选隐藏全部记录时，停用服务仍根据 auditSummary.lastCalledAt（近 5 分钟内）弹出活跃调用警告', async () => {
+    const user = userEvent.setup();
+    const recentLastCall = formatLocalTimestamp(new Date(Date.now() - 90 * 1000));
+    const onFetchMcpAudit = vi.fn().mockResolvedValue({
+      items: [],
+      total: 0,
+      summary: {
+        total: 6,
+        okCount: 6,
+        softFailCount: 0,
+        errorCount: 0,
+        truncatedCount: 0,
+        fallbackCount: 0,
+        avgMs: 45,
+        maxMs: 120,
+        totalTokens: 900,
+        lastCalledAt: recentLastCall,
+      },
+      byTool: [],
+    });
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp({
+          enabled: true,
+          audit: [],
+          auditSummary: {
+            total: 6,
+            okCount: 6,
+            softFailCount: 0,
+            errorCount: 0,
+            truncatedCount: 0,
+            fallbackCount: 0,
+            avgMs: 45,
+            maxMs: 120,
+            totalTokens: 900,
+            lastCalledAt: recentLastCall,
+          },
+        })}
+        onFetchMcpAudit={onFetchMcpAudit}
+      />,
+    );
+
+    // Switch to Tab 3 and apply error filter so serverAudit.items is empty (hiding all rows)
+    await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+    });
+    const statusFilterGroup = screen.getByRole('radiogroup', { name: '审计状态筛选' });
+    await user.click(within(statusFilterGroup).getByRole('radio', { name: /异常/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: 'error' }),
+      );
+      expect(screen.getByText('当前筛选条件下无匹配记录')).toBeInTheDocument();
+    });
+
+    // Click stop service -> still warns using auditSummary.lastCalledAt
+    await user.click(screen.getByRole('button', { name: /停用服务/ }));
+    const alertDialog = screen.getByRole('alertdialog');
+    expect(
+      within(alertDialog).getByText(
+        `检测到最近 5 分钟内存在活跃 AI 客户端调用（最近调用时间 ${recentLastCall}），停用后所有发往 /mcp 的新请求将立即返回 404 Disabled。`,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('[P3.4] 保存影响暴露目录的配置（compactCatalog/disabledTools/rules）提示客户端刷新目录，仅改预算/TTL 不追加目录刷新提示', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp()}
+        setNotice={setNotice}
+      />,
+    );
+
+    // 1. Change ONLY maxResponseChars -> no catalog refresh hint
+    await user.click(screen.getByRole('button', { name: '24k 宽松' }));
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
+    await waitFor(() => {
+      expect(setNotice).toHaveBeenLastCalledWith(
+        'MCP 运行策略与工具规则已保存并实时生效',
+        'success',
+      );
+    });
+
+    // 2. Toggle compactCatalog -> shows client catalog refresh hint
+    setNotice.mockClear();
+    await user.click(document.getElementById('mcp-compact-catalog'));
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
+    await waitFor(() => {
+      expect(setNotice).toHaveBeenLastCalledWith(
+        'MCP 运行策略与工具规则已保存并实时生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录',
+        'success',
+      );
+    });
+
+    // 3. Toggle disabledTools in Tab 2 and save draft -> shows client catalog refresh hint
+    setNotice.mockClear();
+    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+    await user.click(document.getElementById('mcp-tool-enable-list_services'));
+    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
+    await waitFor(() => {
+      expect(setNotice).toHaveBeenLastCalledWith(
+        'MCP 运行策略与工具规则已保存并实时生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录',
+        'success',
+      );
+    });
+
+    // 4. Single-tool immediate save toggling switch -> shows switch notice + client refresh hint
+    setNotice.mockClear();
+    await user.click(screen.getByText('scan_sql_changes'));
+    const toolDialog = screen.getByRole('dialog');
+    await user.click(document.getElementById('mcp-modal-tool-enable'));
+    await user.click(
+      within(toolDialog).getByRole('button', { name: /应用并立即保存/ }),
+    );
+    await waitFor(() => {
+      expect(setNotice).toHaveBeenLastCalledWith(
+        '已保存 scan_sql_changes 开关与调用说明并立即生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录',
+        'success',
+      );
+    });
+  });
+
+  it('[P3.2] ResourceMonitorDrawer 按 Math.ceil(queueCapacity * 0.7) 精确区分红/琥珀色队列告警，且 pools 为空时不渲染线程池卡片', async () => {
+    mockApi.mockImplementation(async (endpoint) => {
+      if (endpoint === 'system/pools') {
+        return {
+          system: {
+            heapPct: 28,
+            heapUsedMb: 140,
+            heapMaxMb: 512,
+            javaVersion: '1.8',
+            processors: 8,
+            threadCount: 30,
+            uptimeSec: 600,
+            mcp: {
+              enabled: true,
+              activeToolCount: 21,
+              totalTools: 26,
+              totalCalls: 12,
+              okCount: 12,
+              softFailCount: 0,
+              errorCount: 0,
+              truncatedCount: 0,
+              fallbackCount: 0,
+              pools: [
+                {
+                  name: 'mcp-exec',
+                  active: 4,
+                  poolSize: 4,
+                  maxPoolSize: 4,
+                  queueSize: 45, // Math.ceil(64 * 0.7) === 45 -> red danger
+                  queueCapacity: 64,
+                },
+                {
+                  name: 'mcp-sample',
+                  active: 2,
+                  poolSize: 3,
+                  maxPoolSize: 4,
+                  queueSize: 44, // 44 < 45 -> amber warning
+                  queueCapacity: 64,
+                },
+                {
+                  name: 'mcp-conn',
+                  active: 0,
+                  poolSize: 1,
+                  maxPoolSize: 4,
+                  queueSize: 0,
+                  queueCapacity: 64,
+                },
+              ],
+            },
+          },
+          summary: {
+            poolCount: 1,
+            activeConnections: 0,
+            idleConnections: 1,
+            totalConnections: 1,
+            maxPoolSize: 20,
+            threadsAwaitingConnection: 0,
+            dynamicPoolCount: 0,
+            configuredDatasourceCount: 0,
+          },
+          controlPlane: {
+            name: 'H2',
+            role: 'CONTROL_PLANE',
+            dbType: 'H2',
+            initialized: true,
+            activeConnections: 0,
+            idleConnections: 1,
+            totalConnections: 1,
+            maxPoolSize: 20,
+          },
+          datasources: [],
+        };
+      }
+      return {};
+    });
+
+    const { unmount } = renderWithConfirm(
+      <ResourceMonitorDrawer open onClose={vi.fn()} onPoolChanged={vi.fn()} />,
+    );
+
+    const drawer = await screen.findByRole('dialog', {
+      name: '系统资源与连接池实时监控',
+    });
+
+    await waitFor(() => {
+      expect(within(drawer).getByText('mcp-exec')).toBeInTheDocument();
+    });
+
+    // Aggregate header danger pill
+    expect(within(drawer).getByText('队列高负载 (1)')).toBeInTheDocument();
+
+    // mcp-exec: queue 45/64 (>= ceil(64*0.7)=45) -> red danger card + 高负载 badge
+    const execCard = within(drawer).getByText('mcp-exec').closest('div.rounded-\\[7px\\]');
+    expect(execCard.className).toContain('bg-[#fef2f2]');
+    expect(within(execCard).getByText('高负载')).toBeInTheDocument();
+    expect(within(execCard).getByText('队列 45/64')).toBeInTheDocument();
+    expect(within(execCard).getByText('线程 4/4')).toBeInTheDocument();
+
+    // mcp-sample: queue 44/64 (< 45, > 0) -> amber warning card + 排队中 badge
+    const sampleCard = within(drawer).getByText('mcp-sample').closest('div.rounded-\\[7px\\]');
+    expect(sampleCard.className).toContain('bg-[#fffbeb]');
+    expect(within(sampleCard).getByText('排队中')).toBeInTheDocument();
+    expect(within(sampleCard).getByText('队列 44/64')).toBeInTheDocument();
+    expect(within(sampleCard).getByText('线程 3/4')).toBeInTheDocument();
+
+    // mcp-conn: queue 0/64 -> neutral card, no warning/danger badge
+    const connCard = within(drawer).getByText('mcp-conn').closest('div.rounded-\\[7px\\]');
+    expect(connCard.className).toContain('bg-[#fbfdfe]');
+    expect(within(connCard).queryByText('高负载')).not.toBeInTheDocument();
+    expect(within(connCard).queryByText('排队中')).not.toBeInTheDocument();
+
+    unmount();
+
+    // Empty pools array -> no pool cards or pressure pills rendered
+    mockApi.mockResolvedValueOnce({
+      system: {
+        heapPct: 20,
+        heapUsedMb: 100,
+        heapMaxMb: 512,
+        javaVersion: '1.8',
+        processors: 4,
+        threadCount: 16,
+        uptimeSec: 120,
+        mcp: {
+          enabled: true,
+          activeToolCount: 21,
+          totalTools: 26,
+          totalCalls: 0,
+          okCount: 0,
+          softFailCount: 0,
+          errorCount: 0,
+          truncatedCount: 0,
+          fallbackCount: 0,
+          pools: [],
+        },
+      },
+      summary: {
+        poolCount: 1,
+        activeConnections: 0,
+        idleConnections: 1,
+        totalConnections: 1,
+        maxPoolSize: 20,
+        threadsAwaitingConnection: 0,
+        dynamicPoolCount: 0,
+        configuredDatasourceCount: 0,
+      },
+      controlPlane: {
+        name: 'H2',
+        role: 'CONTROL_PLANE',
+        dbType: 'H2',
+        initialized: true,
+        activeConnections: 0,
+        idleConnections: 1,
+        totalConnections: 1,
+        maxPoolSize: 20,
+      },
+      datasources: [],
+    });
+
+    renderWithConfirm(
+      <ResourceMonitorDrawer open onClose={vi.fn()} onPoolChanged={vi.fn()} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText('MCP 运行健康与线程池')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('mcp-exec')).not.toBeInTheDocument();
+    expect(screen.queryByText(/队列高负载/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/队列排队/)).not.toBeInTheDocument();
   });
 });

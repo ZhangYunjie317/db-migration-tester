@@ -380,6 +380,7 @@ function McpPage({
     let running = false;
     let cancelled = false;
     let timerId = null;
+    let tickCount = 0;
 
     const tick = async () => {
       if (
@@ -391,9 +392,12 @@ function McpPage({
         return;
       }
       running = true;
+      tickCount += 1;
+      const shouldRefreshMcp =
+        Boolean(onRefreshMcp) && (!auditFetcher || tickCount % 3 === 0);
       try {
         await Promise.all([
-          onRefreshMcp
+          shouldRefreshMcp
             ? onRefreshMcp({ includeSchemas: false, includeAudit: false }).catch(
                 () => null,
               )
@@ -1053,7 +1057,13 @@ function McpPage({
       totalTokens,
       totalResponseChars,
       cacheHits,
-      lastCalledAt: src.lastCalledAt || '',
+      lastCalledAt:
+        src.lastCalledAt ||
+        (total > 0
+          ? mcp?.auditSummary?.lastCalledAt ||
+            clientComputedSummary.lastCalledAt ||
+            ''
+          : ''),
       successRate,
     };
   }, [serverAudit, mcp, clientComputedSummary]);
@@ -1318,6 +1328,8 @@ function McpPage({
         if (!targetName) return;
         const wasSavedEnabled = !savedDisabledTools.includes(targetName);
         const switchChanged = Boolean(nextEnabled) !== wasSavedEnabled;
+        const textChanged = nextText !== (savedRules[targetName] || '');
+        const catalogAffected = switchChanged || textChanged;
         const patch = { rules: { [targetName]: nextText } };
         let nextDisabledList = null;
         if (switchChanged) {
@@ -1359,14 +1371,17 @@ function McpPage({
           });
         }
         setEditingToolName('');
+        const baseNotice = switchChanged
+          ? `已保存 ${targetName} 开关与调用说明并立即生效`
+          : `已保存 ${targetName} 调用说明并立即生效`;
         setNotice?.(
-          switchChanged
-            ? `已保存 ${targetName} 开关与调用说明并立即生效`
-            : `已保存 ${targetName} 调用说明并立即生效`,
+          catalogAffected
+            ? `${baseNotice}；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录`
+            : baseNotice,
           'success',
         );
       }),
-    [runAction, savedDisabledTools, onEditMcp, setNotice],
+    [runAction, savedDisabledTools, savedRules, onEditMcp, setNotice],
   );
 
   const nextSavedBudgetStep = getNextBudgetStep(savedBudget, maxBudgetLimit);
@@ -1490,13 +1505,20 @@ function McpPage({
         const ts = parseAuditTimeMs(x.time);
         return !Number.isNaN(ts) && ts >= cutoff;
       }).length;
+      const lastCalledAt = auditSummary.lastCalledAt || '';
+      const lastCalledTs = parseAuditTimeMs(lastCalledAt);
+      const hasRecentLastCall =
+        !Number.isNaN(lastCalledTs) && lastCalledTs >= cutoff;
+      const warningNotice =
+        recentActiveCount > 0
+          ? `检测到最近 5 分钟内有 ${recentActiveCount} 次 AI 客户端调用，停用后所有发往 /mcp 的新请求将立即返回 404 Disabled。`
+          : hasRecentLastCall
+            ? `检测到最近 5 分钟内存在活跃 AI 客户端调用（最近调用时间 ${lastCalledAt}），停用后所有发往 /mcp 的新请求将立即返回 404 Disabled。`
+            : '';
       const ok = await confirm({
         title: '确认停用 MCP 服务？',
         targetText: `受影响接入端点：${url}`,
-        warningNotice:
-          recentActiveCount > 0
-            ? `检测到最近 5 分钟内有 ${recentActiveCount} 次 AI 客户端调用，停用后所有发往 /mcp 的新请求将立即返回 404 Disabled。`
-            : '',
+        warningNotice,
         safetyNotice:
           '停用不会删除任何已保存的 AI 分析指引、工具说明或审计日志，随时可一键重新开启。',
         confirmText: '确认停用服务',
@@ -1530,6 +1552,10 @@ function McpPage({
 
   const handleSaveDraft = () =>
     runAction('mcpSave', async () => {
+      const catalogAffected =
+        dirty.compactChanged ||
+        dirty.disabledChanged ||
+        dirty.changedToolsCount > 0;
       const cleanRules = {};
       ruleKeys.forEach((k) => {
         if (k in rules) {
@@ -1556,7 +1582,12 @@ function McpPage({
         setMetaCacheTtlSeconds(nextSaved.metaCacheTtlSeconds);
         setAuditRetentionCount(nextSaved.auditRetentionCount);
       }
-      setNotice?.('MCP 运行策略与工具规则已保存并实时生效', 'success');
+      setNotice?.(
+        catalogAffected
+          ? 'MCP 运行策略与工具规则已保存并实时生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录'
+          : 'MCP 运行策略与工具规则已保存并实时生效',
+        'success',
+      );
     });
 
   const openResetModal = () => {

@@ -9,6 +9,9 @@ public class TestRunEntity {
   private String summaryJson;
   private String detailJson;
   private String createdAt;
+  private String service;
+  private String status;
+  private Boolean passed;
 
   public TestRunEntity() {}
 
@@ -27,6 +30,23 @@ public class TestRunEntity {
     this.summaryJson = summaryJson;
     this.detailJson = detailJson;
     this.createdAt = createdAt;
+  }
+
+  public TestRunEntity(
+      String id,
+      Long seq,
+      String caseId,
+      String batchId,
+      String summaryJson,
+      String detailJson,
+      String createdAt,
+      String service,
+      String status,
+      Boolean passed) {
+    this(id, seq, caseId, batchId, summaryJson, detailJson, createdAt);
+    this.service = service;
+    this.status = status;
+    this.passed = passed;
   }
 
   public String getId() {
@@ -83,5 +103,29 @@ public class TestRunEntity {
 
   public void setCreatedAt(String createdAt) {
     this.createdAt = createdAt;
+  }
+
+  public String getService() {
+    return service;
+  }
+
+  public void setService(String service) {
+    this.service = service;
+  }
+
+  public String getStatus() {
+    return status;
+  }
+
+  public void setStatus(String status) {
+    this.status = status;
+  }
+
+  public Boolean getPassed() {
+    return passed;
+  }
+
+  public void setPassed(Boolean passed) {
+    this.passed = passed;
   }
 }

@@ -109,6 +109,7 @@ public class McpAuditManager {
   private final AtomicInteger consecutiveFlushFailures = new AtomicInteger(0);
   private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
   private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+  private final AtomicBoolean localSeqSynced = new AtomicBoolean(false);
 
   private volatile int retentionCount = DEFAULT_RETENTION_COUNT;
   private volatile ScheduledFuture<?> scheduledFlushFuture;
@@ -172,6 +173,7 @@ public class McpAuditManager {
           }
           invalidateByToolCacheLocked();
         }
+        localSeqSynced.set(true);
       }
       refreshSummaryFromDbNoFlush();
     } catch (Throwable e) {
@@ -1078,7 +1080,6 @@ public class McpAuditManager {
                 flushingBatch.subList(0, removeCnt).clear();
               }
               flushEpoch.incrementAndGet();
-              invalidateByToolCacheLocked();
             }
           } catch (Throwable e) {
             if (e instanceof VirtualMachineError) {
@@ -1106,9 +1107,9 @@ public class McpAuditManager {
               }
               if (dropped) {
                 summaryDirty = true;
+                invalidateByToolCacheLocked();
               }
               flushEpoch.incrementAndGet();
-              invalidateByToolCacheLocked();
             }
             if (!shuttingDown.get()) {
               scheduleFlush(backoffMs);
@@ -1125,9 +1126,12 @@ public class McpAuditManager {
       }
 
       if (insertedCount > 0) {
-        syncLocalSeqFromDb();
         int sincePrune = insertedSincePrune.addAndGet(insertedCount);
-        if (sincePrune >= PRUNE_INTERVAL) {
+        boolean needPrune = sincePrune >= PRUNE_INTERVAL;
+        if (!localSeqSynced.get() || insertedCount >= BATCH_CHUNK_SIZE || needPrune) {
+          syncLocalSeqFromDb();
+        }
+        if (needPrune) {
           insertedSincePrune.set(0);
           try {
             auditLogMapper.pruneKeepLatest(retentionCount);
@@ -1699,6 +1703,7 @@ public class McpAuditManager {
           advanceLocalSeqPast(top.getSeq().longValue());
         }
       }
+      localSeqSynced.set(true);
     } catch (Throwable e) {
       if (e instanceof VirtualMachineError) {
         throw (VirtualMachineError) e;
@@ -1984,8 +1989,12 @@ public class McpAuditManager {
       fallbackCount = mapLong(m, "fallbackCount");
       totalResponseChars = mapLong(m, "totalResponseChars");
       totalTokens = mapLong(m, "totalTokens");
-      double avg = mapDouble(m, "avgMs");
-      sumMs = total > 0L ? Math.round(avg * total) : 0L;
+      if (m.containsKey("totalMs") && m.get("totalMs") != null) {
+        sumMs = mapLong(m, "totalMs");
+      } else {
+        double avg = mapDouble(m, "avgMs");
+        sumMs = total > 0L ? Math.round(avg * total) : 0L;
+      }
       maxMs = mapLong(m, "maxMs");
       cacheHits = mapLong(m, "cacheHits");
       lastCalledAt = mapString(m, "lastCalledAt");

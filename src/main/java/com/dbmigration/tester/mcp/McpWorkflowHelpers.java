@@ -118,14 +118,15 @@ public final class McpWorkflowHelpers {
     }
   }
 
+  private static final int EXPLAIN_POOL_THREADS = 8;
   private static final int EXPLAIN_QUEUE_CAPACITY = 64;
 
   private static ThreadPoolExecutor createExplainExecutor() {
     final AtomicInteger seq = new AtomicInteger(1);
     ThreadPoolExecutor pool =
         new ThreadPoolExecutor(
-            16,
-            16,
+            EXPLAIN_POOL_THREADS,
+            EXPLAIN_POOL_THREADS,
             60L,
             TimeUnit.SECONDS,
             new ArrayBlockingQueue<Runnable>(EXPLAIN_QUEUE_CAPACITY),
@@ -154,7 +155,7 @@ public final class McpWorkflowHelpers {
           "name", "mcp-explain",
           "active", 0,
           "poolSize", 0,
-          "maxPoolSize", 16,
+          "maxPoolSize", EXPLAIN_POOL_THREADS,
           "queueSize", 0,
           "queueCapacity", EXPLAIN_QUEUE_CAPACITY);
     }
@@ -1353,103 +1354,102 @@ public final class McpWorkflowHelpers {
 
     ExplainTaskHandle oraExplainTask = null;
     ExplainTaskHandle gauExplainTask = null;
-    Future<JsonObject> srcCompatFuture = null;
-    Future<JsonObject> tgtCompatFuture = null;
+    CompatTaskHandle srcCompatTask = null;
+    CompatTaskHandle tgtCompatTask = null;
 
     long deadlineNanos =
         System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(EXPLAIN_PARALLEL_TIMEOUT_MS);
 
-    if (runOraExplain) {
-      try {
-        oraExplainTask = submitExplainTask(connManager, renderer, fSourceId, fOldBound);
-      } catch (RejectedExecutionException ree) {
-        out.addProperty("oracleExplainError", "EXPLAIN 诊断并发队列已满，请降低并发后重试");
+    try {
+      if (runOraExplain) {
+        try {
+          oraExplainTask = submitExplainTask(connManager, renderer, fSourceId, fOldBound);
+        } catch (RejectedExecutionException ree) {
+          out.addProperty("oracleExplainError", "EXPLAIN 诊断并发队列已满，请降低并发后重试");
+        }
       }
-    }
-    if (runGauExplain) {
-      try {
-        gauExplainTask = submitExplainTask(connManager, renderer, fTargetId, fNewBound);
-      } catch (RejectedExecutionException ree) {
-        out.addProperty("gaussExplainError", "EXPLAIN 诊断并发队列已满，请降低并发后重试");
+      if (runGauExplain) {
+        try {
+          gauExplainTask = submitExplainTask(connManager, renderer, fTargetId, fNewBound);
+        } catch (RejectedExecutionException ree) {
+          out.addProperty("gaussExplainError", "EXPLAIN 诊断并发队列已满，请降低并发后重试");
+        }
       }
-    }
-    if (runSrcCompat) {
-      try {
-        srcCompatFuture =
-            getExplainExecutor()
-                .submit(
-                    new Callable<JsonObject>() {
-                      @Override
-                      public JsonObject call() {
-                        return metadataInspector.inspectCompatParams(fSourceId);
-                      }
-                    });
-      } catch (RejectedExecutionException ree) {
-        srcCompatFuture = null;
+      if (runSrcCompat) {
+        try {
+          srcCompatTask = submitCompatTask(metadataInspector, fSourceId);
+        } catch (RejectedExecutionException ree) {
+          srcCompatTask = null;
+        }
       }
-    }
-    if (runTgtCompat) {
-      try {
-        tgtCompatFuture =
-            getExplainExecutor()
-                .submit(
-                    new Callable<JsonObject>() {
-                      @Override
-                      public JsonObject call() {
-                        return metadataInspector.inspectCompatParams(fTargetId);
-                      }
-                    });
-      } catch (RejectedExecutionException ree) {
-        tgtCompatFuture = null;
+      if (runTgtCompat) {
+        try {
+          tgtCompatTask = submitCompatTask(metadataInspector, fTargetId);
+        } catch (RejectedExecutionException ree) {
+          tgtCompatTask = null;
+        }
       }
-    }
 
-    if (oraExplainTask != null) {
-      ExplainOutcome oraRes = awaitExplainTask(oraExplainTask, deadlineNanos);
-      if (oraRes.error != null) {
-        out.addProperty("oracleExplainError", oraRes.error);
-      } else {
-        out.add("oracleExplain", oraRes.payload);
+      if (oraExplainTask != null) {
+        ExplainOutcome oraRes = awaitExplainTask(oraExplainTask, deadlineNanos);
+        if (oraRes.error != null) {
+          out.addProperty("oracleExplainError", oraRes.error);
+        } else {
+          out.add("oracleExplain", oraRes.payload);
+        }
       }
-    }
-    if (gauExplainTask != null) {
-      ExplainOutcome gauRes = awaitExplainTask(gauExplainTask, deadlineNanos);
-      if (gauRes.error != null) {
-        out.addProperty("gaussExplainError", gauRes.error);
-      } else {
-        out.add("gaussExplain", gauRes.payload);
+      if (gauExplainTask != null) {
+        ExplainOutcome gauRes = awaitExplainTask(gauExplainTask, deadlineNanos);
+        if (gauRes.error != null) {
+          out.addProperty("gaussExplainError", gauRes.error);
+        } else {
+          out.add("gaussExplain", gauRes.payload);
+        }
       }
-    }
 
-    if (includeCompat && metadataInspector != null && hasAnyDataSource) {
-      JsonObject compatParams = new JsonObject();
-      JsonArray combinedHints = new JsonArray();
-      JsonObject srcCompat = null;
-      JsonObject tgtCompat = null;
+      if (includeCompat && metadataInspector != null && hasAnyDataSource) {
+        JsonObject compatParams = new JsonObject();
+        JsonArray combinedHints = new JsonArray();
+        JsonObject srcCompat = null;
+        JsonObject tgtCompat = null;
 
-      if (srcCompatFuture != null) {
-        srcCompat = awaitCompatFuture(srcCompatFuture, fSourceId, deadlineNanos);
-        compatParams.add("source", srcCompat);
-        appendUniqueHints(combinedHints, arr(srcCompat, "hints"));
-      } else if (runSrcCompat) {
-        srcCompat = jo("ok", false, "sourceId", fSourceId, "error", "兼容参数探查并发队列已满，请稍后重试");
-        compatParams.add("source", srcCompat);
+        if (srcCompatTask != null) {
+          srcCompat = awaitCompatTask(srcCompatTask, fSourceId, deadlineNanos);
+          compatParams.add("source", srcCompat);
+          appendUniqueHints(combinedHints, arr(srcCompat, "hints"));
+        } else if (runSrcCompat) {
+          srcCompat = jo("ok", false, "sourceId", fSourceId, "error", "兼容参数探查并发队列已满，请稍后重试");
+          compatParams.add("source", srcCompat);
+        }
+        if (tgtCompatTask != null) {
+          tgtCompat = awaitCompatTask(tgtCompatTask, fTargetId, deadlineNanos);
+          compatParams.add("target", tgtCompat);
+          appendUniqueHints(combinedHints, arr(tgtCompat, "hints"));
+        } else if (runTgtCompat) {
+          tgtCompat = jo("ok", false, "sourceId", fTargetId, "error", "兼容参数探查并发队列已满，请稍后重试");
+          compatParams.add("target", tgtCompat);
+        }
+        if (srcCompat != null && tgtCompat != null && b(srcCompat, "ok") && b(tgtCompat, "ok")) {
+          appendCrossDialectHints(combinedHints, obj(srcCompat, "params"), obj(tgtCompat, "params"));
+        }
+        if (combinedHints.size() > 0) {
+          compatParams.add("migrationHints", combinedHints);
+        }
+        out.add("compatParams", compatParams);
       }
-      if (tgtCompatFuture != null) {
-        tgtCompat = awaitCompatFuture(tgtCompatFuture, fTargetId, deadlineNanos);
-        compatParams.add("target", tgtCompat);
-        appendUniqueHints(combinedHints, arr(tgtCompat, "hints"));
-      } else if (runTgtCompat) {
-        tgtCompat = jo("ok", false, "sourceId", fTargetId, "error", "兼容参数探查并发队列已满，请稍后重试");
-        compatParams.add("target", tgtCompat);
+    } finally {
+      if (oraExplainTask != null && !oraExplainTask.future.isDone()) {
+        oraExplainTask.abort();
       }
-      if (srcCompat != null && tgtCompat != null && b(srcCompat, "ok") && b(tgtCompat, "ok")) {
-        appendCrossDialectHints(combinedHints, obj(srcCompat, "params"), obj(tgtCompat, "params"));
+      if (gauExplainTask != null && !gauExplainTask.future.isDone()) {
+        gauExplainTask.abort();
       }
-      if (combinedHints.size() > 0) {
-        compatParams.add("migrationHints", combinedHints);
+      if (srcCompatTask != null && !srcCompatTask.future.isDone()) {
+        srcCompatTask.abort();
       }
-      out.add("compatParams", compatParams);
+      if (tgtCompatTask != null && !tgtCompatTask.future.isDone()) {
+        tgtCompatTask.abort();
+      }
     }
 
     out.addProperty(
@@ -1524,22 +1524,48 @@ public final class McpWorkflowHelpers {
     }
   }
 
-  private static JsonObject awaitCompatFuture(
-      Future<JsonObject> future, String sourceId, long deadlineNanos) {
+  private static CompatTaskHandle submitCompatTask(
+      final McpMetadataInspector metadataInspector, final String sourceId) {
+    final JdbcExecutionGuard guard = new JdbcExecutionGuard();
+    Future<JsonObject> future =
+        getExplainExecutor()
+            .submit(
+                new Callable<JsonObject>() {
+                  @Override
+                  public JsonObject call() {
+                    try {
+                      JsonObject res = metadataInspector.inspectCompatParams(sourceId, guard);
+                      if (res == null) {
+                        res = metadataInspector.inspectCompatParams(sourceId);
+                      }
+                      return res;
+                    } finally {
+                      guard.markDone();
+                    }
+                  }
+                });
+    guard.bindFuture(future);
+    return new CompatTaskHandle(future, guard);
+  }
+
+  private static JsonObject awaitCompatTask(
+      CompatTaskHandle handle, String sourceId, long deadlineNanos) {
     try {
       long remainMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-      return future.get(remainMs, TimeUnit.MILLISECONDS);
+      return handle.future.get(remainMs, TimeUnit.MILLISECONDS);
     } catch (TimeoutException te) {
-      future.cancel(true);
+      handle.abort();
       return jo("ok", false, "sourceId", sourceId, "error", "兼容参数探查超时");
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
-      future.cancel(true);
+      handle.abort();
       return jo("ok", false, "sourceId", sourceId, "error", "兼容参数探查被中断");
     } catch (Exception e) {
-      future.cancel(true);
+      handle.abort();
       Throwable cause = (e instanceof ExecutionException && e.getCause() != null) ? e.getCause() : e;
-      String msg = McpSanitizer.sanitizeError(cause.getMessage() != null ? cause.getMessage() : cause.toString());
+      String msg =
+          McpSanitizer.sanitizeError(
+              cause.getMessage() != null ? cause.getMessage() : cause.toString());
       return jo("ok", false, "sourceId", sourceId, "error", msg.isEmpty() ? "兼容参数探查失败" : msg);
     }
   }
@@ -1549,6 +1575,20 @@ public final class McpWorkflowHelpers {
     final JdbcExecutionGuard guard;
 
     ExplainTaskHandle(Future<ExplainOutcome> future, JdbcExecutionGuard guard) {
+      this.future = future;
+      this.guard = guard;
+    }
+
+    void abort() {
+      guard.abort();
+    }
+  }
+
+  private static final class CompatTaskHandle {
+    final Future<JsonObject> future;
+    final JdbcExecutionGuard guard;
+
+    CompatTaskHandle(Future<JsonObject> future, JdbcExecutionGuard guard) {
       this.future = future;
       this.guard = guard;
     }

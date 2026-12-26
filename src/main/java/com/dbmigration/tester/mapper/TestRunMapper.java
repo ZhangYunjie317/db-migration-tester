@@ -3,6 +3,7 @@ package com.dbmigration.tester.mapper;
 import com.dbmigration.tester.model.TestRunEntity;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
@@ -30,6 +31,39 @@ public interface TestRunMapper {
   List<TestRunEntity> findLatestSummariesByCaseIds(@Param("caseIds") Collection<String> caseIds);
 
   List<TestRunEntity> findLatestSummaryPerCase();
+
+  List<TestRunEntity> findLatestSummaryPerCaseByService(@Param("service") String service);
+
+  List<TestRunEntity> findRunsMissingIndexMeta(@Param("limit") int limit);
+
+  int updateIndexMeta(
+      @Param("id") String id,
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("passed") Boolean passed);
+
+  int countSummariesForMcp(
+      @Param("caseId") String caseId,
+      @Param("batchId") String batchId,
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("onlyFailed") boolean onlyFailed);
+
+  List<TestRunEntity> findSummariesForMcp(
+      @Param("caseId") String caseId,
+      @Param("batchId") String batchId,
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("onlyFailed") boolean onlyFailed,
+      @Param("offset") int offset,
+      @Param("limit") int limit);
+
+  List<Map<String, Object>> aggregateStatusCountsForMcp(
+      @Param("caseId") String caseId,
+      @Param("batchId") String batchId,
+      @Param("service") String service,
+      @Param("status") String status,
+      @Param("onlyFailed") boolean onlyFailed);
 
   List<TestRunEntity> findSummariesFiltered(
       @Param("caseId") String caseId,

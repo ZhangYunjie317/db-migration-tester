@@ -29,6 +29,7 @@
         <result column="fallback_count" property="fallbackCount" javaType="java.lang.Long"/>
         <result column="total_response_chars" property="totalResponseChars" javaType="java.lang.Long"/>
         <result column="total_tokens" property="totalTokens" javaType="java.lang.Long"/>
+        <result column="total_ms" property="totalMs" javaType="java.lang.Long"/>
         <result column="avg_ms" property="avgMs" javaType="java.lang.Double"/>
         <result column="max_ms" property="maxMs" javaType="java.lang.Long"/>
         <result column="cache_hits" property="cacheHits" javaType="java.lang.Long"/>
@@ -216,6 +217,7 @@
             COALESCE(SUM(CASE WHEN fallback_used = TRUE THEN 1 ELSE 0 END), 0) AS fallback_count,
             COALESCE(SUM(CAST(response_chars AS BIGINT)), 0) AS total_response_chars,
             COALESCE(SUM(CAST(approx_tokens AS BIGINT)), 0) AS total_tokens,
+            COALESCE(SUM(ms), 0) AS total_ms,
             ROUND(COALESCE(AVG(CAST(ms AS DOUBLE)), 0), 2) AS avg_ms,
             COALESCE(MAX(ms), 0) AS max_ms,
             COALESCE(SUM(CASE WHEN cache_hit = TRUE THEN 1 ELSE 0 END), 0) AS cache_hits,

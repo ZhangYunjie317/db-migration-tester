@@ -21,6 +21,7 @@ import com.dbmigration.tester.mapper.PresetMapper;
 import com.dbmigration.tester.mapper.RepoMapper;
 import com.dbmigration.tester.mapper.TestCaseMapper;
 import com.dbmigration.tester.mapper.TestRunMapper;
+import com.dbmigration.tester.mcp.McpSanitizer;
 import com.dbmigration.tester.model.ApiCaseEntity;
 import com.dbmigration.tester.model.BatchEntity;
 import com.dbmigration.tester.model.DataSourceEntity;
@@ -54,6 +55,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.regex.Pattern;
@@ -111,6 +113,8 @@ public class StateService {
   private final MigrationProperties properties;
   private final TransactionTemplate transactionTemplate;
   private final Object scanImportLock = new Object();
+  private final AtomicBoolean runIndexMetaBackfilled = new AtomicBoolean(false);
+  private final Object runIndexBackfillLock = new Object();
 
   public StateService(
       DriverMapper driverMapper,
@@ -712,9 +716,18 @@ public class StateService {
     summaryRun.addProperty("id", runId);
     summaryRun.addProperty("stored", true);
 
-    String caseId = s(fullRun, "caseId");
-    String batchId = s(fullRun, "batch");
+    String caseId = !s(fullRun, "caseId").isEmpty() ? s(fullRun, "caseId") : s(summaryRun, "caseId");
+    String batchId = !s(fullRun, "batch").isEmpty() ? s(fullRun, "batch") : s(summaryRun, "batch");
     String createdAt = s(fullRun, "time").isEmpty() ? now() : s(fullRun, "time");
+    String service =
+        safeColumnStr(
+            !s(summaryRun, "service").isEmpty() ? s(summaryRun, "service") : s(fullRun, "service"),
+            256);
+    String status =
+        safeColumnStr(
+            !s(summaryRun, "status").isEmpty() ? s(summaryRun, "status") : s(fullRun, "status"),
+            128);
+    boolean passed = computeRunPassed(summaryRun, fullRun);
 
     TestRunEntity entity =
         new TestRunEntity(
@@ -724,7 +737,10 @@ public class StateService {
             batchId,
             G_COMPACT.toJson(summaryRun),
             G_COMPACT.toJson(fullRun),
-            createdAt);
+            createdAt,
+            service,
+            status,
+            Boolean.valueOf(passed));
     if (testRunMapper.update(entity) == 0) {
       testRunMapper.insert(entity);
     }
@@ -832,6 +848,230 @@ public class StateService {
       }
     }
     return result;
+  }
+
+  /**
+   * 按微服务过滤查询每个用例最新一条（seq 最大）执行摘要，按 seq 倒序排列（SQL 下推 service 过滤）。
+   */
+  public List<JsonObject> listLatestRunSummariesPerCaseByService(String service) {
+    ensureRunIndexMetaBackfilled();
+    String cleanService = trimToNull(service);
+    List<TestRunEntity> entities =
+        cleanService == null
+            ? testRunMapper.findLatestSummaryPerCase()
+            : testRunMapper.findLatestSummaryPerCaseByService(cleanService);
+    if (entities == null || entities.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<JsonObject> result = new ArrayList<JsonObject>(entities.size());
+    for (TestRunEntity entity : entities) {
+      if (entity != null && entity.getSummaryJson() != null && !entity.getSummaryJson().isEmpty()) {
+        result.add(parse(entity.getSummaryJson()));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * 供 MCP get_test_results 复用的 SQL 下推过滤、聚合与分页查询（按 seq 倒序）。
+   * - summaryOnly=true: 直接在 SQL 层按 status/passed 聚合统计，返回 total/passedCount/emptyCount/reviewCount/failedCount/statusCounts/nextHint
+   * - summaryOnly=false: 直接在 SQL 层 COUNT + LIMIT/OFFSET 分页，返回 total/offset/limit/hasMore/items（原始 summary JSON 对象）
+   */
+  public JsonObject queryRunsForMcp(
+      String caseId,
+      String batchId,
+      String service,
+      String status,
+      boolean onlyFailed,
+      boolean summaryOnly,
+      int offset,
+      int limit) {
+    ensureRunIndexMetaBackfilled();
+    String cleanCaseId = trimToNull(caseId);
+    String cleanBatchId = trimToNull(batchId);
+    String cleanService = trimToNull(service);
+    String cleanStatus = trimToNull(status);
+    int safeOffset = Math.max(0, offset);
+    int safeLimit = limit <= 0 ? 20 : Math.min(limit, 1000);
+
+    if (summaryOnly) {
+      List<Map<String, Object>> rows =
+          testRunMapper.aggregateStatusCountsForMcp(
+              cleanCaseId, cleanBatchId, cleanService, cleanStatus, onlyFailed);
+      Map<String, Integer> statusCounts = new LinkedHashMap<String, Integer>();
+      int total = 0;
+      int passedCount = 0;
+      int emptyCount = 0;
+      int reviewCount = 0;
+      int failedCount = 0;
+      if (rows != null) {
+        for (Map<String, Object> row : rows) {
+          if (row == null) {
+            continue;
+          }
+          String st = mapString(row, "status");
+          int cnt = mapInt(row, "cnt");
+          int passedCnt =
+              row.containsKey("passedCnt") ? mapInt(row, "passedCnt") : mapInt(row, "passed_cnt");
+          total += cnt;
+          String label = st.isEmpty() ? "未知" : st;
+          Integer cur = statusCounts.get(label);
+          statusCounts.put(label, cur == null ? cnt : cur + cnt);
+          if ("空结果一致".equals(st)) {
+            emptyCount += cnt;
+          } else {
+            int clampedPassed = Math.max(0, Math.min(cnt, passedCnt));
+            int nonPassed = cnt - clampedPassed;
+            passedCount += clampedPassed;
+            if (nonPassed > 0) {
+              if (st.contains("差异") || st.contains("待确认") || "部分验证".equals(st)) {
+                reviewCount += nonPassed;
+              } else {
+                failedCount += nonPassed;
+              }
+            }
+          }
+        }
+      }
+      return jo(
+          "total", total,
+          "passedCount", passedCount,
+          "emptyCount", emptyCount,
+          "reviewCount", reviewCount,
+          "failedCount", failedCount,
+          "statusCounts", statusCounts,
+          "nextHint",
+              (reviewCount + failedCount) > 0
+                  ? "可调 analyze_failed_cases(view='clusters') 聚合分析失败与差异根因"
+                  : "所有匹配记录均已通过");
+    }
+
+    int total =
+        testRunMapper.countSummariesForMcp(
+            cleanCaseId, cleanBatchId, cleanService, cleanStatus, onlyFailed);
+    JsonArray items = new JsonArray();
+    if (total > 0 && safeOffset < total) {
+      List<TestRunEntity> rows =
+          testRunMapper.findSummariesForMcp(
+              cleanCaseId,
+              cleanBatchId,
+              cleanService,
+              cleanStatus,
+              onlyFailed,
+              safeOffset,
+              safeLimit);
+      if (rows != null) {
+        for (TestRunEntity row : rows) {
+          if (row != null && row.getSummaryJson() != null && !row.getSummaryJson().isEmpty()) {
+            items.add(parse(row.getSummaryJson()));
+          }
+        }
+      }
+    }
+    JsonObject out = buildPage(total, safeOffset, safeLimit, items);
+    if (total == 0) {
+      out.addProperty("nextHint", "没有匹配记录。请检查筛选条件，查询草稿请用 draftId 执行并查看结果");
+    }
+    return out;
+  }
+
+  private void ensureRunIndexMetaBackfilled() {
+    if (runIndexMetaBackfilled.get()) {
+      return;
+    }
+    synchronized (runIndexBackfillLock) {
+      if (runIndexMetaBackfilled.get()) {
+        return;
+      }
+      backfillMissingRunIndexMeta();
+      runIndexMetaBackfilled.set(true);
+    }
+  }
+
+  private void backfillMissingRunIndexMeta() {
+    int totalUpdated = 0;
+    while (true) {
+      List<TestRunEntity> missing = testRunMapper.findRunsMissingIndexMeta(500);
+      if (missing == null || missing.isEmpty()) {
+        break;
+      }
+      int batchUpdated = 0;
+      for (TestRunEntity row : missing) {
+        if (row == null || row.getId() == null || row.getId().isEmpty()) {
+          continue;
+        }
+        JsonObject summary =
+            (row.getSummaryJson() == null || row.getSummaryJson().isEmpty())
+                ? new JsonObject()
+                : parse(row.getSummaryJson());
+        String svc = safeColumnStr(s(summary, "service"), 256);
+        String st = safeColumnStr(s(summary, "status"), 128);
+        boolean passed = computeRunPassed(summary, null);
+        batchUpdated +=
+            testRunMapper.updateIndexMeta(row.getId(), svc, st, Boolean.valueOf(passed));
+      }
+      totalUpdated += batchUpdated;
+      if (batchUpdated == 0 || missing.size() < 500) {
+        break;
+      }
+    }
+    if (totalUpdated > 0) {
+      log.info("Backfilled service/status/passed index metadata for {} legacy test_runs rows", totalUpdated);
+    }
+  }
+
+  private static boolean isPassRunStatus(String status) {
+    return "执行通过".equals(status)
+        || "测试通过".equals(status)
+        || "响应一致".equals(status)
+        || "空结果一致".equals(status);
+  }
+
+  private static boolean computeRunPassed(JsonObject summaryRun, JsonObject fullRun) {
+    JsonObject primary = summaryRun != null ? summaryRun : fullRun;
+    if (primary == null) {
+      return false;
+    }
+    String st =
+        !s(primary, "status").isEmpty()
+            ? s(primary, "status")
+            : (fullRun == null ? "" : s(fullRun, "status"));
+    String diff =
+        !s(primary, "difference").isEmpty()
+            ? s(primary, "difference")
+            : (fullRun == null ? "" : s(fullRun, "difference"));
+    String rawErr = !s(primary, "error").isEmpty() ? s(primary, "error") : s(primary, "brief");
+    if (rawErr.isEmpty() && fullRun != null) {
+      rawErr = !s(fullRun, "error").isEmpty() ? s(fullRun, "error") : s(fullRun, "brief");
+    }
+    return isPassRunStatus(st) && rawErr.isEmpty() && McpSanitizer.isPassDifference(diff);
+  }
+
+  private static String safeColumnStr(String val, int maxLen) {
+    if (val == null) {
+      return "";
+    }
+    return val.length() <= maxLen ? val : val.substring(0, maxLen);
+  }
+
+  private static String mapString(Map<String, Object> m, String key) {
+    Object v = m.get(key);
+    return v == null ? "" : String.valueOf(v);
+  }
+
+  private static int mapInt(Map<String, Object> m, String key) {
+    Object v = m.get(key);
+    if (v instanceof Number) {
+      return ((Number) v).intValue();
+    }
+    if (v == null) {
+      return 0;
+    }
+    try {
+      return Integer.parseInt(String.valueOf(v));
+    } catch (Exception e) {
+      return 0;
+    }
   }
 
   /**

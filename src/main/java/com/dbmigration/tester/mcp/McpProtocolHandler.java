@@ -60,6 +60,8 @@ final class McpProtocolHandler {
   private static final int MAX_BATCH_CASES = McpExecutionTools.MAX_BATCH_CASES;
   private static final int MAX_PAGE_LIMIT = McpScanTaskTools.MAX_PAGE_LIMIT;
   private static final long BATCH_RPC_DEADLINE_SECONDS = 48L;
+  private volatile long batchRpcDeadlineMillis =
+      TimeUnit.SECONDS.toMillis(BATCH_RPC_DEADLINE_SECONDS);
   private static final long SESSION_TTL_MS = TimeUnit.HOURS.toMillis(24L);
   private static final int MAX_TRACKED_SESSIONS = 4096;
   private static final long SSE_TIMEOUT_MS = 180_000L;
@@ -121,6 +123,10 @@ final class McpProtocolHandler {
     this.mcpRpcBatchPool = mcpRpcBatchPool;
     this.sseKeepalivePool = sseKeepalivePool;
     this.currentCallCacheHit = currentCallCacheHit;
+  }
+
+  void setBatchRpcDeadlineMillisForTest(long deadlineMillis) {
+    this.batchRpcDeadlineMillis = Math.max(1L, deadlineMillis);
   }
 
   void cancelAllInFlight() {
@@ -230,6 +236,17 @@ final class McpProtocolHandler {
           }
         }
       }
+    } else if (el.isJsonArray() && explicitStream) {
+      JsonArray batch = el.getAsJsonArray();
+      for (int i = 0; i < batch.size(); i++) {
+        JsonElement item = batch.get(i);
+        if (item != null
+            && item.isJsonObject()
+            && "initialize".equals(optString(item.getAsJsonObject(), "method"))) {
+          return false;
+        }
+      }
+      return true;
     } else if (explicitStream) {
       return true;
     }
@@ -500,18 +517,31 @@ final class McpProtocolHandler {
         closeEmitterQuietly.run();
       }
     } catch (RejectedExecutionException ree) {
-      cleanupAndCancel.run();
+      ScheduledFuture<?> hb = heartbeatRef.getAndSet(null);
+      if (hb != null) {
+        hb.cancel(false);
+      }
       String msg = "MCP 并发执行队列已满，请降低并发或稍后重试";
       settingsManager.recordProtocolError(clientIp, initialProto, -32000, msg, "sse_queue_full");
       JsonObject errObj = jsonRpcError(parsedId, -32000, msg);
-      try {
-        emitter.send(
-            SseEmitter.event()
-                .name("message")
-                .data(serializeRpcObject(errObj), MediaType.TEXT_PLAIN));
-      } catch (Throwable ignored) {
+      synchronized (sseWriteLock) {
+        if (finished.compareAndSet(false, true)) {
+          try {
+            emitter.send(
+                SseEmitter.event()
+                    .name("message")
+                    .data(serializeRpcObject(errObj), MediaType.TEXT_PLAIN));
+          } catch (Throwable ignored) {
+          }
+          inFlight.markCompleted();
+          try {
+            emitter.complete();
+          } catch (Throwable ignored) {
+          }
+        }
       }
-      emitter.complete();
+      inFlight.markCompleted();
+      unregisterInFlight(inFlight);
     }
 
     ResponseEntity.BodyBuilder builder =
@@ -741,7 +771,7 @@ final class McpProtocolHandler {
     }
 
     long deadlineNanos =
-        System.nanoTime() + TimeUnit.SECONDS.toNanos(BATCH_RPC_DEADLINE_SECONDS);
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(batchRpcDeadlineMillis);
     JsonArray responses = new JsonArray();
     String effectiveProto = responseProto;
     String effectiveSession = null;
@@ -751,6 +781,56 @@ final class McpProtocolHandler {
       Future<SingleRpcOutcome> f = futures.get(i);
       boolean isNotif = Boolean.TRUE.equals(itemIsNotification.get(i));
       if (timedOut) {
+        if (f.isDone() && !f.isCancelled()) {
+          try {
+            SingleRpcOutcome outcome = f.get(0L, TimeUnit.MILLISECONDS);
+            if (outcome != null) {
+              if (outcome.protocolVersion != null && !outcome.protocolVersion.isEmpty()) {
+                effectiveProto = outcome.protocolVersion;
+              }
+              if (outcome.sessionId != null && !outcome.sessionId.isEmpty()) {
+                effectiveSession = outcome.sessionId;
+              }
+              if (!outcome.isNotification && outcome.payload != null) {
+                responses.add(outcome.payload);
+              }
+            }
+            continue;
+          } catch (TimeoutException ignored) {
+            // Fall through to cancel and emit timeout error
+          } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+            if (cause instanceof VirtualMachineError) {
+              throw (VirtualMachineError) cause;
+            }
+            if (!isNotif) {
+              String rawMsg =
+                  (cause.getMessage() == null || cause.getMessage().trim().isEmpty())
+                      ? cause.getClass().getSimpleName()
+                      : cause.getMessage();
+              responses.add(
+                  jsonRpcError(
+                      itemIds.get(i),
+                      -32603,
+                      "Internal error: " + McpSanitizer.sanitizeError(rawMsg)));
+            }
+            continue;
+          } catch (CancellationException ce) {
+            if (!isNotif) {
+              responses.add(jsonRpcError(itemIds.get(i), -32000, "Request cancelled"));
+            }
+            continue;
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            for (int j = i; j < size; j++) {
+              futures.get(j).cancel(true);
+              if (!Boolean.TRUE.equals(itemIsNotification.get(j))) {
+                responses.add(jsonRpcError(itemIds.get(j), -32603, "Internal error: interrupted"));
+              }
+            }
+            break;
+          }
+        }
         f.cancel(true);
         if (!isNotif) {
           responses.add(
@@ -1097,7 +1177,7 @@ final class McpProtocolHandler {
     }
 
     JsonObject cleaned = McpBudgetGuard.stripEmptyObject(content);
-    McpBudgetGuard.BudgetOutcome outcome = McpBudgetGuard.enforceBudget(cleaned, budget, k);
+    McpBudgetGuard.BudgetOutcome outcome = McpBudgetGuard.enforceBudgetInPlace(cleaned, budget, k);
     long elapsed = System.currentTimeMillis() - start;
 
     String status = McpAuditManager.classifyOutcome(k, content, thrownError);
@@ -1340,7 +1420,7 @@ final class McpProtocolHandler {
             McpBudgetGuard.stripEmptyObject(
                 jo("services", arr(services, "items"), "sources", dsArr));
         McpBudgetGuard.BudgetOutcome outcome =
-            McpBudgetGuard.enforceBudget(payload, budget, "list_services");
+            McpBudgetGuard.enforceBudgetInPlace(payload, budget, "list_services");
         rawChars = outcome.rawChars;
         finalChars = outcome.finalChars;
         approxTokens = outcome.approxTokens;
@@ -1377,7 +1457,7 @@ final class McpProtocolHandler {
         }
         JsonObject cleaned = McpBudgetGuard.stripEmptyObject(detail);
         McpBudgetGuard.BudgetOutcome outcome =
-            McpBudgetGuard.enforceBudget(cleaned, budget, "get_case_detail");
+            McpBudgetGuard.enforceBudgetInPlace(cleaned, budget, "get_case_detail");
         rawChars = outcome.rawChars;
         finalChars = outcome.finalChars;
         approxTokens = outcome.approxTokens;

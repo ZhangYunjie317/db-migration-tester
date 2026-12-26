@@ -211,7 +211,8 @@ public class McpBridgeService {
             mcpProbe,
             this.mcpExecPool,
             this.mcpConnPool,
-            caseValidateLock);
+            caseValidateLock,
+            currentCallCacheHit);
     McpCaseParamTools caseParamTools =
         new McpCaseParamTools(
             stateService,
@@ -315,7 +316,13 @@ public class McpBridgeService {
    */
   public JsonObject getRuntimeStats() {
     return settingsManager.getRuntimeStats(
-        mcpSsePool, mcpRpcBatchPool, mcpExecPool, mcpSamplePool, mcpConnPool, MCP_QUEUE_CAPACITY);
+        mcpSsePool,
+        mcpRpcBatchPool,
+        mcpExecPool,
+        mcpSamplePool,
+        mcpConnPool,
+        sseKeepalivePool,
+        MCP_QUEUE_CAPACITY);
   }
 
   public JsonObject getOrUpdateSettings(JsonObject q) throws Exception {

@@ -38,6 +38,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -93,6 +94,7 @@ final class McpExecutionTools {
   private final ThreadPoolExecutor mcpExecPool;
   private final ThreadPoolExecutor mcpConnPool;
   private final Object caseValidateLock;
+  private final ThreadLocal<Boolean> currentCallCacheHit;
 
   McpExecutionTools(
       StateService stateService,
@@ -105,6 +107,32 @@ final class McpExecutionTools {
       ThreadPoolExecutor mcpExecPool,
       ThreadPoolExecutor mcpConnPool,
       Object caseValidateLock) {
+    this(
+        stateService,
+        jdbcConnectionManager,
+        sqlExecutionEngine,
+        myBatisSqlRenderer,
+        resultComparator,
+        metadataInspector,
+        mcpProbe,
+        mcpExecPool,
+        mcpConnPool,
+        caseValidateLock,
+        null);
+  }
+
+  McpExecutionTools(
+      StateService stateService,
+      JdbcConnectionManager jdbcConnectionManager,
+      SqlExecutionEngine sqlExecutionEngine,
+      MyBatisSqlRenderer myBatisSqlRenderer,
+      ResultComparator resultComparator,
+      McpMetadataInspector metadataInspector,
+      McpProbe mcpProbe,
+      ThreadPoolExecutor mcpExecPool,
+      ThreadPoolExecutor mcpConnPool,
+      Object caseValidateLock,
+      ThreadLocal<Boolean> currentCallCacheHit) {
     this.stateService = stateService;
     this.jdbcConnectionManager = jdbcConnectionManager;
     this.sqlExecutionEngine = sqlExecutionEngine;
@@ -115,6 +143,7 @@ final class McpExecutionTools {
     this.mcpExecPool = mcpExecPool;
     this.mcpConnPool = mcpConnPool;
     this.caseValidateLock = caseValidateLock;
+    this.currentCallCacheHit = currentCallCacheHit;
   }
 
   Connection[] connectPairParallel(final String sourceId, final String targetId) throws Exception {
@@ -265,6 +294,10 @@ final class McpExecutionTools {
   }
 
   JsonObject handleRunSelectTests(final JsonObject q) throws Exception {
+    return handleRunSelectTests(q, TimeUnit.SECONDS.toMillis(SELECT_EXEC_DEADLINE_SECONDS));
+  }
+
+  JsonObject handleRunSelectTests(final JsonObject q, final long deadlineMs) throws Exception {
     validateCompareOptionsShape(q);
     final boolean onlyNonPass = b(q, "onlyNonPass");
     List<String> ids = extractCaseIds(q, MAX_BATCH_CASES);
@@ -276,17 +309,26 @@ final class McpExecutionTools {
       return res;
     }
 
-    int total = ids.size();
-    McpProgressSink.report(0, total, "开始批量执行 " + total + " 条查询用例");
+    final int total = ids.size();
+    final McpProgressSink.Listener progressListener = McpProgressSink.current();
+    final AtomicInteger completedCounter = new AtomicInteger(0);
+    final Object progressLock = new Object();
+    final boolean[] progressReported = new boolean[total];
+    final AtomicBoolean batchFinished = new AtomicBoolean(false);
+    McpProgressSink.reportTo(
+        progressListener, 0.0, Double.valueOf((double) total), "开始批量执行 " + total + " 条查询用例");
 
     List<Future<BatchCaseOutcome>> futures = new ArrayList<Future<BatchCaseOutcome>>(total);
-    for (final String cid : ids) {
+    for (int idx = 0; idx < total; idx++) {
+      final int taskIndex = idx;
+      final String cid = ids.get(idx);
       try {
         futures.add(
             mcpExecPool.submit(
                 new Callable<BatchCaseOutcome>() {
                   @Override
                   public BatchCaseOutcome call() {
+                    BatchCaseOutcome outcome = null;
                     try {
                       JsonObject runSummary = runSingleSelectCase(cid, q);
                       String st = s(runSummary, "status");
@@ -298,34 +340,55 @@ final class McpExecutionTools {
                                   : st.contains("差异") || st.contains("待确认") || "部分验证".equals(st)
                                       ? "review"
                                       : "failed";
-                      return new BatchCaseOutcome(bucket, runSummary);
+                      outcome = new BatchCaseOutcome(bucket, runSummary);
+                      return outcome;
                     } catch (IllegalArgumentException e) {
-                      return new BatchCaseOutcome(
-                          "skipped",
-                          jo(
-                              "caseId", cid,
-                              "status", "跳过",
-                              "error", McpSanitizer.sanitizeValidationMessage(e.getMessage())));
+                      outcome =
+                          new BatchCaseOutcome(
+                              "skipped",
+                              jo(
+                                  "caseId", cid,
+                                  "status", "跳过",
+                                  "error", McpSanitizer.sanitizeValidationMessage(e.getMessage())));
+                      return outcome;
                     } catch (Exception e) {
                       String raw = e.getMessage() != null ? e.getMessage() : e.toString();
-                      return new BatchCaseOutcome(
-                          "failed",
-                          jo(
-                              "caseId", cid,
-                              "status", "执行失败",
-                              "errorCode", McpSanitizer.extractErrorCode(raw),
-                              "sanitizedError", McpSanitizer.sanitizeError(raw),
-                              "category", McpSanitizer.classify(raw, "执行失败", "")));
+                      outcome =
+                          new BatchCaseOutcome(
+                              "failed",
+                              jo(
+                                  "caseId", cid,
+                                  "status", "执行失败",
+                                  "errorCode", McpSanitizer.extractErrorCode(raw),
+                                  "sanitizedError", McpSanitizer.sanitizeError(raw),
+                                  "category", McpSanitizer.classify(raw, "执行失败", "")));
+                      return outcome;
+                    } finally {
+                      reportBatchProgressOnce(
+                          progressListener,
+                          progressLock,
+                          progressReported,
+                          batchFinished,
+                          completedCounter,
+                          taskIndex,
+                          total,
+                          "查询比对完成",
+                          cid,
+                          outcome != null ? outcome.bucket : "failed");
                     }
                   }
                 }));
       } catch (RejectedExecutionException ree) {
+        synchronized (progressLock) {
+          batchFinished.set(true);
+        }
         cancelAll(futures, 0);
         throw ree;
       }
     }
 
-    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(SELECT_EXEC_DEADLINE_SECONDS);
+    long deadlineNanos =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, deadlineMs));
     JsonArray results = new JsonArray();
     JsonArray passedCaseIds = new JsonArray();
     JsonArray deferred = new JsonArray();
@@ -336,64 +399,132 @@ final class McpExecutionTools {
     int empty = 0;
     boolean timedOut = false;
 
-    for (int i = 0; i < futures.size(); i++) {
-      Future<BatchCaseOutcome> f = futures.get(i);
-      String cid = ids.get(i);
-      BatchCaseOutcome outcome;
-      if (timedOut) {
-        f.cancel(true);
-        deferred.add(cid);
-        outcome =
-            new BatchCaseOutcome(
-                "deferred", jo("caseId", cid, "status", "超时待续跑", "deferred", true));
-      } else {
-        long remainMs =
-            Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-        try {
-          outcome = f.get(remainMs, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException te) {
-          timedOut = true;
-          f.cancel(true);
-          deferred.add(cid);
-          outcome =
-              new BatchCaseOutcome(
-                  "deferred", jo("caseId", cid, "status", "超时待续跑", "deferred", true));
-        } catch (ExecutionException ee) {
-          Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
-          String raw = cause.getMessage() != null ? cause.getMessage() : cause.toString();
-          outcome =
-              new BatchCaseOutcome(
-                  "failed",
-                  jo(
-                      "caseId", cid,
-                      "status", "执行失败",
-                      "sanitizedError", McpSanitizer.sanitizeError(raw)));
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
-          cancelAll(futures, i);
-          throw ie;
+    try {
+      for (int i = 0; i < futures.size(); i++) {
+        Future<BatchCaseOutcome> f = futures.get(i);
+        String cid = ids.get(i);
+        BatchCaseOutcome outcome;
+        if (timedOut) {
+          if (f.isDone() && !f.isCancelled()) {
+            try {
+              outcome = f.get(0L, TimeUnit.MILLISECONDS);
+            } catch (ExecutionException ee) {
+              Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+              String raw = cause.getMessage() != null ? cause.getMessage() : cause.toString();
+              outcome =
+                  new BatchCaseOutcome(
+                      "failed",
+                      jo(
+                          "caseId", cid,
+                          "status", "执行失败",
+                          "sanitizedError", McpSanitizer.sanitizeError(raw)));
+            } catch (CancellationException ce) {
+              deferred.add(cid);
+              outcome =
+                  new BatchCaseOutcome(
+                      "deferred", jo("caseId", cid, "status", "超时待续跑", "deferred", true));
+            } catch (TimeoutException te) {
+              f.cancel(true);
+              deferred.add(cid);
+              outcome =
+                  new BatchCaseOutcome(
+                      "deferred", jo("caseId", cid, "status", "超时待续跑", "deferred", true));
+            } catch (InterruptedException ie) {
+              Thread.currentThread().interrupt();
+              cancelAll(futures, i);
+              throw ie;
+            }
+          } else {
+            f.cancel(true);
+            deferred.add(cid);
+            outcome =
+                new BatchCaseOutcome(
+                    "deferred", jo("caseId", cid, "status", "超时待续跑", "deferred", true));
+          }
+          reportBatchProgressOnce(
+              progressListener,
+              progressLock,
+              progressReported,
+              batchFinished,
+              completedCounter,
+              i,
+              total,
+              "查询比对完成",
+              cid,
+              outcome.bucket);
+        } else {
+          long remainMs =
+              Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+          try {
+            outcome = f.get(remainMs, TimeUnit.MILLISECONDS);
+          } catch (TimeoutException te) {
+            timedOut = true;
+            f.cancel(true);
+            deferred.add(cid);
+            outcome =
+                new BatchCaseOutcome(
+                    "deferred", jo("caseId", cid, "status", "超时待续跑", "deferred", true));
+            reportBatchProgressOnce(
+                progressListener,
+                progressLock,
+                progressReported,
+                batchFinished,
+                completedCounter,
+                i,
+                total,
+                "查询比对完成",
+                cid,
+                "deferred");
+          } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+            String raw = cause.getMessage() != null ? cause.getMessage() : cause.toString();
+            outcome =
+                new BatchCaseOutcome(
+                    "failed",
+                    jo(
+                        "caseId", cid,
+                        "status", "执行失败",
+                        "sanitizedError", McpSanitizer.sanitizeError(raw)));
+            reportBatchProgressOnce(
+                progressListener,
+                progressLock,
+                progressReported,
+                batchFinished,
+                completedCounter,
+                i,
+                total,
+                "查询比对完成",
+                cid,
+                "failed");
+          } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            cancelAll(futures, i);
+            throw ie;
+          }
+        }
+
+        if ("empty".equals(outcome.bucket)) {
+          empty++;
+        } else if ("passed".equals(outcome.bucket)) {
+          passed++;
+        } else if ("review".equals(outcome.bucket)) {
+          review++;
+        } else if ("skipped".equals(outcome.bucket)) {
+          skipped++;
+        } else if (!"deferred".equals(outcome.bucket)) {
+          failed++;
+        }
+
+        if (onlyNonPass && ("passed".equals(outcome.bucket) || "empty".equals(outcome.bucket))) {
+          passedCaseIds.add(cid);
+        } else {
+          results.add(outcome.payload);
         }
       }
-
-      if ("empty".equals(outcome.bucket)) {
-        empty++;
-      } else if ("passed".equals(outcome.bucket)) {
-        passed++;
-      } else if ("review".equals(outcome.bucket)) {
-        review++;
-      } else if ("skipped".equals(outcome.bucket)) {
-        skipped++;
-      } else if (!"deferred".equals(outcome.bucket)) {
-        failed++;
+    } finally {
+      synchronized (progressLock) {
+        batchFinished.set(true);
       }
-
-      if (onlyNonPass && ("passed".equals(outcome.bucket) || "empty".equals(outcome.bucket))) {
-        passedCaseIds.add(cid);
-      } else {
-        results.add(outcome.payload);
-      }
-      McpProgressSink.report(
-          i + 1, total, "查询比对完成 " + (i + 1) + "/" + total + " (" + cid + ": " + outcome.bucket + ")");
     }
 
     JsonObject out =
@@ -734,6 +865,7 @@ final class McpExecutionTools {
       }
     }
 
+    boolean compareOptionsSupplied = hasExplicitCompareOptions(q);
     boolean passed = "执行通过".equals(status) || "空结果一致".equals(status);
     boolean shouldSave =
         baseCase != null && ("force".equals(saveMode) || ("onPass".equals(saveMode) && passed));
@@ -748,6 +880,9 @@ final class McpExecutionTools {
         if (!keys.isEmpty()) {
           updated.addProperty("keys", keys);
         }
+        if (compareOptionsSupplied) {
+          applyCompareOptions(updated, q);
+        }
         stateService.updateCaseParams(baseCase, updated);
         savedUpdatedAt = s(updated, "updatedAt");
       }
@@ -755,6 +890,9 @@ final class McpExecutionTools {
       out.addProperty("saveMode", saveMode);
       if (paramsOverridden) {
         out.addProperty("savedParams", true);
+      }
+      if (compareOptionsSupplied) {
+        out.addProperty("savedCompareOptions", true);
       }
       if (!savedUpdatedAt.isEmpty()) {
         out.addProperty("updatedAt", savedUpdatedAt);
@@ -779,6 +917,7 @@ final class McpExecutionTools {
       fullRecord.addProperty("source", sourceId);
       fullRecord.addProperty("target", targetId);
       fullRecord.add("params", params.deepCopy());
+      applyCompareOptions(fullRecord, req);
       fullRecord.addProperty("type", "SELECT");
       fullRecord.addProperty("mode", "查询");
       fullRecord.addProperty("status", status);
@@ -822,8 +961,35 @@ final class McpExecutionTools {
   }
 
   JsonObject handleRenderAndExplainSql(JsonObject q) {
-    return McpWorkflowHelpers.renderAndExplain(
-        myBatisSqlRenderer, jdbcConnectionManager, metadataInspector, stateService, q);
+    JsonObject out =
+        McpWorkflowHelpers.renderAndExplain(
+            myBatisSqlRenderer, jdbcConnectionManager, metadataInspector, stateService, q);
+    if (currentCallCacheHit != null
+        && out != null
+        && out.has("compatParams")
+        && out.get("compatParams").isJsonObject()) {
+      JsonObject cp = obj(out, "compatParams");
+      int hits = 0;
+      int misses = 0;
+      for (String sideKey : new String[] {"source", "target"}) {
+        if (cp.has(sideKey) && cp.get(sideKey).isJsonObject()) {
+          JsonObject sideObj = obj(cp, sideKey);
+          if (sideObj.has("cached") && sideObj.get("cached").isJsonPrimitive()) {
+            if (b(sideObj, "cached")) {
+              hits++;
+            } else {
+              misses++;
+            }
+          }
+        }
+      }
+      if (hits > 0 && misses == 0) {
+        currentCallCacheHit.set(Boolean.TRUE);
+      } else if (misses > 0) {
+        currentCallCacheHit.set(Boolean.FALSE);
+      }
+    }
+    return out;
   }
 
   JsonObject handleRunDmlRollback(final JsonObject q) throws Exception {
@@ -853,6 +1019,7 @@ final class McpExecutionTools {
     int review = 0;
     int failed = 0;
     int skipped = 0;
+    boolean queueBusy = false;
 
     for (int i = 0; i < total; i++) {
       final String cid = ids.get(i);
@@ -870,14 +1037,34 @@ final class McpExecutionTools {
                 "deferred", true));
         progressStatus = "deferred";
       } else {
-        Future<JsonObject> singleFuture =
-            mcpExecPool.submit(
-                new Callable<JsonObject>() {
-                  @Override
-                  public JsonObject call() throws Exception {
-                    return runSingleDmlRollback(cid, q);
-                  }
-                });
+        Future<JsonObject> singleFuture;
+        try {
+          singleFuture =
+              mcpExecPool.submit(
+                  new Callable<JsonObject>() {
+                    @Override
+                    public JsonObject call() throws Exception {
+                      return runSingleDmlRollback(cid, q);
+                    }
+                  });
+        } catch (RejectedExecutionException ree) {
+          queueBusy = true;
+          for (int j = i; j < total; j++) {
+            String remCid = ids.get(j);
+            deferred.add(remCid);
+            results.add(
+                jo(
+                    "caseId", remCid,
+                    "mode", "回滚",
+                    "oracleCommitted", false,
+                    "gaussCommitted", false,
+                    "status", "队列繁忙待续跑",
+                    "deferred", true));
+            McpProgressSink.report(
+                j + 1, total, "DML 回滚完成 " + (j + 1) + "/" + total + " (" + remCid + ": deferred)");
+          }
+          break;
+        }
         try {
           JsonObject summary = singleFuture.get(remainMs, TimeUnit.MILLISECONDS);
           String st = s(summary, "status");
@@ -959,7 +1146,11 @@ final class McpExecutionTools {
     }
     if (deferred.size() > 0) {
       out.add("deferred", deferred);
-      out.addProperty("nextHint", "部分 DML 回滚超时，请仅对 deferred 清单续跑");
+      out.addProperty(
+          "nextHint",
+          queueBusy
+              ? "执行队列繁忙，已保留已完成结果；请稍后仅对 deferred 清单续跑"
+              : "部分 DML 回滚超时，请仅对 deferred 清单续跑");
     }
     return out;
   }
@@ -1121,26 +1312,31 @@ final class McpExecutionTools {
   JsonObject handleCreateDmlTask(JsonObject q) {
     String cid = s(q, "caseId").trim();
     require(!cid.isEmpty(), "缺少参数 caseId");
-    JsonObject c = stateService.getItem("cases", cid).deepCopy();
-    JsonObject draft = c.deepCopy();
     JsonElement valEl = resolveValuesElement(q);
     if (valEl != null && !valEl.isJsonNull()) {
       require(valEl.isJsonObject(), "values 必须为 JSON 对象");
-      draft.add("params", valEl.getAsJsonObject().deepCopy());
     }
-    require(
-        !s(draft, "oldScript").trim().isEmpty() && !s(draft, "newScript").trim().isEmpty(),
-        "缺少 SQL，请在网页保存两端脚本");
-    for (String field : new String[] {"oldScript", "newScript"}) {
-      String sql = myBatisSqlRenderer.render(s(draft, field), obj(draft, "params")).sql;
-      require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL（两端脚本均须为非 SELECT 写语句）");
+    JsonObject draft;
+    synchronized (caseValidateLock) {
+      JsonObject c = stateService.getItem("cases", cid).deepCopy();
+      draft = c.deepCopy();
+      if (valEl != null && !valEl.isJsonNull()) {
+        draft.add("params", valEl.getAsJsonObject().deepCopy());
+      }
+      require(
+          !s(draft, "oldScript").trim().isEmpty() && !s(draft, "newScript").trim().isEmpty(),
+          "缺少 SQL，请在网页保存两端脚本");
+      for (String field : new String[] {"oldScript", "newScript"}) {
+        String sql = myBatisSqlRenderer.render(s(draft, field), obj(draft, "params")).sql;
+        require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL（两端脚本均须为非 SELECT 写语句）");
+      }
+      draft.addProperty("status", "待网页确认写入");
+      draft.addProperty("requested", true);
+      draft.addProperty("pending", true);
+      draft.remove("confirmWrite");
+      draft.remove("confirmRisk");
+      stateService.updateCaseParams(c, draft);
     }
-    draft.addProperty("status", "待网页确认写入");
-    draft.addProperty("requested", true);
-    draft.addProperty("pending", true);
-    draft.remove("confirmWrite");
-    draft.remove("confirmRisk");
-    stateService.updateCaseParams(c, draft);
     return jo(
         "draftId",
         s(draft, "id"),
@@ -1186,7 +1382,38 @@ final class McpExecutionTools {
     int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
-    // Fast path: pure SQL COUNT + LIMIT/OFFSET pagination when no client-side filters/summary are needed
+    // Primary SQL pushdown path (supports service/status/onlyFailed/summaryOnly directly in H2)
+    JsonObject pushed =
+        stateService.queryRunsForMcp(
+            cid, batchId, service, statusFilter, onlyFailed, summaryOnly, offset, limit);
+    if (pushed != null) {
+      if (summaryOnly) {
+        return pushed;
+      }
+      if (pushed.has("items")) {
+        JsonArray rawItems = arr(pushed, "items");
+        int total = n(pushed, "total", rawItems.size());
+        JsonArray compactItems = new JsonArray();
+        for (JsonElement el : rawItems) {
+          if (el != null && el.isJsonObject()) {
+            compactItems.add(McpSanitizer.compactWithFullRun(el.getAsJsonObject(), null, false));
+          }
+        }
+        JsonObject page =
+            jo(
+                "total", total,
+                "offset", n(pushed, "offset", offset),
+                "limit", limit,
+                "hasMore", b(pushed, "hasMore"),
+                "items", compactItems);
+        if (total == 0) {
+          page.addProperty("nextHint", "没有匹配记录。请检查筛选条件，查询草稿请用 draftId 执行并查看结果");
+        }
+        return page;
+      }
+    }
+
+    // Legacy fast path for unit tests that stub queryRuns instead of queryRunsForMcp
     if (service.isEmpty() && statusFilter.isEmpty() && !onlyFailed && !summaryOnly) {
       JsonObject sqlPage = stateService.queryRuns(cid, batchId, "", offset, limit);
       if (sqlPage != null && sqlPage.has("items")) {
@@ -1298,7 +1525,7 @@ final class McpExecutionTools {
     int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
-    List<JsonObject> runs = loadRunsForAnalysis(cid, batchId, latestPerCase);
+    List<JsonObject> runs = loadRunsForAnalysis(cid, batchId, service, latestPerCase);
     if (!cid.isEmpty()) {
       List<JsonObject> scoped = new ArrayList<JsonObject>();
       for (JsonObject r : runs) {
@@ -1331,7 +1558,7 @@ final class McpExecutionTools {
   // ---- Shared Helpers ----
 
   private List<JsonObject> loadRunsForAnalysis(
-      String caseId, String batchId, boolean latestPerCase) {
+      String caseId, String batchId, String service, boolean latestPerCase) {
     if (!caseId.isEmpty() || !batchId.isEmpty()) {
       List<JsonObject> scoped = stateService.findRunsByCaseOrBatch(caseId, batchId);
       if (scoped == null) {
@@ -1343,6 +1570,12 @@ final class McpExecutionTools {
       return scoped;
     }
     if (latestPerCase) {
+      if (service != null && !service.isEmpty()) {
+        List<JsonObject> bySvc = stateService.listLatestRunSummariesPerCaseByService(service);
+        if (bySvc != null && !bySvc.isEmpty()) {
+          return bySvc;
+        }
+      }
       List<JsonObject> latest = stateService.listLatestRunSummariesPerCase();
       if (latest != null && !latest.isEmpty()) {
         return latest;
@@ -1472,6 +1705,26 @@ final class McpExecutionTools {
     }
   }
 
+  static boolean hasExplicitCompareOptions(JsonObject q) {
+    if (q == null) {
+      return false;
+    }
+    if (q.has("compareOptions") && q.get("compareOptions").isJsonObject()) {
+      JsonObject co = q.getAsJsonObject("compareOptions");
+      for (String key : COMPARE_OPTION_KEYS) {
+        if (co.has(key) && !co.get(key).isJsonNull()) {
+          return true;
+        }
+      }
+    }
+    for (String key : COMPARE_OPTION_KEYS) {
+      if (q.has(key) && !q.get(key).isJsonNull()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static void applyCompareOptions(JsonObject target, JsonObject src) {
     if (target == null || src == null) {
       return;
@@ -1480,6 +1733,7 @@ final class McpExecutionTools {
         (target.has("compareOptions") && target.get("compareOptions").isJsonObject())
             ? obj(target, "compareOptions").deepCopy()
             : new JsonObject();
+    copyCompareOptionFields(target, merged);
     if (src.has("compareOptions") && !src.get("compareOptions").isJsonNull()) {
       require(src.get("compareOptions").isJsonObject(), "compareOptions 必须为 JSON 对象");
       JsonObject co = src.getAsJsonObject("compareOptions");
@@ -1490,6 +1744,31 @@ final class McpExecutionTools {
     copyCompareOptionFields(src, target);
     if (merged.size() > 0) {
       target.add("compareOptions", merged);
+    }
+  }
+
+  static void reportBatchProgressOnce(
+      McpProgressSink.Listener progressListener,
+      Object progressLock,
+      boolean[] progressReported,
+      AtomicBoolean batchFinished,
+      AtomicInteger completedCounter,
+      int taskIndex,
+      int total,
+      String actionLabel,
+      String itemId,
+      String statusLabel) {
+    synchronized (progressLock) {
+      if (batchFinished.get() || progressReported[taskIndex]) {
+        return;
+      }
+      progressReported[taskIndex] = true;
+      int done = completedCounter.incrementAndGet();
+      McpProgressSink.reportTo(
+          progressListener,
+          (double) done,
+          Double.valueOf((double) total),
+          actionLabel + " " + done + "/" + total + " (" + itemId + ": " + statusLabel + ")");
     }
   }
 

@@ -587,6 +587,20 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
 
   const mcpMetaCacheObj =
     mcpHealth?.metaCache || mcpHealth?.metadataCache || null;
+  const mcpPools = Array.isArray(mcpHealth?.pools) ? mcpHealth.pools : [];
+  const mcpPoolPressure = mcpPools.reduce(
+    (acc, p) => {
+      const qSize = toExactNumber(p?.queueSize, 0);
+      const qCap = toExactNumber(p?.queueCapacity, 0);
+      if (qCap > 0 && qSize >= Math.ceil(qCap * 0.7)) {
+        acc.danger += 1;
+      } else if (qSize > 0) {
+        acc.warning += 1;
+      }
+      return acc;
+    },
+    { danger: 0, warning: 0 },
+  );
   const mcpTotalTools = readOptionalNumber(mcpHealth?.totalTools);
   const mcpActiveTools = toExactNumber(
     mcpHealth?.activeToolCount ?? mcpHealth?.catalogTools,
@@ -813,13 +827,24 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   <div className="monitor-section-title">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span>MCP 运行健康与线程池</span>
-                      <span
-                        className={`mon-pill ${
-                          mcpHealth.enabled ? 'pill-green' : 'pill-neutral'
-                        }`}
-                      >
-                        {mcpHealth.enabled ? '运行中' : '已停用'}
-                      </span>
+                      {typeof mcpHealth.enabled === 'boolean' ? (
+                        <span
+                          className={`mon-pill ${
+                            mcpHealth.enabled ? 'pill-green' : 'pill-neutral'
+                          }`}
+                        >
+                          {mcpHealth.enabled ? '运行中' : '已停用'}
+                        </span>
+                      ) : null}
+                      {mcpPoolPressure.danger > 0 ? (
+                        <span className="mon-pill pill-red">
+                          队列高负载 ({mcpPoolPressure.danger})
+                        </span>
+                      ) : mcpPoolPressure.warning > 0 ? (
+                        <span className="mon-pill pill-amber">
+                          队列排队 ({mcpPoolPressure.warning})
+                        </span>
+                      ) : null}
                     </div>
                     <span className="mon-pill pill-blue mon-mono">
                       有效工具 {mcpActiveTools}
@@ -899,10 +924,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   ) : null}
 
                   {/* MCP 线程池活跃数与有界队列深度 */}
-                  {Array.isArray(mcpHealth.pools) &&
-                  mcpHealth.pools.length > 0 ? (
+                  {mcpPools.length > 0 ? (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {mcpHealth.pools.map((p, idx) => {
+                      {mcpPools.map((p, idx) => {
                         const active = toExactNumber(p.active, 0);
                         const poolSize = toExactNumber(p.poolSize, 0);
                         const rawMaxPool = readOptionalNumber(p.maxPoolSize);
@@ -913,15 +937,16 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                           100,
                           Math.round((active / maxPool) * 100),
                         );
-                        const queueHot =
-                          qCap > 0 ? qSize / qCap >= 0.75 : qSize > 0;
+                        const isQueueDanger =
+                          qCap > 0 && qSize >= Math.ceil(qCap * 0.7);
+                        const isQueueWarning = !isQueueDanger && qSize > 0;
                         return (
                           <div
                             key={p.name || `mcp-pool-${idx}`}
                             className={`rounded-[7px] border px-2.5 py-2 text-[11px] ${
-                              queueHot
+                              isQueueDanger
                                 ? 'border-[#fca5a5] bg-[#fef2f2]'
-                                : qSize > 0
+                                : isQueueWarning
                                   ? 'border-[#fcd34d] bg-[#fffbeb]'
                                   : 'border-[#dce6ee] bg-[#fbfdfe]'
                             }`}
@@ -933,26 +958,37 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                               >
                                 {p.name}
                               </span>
-                              <span
-                                className={`mon-mono px-1.5 py-0.5 rounded text-[10.5px] font-semibold ${
-                                  queueHot
-                                    ? 'bg-[#fee2e2] text-[#b91c1c]'
-                                    : qSize > 0
-                                      ? 'bg-[#fef3c7] text-[#92400e]'
-                                      : 'bg-[#edf2f7] text-[#4a6073]'
-                                }`}
-                              >
-                                队列 {qSize}
-                                {qCap > 0 ? `/${qCap}` : ''}
-                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {isQueueDanger ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#fee2e2] text-[#b91c1c]">
+                                    高负载
+                                  </span>
+                                ) : isQueueWarning ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#fef3c7] text-[#92400e]">
+                                    排队中
+                                  </span>
+                                ) : null}
+                                <span
+                                  className={`mon-mono px-1.5 py-0.5 rounded text-[10.5px] font-semibold ${
+                                    isQueueDanger
+                                      ? 'bg-[#fee2e2] text-[#b91c1c]'
+                                      : isQueueWarning
+                                        ? 'bg-[#fef3c7] text-[#92400e]'
+                                        : 'bg-[#edf2f7] text-[#4a6073]'
+                                  }`}
+                                >
+                                  队列 {qSize}
+                                  {qCap > 0 ? `/${qCap}` : ''}
+                                </span>
+                              </div>
                             </div>
                             <div className="h-1.5 rounded-full bg-[#e2eaef] overflow-hidden mb-1">
                               <div
                                 style={{
                                   width: `${active > 0 ? Math.max(6, activePct) : 0}%`,
-                                  background: queueHot
+                                  background: isQueueDanger
                                     ? '#dc2626'
-                                    : activePct >= 80
+                                    : isQueueWarning || activePct >= 80
                                       ? '#d97706'
                                       : '#006e68',
                                 }}
