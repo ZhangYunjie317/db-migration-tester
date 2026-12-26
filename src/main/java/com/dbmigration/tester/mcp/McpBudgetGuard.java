@@ -1006,8 +1006,60 @@ public final class McpBudgetGuard {
       tryAdd(skel, "truncatedArrays", truncMap, maxChars);
     }
 
+    // Reconcile pagination continuation fields against what skel ACTUALLY carries so callers
+    // never advance past unreturned items (e.g. when items/rows/commits were dropped in Tier 4).
+    reconcileFallbackPagination(skel, working, snap, maxChars);
+
     String outJson = G_MCP.toJson(skel);
     return new BudgetOutcome(outJson, true, rawChars, omittedItems, true);
+  }
+
+  private static void reconcileFallbackPagination(
+      JsonObject skel, JsonObject working, FallbackSnapshot snap, int maxChars) {
+    boolean hadPaginatedArray = false;
+    for (String pageKey : CONTINUATION_ARRAY_KEYS) {
+      if (working.has(pageKey) && working.get(pageKey).isJsonArray()) {
+        hadPaginatedArray = true;
+        break;
+      }
+    }
+    if (!hadPaginatedArray) {
+      return;
+    }
+
+    boolean hasClustersInSkel =
+        skel.has("clusters") && skel.get("clusters").isJsonArray();
+    int actualReturned = hasClustersInSkel ? skel.getAsJsonArray("clusters").size() : 0;
+    int offset = getIntOrDefault(skel, "offset", getIntOrDefault(working, "offset", 0));
+    int total =
+        skel.has("total")
+            ? getIntOrDefault(skel, "total", -1)
+            : (skel.has("totalCommits") ? getIntOrDefault(skel, "totalCommits", -1) : -1);
+
+    if (skel.has("returnedCount") || actualReturned > 0) {
+      tryAdd(skel, "returnedCount", new JsonPrimitive(actualReturned), maxChars);
+    }
+
+    if (actualReturned == 0) {
+      // No items were returned in fallback skeleton: remove nextOffset so caller doesn't skip offset!
+      skel.remove("nextOffset");
+      if (total > offset) {
+        tryAdd(skel, "hasMore", new JsonPrimitive(true), maxChars);
+      }
+      String safeHint = "单条结果超出预算触发骨架兜底(返回0条)，请调小 limit 或调高 maxResponseChars 后从当前 offset 重试";
+      if (!tryAdd(skel, "resumeHint", new JsonPrimitive(safeHint), maxChars)) {
+        tryAdd(skel, "resumeHint", new JsonPrimitive("触发骨架兜底(返回0条)，请缩小范围或调高预算"), maxChars);
+      }
+    } else if (skel.has("nextOffset") || skel.has("hasMore")) {
+      int nextOff = offset + actualReturned;
+      boolean hasMore = total >= 0 ? nextOff < total : true;
+      tryAdd(skel, "hasMore", new JsonPrimitive(hasMore), maxChars);
+      if (hasMore) {
+        tryAdd(skel, "nextOffset", new JsonPrimitive(nextOff), maxChars);
+      } else {
+        skel.remove("nextOffset");
+      }
+    }
   }
 
   private static FallbackSnapshot captureFallbackSnapshot(JsonObject source) {

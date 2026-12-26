@@ -59,7 +59,7 @@ final class McpProtocolHandler {
 
   private static final int MAX_BATCH_CASES = McpExecutionTools.MAX_BATCH_CASES;
   private static final int MAX_PAGE_LIMIT = McpScanTaskTools.MAX_PAGE_LIMIT;
-  private static final long BATCH_RPC_DEADLINE_SECONDS = 48L;
+  private static final long BATCH_RPC_DEADLINE_SECONDS = 60L;
   private volatile long batchRpcDeadlineMillis =
       TimeUnit.SECONDS.toMillis(BATCH_RPC_DEADLINE_SECONDS);
   private static final long SESSION_TTL_MS = TimeUnit.HOURS.toMillis(24L);
@@ -301,7 +301,6 @@ final class McpProtocolHandler {
             }
             synchronized (sseWriteLock) {
               if (finished.compareAndSet(false, true)) {
-                inFlight.markCompleted();
                 try {
                   emitter.complete();
                 } catch (Throwable ignored) {
@@ -329,16 +328,13 @@ final class McpProtocolHandler {
         new Runnable() {
           @Override
           public void run() {
-            closeEmitterQuietly.run();
             inFlight.cancel();
+            closeEmitterQuietly.run();
             unregisterInFlight(inFlight);
           }
         };
 
-    inFlight.onCancel = closeEmitterQuietly;
-    if (inFlight.cancelled.get()) {
-      closeEmitterQuietly.run();
-    }
+    inFlight.bindOnCancel(closeEmitterQuietly);
 
     emitter.onCompletion(cleanupOnly);
     emitter.onTimeout(
@@ -402,13 +398,7 @@ final class McpProtocolHandler {
               new Runnable() {
                 @Override
                 public void run() {
-                  if (inFlight.cancelled.get()) {
-                    closeEmitterQuietly.run();
-                    unregisterInFlight(inFlight);
-                    return;
-                  }
-                  inFlight.workerThread = Thread.currentThread();
-                  if (inFlight.cancelled.get()) {
+                  if (!inFlight.bindWorkerThread(Thread.currentThread())) {
                     closeEmitterQuietly.run();
                     unregisterInFlight(inFlight);
                     return;
@@ -511,9 +501,7 @@ final class McpProtocolHandler {
                   }
                 }
               });
-      inFlight.future = workerFuture;
-      if (inFlight.cancelled.get()) {
-        workerFuture.cancel(true);
+      if (!inFlight.bindFuture(workerFuture)) {
         closeEmitterQuietly.run();
       }
     } catch (RejectedExecutionException ree) {
@@ -1033,9 +1021,9 @@ final class McpProtocolHandler {
     } else if ("tools/list".equals(method)) {
       result = snap.compactCatalog ? snap.catalogCompact : snap.catalogFull;
     } else if ("resources/list".equals(method)) {
-      result = McpCatalogSupport.buildResourcesList();
+      result = McpCatalogSupport.buildResourcesList(snap.disabledTools);
     } else if ("resources/templates/list".equals(method)) {
-      result = McpCatalogSupport.buildResourceTemplatesList();
+      result = McpCatalogSupport.buildResourceTemplatesList(snap.disabledTools);
     } else if ("resources/read".equals(method)) {
       String uri = optString(args, "uri").trim();
       if (uri.isEmpty()) {
@@ -1200,6 +1188,22 @@ final class McpProtocolHandler {
               s(content, "status"),
               s(content, "state"),
               s(content, "nextHint"));
+      if (errBrief.isEmpty() && content.has("total") && content.has("validCount")) {
+        int tot = n(content, "total", 0);
+        int okCnt = n(content, "validCount", 0) + n(content, "draftSavedCount", 0);
+        if (tot > 0 && okCnt < tot) {
+          errBrief = "批量验参存在 " + (tot - okCnt) + "/" + tot + " 条未通过";
+        }
+      } else if (errBrief.isEmpty()
+          && content.has("total")
+          && content.has("readyCount")
+          && !b(content, "dryRun")) {
+        int tot = n(content, "total", 0);
+        int readyCnt = n(content, "readyCount", 0);
+        if (tot > 0 && readyCnt < tot) {
+          errBrief = "批量取参存在 " + (tot - readyCnt) + "/" + tot + " 条未就绪";
+        }
+      }
       if (errBrief.isEmpty() && n(content, "failed", 0) > 0) {
         errBrief = "批量执行存在 " + n(content, "failed", 0) + " 条失败";
       }
@@ -1264,7 +1268,7 @@ final class McpProtocolHandler {
             argsSummary,
             trimWithEllipsis(errCode, 64),
             trimWithEllipsis(errCategory, 64),
-            trimWithEllipsis(errBrief, 300));
+            errBrief == null ? "" : errBrief.trim());
     settingsManager.recordToolAudit(auditEntity);
 
     JsonArray contentArr = new JsonArray();
@@ -1941,6 +1945,41 @@ final class McpProtocolHandler {
       this.sessionId = sessionId;
       this.requestId = requestId;
       this.workerThread = workerThread;
+    }
+
+    synchronized boolean bindWorkerThread(Thread thread) {
+      if (cancelled.get() || completed.get()) {
+        return false;
+      }
+      this.workerThread = thread;
+      return true;
+    }
+
+    boolean bindFuture(Future<?> f) {
+      boolean alreadyCancelled;
+      synchronized (this) {
+        this.future = f;
+        alreadyCancelled = cancelled.get();
+      }
+      if (alreadyCancelled && f != null) {
+        f.cancel(true);
+        return false;
+      }
+      return true;
+    }
+
+    void bindOnCancel(Runnable cb) {
+      boolean runNow;
+      synchronized (this) {
+        this.onCancel = cb;
+        runNow = cancelled.get() && !completed.get();
+      }
+      if (runNow && cb != null) {
+        try {
+          cb.run();
+        } catch (Throwable ignored) {
+        }
+      }
     }
 
     synchronized void markCompleted() {

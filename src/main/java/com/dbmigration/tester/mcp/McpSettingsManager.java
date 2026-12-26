@@ -277,39 +277,40 @@ final class McpSettingsManager {
     synchronized (configLock) {
       ensureConfigLoaded();
       boolean changed = false;
+      JsonObject nextConfig = q != null ? config.deepCopy() : config;
       if (q != null) {
         if (parsedEnabled != null) {
-          config.addProperty("enabled", parsedEnabled.booleanValue());
+          nextConfig.addProperty("enabled", parsedEnabled.booleanValue());
           changed = true;
         }
         if (parsedGuide != null) {
-          config.addProperty("guide", parsedGuide);
+          nextConfig.addProperty("guide", parsedGuide);
           changed = true;
         }
         if (parsedCompactCatalog != null) {
-          config.addProperty("compactCatalog", parsedCompactCatalog.booleanValue());
+          nextConfig.addProperty("compactCatalog", parsedCompactCatalog.booleanValue());
           changed = true;
         }
         if (parsedMaxResponseChars != null) {
-          config.addProperty("maxResponseChars", parsedMaxResponseChars.intValue());
+          nextConfig.addProperty("maxResponseChars", parsedMaxResponseChars.intValue());
           changed = true;
         }
         if (parsedMetaCacheTtl != null) {
-          config.addProperty("metaCacheTtlSeconds", parsedMetaCacheTtl.intValue());
+          nextConfig.addProperty("metaCacheTtlSeconds", parsedMetaCacheTtl.intValue());
           appliedMetaTtl = parsedMetaCacheTtl;
           changed = true;
         }
         if (parsedAuditRetention != null) {
-          config.addProperty("auditRetentionCount", parsedAuditRetention.intValue());
+          nextConfig.addProperty("auditRetentionCount", parsedAuditRetention.intValue());
           appliedAuditRetention = parsedAuditRetention;
           changed = true;
         }
         if (parsedDisabledTools != null) {
-          config.add("disabledTools", parsedDisabledTools);
+          nextConfig.add("disabledTools", parsedDisabledTools);
           changed = true;
         }
         if (parsedIncomingRules != null) {
-          JsonObject curRules = obj(config, "rules");
+          JsonObject curRules = obj(nextConfig, "rules");
           for (String k : McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS.keySet()) {
             if (parsedIncomingRules.has(k)) {
               String trimmed = s(parsedIncomingRules, k).trim();
@@ -320,46 +321,47 @@ final class McpSettingsManager {
                       : trimmed);
             }
           }
-          config.add("rules", curRules);
+          nextConfig.add("rules", curRules);
           changed = true;
         }
         if (doReset) {
-          config.add(
+          nextConfig.add(
               "rules",
               McpBudgetGuard.G_MCP.toJsonTree(McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS));
-          config.addProperty("guide", McpCatalogSupport.DEFAULT_GUIDE);
-          config.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
-          config.addProperty("compactCatalog", true);
-          config.add("disabledTools", new JsonArray());
-          config.addProperty("metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
-          config.addProperty("auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
+          nextConfig.addProperty("guide", McpCatalogSupport.DEFAULT_GUIDE);
+          nextConfig.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
+          nextConfig.addProperty("compactCatalog", true);
+          nextConfig.add("disabledTools", new JsonArray());
+          nextConfig.addProperty("metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
+          nextConfig.addProperty("auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
           appliedMetaTtl = Integer.valueOf(DEFAULT_META_CACHE_TTL_SECONDS);
           appliedAuditRetention = Integer.valueOf(DEFAULT_AUDIT_RETENTION_COUNT);
           changed = true;
         } else {
           if (doResetGuide) {
-            config.addProperty("guide", McpCatalogSupport.DEFAULT_GUIDE);
+            nextConfig.addProperty("guide", McpCatalogSupport.DEFAULT_GUIDE);
             changed = true;
           }
           if (doResetRules) {
-            config.add(
+            nextConfig.add(
                 "rules",
                 McpBudgetGuard.G_MCP.toJsonTree(McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS));
             changed = true;
           }
           if (doResetPolicy) {
-            config.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
-            config.addProperty("compactCatalog", true);
-            config.add("disabledTools", new JsonArray());
-            config.addProperty("metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
-            config.addProperty("auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
+            nextConfig.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
+            nextConfig.addProperty("compactCatalog", true);
+            nextConfig.add("disabledTools", new JsonArray());
+            nextConfig.addProperty("metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
+            nextConfig.addProperty("auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
             appliedMetaTtl = Integer.valueOf(DEFAULT_META_CACHE_TTL_SECONDS);
             appliedAuditRetention = Integer.valueOf(DEFAULT_AUDIT_RETENTION_COUNT);
             changed = true;
           }
         }
         if (changed) {
-          persistConfig();
+          persistConfig(nextConfig);
+          config = nextConfig;
           rebuildRuntimeSnapshotLocked();
         }
       }
@@ -702,26 +704,30 @@ final class McpSettingsManager {
   }
 
   private void persistConfig() {
+    persistConfig(this.config);
+  }
+
+  private void persistConfig(JsonObject cfg) {
     synchronized (legacyAuditFlushLock) {
       int maxChars =
           McpBudgetGuard.clamp(
-              n(config, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
+              n(cfg, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS),
               MIN_RESPONSE_CHARS,
               MAX_RESPONSE_CHARS);
-      boolean compactCatalog = !config.has("compactCatalog") || b(config, "compactCatalog");
+      boolean compactCatalog = !cfg.has("compactCatalog") || b(cfg, "compactCatalog");
       int metaTtl =
           McpBudgetGuard.clamp(
-              n(config, "metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS),
+              n(cfg, "metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS),
               MIN_META_CACHE_TTL_SECONDS,
               MAX_META_CACHE_TTL_SECONDS);
       int retention =
           McpBudgetGuard.clamp(
-              n(config, "auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT),
+              n(cfg, "auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT),
               MIN_AUDIT_RETENTION_COUNT,
               MAX_AUDIT_RETENTION_COUNT);
-      JsonObject rulesToStore = obj(config, "rules").deepCopy();
+      JsonObject rulesToStore = obj(cfg, "rules").deepCopy();
       rulesToStore.addProperty(INTERNAL_COMPACT_CATALOG_KEY, compactCatalog);
-      String disabledJson = McpBudgetGuard.G_MCP.toJson(arr(config, "disabledTools"));
+      String disabledJson = McpBudgetGuard.G_MCP.toJson(arr(cfg, "disabledTools"));
       String auditJson =
           mcpAuditLogMapper != null
               ? "[]"
@@ -729,9 +735,9 @@ final class McpSettingsManager {
       McpConfigEntity entity =
           new McpConfigEntity(
               1,
-              b(config, "enabled"),
+              b(cfg, "enabled"),
               "",
-              s(config, "guide"),
+              s(cfg, "guide"),
               McpBudgetGuard.G_MCP.toJson(rulesToStore),
               auditJson,
               maxChars,

@@ -477,36 +477,51 @@ final class McpScanTaskTools {
 
     // Avoid full-table scan and double detail_json CLOB load: prefer lightweight ID existence check.
     List<String> validIds = new ArrayList<String>();
-    Set<String> existingBySql = stateService.findExistingRunIds(uniqueTrimmed);
-    if (existingBySql != null && !existingBySql.isEmpty()) {
+    JsonObject checkedSql = stateService.checkExistingRunIds(uniqueTrimmed);
+    if (checkedSql != null && checkedSql.has("ids") && checkedSql.get("ids").isJsonArray()) {
+      Set<String> existingSet = new HashSet<String>();
+      for (JsonElement el : arr(checkedSql, "ids")) {
+        if (el != null && el.isJsonPrimitive()) {
+          existingSet.add(el.getAsString());
+        }
+      }
       for (String candidate : uniqueTrimmed) {
-        if (existingBySql.contains(candidate)) {
+        if (existingSet.contains(candidate)) {
           validIds.add(candidate);
         }
       }
     } else {
-      List<JsonObject> runSummaries = stateService.listItems("runs");
-      if (runSummaries != null && !runSummaries.isEmpty()) {
-        Set<String> existingSet = new HashSet<String>(runSummaries.size() * 2);
-        for (JsonObject r : runSummaries) {
-          String rid = s(r, "id").trim();
-          if (!rid.isEmpty()) {
-            existingSet.add(rid);
-          }
-        }
+      Set<String> existingBySql = stateService.findExistingRunIds(uniqueTrimmed);
+      if (existingBySql != null && !existingBySql.isEmpty()) {
         for (String candidate : uniqueTrimmed) {
-          if (existingSet.contains(candidate)) {
+          if (existingBySql.contains(candidate)) {
             validIds.add(candidate);
           }
         }
       } else {
-        List<JsonObject> validRuns =
-            stateService.getFullRunsByIds(new ArrayList<String>(uniqueTrimmed));
-        if (validRuns != null) {
-          for (JsonObject r : validRuns) {
+        List<JsonObject> runSummaries = stateService.listItems("runs");
+        if (runSummaries != null && !runSummaries.isEmpty()) {
+          Set<String> existingSet = new HashSet<String>(runSummaries.size() * 2);
+          for (JsonObject r : runSummaries) {
             String rid = s(r, "id").trim();
             if (!rid.isEmpty()) {
-              validIds.add(rid);
+              existingSet.add(rid);
+            }
+          }
+          for (String candidate : uniqueTrimmed) {
+            if (existingSet.contains(candidate)) {
+              validIds.add(candidate);
+            }
+          }
+        } else {
+          List<JsonObject> validRuns =
+              stateService.getFullRunsByIds(new ArrayList<String>(uniqueTrimmed));
+          if (validRuns != null) {
+            for (JsonObject r : validRuns) {
+              String rid = s(r, "id").trim();
+              if (!rid.isEmpty()) {
+                validIds.add(rid);
+              }
             }
           }
         }
@@ -526,7 +541,12 @@ final class McpScanTaskTools {
     Path out = root.resolve("report-" + id() + "." + fmt);
     Files.write(out, data);
     cleanupOldExportedReports(root, out);
-    return jo("file", out.getFileName().toString(), "format", fmt, "count", validIds.size());
+    String normalizedPath = out.toAbsolutePath().normalize().toString().replace('\\', '/');
+    return jo(
+        "file", out.getFileName().toString(),
+        "path", normalizedPath,
+        "format", fmt,
+        "count", validIds.size());
   }
 
   JsonObject handleMarkCaseStatus(JsonObject q) {

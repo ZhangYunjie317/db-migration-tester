@@ -688,8 +688,19 @@ public final class McpWorkflowHelpers {
                 || summary.has("gauss")
                 || summary.has("old")
                 || summary.has("new");
+        // For summaryOnly=true without table/keyword detail filters, error runs that already carry
+        // error text and known failed side in summary_json need zero detail_json CLOB reads.
+        boolean canSkipClobForSummaryOnly = false;
+        if (summaryOnly && tableUpper.isEmpty() && kwLower.isEmpty() && !alreadyFull) {
+          String stType = s(summary, "type");
+          String sumErr = !s(summary, "error").isEmpty() ? s(summary, "error") : s(summary, "brief");
+          String knownSide = extractSummaryKnownSide(summary);
+          if (!"HTTP".equalsIgnoreCase(stType) && !sumErr.isEmpty() && !knownSide.isEmpty()) {
+            canSkipClobForSummaryOnly = true;
+          }
+        }
         String rid = s(summary, "id").trim();
-        if (!alreadyFull && !rid.isEmpty()) {
+        if (!alreadyFull && !canSkipClobForSummaryOnly && !rid.isEmpty()) {
           batchIds.add(rid);
         }
       }
@@ -1687,10 +1698,7 @@ public final class McpWorkflowHelpers {
       }
       renderer.checkRequired(bound);
       SqlClassifier.assertReadOnlyProbeSafe(bound.sql);
-      String cleanSql = bound.sql.trim();
-      if (cleanSql.endsWith(";")) {
-        cleanSql = cleanSql.substring(0, cleanSql.length() - 1).trim();
-      }
+      String cleanSql = McpProbe.stripTrailingSemicolon(bound.sql);
 
       try (Connection con = connManager.connect(sourceId)) {
         guard.bindConnection(con);
@@ -1719,7 +1727,9 @@ public final class McpWorkflowHelpers {
           String explainSql;
           if (isOracle) {
             oracleStmtId = "DMT_" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
-            explainSql = "EXPLAIN PLAN SET STATEMENT_ID = '" + oracleStmtId + "' FOR " + cleanSql;
+            String oracleExplainBody = replacePlaceholdersForOracleExplain(cleanSql);
+            explainSql =
+                "EXPLAIN PLAN SET STATEMENT_ID = '" + oracleStmtId + "' FOR " + oracleExplainBody;
           } else if (isPgGauss) {
             explainSql = "EXPLAIN (COSTS true) " + cleanSql;
           } else {
@@ -1757,9 +1767,10 @@ public final class McpWorkflowHelpers {
             }
 
             if (isOracle) {
-              try (PreparedStatement ps =
-                  prepareExplainStatement(
-                      con, explainSql, bound, false, EXPLAIN_QUERY_TIMEOUT_SEC)) {
+              // Oracle EXPLAIN PLAN treats :p1..:pN inside the explained query as symbolic bind
+              // placeholders and does NOT accept JDBC parameter bindings on the EXPLAIN statement.
+              try (PreparedStatement ps = con.prepareStatement(explainSql)) {
+                ps.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
                 guard.bindStatement(ps);
                 if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
                   return new ExplainOutcome(null, "EXPLAIN 执行被中断");
@@ -1784,18 +1795,34 @@ public final class McpWorkflowHelpers {
                 guard.clearStatement(null);
               }
             } else {
-              try (PreparedStatement ps =
-                  prepareExplainStatement(
-                      con, explainSql, bound, isPgGauss, EXPLAIN_QUERY_TIMEOUT_SEC)) {
-                guard.bindStatement(ps);
-                if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
-                  return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+              try {
+                executeStandardExplainQuery(
+                    con, explainSql, bound, isPgGauss, false, guard, planLines, truncatedFlag);
+              } catch (Exception firstErr) {
+                if (isPgGauss && isPgIndeterminateParamTypeError(firstErr) && !guard.isCancelled()) {
+                  // PG/openGauss aborts open tx on 42P18; roll back and retry with VARCHAR null binds
+                  try {
+                    con.rollback();
+                  } catch (Throwable rbErr) {
+                    JdbcConnectionManager.markPoisoned(con);
+                    throw firstErr;
+                  }
+                  if (txEnabled) {
+                    try (Statement roRetry = con.createStatement()) {
+                      guard.bindStatement(roRetry);
+                      roRetry.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
+                      roRetry.execute("SET TRANSACTION READ ONLY");
+                    } finally {
+                      guard.clearStatement(null);
+                    }
+                  }
+                  planLines = new JsonArray();
+                  truncatedFlag[0] = false;
+                  executeStandardExplainQuery(
+                      con, explainSql, bound, isPgGauss, true, guard, planLines, truncatedFlag);
+                } else {
+                  throw firstErr;
                 }
-                try (ResultSet rs = ps.executeQuery()) {
-                  collectPlanLines(rs, planLines, truncatedFlag);
-                }
-              } finally {
-                guard.clearStatement(null);
               }
             }
           } finally {
@@ -1859,11 +1886,138 @@ public final class McpWorkflowHelpers {
     }
   }
 
+  private static void executeStandardExplainQuery(
+      Connection con,
+      String explainSql,
+      BoundSqlResult bound,
+      boolean pgFamily,
+      boolean forceVarcharNull,
+      JdbcExecutionGuard guard,
+      JsonArray planLines,
+      boolean[] truncatedFlag)
+      throws Exception {
+    try (PreparedStatement ps =
+        prepareExplainStatement(
+            con, explainSql, bound, pgFamily, forceVarcharNull, EXPLAIN_QUERY_TIMEOUT_SEC)) {
+      guard.bindStatement(ps);
+      if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+        throw new InterruptedException("EXPLAIN 执行被中断");
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        collectPlanLines(rs, planLines, truncatedFlag);
+      }
+    } finally {
+      guard.clearStatement(null);
+    }
+  }
+
+  private static boolean isPgIndeterminateParamTypeError(Throwable t) {
+    Throwable cur = t;
+    while (cur != null) {
+      if (cur instanceof java.sql.SQLException) {
+        String state = ((java.sql.SQLException) cur).getSQLState();
+        if ("42P18".equals(state)) {
+          return true;
+        }
+      }
+      String msg = cur.getMessage();
+      if (msg != null && msg.toLowerCase(Locale.ROOT).contains("could not determine data type of parameter")) {
+        return true;
+      }
+      cur = cur.getCause();
+    }
+    return false;
+  }
+
+  /**
+   * 将 Oracle EXPLAIN PLAN 主体中位于非注释、非字面量、非双引号标识符位置的 `?` 替换为 `:p1, :p2, ...`，
+   * 规避 ojdbc8 对 EXPLAIN PLAN 绑定参数报 ORA-01006 / Invalid column index。
+   */
+  static String replacePlaceholdersForOracleExplain(String sql) {
+    if (sql == null || sql.indexOf('?') < 0) {
+      return sql == null ? "" : sql;
+    }
+    int len = sql.length();
+    StringBuilder out = new StringBuilder(len + 16);
+    int paramIdx = 1;
+    int i = 0;
+    while (i < len) {
+      char c = sql.charAt(i);
+      if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+        int start = i;
+        i += 2;
+        while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+        int start = i;
+        i += 2;
+        while (i < len) {
+          if (sql.charAt(i) == '*' && i + 1 < len && sql.charAt(i + 1) == '/') {
+            i += 2;
+            break;
+          }
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if (c == '\'' || c == '"') {
+        char quote = c;
+        int start = i;
+        i++;
+        while (i < len) {
+          if (sql.charAt(i) == quote) {
+            if (i + 1 < len && sql.charAt(i + 1) == quote) {
+              i += 2;
+              continue;
+            }
+            i++;
+            break;
+          }
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if ((c == 'q' || c == 'Q')
+          && i + 2 < len
+          && sql.charAt(i + 1) == '\''
+          && (i == 0
+              || !(Character.isLetterOrDigit(sql.charAt(i - 1))
+                  || sql.charAt(i - 1) == '_'
+                  || sql.charAt(i - 1) == '$')
+              || ((sql.charAt(i - 1) == 'n' || sql.charAt(i - 1) == 'N')
+                  && (i == 1
+                      || !(Character.isLetterOrDigit(sql.charAt(i - 2))
+                          || sql.charAt(i - 2) == '_'
+                          || sql.charAt(i - 2) == '$'))))) {
+        int start = i;
+        char open = sql.charAt(i + 2);
+        char close = open == '[' ? ']' : open == '{' ? '}' : open == '(' ? ')' : open == '<' ? '>' : open;
+        i += 3;
+        while (i < len) {
+          if (sql.charAt(i) == close && i + 1 < len && sql.charAt(i + 1) == '\'') {
+            i += 2;
+            break;
+          }
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if (c == '?') {
+        out.append(":p").append(paramIdx++);
+        i++;
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    return out.toString();
+  }
+
   private static PreparedStatement prepareExplainStatement(
       Connection con,
       String explainSql,
       BoundSqlResult bound,
       boolean pgFamily,
+      boolean forceVarcharNull,
       int timeoutSeconds)
       throws Exception {
     PreparedStatement ps = con.prepareStatement(explainSql);
@@ -1877,7 +2031,7 @@ public final class McpWorkflowHelpers {
                 : Types.NULL;
         if (v == null) {
           if (jdbcType == Types.NULL) {
-            if (pgFamily) {
+            if (pgFamily && !forceVarcharNull) {
               ps.setObject(i + 1, null);
             } else {
               ps.setNull(i + 1, Types.VARCHAR);

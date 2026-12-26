@@ -30,10 +30,12 @@ public final class SqlClassifier {
       Pattern.compile("(?i)^(?:UNION|INTERSECT|EXCEPT|MINUS|ORDER\\s+BY|LIMIT|OFFSET|FETCH)\\b");
   private static final Pattern DANGEROUS_PROBE_FUNC_PATTERN =
       Pattern.compile(
-          "(?i)\\b(pg_sleep|pg_terminate_backend|pg_cancel_backend|pg_reload_conf"
-              + "|pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export"
-              + "|dblink_exec|setval|utl_http|utl_inaddr|utl_file|httpuritype"
-              + "|dbms_lock|dbms_scheduler|dbms_pipe)\\b"
+          "(?i)\\b(pg_sleep|pg_sleep_for|pg_sleep_until|pg_terminate_backend|pg_cancel_backend"
+              + "|pg_reload_conf|pg_read_file|pg_read_binary_file|pg_stat_file|pg_ls_dir"
+              + "|pg_ls_logdir|pg_ls_waldir|pg_ls_tmpdir|pg_advisory_lock|pg_advisory_xact_lock"
+              + "|lo_import|lo_export|dblink|dblink_exec|dblink_connect|dblink_send_query|setval"
+              + "|utl_http|utl_inaddr|utl_file|utl_tcp|utl_smtp|utl_url|httpuritype"
+              + "|dbms_lock|dbms_session|dbms_scheduler|dbms_pipe)\\b"
               + "|\\.\"?nextval\"?\\b"
               + "|\\b\"?nextval\"?\\s*\\(");
   private static final Pattern EXPLAIN_START_PATTERN = Pattern.compile("(?i)^EXPLAIN\\b");

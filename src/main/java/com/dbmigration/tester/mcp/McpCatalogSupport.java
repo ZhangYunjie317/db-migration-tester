@@ -837,6 +837,10 @@ public final class McpCatalogSupport {
   // ---- MCP Resources & Prompts ----
 
   public static JsonObject buildResourcesList() {
+    return buildResourcesList(Collections.<String>emptySet());
+  }
+
+  public static JsonObject buildResourcesList(Set<String> disabledTools) {
     JsonArray resources = new JsonArray();
     resources.add(
         jo(
@@ -844,23 +848,31 @@ public final class McpCatalogSupport {
             "name", "128k 迁移验证与排障速查指南",
             "description", "含 $type 参数语法、_constants、compareOptions 5 键、DML 回滚与排障闭环",
             "mimeType", "text/markdown"));
-    resources.add(
-        jo(
-            "uri", "dmt://services",
-            "name", "微服务与双库数据源清单",
-            "description", "实时返回所有微服务仓库路径与源/目标数据源 ID",
-            "mimeType", "application/json"));
+    if (!isToolEffectivelyDisabled("list_services", disabledTools)) {
+      resources.add(
+          jo(
+              "uri", "dmt://services",
+              "name", "微服务与双库数据源清单",
+              "description", "实时返回所有微服务仓库路径与源/目标数据源 ID",
+              "mimeType", "application/json"));
+    }
     return jo("resources", resources);
   }
 
   public static JsonObject buildResourceTemplatesList() {
+    return buildResourceTemplatesList(Collections.<String>emptySet());
+  }
+
+  public static JsonObject buildResourceTemplatesList(Set<String> disabledTools) {
     JsonArray templates = new JsonArray();
-    templates.add(
-        jo(
-            "uriTemplate", "dmt://cases/{caseId}",
-            "name", "单条 SQL 用例精简详情",
-            "description", "按需读取指定 caseId 的双端差异、参数与最近运行摘要",
-            "mimeType", "application/json"));
+    if (!isToolEffectivelyDisabled("get_case_detail", disabledTools)) {
+      templates.add(
+          jo(
+              "uriTemplate", "dmt://cases/{caseId}",
+              "name", "单条 SQL 用例精简详情",
+              "description", "按需读取指定 caseId 的双端差异、参数与最近运行摘要",
+              "mimeType", "application/json"));
+    }
     return jo("resourceTemplates", templates);
   }
 

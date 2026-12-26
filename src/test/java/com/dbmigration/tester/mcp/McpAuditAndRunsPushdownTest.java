@@ -79,12 +79,11 @@ class McpAuditAndRunsPushdownTest {
         assertEquals(2, afterFlush.size());
         verify(spyMapper, times(1)).aggregateByTool();
 
-        // 3. After initial seq sync, a small subsequent flush must NOT issue extra seq sync SELECT
+        // 3. After initial seq sync, incremental byToolAcc serves recordCall updates with ZERO DB GROUP BY!
         clearInvocations(spyMapper);
         mgr.recordCall(auditEntry("list_services", "ok", 15L));
-        // recordCall MUST invalidate byTool cache so next read refreshes
         JsonArray afterNewCall = mgr.getAuditByToolCached();
-        verify(spyMapper, times(1)).aggregateByTool();
+        verify(spyMapper, never()).aggregateByTool();
         long listServicesCalls = findToolCalls(afterNewCall, "list_services");
         assertEquals(2L, listServicesCalls);
 
@@ -99,19 +98,19 @@ class McpAuditAndRunsPushdownTest {
         verify(spyMapper, never()).aggregateByTool();
         assertEquals(2L, findToolCalls(stillCached, "list_services"));
 
-        // 4. Lowering retentionCount triggers pruneKeepLatest -> MUST invalidate byTool cache
+        // 4. Lowering retentionCount triggers pruneKeepLatest -> MUST invalidate byTool cache & reload from DB
         clearInvocations(spyMapper);
         mgr.setRetentionCount(100);
         verify(spyMapper, times(1)).pruneKeepLatest(100);
         mgr.getAuditByToolCached();
         verify(spyMapper, times(1)).aggregateByTool();
 
-        // 5. clearAudit() MUST invalidate byTool cache
+        // 5. clearAudit() resets incremental byToolAcc in memory with ZERO extra DB GROUP BY!
         clearInvocations(spyMapper);
         mgr.clearAudit();
         JsonArray afterClear = mgr.getAuditByToolCached();
         assertEquals(0, afterClear.size());
-        verify(spyMapper, times(1)).aggregateByTool();
+        verify(spyMapper, never()).aggregateByTool();
       } finally {
         mgr.shutdown();
       }

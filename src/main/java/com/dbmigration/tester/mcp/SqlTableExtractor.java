@@ -272,12 +272,6 @@ final class SqlTableExtractor {
     }
     String s = sql.replace("<![CDATA[", " ").replace("]]>", " ");
     s = XML_COMMENT_PATTERN.matcher(s).replaceAll(" ");
-    s =
-        s.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&");
     // Preserve WHERE/SET semantics for MyBatis <where> / <set> tags so JSqlParser parses cleanly
     s = WHERE_TAG_OPEN_PATTERN.matcher(s).replaceAll(" WHERE ");
     s = SET_TAG_OPEN_PATTERN.matcher(s).replaceAll(" SET ");
@@ -294,8 +288,15 @@ final class SqlTableExtractor {
     }
     fm.appendTail(fsb);
     s = fsb.toString();
-    // Strip all remaining MyBatis XML tags (<if>, <choose>, <when>, <otherwise>, <trim>, <select>, etc.)
+    // Strip all remaining MyBatis XML tags BEFORE unescaping &lt;/&gt; so comparison expressions
+    // like "a &lt;b ... c &gt;0" are never misidentified and deleted as XML tags.
     s = XML_TAG_PATTERN.matcher(s).replaceAll(" ");
+    s =
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
     // Replace #{...} and ${...} placeholders with literal 1
     s = MYBATIS_PARAM_PATTERN.matcher(s).replaceAll(" 1 ");
     // Clean up dangling leading AND/OR right after WHERE, or comma right after SET / before WHERE

@@ -69,7 +69,7 @@ public class McpMetadataInspector {
   private static final int POOL_MAX_THREADS = 16;
   private static final int POOL_QUEUE_CAPACITY = 64;
   private static final long FUTURE_GET_TIMEOUT_SEC = 25L;
-  private static final long PARTIAL_DEGRADE_GRACE_MS = 1500L;
+  private static final long PARTIAL_DEGRADE_GRACE_MS = 2500L;
   private static final long DEFAULT_CACHE_TTL_MS = 5L * 60L * 1000L;
   private static final long NEGATIVE_CACHE_TTL_MS = 30L * 1000L;
   private static final int MIN_CONFIG_TTL_SECONDS = 30;
@@ -318,6 +318,37 @@ public class McpMetadataInspector {
         metaCache.remove(entry.getKey(), cm);
       }
     }
+    for (Iterator<Map.Entry<String, CachedSchema>> it = defaultSchemaCache.entrySet().iterator();
+        it.hasNext(); ) {
+      Map.Entry<String, CachedSchema> entry = it.next();
+      CachedSchema cs = entry.getValue();
+      if (cs == null
+          || (now - cs.cachedAt >= this.cacheTtlMs)
+          || isStaleSourceEpochPairKey(entry.getKey())) {
+        defaultSchemaCache.remove(entry.getKey(), cs);
+      }
+    }
+    for (Iterator<Map.Entry<String, CachedCompatParams>> it =
+            compatParamsCache.entrySet().iterator();
+        it.hasNext(); ) {
+      Map.Entry<String, CachedCompatParams> entry = it.next();
+      CachedCompatParams cc = entry.getValue();
+      if (cc == null
+          || (now - cc.cachedAt >= this.cacheTtlMs)
+          || isStaleSourceEpochPairKey(entry.getKey())) {
+        compatParamsCache.remove(entry.getKey(), cc);
+      }
+    }
+  }
+
+  private boolean isStaleSourceEpochPairKey(String key) {
+    int bar = key.indexOf('|');
+    if (bar <= 0 || bar + 1 >= key.length()) {
+      return false;
+    }
+    String sourceId = key.substring(0, bar);
+    String embeddedEpoch = key.substring(bar + 1);
+    return !embeddedEpoch.equals(effectiveEpochKey(sourceId));
   }
 
   private boolean isMetaExpired(CachedMeta entry, long now) {
@@ -785,6 +816,11 @@ public class McpMetadataInspector {
     require(
         "diff".equals(mode) || "referenced".equals(mode) || "full".equals(mode),
         "mode 仅支持 diff/referenced/full");
+    String modeFallbackNote = null;
+    if ("referenced".equals(mode) && !hasCaseSql) {
+      mode = "diff";
+      modeFallbackNote = "未提供 caseId/SQL，mode='referenced' 已自动切换为 diff 模式";
+    }
 
     final boolean includeComments =
         query.has("includeComments") && !query.get("includeComments").isJsonNull()
@@ -925,15 +961,20 @@ public class McpMetadataInspector {
         }
       }
       if (outcome == null) {
+        boolean graceExpired = siblingGraceDeadlineNanos > 0L && siblingGraceDeadlineNanos < deadlineNanos;
+        String timeoutDetail =
+            graceExpired
+                ? ("单侧已失败，等待另一侧宽限超时（" + PARTIAL_DEGRADE_GRACE_MS + "ms）")
+                : ("超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒");
         if (srcFuture != null && !srcDone) {
           srcCancelCtx.cancelAndPoison();
           srcFuture.cancel(true);
-          srcErr = new RuntimeException("源库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
+          srcErr = new RuntimeException("源库元数据查询超时（" + timeoutDetail + "）");
         }
         if (tgtFuture != null && !tgtDone) {
           tgtCancelCtx.cancelAndPoison();
           tgtFuture.cancel(true);
-          tgtErr = new RuntimeException("目标库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
+          tgtErr = new RuntimeException("目标库元数据查询超时（" + timeoutDetail + "）");
         }
         break;
       }
@@ -1037,6 +1078,9 @@ public class McpMetadataInspector {
       if (gaussError != null) {
         out.addProperty("gaussError", gaussError);
       }
+    }
+    if (modeFallbackNote != null && !out.has("note")) {
+      out.addProperty("note", modeFallbackNote);
     }
     return out;
   }
@@ -1170,6 +1214,8 @@ public class McpMetadataInspector {
 
     if (!joinedFlights.isEmpty()) {
       long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(FUTURE_GET_TIMEOUT_SEC);
+      List<String> retrySpecs = null;
+      SideCancelContext myCancelCtx = DialectMetadataLoader.ACTIVE_CANCEL_CTX.get();
       for (Map.Entry<TableRequest, FutureTask<TableMeta>> entry : joinedFlights.entrySet()) {
         TableRequest req = entry.getKey();
         FutureTask<TableMeta> task = entry.getValue();
@@ -1187,6 +1233,17 @@ public class McpMetadataInspector {
               "等待并发元数据加载超时（表: " + req.spec + "，超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）", te);
         } catch (ExecutionException ee) {
           Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+          boolean leaderCancelled =
+              (cause instanceof CancellationException || cause instanceof InterruptedException)
+                  && (myCancelCtx == null || !myCancelCtx.isCancelled())
+                  && !Thread.currentThread().isInterrupted();
+          if (leaderCancelled) {
+            if (retrySpecs == null) {
+              retrySpecs = new ArrayList<String>();
+            }
+            retrySpecs.add(req.spec);
+            continue;
+          }
           if (cause instanceof Exception) {
             throw (Exception) cause;
           }
@@ -1199,9 +1256,54 @@ public class McpMetadataInspector {
           throw ie;
         }
       }
+      if (retrySpecs != null && !retrySpecs.isEmpty()) {
+        Map<String, TableMeta> retried =
+            loadSideTablesSinglePass(
+                sourceId, retrySpecs, refresh, includeComments, callHits, callMisses);
+        results.putAll(retried);
+      }
     }
 
     return results;
+  }
+
+  private Map<String, TableMeta> loadSideTablesSinglePass(
+      String sourceId,
+      List<String> tableSpecs,
+      boolean refresh,
+      boolean includeComments,
+      AtomicInteger callHits,
+      AtomicInteger callMisses)
+      throws Exception {
+    String epochKey = effectiveEpochKey(sourceId);
+    String schemaEpochKey = sourceId + "|" + epochKey;
+    Map<String, TableMeta> retryResults = new LinkedHashMap<String, TableMeta>();
+    Map<TableRequest, OwnedFlight> retryOwned = new LinkedHashMap<TableRequest, OwnedFlight>();
+    String cachedDefaultSchema = refresh ? null : getCachedDefaultSchema(schemaEpochKey);
+    for (String spec : tableSpecs) {
+      TableRequest req = SqlTableExtractor.parseTableRequest(spec);
+      String scopeForFlight =
+          req.explicitSchema != null
+              ? req.schemaCachePart()
+              : (cachedDefaultSchema != null ? cachedDefaultSchema : UNQUALIFIED_GROUP_KEY);
+      String flightKey =
+          buildFlightKey(
+              sourceId, epochKey, scopeForFlight, req.tableCachePart(), refresh, includeComments);
+      SingleFlightTask newTask = new SingleFlightTask();
+      inFlight.putIfAbsent(flightKey, newTask);
+      retryOwned.put(req, new OwnedFlight(flightKey, newTask));
+    }
+    executeOwnedFlights(
+        sourceId,
+        epochKey,
+        schemaEpochKey,
+        refresh,
+        includeComments,
+        callHits,
+        callMisses,
+        retryOwned,
+        retryResults);
+    return retryResults;
   }
 
   private void executeOwnedFlights(

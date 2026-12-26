@@ -101,6 +101,9 @@ public class McpAuditManager {
   private final List<McpAuditLogEntity> flushingBatch = new ArrayList<McpAuditLogEntity>();
   private final Deque<RecentCallEvent> recentWindowEvents = new ArrayDeque<RecentCallEvent>();
   private final SummaryAccumulator summaryAcc = new SummaryAccumulator();
+  private final Map<String, ToolAccumulator> byToolAcc =
+      new LinkedHashMap<String, ToolAccumulator>();
+  private boolean byToolAccInitialized = false;
 
   private final AtomicLong localSeqGenerator = new AtomicLong(1L);
   private final AtomicLong byToolVersion = new AtomicLong(0L);
@@ -194,7 +197,15 @@ public class McpAuditManager {
       }
     }
     if (auditLogMapper != null && clamped < prev && !shuttingDown.get()) {
-      flushNow();
+      if (auditLogMapper != null && consecutiveFlushFailures.get() == 0) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingQueue.isEmpty();
+      }
+      if (hasPending) {
+        flushNow();
+      }
+    }
       synchronized (flushLock) {
         try {
           auditLogMapper.pruneKeepLatest(clamped);
@@ -356,17 +367,20 @@ public class McpAuditManager {
     }
     if (result.has("readyToRun")
         && Boolean.FALSE.equals(optBool(result, "readyToRun"))
-        && !Boolean.TRUE.equals(optBool(result, "dryRun"))) {
+        && !Boolean.TRUE.equals(optBool(result, "dryRun"))
+        && !Boolean.TRUE.equals(optBool(result, "draftSaved"))) {
       return "soft_fail";
     }
     if (result.has("total") && result.has("validCount")) {
       long total = optLong(result, "total", 0L);
       long validCount = optLong(result, "validCount", 0L);
-      if (total > 0L && validCount < total) {
+      long draftSavedCount = optLong(result, "draftSavedCount", 0L);
+      if (total > 0L && (validCount + draftSavedCount) < total) {
         return "soft_fail";
       }
-    }
-    if (result.has("total") && result.has("readyCount")) {
+    } else if (result.has("total")
+        && result.has("readyCount")
+        && !Boolean.TRUE.equals(optBool(result, "dryRun"))) {
       long total = optLong(result, "total", 0L);
       long readyCount = optLong(result, "readyCount", 0L);
       if (total > 0L && readyCount < total) {
@@ -472,7 +486,11 @@ public class McpAuditManager {
       if (summaryAcc.initialized) {
         summaryAcc.addEntity(normalized);
       }
-      invalidateByToolCacheLocked();
+      if (byToolAccInitialized) {
+        addToByToolAccLocked(normalized);
+      } else {
+        invalidateByToolCacheLocked();
+      }
       if (auditLogMapper != null) {
         pendingQueue.addLast(normalized);
         boolean dropped = false;
@@ -482,6 +500,7 @@ public class McpAuditManager {
         }
         if (dropped) {
           summaryDirty = true;
+          invalidateByToolCacheLocked();
         }
       } else {
         memoryStore.addLast(normalized);
@@ -542,7 +561,15 @@ public class McpAuditManager {
       String sortDir,
       int limit,
       int offset) {
-    flushNow();
+    if (auditLogMapper != null && consecutiveFlushFailures.get() == 0) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingQueue.isEmpty();
+      }
+      if (hasPending) {
+        flushNow();
+      }
+    }
     int safeLimit = McpBudgetGuard.clamp(limit <= 0 ? 50 : limit, 1, 200);
     int safeOffset = Math.max(0, offset);
     String cleanTool = normalizeToolFilter(tool);
@@ -705,7 +732,15 @@ public class McpAuditManager {
   private JsonObject getAuditSummaryInternal(boolean shouldFlush) {
     if (auditLogMapper != null) {
       if (shouldFlush) {
+        if (auditLogMapper != null && consecutiveFlushFailures.get() == 0) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingQueue.isEmpty();
+      }
+      if (hasPending) {
         flushNow();
+      }
+    }
       }
       try {
         Map<String, Object> m = auditLogMapper.summaryStats();
@@ -739,38 +774,118 @@ public class McpAuditManager {
   }
 
   /**
-   * 5 秒 TTL 缓存版按工具聚合统计（在 recordCall / clearAudit / prune 时自动置脏），
-   * 绝不触发 H2 {@code flushNow()}，降低高频看板轮询开销并合并待落库增量。
+   * 零 SQL 增量缓存版按工具聚合统计（在 prune / clear / overflow 时自动置脏并在 5 秒 TTL 内复用），
+   * 绝不触发 H2 {@code flushNow()}，消除活跃调用期间每 5 秒轮询触发全表 GROUP BY 的开销。
    */
   public JsonArray getAuditByToolCached() {
+    if (auditLogMapper == null) {
+      return computeByToolFromList(snapshotMemoryItemsNewestFirst());
+    }
     long nowMs = System.currentTimeMillis();
-    long verBefore;
-    long epochBefore;
-    boolean activeBefore;
     synchronized (stateLock) {
-      if (!byToolDirty
-          && cachedByTool != null
-          && (nowMs - lastByToolSyncMs) < BY_TOOL_CACHE_TTL_MS) {
-        return cachedByTool.deepCopy();
+      if (byToolAccInitialized
+          && (!byToolDirty || (nowMs - lastByToolSyncMs) < BY_TOOL_CACHE_TTL_MS)) {
+        return renderByToolAccLocked(nowMs);
       }
-      verBefore = byToolVersion.get();
-      epochBefore = flushEpoch.get();
-      activeBefore = flushInProgress;
     }
+    refreshByToolFromDbNoFlush();
+    synchronized (stateLock) {
+      if (byToolAccInitialized) {
+        return renderByToolAccLocked(System.currentTimeMillis());
+      }
+    }
+    return computeAuditByToolNoFlush();
+  }
 
-    JsonArray fresh = computeAuditByToolNoFlush();
-    JsonArray safeFresh = fresh == null ? new JsonArray() : fresh;
-    synchronized (stateLock) {
-      if (!activeBefore
-          && !flushInProgress
-          && byToolVersion.get() == verBefore
-          && flushEpoch.get() == epochBefore) {
-        cachedByTool = safeFresh.deepCopy();
-        byToolDirty = false;
-        lastByToolSyncMs = System.currentTimeMillis();
+  private void refreshByToolFromDbNoFlush() {
+    if (auditLogMapper == null) {
+      return;
+    }
+    long epochBefore = flushEpoch.get();
+    boolean activeBefore = flushInProgress;
+    long verBefore = byToolVersion.get();
+    try {
+      List<Map<String, Object>> rows = auditLogMapper.aggregateByTool();
+      if (rows != null) {
+        synchronized (stateLock) {
+          if (activeBefore
+              || flushInProgress
+              || flushEpoch.get() != epochBefore
+              || byToolVersion.get() != verBefore) {
+            byToolDirty = true;
+            return;
+          }
+          byToolAcc.clear();
+          for (Map<String, Object> row : rows) {
+            McpAuditLogEntity.ToolAggregateStats st =
+                McpAuditLogEntity.ToolAggregateStats.fromMap(row);
+            byToolAcc.put(st.getTool(), ToolAccumulator.fromStats(st));
+          }
+          for (McpAuditLogEntity inflight : flushingBatch) {
+            addToByToolAccLocked(inflight);
+          }
+          for (McpAuditLogEntity pending : pendingQueue) {
+            addToByToolAccLocked(pending);
+          }
+          byToolAccInitialized = true;
+          byToolDirty = false;
+          lastByToolSyncMs = System.currentTimeMillis();
+        }
+      }
+    } catch (Throwable e) {
+      if (e instanceof VirtualMachineError) {
+        throw (VirtualMachineError) e;
+      }
+      log.debug("Skipped non-flushing byTool sync from mcp_audit_log: {}", e.getMessage());
+    }
+  }
+
+  private void addToByToolAccLocked(McpAuditLogEntity ent) {
+    if (ent == null) {
+      return;
+    }
+    String toolName =
+        (ent.getTool() == null || ent.getTool().isEmpty()) ? "unknown" : ent.getTool();
+    ToolAccumulator acc = byToolAcc.get(toolName);
+    if (acc == null) {
+      acc = new ToolAccumulator(toolName);
+      byToolAcc.put(toolName, acc);
+    }
+    acc.addEntity(ent);
+  }
+
+  private JsonArray renderByToolAccLocked(long nowMs) {
+    pruneWindowEventsLocked(nowMs);
+    long cutoff = nowMs - RETRY_ALERT_WINDOW_MS;
+    Map<String, Integer> recentFails = new HashMap<String, Integer>();
+    for (RecentCallEvent ev : recentWindowEvents) {
+      if (ev.failed && ev.timestampMs >= cutoff) {
+        recentFails.put(ev.tool, Integer.valueOf(intOrZero(recentFails.get(ev.tool)) + 1));
       }
     }
-    return safeFresh;
+    List<ToolAccumulator> list = new ArrayList<ToolAccumulator>(byToolAcc.values());
+    Collections.sort(
+        list,
+        new Comparator<ToolAccumulator>() {
+          @Override
+          public int compare(ToolAccumulator x, ToolAccumulator y) {
+            int tokCmp = Long.compare(y.totalTokens, x.totalTokens);
+            if (tokCmp != 0) {
+              return tokCmp;
+            }
+            int callCmp = Long.compare(y.calls, x.calls);
+            if (callCmp != 0) {
+              return callCmp;
+            }
+            return x.tool.compareTo(y.tool);
+          }
+        });
+    JsonArray out = new JsonArray();
+    for (ToolAccumulator a : list) {
+      int rf = intOrZero(recentFails.get(a.tool));
+      out.add(a.toJson(rf));
+    }
+    return out;
   }
 
   private JsonArray computeAuditByToolNoFlush() {
@@ -932,7 +1047,15 @@ public class McpAuditManager {
   private JsonArray getAuditByToolInternal(boolean shouldFlush) {
     if (auditLogMapper != null) {
       if (shouldFlush) {
+        if (auditLogMapper != null && consecutiveFlushFailures.get() == 0) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingQueue.isEmpty();
+      }
+      if (hasPending) {
         flushNow();
+      }
+    }
       }
       try {
         List<Map<String, Object>> rows = auditLogMapper.aggregateByTool();
@@ -1017,8 +1140,12 @@ public class McpAuditManager {
         summaryAcc.resetToZero();
         summaryDirty = false;
         lastSummarySyncMs = System.currentTimeMillis();
+        byToolAcc.clear();
+        byToolAccInitialized = true;
+        byToolDirty = false;
+        lastByToolSyncMs = System.currentTimeMillis();
+        byToolVersion.incrementAndGet();
         cachedByTool = null;
-        invalidateByToolCacheLocked();
       }
       insertedSincePrune.set(0);
       consecutiveFlushFailures.set(0);
@@ -1167,7 +1294,15 @@ public class McpAuditManager {
       sf.cancel(false);
       this.scheduledFlushFuture = null;
     }
-    flushNow();
+    if (auditLogMapper != null && consecutiveFlushFailures.get() == 0) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingQueue.isEmpty();
+      }
+      if (hasPending) {
+        flushNow();
+      }
+    }
     flushExecutor.shutdown();
     try {
       if (!flushExecutor.awaitTermination(2L, TimeUnit.SECONDS)) {
@@ -1205,7 +1340,15 @@ public class McpAuditManager {
                 new Runnable() {
                   @Override
                   public void run() {
-                    flushNow();
+                    if (auditLogMapper != null && consecutiveFlushFailures.get() == 0) {
+      boolean hasPending;
+      synchronized (stateLock) {
+        hasPending = !pendingQueue.isEmpty();
+      }
+      if (hasPending) {
+        flushNow();
+      }
+    }
                   }
                 },
                 Math.max(10L, delayMs),
@@ -2056,6 +2199,103 @@ public class McpAuditManager {
           "maxMs", maxMs,
           "cacheHits", cacheHits,
           "lastCalledAt", lastCalledAt);
+    }
+  }
+
+  private static final class ToolAccumulator {
+    final String tool;
+    long calls = 0L;
+    long okCount = 0L;
+    long softFailCount = 0L;
+    long errorCount = 0L;
+    long truncatedCount = 0L;
+    long fallbackCount = 0L;
+    long totalResponseChars = 0L;
+    long totalTokens = 0L;
+    long sumMs = 0L;
+    long maxMs = 0L;
+    long cacheHits = 0L;
+    String lastCalledAt = "";
+
+    ToolAccumulator(String tool) {
+      this.tool = tool;
+    }
+
+    static ToolAccumulator fromStats(McpAuditLogEntity.ToolAggregateStats st) {
+      ToolAccumulator a = new ToolAccumulator(st.getTool());
+      a.calls = st.getCalls();
+      a.okCount = st.getOkCount();
+      a.softFailCount = st.getSoftFailCount();
+      a.errorCount = st.getErrorCount();
+      a.truncatedCount = st.getTruncatedCount();
+      a.fallbackCount = st.getFallbackCount();
+      a.totalResponseChars = st.getTotalResponseChars();
+      a.totalTokens = st.getTotalTokens();
+      a.sumMs = st.getCalls() > 0L ? Math.round(st.getAvgMs() * st.getCalls()) : 0L;
+      a.maxMs = st.getMaxMs();
+      a.cacheHits = st.getCacheHits();
+      a.lastCalledAt = st.getLastCalledAt() == null ? "" : st.getLastCalledAt();
+      return a;
+    }
+
+    void addEntity(McpAuditLogEntity ent) {
+      calls++;
+      String st = normalizeStatus(ent.getStatus(), ent.getOk());
+      if ("ok".equals(st)) {
+        okCount++;
+      } else if ("soft_fail".equals(st)) {
+        softFailCount++;
+      } else {
+        errorCount++;
+      }
+      if (Boolean.TRUE.equals(ent.getTruncated())) {
+        truncatedCount++;
+      }
+      if (Boolean.TRUE.equals(ent.getFallbackUsed())) {
+        fallbackCount++;
+      }
+      if (ent.getResponseChars() != null && ent.getResponseChars().intValue() > 0) {
+        totalResponseChars += ent.getResponseChars().intValue();
+      }
+      if (ent.getApproxTokens() != null && ent.getApproxTokens().intValue() > 0) {
+        totalTokens += ent.getApproxTokens().intValue();
+      }
+      long ms = ent.getMs() == null ? 0L : Math.max(0L, ent.getMs().longValue());
+      sumMs += ms;
+      if (ms > maxMs) {
+        maxMs = ms;
+      }
+      if (Boolean.TRUE.equals(ent.getCacheHit())) {
+        cacheHits++;
+      }
+      String createdAt = ent.getCreatedAt();
+      if (createdAt != null
+          && !createdAt.isEmpty()
+          && (lastCalledAt.isEmpty() || createdAt.compareTo(lastCalledAt) >= 0)) {
+        lastCalledAt = createdAt;
+      }
+    }
+
+    JsonObject toJson(int recentFails) {
+      double avgChars = calls == 0L ? 0.0d : Math.round((totalResponseChars * 100.0d) / calls) / 100.0d;
+      double avgMs = calls == 0L ? 0.0d : Math.round((sumMs * 100.0d) / calls) / 100.0d;
+      boolean alert = isRetryAlert(recentFails, calls, softFailCount, errorCount);
+      return jo(
+          "tool", tool,
+          "calls", calls,
+          "okCount", okCount,
+          "softFailCount", softFailCount,
+          "errorCount", errorCount,
+          "truncatedCount", truncatedCount,
+          "fallbackCount", fallbackCount,
+          "totalResponseChars", totalResponseChars,
+          "totalTokens", totalTokens,
+          "avgResponseChars", avgChars,
+          "avgMs", avgMs,
+          "maxMs", maxMs,
+          "cacheHits", cacheHits,
+          "lastCalledAt", lastCalledAt,
+          "retryAlert", alert);
     }
   }
 

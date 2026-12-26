@@ -485,27 +485,27 @@ class McpSecurityAuditBudgetFixTest {
         assertEquals(2, second.size());
         assertEquals(1, aggCalls.get());
 
-        // recordCall marks cache dirty & includes pending entry WITHOUT forcing flushNow()
+        // recordCall updates incremental byToolAcc in O(1) WITHOUT forcing flushNow() or DB GROUP BY!
         mgr.recordCall(sampleEntity("list_services", "ok", 30L));
         assertEquals(1, mgr.getPendingQueueSize());
         JsonArray afterRecord = mgr.getAuditByToolCached();
         assertEquals(1, mgr.getPendingQueueSize(), "getAuditByToolCached must NOT flush pendingQueue");
-        assertEquals(2, aggCalls.get());
+        assertEquals(1, aggCalls.get(), "Incremental byToolAcc must serve active writes with ZERO extra DB GROUP BY");
         long listCalls = findToolCalls(afterRecord, "list_services");
-        assertEquals(2L, listCalls, "Cached byTool must merge pending unflushed call");
+        assertEquals(2L, listCalls, "Cached byTool must include pending unflushed call");
 
-        // Next call within TTL uses cache again
+        // Next call within TTL uses incremental cache again
         mgr.getAuditByToolCached();
-        assertEquals(2, aggCalls.get());
+        assertEquals(1, aggCalls.get());
 
-        // clearAudit invalidates cache and keeps localSeqGenerator monotonic
+        // clearAudit resets incremental cache in memory and keeps localSeqGenerator monotonic
         JsonArray ringBeforeClear = mgr.getRecentAuditArray(10);
         long seqBeforeClear =
             ringBeforeClear.get(ringBeforeClear.size() - 1).getAsJsonObject().get("seq").getAsLong();
         mgr.clearAudit();
         JsonArray afterClear = mgr.getAuditByToolCached();
         assertEquals(0, afterClear.size());
-        assertEquals(3, aggCalls.get());
+        assertEquals(1, aggCalls.get(), "clearAudit resets byToolAcc directly without extra DB GROUP BY");
 
         mgr.recordCall(sampleEntity("list_batches", "ok", 11L));
         long seqAfterClear =

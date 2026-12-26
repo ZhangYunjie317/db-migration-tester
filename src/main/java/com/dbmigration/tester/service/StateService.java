@@ -873,6 +873,39 @@ public class StateService {
   }
 
   /**
+   * 供 MCP analyze_failed_cases 使用的 SQL 下推查询：仅返回每个用例最新且未通过（passed=FALSE 或 NULL）的摘要，
+   * 跳过全部已通过用例，且返回包装对象（空结果不为 null，防止上层误判并回退全表扫描）。
+   */
+  public JsonObject queryLatestFailedRunsForMcp(String service) {
+    ensureRunIndexMetaBackfilled();
+    String cleanService = trimToNull(service);
+    List<TestRunEntity> entities = testRunMapper.findLatestFailedSummaryPerCase(cleanService);
+    JsonArray items = new JsonArray();
+    if (entities != null) {
+      for (TestRunEntity entity : entities) {
+        if (entity != null && entity.getSummaryJson() != null && !entity.getSummaryJson().isEmpty()) {
+          items.add(parse(entity.getSummaryJson()));
+        }
+      }
+    }
+    return jo("items", items);
+  }
+
+  /**
+   * 供 MCP export_test_report 使用的轻量 ID 存在性检查（返回包装对象，真实结果恒非 null，避免空匹配时触发全表扫描）。
+   */
+  public JsonObject checkExistingRunIds(Collection<String> ids) {
+    Set<String> found = findExistingRunIds(ids);
+    JsonArray arrIds = new JsonArray();
+    if (found != null) {
+      for (String idVal : found) {
+        arrIds.add(idVal);
+      }
+    }
+    return jo("ids", arrIds);
+  }
+
+  /**
    * 供 MCP get_test_results 复用的 SQL 下推过滤、聚合与分页查询（按 seq 倒序）。
    * - summaryOnly=true: 直接在 SQL 层按 status/passed 聚合统计，返回 total/passedCount/emptyCount/reviewCount/failedCount/statusCounts/nextHint
    * - summaryOnly=false: 直接在 SQL 层 COUNT + LIMIT/OFFSET 分页，返回 total/offset/limit/hasMore/items（原始 summary JSON 对象）

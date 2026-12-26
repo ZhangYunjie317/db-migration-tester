@@ -34,6 +34,8 @@ public interface TestRunMapper {
 
   List<TestRunEntity> findLatestSummaryPerCaseByService(@Param("service") String service);
 
+  List<TestRunEntity> findLatestFailedSummaryPerCase(@Param("service") String service);
+
   List<TestRunEntity> findRunsMissingIndexMeta(@Param("limit") int limit);
 
   int updateIndexMeta(

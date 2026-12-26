@@ -194,26 +194,40 @@ final class McpCaseParamTools {
     page.addProperty("hasMore", actualOffset + pageSlice.size() < total);
     page.addProperty("nextHint", nextHint);
 
+    boolean isCompact = "compact".equals(format);
     List<JsonObject> summarizedItems = new ArrayList<JsonObject>(pageSlice.size());
     for (JsonObject x : pageSlice) {
       String oldScript = s(x, "oldScript");
       String newScript = s(x, "newScript");
       Set<String> paramNames = myBatisSqlRenderer.extractParamNames(oldScript + " " + newScript);
-      summarizedItems.add(
-          jo(
-              "caseId", s(x, "id"),
-              "name", s(x, "name"),
-              "service", s(x, "service"),
-              "path", s(x, "path"),
-              "status", s(x, "status"),
-              "pending", b(x, "pending"),
-              "origin", s(x, "origin"),
-              "kind", McpMetadataInspector.safeSqlKind(oldScript, newScript),
-              "tables", McpMetadataInspector.extractTables(oldScript, newScript),
-              "params", paramNames));
+      if (isCompact) {
+        // compact format does not include tables — skip expensive JSqlParser table extraction
+        summarizedItems.add(
+            jo(
+                "caseId", s(x, "id"),
+                "name", s(x, "name"),
+                "service", s(x, "service"),
+                "status", s(x, "status"),
+                "pending", b(x, "pending"),
+                "kind", McpMetadataInspector.safeSqlKind(oldScript, newScript),
+                "paramCount", paramNames.size()));
+      } else {
+        summarizedItems.add(
+            jo(
+                "caseId", s(x, "id"),
+                "name", s(x, "name"),
+                "service", s(x, "service"),
+                "path", s(x, "path"),
+                "status", s(x, "status"),
+                "pending", b(x, "pending"),
+                "origin", s(x, "origin"),
+                "kind", McpMetadataInspector.safeSqlKind(oldScript, newScript),
+                "tables", McpMetadataInspector.extractTables(oldScript, newScript),
+                "params", paramNames));
+      }
     }
 
-    if ("compact".equals(format)) {
+    if (isCompact) {
       return McpWorkflowHelpers.buildCompactCasesResponse(page, summarizedItems);
     }
 
@@ -777,6 +791,7 @@ final class McpCaseParamTools {
 
   JsonObject handleValidateTestParameters(final JsonObject q, final long deadlineMs)
       throws Exception {
+    McpExecutionTools.validateCompareOptionsShape(q);
     if (q.has("items") && !q.get("items").isJsonNull()) {
       require(q.get("items").isJsonArray(), "items 必须为数组");
       JsonArray items = arr(q, "items");
@@ -865,6 +880,8 @@ final class McpCaseParamTools {
                         return single;
                       } finally {
                         boolean valid = single != null && b(single, "valid");
+                        boolean draftSaved = single != null && b(single, "draftSaved");
+                        String label = valid ? "valid" : (draftSaved ? "saved" : "invalid");
                         McpExecutionTools.reportBatchProgressOnce(
                             progressListener,
                             progressLock,
@@ -875,7 +892,7 @@ final class McpCaseParamTools {
                             total,
                             "参数验证完成",
                             itemCid,
-                            valid ? "valid" : "invalid");
+                            label);
                       }
                     }
                   }));
@@ -894,6 +911,7 @@ final class McpCaseParamTools {
       JsonArray passedCaseIds = new JsonArray();
       JsonArray deferred = new JsonArray();
       int validCount = 0;
+      int draftSavedCount = 0;
       int readyCount = 0;
       boolean timedOut = false;
 
@@ -1026,15 +1044,19 @@ final class McpCaseParamTools {
             }
           }
           boolean itemValid = b(res, "valid");
+          boolean itemDraftSaved = b(res, "draftSaved");
           if (itemValid) {
             validCount++;
+          } else if (itemDraftSaved) {
+            draftSavedCount++;
           }
           if (b(res, "readyToRun")) {
             readyCount++;
           }
           boolean itemRunPass =
               !res.has("run") || McpWorkflowHelpers.isPassStatus(s(obj(res, "run"), "status"));
-          if (onlyNonPass && itemValid && itemRunPass && !b(res, "deferred")) {
+          boolean itemSucceeded = (itemValid && itemRunPass) || itemDraftSaved;
+          if (onlyNonPass && itemSucceeded && !b(res, "deferred")) {
             passedCaseIds.add(McpExecutionTools.firstNonEmpty(s(res, "caseId"), itemIds.get(i)));
           } else {
             results.add(res);
@@ -1051,6 +1073,9 @@ final class McpCaseParamTools {
               "validCount", validCount,
               "readyCount", readyCount,
               "results", results);
+      if (draftSavedCount > 0) {
+        out.addProperty("draftSavedCount", draftSavedCount);
+      }
       if (passedCaseIds.size() > 0) {
         out.add("passedCaseIds", passedCaseIds);
         out.addProperty("omittedPassCount", passedCaseIds.size());
@@ -1101,6 +1126,7 @@ final class McpCaseParamTools {
     String draftId = s(draft, "id");
     return jo(
         "draftId", draftId,
+        "draftSaved", true,
         "status", "待验证",
         "pending", true,
         "readyToRun", false,

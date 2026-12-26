@@ -135,6 +135,24 @@
         ORDER BY r.seq DESC
     </select>
 
+    <select id="findLatestFailedSummaryPerCase" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT r.id, r.seq, r.case_id, r.batch_id, r.summary_json, r.created_at, r.service, r.status, r.passed
+        FROM test_runs r
+        INNER JOIN (
+            SELECT case_id, MAX(seq) AS max_seq
+            FROM test_runs
+            WHERE case_id IS NOT NULL AND case_id &lt;&gt; ''
+            GROUP BY case_id
+        ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
+        <where>
+            AND (r.passed IS NULL OR r.passed = FALSE)
+            <if test="service != null and service != ''">
+                AND LOWER(COALESCE(r.service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+            </if>
+        </where>
+        ORDER BY r.seq DESC
+    </select>
+
     <select id="findRunsMissingIndexMeta" resultType="com.dbmigration.tester.model.TestRunEntity">
         SELECT id, summary_json
         FROM test_runs

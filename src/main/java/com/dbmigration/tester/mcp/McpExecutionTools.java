@@ -883,6 +883,15 @@ final class McpExecutionTools {
         if (compareOptionsSupplied) {
           applyCompareOptions(updated, q);
         }
+        if (passed
+            && b(updated, "pending")
+            && (paramsOverridden || !StateService.needsParameters(updated))) {
+          updated.addProperty("pending", false);
+          updated.addProperty("status", "参数已就绪");
+          if (s(updated, "review").startsWith("待 DevAgent")) {
+            updated.remove("review");
+          }
+        }
         stateService.updateCaseParams(baseCase, updated);
         savedUpdatedAt = s(updated, "updatedAt");
       }
@@ -1264,7 +1273,12 @@ final class McpExecutionTools {
       summary.addProperty("inferredKeys", inferredKeys);
     }
 
-    if (saveOnPass && hasOverride && "测试通过".equals(s(summary, "status"))) {
+    boolean compareOptionsSupplied = hasExplicitCompareOptions(q);
+    boolean canSaveInferredKeys =
+        !inferredKeys.isEmpty() && s(baseCase, "keys").trim().isEmpty();
+    if (saveOnPass
+        && (hasOverride || compareOptionsSupplied || canSaveInferredKeys)
+        && "测试通过".equals(s(summary, "status"))) {
       JsonArray savedFields = new JsonArray();
       String savedUpdatedAt = "";
       synchronized (caseValidateLock) {
@@ -1289,9 +1303,13 @@ final class McpExecutionTools {
           updated.addProperty("newVerify", s(q, "newVerify"));
           savedFields.add("newVerify");
         }
-        if (keysOverridden || (!inferredKeys.isEmpty() && s(baseCase, "keys").trim().isEmpty())) {
+        if (keysOverridden || canSaveInferredKeys) {
           updated.addProperty("keys", s(c, "keys").trim());
           savedFields.add("keys");
+        }
+        if (compareOptionsSupplied) {
+          applyCompareOptions(updated, q);
+          savedFields.add("compareOptions");
         }
         stateService.updateCaseParams(baseCase, updated);
         savedUpdatedAt = s(updated, "updatedAt");
@@ -1327,7 +1345,7 @@ final class McpExecutionTools {
           !s(draft, "oldScript").trim().isEmpty() && !s(draft, "newScript").trim().isEmpty(),
           "缺少 SQL，请在网页保存两端脚本");
       for (String field : new String[] {"oldScript", "newScript"}) {
-        String sql = myBatisSqlRenderer.render(s(draft, field), obj(draft, "params")).sql;
+        String sql = myBatisSqlRenderer.render(s(draft, field), obj(draft, "params"), false).sql;
         require(!"SELECT".equals(SqlClassifier.kind(sql)), "仅用于增删改 SQL（两端脚本均须为非 SELECT 写语句）");
       }
       draft.addProperty("status", "待网页确认写入");
@@ -1570,6 +1588,18 @@ final class McpExecutionTools {
       return scoped;
     }
     if (latestPerCase) {
+      // Primary SQL pushdown: filters passed=FALSE and service directly in H2 without full-table fallback on empty result
+      JsonObject pushedFailed = stateService.queryLatestFailedRunsForMcp(service);
+      if (pushedFailed != null && pushedFailed.has("items") && pushedFailed.get("items").isJsonArray()) {
+        JsonArray rawArr = arr(pushedFailed, "items");
+        List<JsonObject> pushedList = new ArrayList<JsonObject>(rawArr.size());
+        for (JsonElement el : rawArr) {
+          if (el != null && el.isJsonObject()) {
+            pushedList.add(el.getAsJsonObject());
+          }
+        }
+        return pushedList;
+      }
       if (service != null && !service.isEmpty()) {
         List<JsonObject> bySvc = stateService.listLatestRunSummariesPerCaseByService(service);
         if (bySvc != null && !bySvc.isEmpty()) {
