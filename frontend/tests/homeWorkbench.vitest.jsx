@@ -435,6 +435,62 @@ describe('首页工作台与弹窗全量优化测试', () => {
     expect(onToast).toHaveBeenCalledWith('暂无可复制的日志', 'warn');
   });
 
+  it('TaskLogsModal 统一 PSQLException 警告+/错误计数、展示 100 行缓冲提示并支持复制筛选结果与闭环按钮', async () => {
+    const user = userEvent.setup();
+    const execSpy = mockHttpNoClipboard(true);
+    const onToast = vi.fn();
+    const onShowBatch = vi.fn();
+    const onClose = vi.fn();
+
+    const logs100 = [
+      ...Array.from({ length: 98 }, (_, i) => `2026-12-26 12:00:00  [INFO] ok-${i}`),
+      '2026-12-26 12:00:01  org.postgresql.util.PSQLException: column missing',
+      '2026-12-26 12:00:02  [WARN] minor precision diff',
+    ];
+
+    renderWithConfirm(
+      <ModalDialog open customChrome onClose={onClose}>
+        <TaskLogsModal
+          taskId="t-exec-100"
+          initialTask={{
+            id: 't-exec-100',
+            type: '执行',
+            name: '执行批次 #100',
+            state: '完成',
+            count: 20,
+            total: 20,
+            passed: 18,
+            failed: 1,
+            review: 1,
+          }}
+          initialLog={logs100}
+          onShowBatch={onShowBatch}
+          onToast={onToast}
+        />
+      </ModalDialog>,
+    );
+
+    // 100 行上限提示胶囊可见
+    expect(screen.getByText('仅保留最近 100 条')).toBeInTheDocument();
+
+    // 警告+ (2) 必须同时包含 PSQLException 和 WARN
+    const warnRadio = screen.getByRole('radio', { name: '警告+ (2)' });
+    await user.click(warnRadio);
+    expect(screen.getByText(/PSQLException/)).toBeInTheDocument();
+    expect(screen.getByText(/minor precision diff/)).toBeInTheDocument();
+    expect(screen.getByText('显示 2 / 100 行')).toBeInTheDocument();
+
+    // 筛选态下复制按钮明确提示「复制筛选 (2行)」
+    await user.click(screen.getByRole('button', { name: '复制筛选 (2行)' }));
+    expect(execSpy).toHaveBeenCalledWith('copy');
+    expect(onToast).toHaveBeenCalledWith('已复制当前筛选的 2 行日志', 'success');
+
+    // Footer 闭环按钮：直接跳转批次报告并关闭弹窗
+    await user.click(screen.getByRole('button', { name: '查看批次报告 (20)' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onShowBatch).toHaveBeenCalledWith('t-exec-100');
+  });
+
   it('RunDetailModal 覆盖单元格弹窗 Esc 独立关闭/Portal/动画类、CompareTable sticky-key-col、HTTP 复制、DML 回滚报错与对齐竞态', async () => {
     const user = userEvent.setup();
     const execSpy = mockHttpNoClipboard(true);

@@ -11,6 +11,7 @@ export function ConfirmProvider({ children }) {
     open: false,
     title: '',
     targetText: '',
+    warningNotice: '',
     safetyNotice: '',
     description: '',
     confirmText: '确认',
@@ -54,6 +55,7 @@ export function ConfirmProvider({ children }) {
         open: true,
         title: config.title || '请确认操作',
         targetText: config.targetText || '',
+        warningNotice: config.warningNotice || '',
         safetyNotice: config.safetyNotice || '',
         description: config.description || '',
         confirmText: config.confirmText || '确认',
@@ -77,11 +79,11 @@ export function ConfirmProvider({ children }) {
       >
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="confirm-overlay-anim fixed inset-0 z-[90] bg-[#0a1c34]/50 backdrop-blur-[2px]" />
-          <AlertDialog.Content className="confirm-content-anim fixed left-1/2 top-1/2 z-[95] w-[min(450px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[10px] border border-[#cbd7e2] bg-white p-5 text-[#132a3e] shadow-ui-modal outline-none">
-            <div className="flex items-start gap-3">
+          <AlertDialog.Content className="confirm-content-anim fixed left-1/2 top-1/2 z-[95] w-[min(490px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-[12px] border border-[#cbd7e2] bg-white p-5 text-[#132a3e] shadow-ui-modal outline-none space-y-3">
+            <div className="flex items-center gap-3">
               <div
                 className={cn(
-                  'w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5',
+                  'w-9 h-9 rounded-lg flex items-center justify-center shrink-0',
                   isDanger
                     ? 'bg-[#feeceb] text-[#dc2626]'
                     : isWarning
@@ -97,34 +99,42 @@ export function ConfirmProvider({ children }) {
                   <HelpCircle className="h-4 w-4" />
                 )}
               </div>
-              <div className="min-w-0 flex-1">
-                <AlertDialog.Title className="m-0 text-[15px] font-semibold text-[#132a3e] leading-snug">
-                  {state.title}
-                </AlertDialog.Title>
-                {state.targetText ? (
-                  <div className="mt-2 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all whitespace-pre-wrap">
-                    {state.targetText}
-                  </div>
-                ) : null}
-                {state.safetyNotice ? (
-                  <div className="mt-2.5 rounded-[6px] border border-[#bce8e2] bg-[#eefaf8] px-2.5 py-1.5 text-xs text-[#0b5c55] flex items-start gap-1.5 leading-relaxed">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#006e68]" />
-                    <span>{state.safetyNotice}</span>
-                  </div>
-                ) : null}
-                {state.description ? (
-                  <AlertDialog.Description className="mt-1.5 mb-0 text-[13px] text-[#4f667a] leading-relaxed whitespace-pre-wrap">
-                    {state.description}
-                  </AlertDialog.Description>
-                ) : (
-                  <AlertDialog.Description className="sr-only">
-                    {state.targetText || state.title || '请确认操作'}
-                  </AlertDialog.Description>
-                )}
-              </div>
+              <AlertDialog.Title className="m-0 text-[15px] font-semibold text-[#132a3e] leading-snug min-w-0 flex-1">
+                {state.title}
+              </AlertDialog.Title>
             </div>
 
-            <div className="mt-5 flex items-center justify-end gap-2">
+            {state.targetText ? (
+              <div className="px-3 py-2 rounded-[7px] bg-[#f4f8fa] border border-[#dce6ee] text-xs font-mono text-[#1c3a50] break-all whitespace-pre-wrap leading-relaxed">
+                {state.targetText}
+              </div>
+            ) : null}
+
+            {state.warningNotice ? (
+              <div className="rounded-[7px] border border-[#f5d08a] bg-[#fffbeb] px-3 py-2 text-xs text-[#92400e] flex items-start gap-2 leading-relaxed whitespace-pre-wrap">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#d97706]" />
+                <span className="min-w-0 flex-1">{state.warningNotice}</span>
+              </div>
+            ) : null}
+
+            {state.safetyNotice ? (
+              <div className="rounded-[7px] border border-[#bce8e2] bg-[#eefaf8] px-3 py-2 text-xs text-[#0b5c55] flex items-start gap-2 leading-relaxed whitespace-pre-wrap">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#006e68]" />
+                <span className="min-w-0 flex-1">{state.safetyNotice}</span>
+              </div>
+            ) : null}
+
+            {state.description ? (
+              <AlertDialog.Description className="m-0 text-[13px] text-[#4f667a] leading-relaxed whitespace-pre-wrap">
+                {state.description}
+              </AlertDialog.Description>
+            ) : (
+              <AlertDialog.Description className="sr-only">
+                {state.targetText || state.title || '请确认操作'}
+              </AlertDialog.Description>
+            )}
+
+            <div className="pt-1 flex items-center justify-end gap-2">
               <AlertDialog.Cancel asChild>
                 <Button variant="outline" size="sm" onClick={() => settle(false)}>
                   {state.cancelText}

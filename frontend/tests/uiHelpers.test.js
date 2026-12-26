@@ -25,6 +25,10 @@ test('getBadgeVariant 正确映射已开启及状态徽章语义', () => {
   assert.equal(getBadgeVariant('已关闭'), '');
   assert.equal(getBadgeVariant('数据差异'), 'warning');
   assert.equal(getBadgeVariant('测试失败'), 'fail');
+  assert.equal(getBadgeVariant('运行中'), 'running');
+  assert.equal(getBadgeVariant('排队中'), 'queued');
+  assert.equal(getBadgeVariant('取消中'), 'warning');
+  assert.equal(getBadgeVariant('已中止'), 'warning');
   assert.equal(getBadgeVariant(null), '');
 });
 
@@ -175,8 +179,15 @@ test('buildTasksSnapshotKey 仅对核心字段生成稳定摘要', () => {
       count: 4,
     },
   ];
+  const d = [
+    {
+      ...a[0],
+      empty: 2,
+    },
+  ];
   assert.equal(buildTasksSnapshotKey(a), buildTasksSnapshotKey(b));
   assert.notEqual(buildTasksSnapshotKey(a), buildTasksSnapshotKey(c));
+  assert.notEqual(buildTasksSnapshotKey(a), buildTasksSnapshotKey(d));
   assert.equal(buildTasksSnapshotKey([]), '');
 });
 

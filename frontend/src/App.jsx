@@ -422,13 +422,13 @@ function AppContent() {
 
   const runAction = useCallback(
     async (key, fn) => {
-      if (key && runningActionsRef.current.has(key)) return;
+      if (key && runningActionsRef.current.has(key)) return undefined;
       if (key) {
         runningActionsRef.current.add(key);
         setBusyKey(key);
       }
       try {
-        await fn();
+        return await fn();
       } catch (e) {
         const msg = e?.message || String(e);
         if (modalOpenRef.current) {
@@ -436,6 +436,7 @@ function AppContent() {
         } else {
           setNotice(msg, 'error');
         }
+        return false;
       } finally {
         if (key) {
           runningActionsRef.current.delete(key);
@@ -1001,23 +1002,57 @@ function AppContent() {
     [navigate],
   );
 
+  const buildTaskTargetText = useCallback((targetTask) => {
+    if (!targetTask) return '';
+    let metaLine = '';
+    if (targetTask.type === '扫描') {
+      const serviceNames = Array.isArray(targetTask.services)
+        ? targetTask.services.filter(Boolean)
+        : [];
+      metaLine = [
+        serviceNames.length ? `服务：${serviceNames.join('、')}` : '',
+        `进度 ${targetTask.count ?? 0}/${targetTask.total || '—'} 文件`,
+        targetTask.found !== undefined ? `识别 ${targetTask.found} 项` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    } else if (targetTask.type === '执行') {
+      metaLine = [
+        `进度 ${targetTask.count ?? 0}/${targetTask.total || '—'} 条用例`,
+        `通过 ${targetTask.passed || 0} / 失败 ${targetTask.failed || 0} / 待核查 ${targetTask.review || 0}`,
+      ].join(' · ');
+    } else {
+      metaLine = [
+        `进度 ${targetTask.count ?? 0}/${targetTask.total || '—'} 条用例`,
+        `已处理 ${targetTask.found ?? 0} 项`,
+        `待补充 ${targetTask.pending || 0}`,
+      ].join(' · ');
+    }
+    return [targetTask.name || '', metaLine].filter(Boolean).join('\n');
+  }, []);
+
   const handleJobStop = useCallback(
     (id) =>
       runAction(`stop:${id}`, async () => {
         const targetTask = (tasksRef.current || []).find((t) => t.id === id);
         const isScan = targetTask?.type === '扫描';
-        const progressDesc = targetTask?.total
-          ? `当前进度 ${targetTask.count || 0}/${targetTask.total}${isScan ? ' 个文件' : ''}。`
-          : '';
+        const isExec = targetTask?.type === '执行';
         const ok = await confirm({
-          title: isScan ? '确认取消正在运行的扫描任务？' : '确认取消正在运行的任务？',
-          targetText: targetTask?.name || '',
-          safetyNotice: isScan
-            ? '安全说明：扫描仅读取 Git 只读快照，取消不会影响本地 Git 仓库；已完成文件的扫描结果将被保留，后续可点击「继续任务」从断点续扫。'
+          title: isScan
+            ? '确认取消正在运行的扫描任务？'
+            : isExec
+              ? '确认取消正在运行的批量执行？'
+              : '确认取消参数生成任务？',
+          targetText: buildTaskTargetText(targetTask),
+          warningNotice: isExec
+            ? '不可续跑提醒：为防止写库 SQL 被重复重放，取消后该执行批次不支持断点续跑；未执行的用例需前往 SQL 测试页重新发起。'
             : '',
-          description: isScan
-            ? `${progressDesc}取消后将在当前文件解析完成后安全停止。`
-            : `${progressDesc}取消后将在当前文件或数据库操作结束后安全停止，已完成的部分结果仍会保留。`,
+          safetyNotice: isScan
+            ? '安全说明：扫描仅读取 Git 只读快照，取消不会影响本地 Git 仓库；已完成文件的扫描结果将被保留，后续可点击「断点续扫」继续。'
+            : isExec
+              ? '安全说明：将在当前并发 SQL 语句结束后安全停止，已完成用例的比对记录会完整保留在当前批次中。'
+              : '安全说明：已完成采样的用例参数将被保留，后续可点击「继续补参」从断点继续生成。',
+          description: '',
           confirmText: isScan ? '确认取消扫描' : '确认取消任务',
           cancelText: '继续运行',
           variant: 'warning',
@@ -1028,7 +1063,7 @@ function AppContent() {
         pushToast('已请求取消任务，当前步骤结束后安全停止。', 'warning');
         return true;
       }),
-    [confirm, runAction, poll, pushToast],
+    [confirm, runAction, poll, pushToast, buildTaskTargetText],
   );
 
   const handleJobResults = useCallback(
@@ -1050,79 +1085,35 @@ function AppContent() {
     [runAction],
   );
 
-  const handleJobLogs = useCallback(
-    (id) =>
-      runAction(`logs:${id}`, async () => {
-        const res = await api('logs', { id });
-        openModal(
-          <TaskLogsModal
-            key={`logs-${id}`}
-            taskId={id}
-            initialTask={res.task}
-            initialLog={res.log || []}
-            onStop={handleJobStop}
-            onResults={handleJobResults}
-            onToast={pushToast}
-          />,
-          { customChrome: true },
-        );
-      }),
-    [runAction, openModal, handleJobStop, handleJobResults, pushToast],
-  );
-
   const handleJobResume = useCallback(
     (id) =>
       runAction(`resume:${id}`, async () => {
+        const targetTask = (tasksRef.current || []).find((t) => t.id === id);
+        if (targetTask && /失败/.test(targetTask.state || '')) {
+          const remaining = targetTask.total
+            ? Math.max(0, targetTask.total - (targetTask.count || 0))
+            : 0;
+          const ok = await confirm({
+            title: '确认从断点继续失败任务？',
+            targetText: [
+              buildTaskTargetText(targetTask),
+              targetTask.error ? `上次失败原因：${targetTask.error}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            safetyNotice: `将跳过已完成的 ${targetTask.count ?? 0} 项，从断点继续处理剩余 ${remaining} 项。请先确认上述异常原因已修复，以免重复失败。`,
+            confirmText: '确认断点续跑',
+            cancelText: '取消',
+            variant: 'primary',
+          });
+          if (!ok) return false;
+        }
         await api('resume', { id });
         await poll();
         pushToast('已从断点恢复任务执行。', 'success');
+        return true;
       }),
-    [runAction, poll, pushToast],
-  );
-
-  const handleJobDelete = useCallback(
-    (id) =>
-      runAction(`deleteTask:${id}`, async () => {
-        const targetTask = (tasksRef.current || []).find((t) => t.id === id);
-        const isScan = targetTask?.type === '扫描';
-        const isCurrentScanResult = isScan && activeScanTaskIdRef.current === id;
-        const serviceNames = Array.isArray(targetTask?.services)
-          ? targetTask.services.filter(Boolean)
-          : [];
-        const targetMetaLine = [
-          serviceNames.length ? `服务：${serviceNames.join('、')}` : '',
-          targetTask?.found !== undefined ? `识别 ${targetTask.found} 项` : '',
-        ]
-          .filter(Boolean)
-          .join(' · ');
-        const targetText = [targetTask?.name || '', targetMetaLine]
-          .filter(Boolean)
-          .join('\n');
-        const ok = await confirm({
-          title: isScan ? '确认删除此扫描任务记录？' : '确认删除此任务记录？',
-          targetText,
-          safetyNotice: isScan
-            ? '安全说明：仅清理该扫描任务记录及未导入的临时快照结果，不会影响本地代码仓库、已导入的测试用例或历史执行报告。'
-            : '安全说明：仅清理任务记录及运行日志，不影响已导入的测试用例或历史执行报告。',
-          description: isCurrentScanResult
-            ? '注意：「变更结果与导入」当前正展示此扫描批次的数据，删除后将自动清空当前视图以防误导入失效结果。'
-            : '',
-          confirmText: '确认删除',
-          cancelText: '取消',
-          variant: 'danger',
-        });
-        if (!ok) return;
-        await api('task/delete', { id });
-        const nextJobs = sortJobsDesc(await api('tasks'));
-        setTasks(nextJobs);
-        if (activeScanTaskIdRef.current === id) {
-          setActiveScanTaskId('');
-          setScanResult([]);
-          setScanChanges([]);
-        }
-        pushToast('任务记录已删除。', 'info');
-      }),
-    [confirm, runAction, pushToast],
+    [confirm, runAction, poll, pushToast, buildTaskTargetText],
   );
 
   const handleShowBatch = useCallback(
@@ -1135,6 +1126,110 @@ function AppContent() {
       navigate('runs');
     },
     [navigate],
+  );
+
+  const handleJobLogs = useCallback(
+    (id) =>
+      runAction(`logs:${id}`, async () => {
+        const res = await api('logs', { id });
+        openModal(
+          <TaskLogsModal
+            key={`logs-${id}`}
+            taskId={id}
+            initialTask={res.task}
+            initialLog={res.log || []}
+            onStop={handleJobStop}
+            onResume={handleJobResume}
+            onResults={handleJobResults}
+            onShowBatch={handleShowBatch}
+            onGoCases={() => handleHomeNavigate('cases')}
+            onGoPendingCases={handleOpenPendingCases}
+            onToast={pushToast}
+          />,
+          { customChrome: true },
+        );
+      }),
+    [
+      runAction,
+      openModal,
+      handleJobStop,
+      handleJobResume,
+      handleJobResults,
+      handleShowBatch,
+      handleHomeNavigate,
+      handleOpenPendingCases,
+      pushToast,
+    ],
+  );
+
+  const handleJobDelete = useCallback(
+    (id) =>
+      runAction(`deleteTask:${id}`, async () => {
+        const targetTask = (tasksRef.current || []).find((t) => t.id === id);
+        const isScan = targetTask?.type === '扫描';
+        const isCurrentScanResult = isScan && activeScanTaskIdRef.current === id;
+        const ok = await confirm({
+          title: isScan ? '确认删除此扫描任务记录？' : '确认删除此任务记录？',
+          targetText: buildTaskTargetText(targetTask),
+          warningNotice: isCurrentScanResult
+            ? '当前视图联动影响：「变更结果与导入」当前正展示此扫描批次的数据，删除后将自动清空当前视图以防误导入失效结果。'
+            : '',
+          safetyNotice: isScan
+            ? '安全说明：仅清理该扫描任务记录及未导入的临时快照结果，不会影响本地代码仓库、已导入的测试用例或历史执行报告。'
+            : '安全说明：仅清理任务记录及运行日志，不影响已导入的测试用例或历史执行报告。',
+          description: '',
+          confirmText: '确认删除',
+          cancelText: '取消',
+          variant: 'danger',
+        });
+        if (!ok) return false;
+        await api('task/delete', { id });
+        const nextJobs = sortJobsDesc(await api('tasks'));
+        setTasks(nextJobs);
+        if (activeScanTaskIdRef.current === id) {
+          setActiveScanTaskId('');
+          setScanResult([]);
+          setScanChanges([]);
+        }
+        pushToast('任务记录已删除。', 'info');
+        return true;
+      }),
+    [confirm, runAction, pushToast, buildTaskTargetText],
+  );
+
+  const handleJobBatchDelete = useCallback(
+    (ids) =>
+      runAction('batchDeleteTasks', async () => {
+        if (!Array.isArray(ids) || !ids.length) return false;
+        const res = await api('tasks/delete', { ids });
+        const nextJobs = Array.isArray(res?.tasks)
+          ? sortJobsDesc(res.tasks)
+          : sortJobsDesc(await api('tasks'));
+        setTasks(nextJobs);
+        const idSet = new Set(ids);
+        if (activeScanTaskIdRef.current && idSet.has(activeScanTaskIdRef.current)) {
+          const stillExists = nextJobs.some(
+            (t) => t.id === activeScanTaskIdRef.current,
+          );
+          if (!stillExists) {
+            setActiveScanTaskId('');
+            setScanResult([]);
+            setScanChanges([]);
+          }
+        }
+        const deletedCount = res?.deleted ?? ids.length;
+        const skippedActive = res?.skippedActive || 0;
+        if (skippedActive > 0) {
+          pushToast(
+            `已清理 ${deletedCount} 条历史任务，自动跳过 ${skippedActive} 条运行中任务。`,
+            'info',
+          );
+        } else {
+          pushToast(`已批量清理 ${deletedCount} 条历史任务记录。`, 'success');
+        }
+        return true;
+      }),
+    [runAction, pushToast],
   );
 
   const handleImportCases = useCallback(
@@ -1490,13 +1585,18 @@ function AppContent() {
             <JobsPage
               tasks={tasks}
               busyKey={busyKey}
+              activeScanTaskId={activeScanTaskId}
               onLogs={handleJobLogs}
               onStop={handleJobStop}
               onResume={handleJobResume}
               onDelete={handleJobDelete}
+              onBatchDelete={handleJobBatchDelete}
               onResults={handleJobResults}
               onShowBatch={handleShowBatch}
               onNavigate={navigate}
+              onGoCases={() => handleHomeNavigate('cases')}
+              onGoPendingCases={handleOpenPendingCases}
+              onToast={pushToast}
             />
           ) : null}
 

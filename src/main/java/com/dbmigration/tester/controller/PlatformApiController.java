@@ -1,6 +1,7 @@
 package com.dbmigration.tester.controller;
 
 import static com.dbmigration.tester.util.JsonUtil.G_COMPACT;
+import static com.dbmigration.tester.util.JsonUtil.arr;
 import static com.dbmigration.tester.util.JsonUtil.b;
 import static com.dbmigration.tester.util.JsonUtil.jo;
 import static com.dbmigration.tester.util.JsonUtil.n;
@@ -28,6 +29,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Pattern;
 import javax.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
@@ -330,6 +333,18 @@ public class PlatformApiController {
         JsonObject q = parseBody(request);
         taskService.deleteTask(s(q, "id"));
         return json(jo("ok", true));
+    }
+
+    @PostMapping("/api/tasks/delete")
+    public ResponseEntity<byte[]> deleteTasks(HttpServletRequest request) throws Exception {
+        JsonObject q = parseBody(request);
+        List<String> ids = new ArrayList<String>();
+        for (JsonElement el : arr(q, "ids")) {
+            if (el != null && el.isJsonPrimitive()) {
+                ids.add(el.getAsString());
+            }
+        }
+        return json(taskService.deleteTasks(ids));
     }
 
     @PostMapping("/api/cleanup")

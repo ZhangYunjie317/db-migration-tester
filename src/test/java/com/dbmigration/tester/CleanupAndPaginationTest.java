@@ -8,7 +8,10 @@ import static com.dbmigration.tester.util.JsonUtil.s;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.dbmigration.tester.config.DataDirInitializer;
+import com.dbmigration.tester.mapper.TaskMapper;
+import com.dbmigration.tester.model.AsyncTaskEntity;
 import com.dbmigration.tester.service.StateService;
+import com.dbmigration.tester.service.TaskService;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.nio.file.Path;
@@ -60,6 +63,12 @@ class CleanupAndPaginationTest {
 
     @Autowired
     private StateService stateService;
+
+    @Autowired
+    private TaskService taskService;
+
+    @Autowired
+    private TaskMapper taskMapper;
 
     @Autowired
     private DataSource dataSource;
@@ -441,5 +450,35 @@ class CleanupAndPaginationTest {
             pool.shutdownNow();
         }
         assertEquals(10, stateService.findCasesByGroupKey("grp-scan").size());
+    }
+
+    @Test
+    void batchDeleteTasksRemovesFinishedTasksAndIgnoresUnknownIds() {
+        String id1 = "batch-del-1";
+        String id2 = "batch-del-2";
+        taskMapper.insertTask(
+                new AsyncTaskEntity(
+                        id1,
+                        1000L,
+                        "扫描",
+                        "完成",
+                        jo("id", id1, "epoch", 1000L, "type", "扫描", "state", "完成", "name", "scan-1").toString(),
+                        null));
+        taskMapper.insertTask(
+                new AsyncTaskEntity(
+                        id2,
+                        2000L,
+                        "执行",
+                        "失败",
+                        jo("id", id2, "epoch", 2000L, "type", "执行", "state", "失败", "name", "exec-2").toString(),
+                        null));
+        taskService.restoreTasks();
+
+        JsonObject res = taskService.deleteTasks(java.util.Arrays.asList(id1, id2, "non-existent-id", id1));
+        assertTrue(b(res, "ok"));
+        assertEquals(2, n(res, "deleted", 0));
+        assertEquals(0, n(res, "skippedActive", 0));
+        assertNull(taskMapper.findTaskById(id1));
+        assertNull(taskMapper.findTaskById(id2));
     }
 }

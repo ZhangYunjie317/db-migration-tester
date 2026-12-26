@@ -29,6 +29,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -326,6 +327,36 @@ public class TaskService {
       taskMapper.deleteTaskById(j.uid);
       jobs.remove(j.uid);
     }
+  }
+
+  public JsonObject deleteTasks(List<String> taskIds) {
+    int deleted = 0;
+    int skippedActive = 0;
+    if (taskIds != null) {
+      Set<String> uniqueIds = new LinkedHashSet<String>();
+      for (String tid : taskIds) {
+        if (tid != null && !tid.trim().isEmpty()) {
+          uniqueIds.add(tid.trim());
+        }
+      }
+      for (String tid : uniqueIds) {
+        Job j = jobs.get(tid);
+        if (j == null) {
+          continue;
+        }
+        synchronized (j) {
+          if (j.active) {
+            skippedActive++;
+            continue;
+          }
+          taskMapper.deleteScanFilesByTaskId(j.uid);
+          taskMapper.deleteTaskById(j.uid);
+          jobs.remove(j.uid);
+          deleted++;
+        }
+      }
+    }
+    return jo("ok", true, "deleted", deleted, "skippedActive", skippedActive, "tasks", listTasks());
   }
 
   private void launch(final Job j, JsonObject initialRequest) throws Exception {

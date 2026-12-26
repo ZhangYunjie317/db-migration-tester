@@ -577,6 +577,36 @@ mark {
   background: #fff7e0;
   color: #9a5b00;
 }
+.badge.running {
+  border-color: #bae6fd;
+  background: #e0f2fe;
+  color: #0369a1;
+}
+.badge.queued {
+  border-color: #c7d2fe;
+  background: #eef2ff;
+  color: #4338ca;
+}
+.badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  animation: taskPulseDot 1.6s ease-in-out infinite;
+}
+@keyframes taskPulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+@keyframes taskIndeterminateSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+.task-indeterminate-bar {
+  width: 38%;
+  animation: taskIndeterminateSlide 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
 
 @keyframes driverRowHighlight {
   0% {

@@ -6,9 +6,13 @@ import {
   Check,
   Copy,
   Download,
+  Info,
+  Layers,
   Maximize2,
   Minimize2,
+  Play,
   RefreshCw,
+  SearchCheck,
   Square,
   X,
 } from 'lucide-react';
@@ -17,8 +21,18 @@ import { copyTextSafe } from '../utils/clipboard';
 import { isActiveTask } from '../utils/sqlHelpers';
 import { cn } from '../lib/utils';
 import Badge from './Badge';
+import {
+  TaskProgressBar,
+  TaskStatPills,
+  TaskTypeBadge,
+  formatElapsed,
+} from './JobList';
 import { useModalChrome } from './ModalDialog';
 import { Button, Checkbox, SearchInput, Segmented } from './ui';
+
+// Unified regexes across counts, filtering, and row styling (fixes PSQLException mismatch)
+const LOG_ERROR_RE = /\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i;
+const LOG_WARN_RE = /\[WARN\s*\]|WARN|警告|跳过：/i;
 
 function highlightLine(line, keyword) {
   if (!keyword) return line;
@@ -35,12 +49,29 @@ function highlightLine(line, keyword) {
   );
 }
 
+function renderFormattedLogLine(text, keyword) {
+  const tsMatch = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(\s+)(.*)$/.exec(text);
+  if (tsMatch) {
+    return (
+      <>
+        <span className="text-[#6c8aa3] mr-2 select-none">{tsMatch[1]}</span>
+        <span>{highlightLine(tsMatch[3], keyword)}</span>
+      </>
+    );
+  }
+  return highlightLine(text, keyword);
+}
+
 export default function TaskLogsModal({
   taskId,
   initialTask = null,
   initialLog = [],
   onStop,
+  onResume,
   onResults,
+  onShowBatch,
+  onGoCases,
+  onGoPendingCases,
   onToast,
 }) {
   const chrome = useModalChrome();
@@ -56,13 +87,24 @@ export default function TaskLogsModal({
   const [level, setLevel] = useState('ALL');
   const [wrapLines, setWrapLines] = useState(true);
   const [followTail, setFollowTail] = useState(true);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [copied, setCopied] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [lastRefreshed, setLastRefreshed] = useState('');
+
   const consoleRef = useRef(null);
   const copiedTimerRef = useRef(null);
   const mountedRef = useRef(true);
   const activeTaskIdRef = useRef(taskId);
   const prevTaskIdRef = useRef(taskId);
+  const prevLastLineRef = useRef(
+    Array.isArray(initialLog) && initialLog.length > 0
+      ? initialLog[initialLog.length - 1]
+      : '',
+  );
+  const prevLogLenRef = useRef(Array.isArray(initialLog) ? initialLog.length : 0);
   const reqSeqRef = useRef(0);
   const inFlightRef = useRef(false);
   const initialTaskRef = useRef(initialTask);
@@ -76,13 +118,21 @@ export default function TaskLogsModal({
     inFlightRef.current = false;
     if (prevTaskIdRef.current === taskId) return;
     prevTaskIdRef.current = taskId;
+    const nextInitLog = Array.isArray(initialLogRef.current)
+      ? initialLogRef.current
+      : [];
     setTask(initialTaskRef.current);
-    setLogs(Array.isArray(initialLogRef.current) ? initialLogRef.current : []);
+    setLogs(nextInitLog);
+    prevLogLenRef.current = nextInitLog.length;
+    prevLastLineRef.current =
+      nextInitLog.length > 0 ? nextInitLog[nextInitLog.length - 1] : '';
     setErrorMsg('');
     setSearch('');
     setLevel('ALL');
     setFollowTail(true);
+    setUnreadCount(0);
     setStopping(false);
+    setResuming(false);
     setCopied(false);
   }, [taskId]);
 
@@ -98,6 +148,18 @@ export default function TaskLogsModal({
 
   const running = Boolean(task && isActiveTask(task));
   const isCancelling = stopping || task?.state === '取消中';
+  const isFiltering = level !== 'ALL' || search.trim().length > 0;
+  const effectiveFollow = followTail && !isFiltering;
+
+  // Tick elapsed timer while running
+  useEffect(() => {
+    if (!running) return undefined;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
 
   const fetchLogs = useCallback(
     async (silent = false) => {
@@ -117,7 +179,25 @@ export default function TaskLogsModal({
           return;
         }
         if (res?.task) setTask(res.task);
-        if (Array.isArray(res?.log)) setLogs(res.log);
+        if (Array.isArray(res?.log)) {
+          const nextLog = res.log;
+          const nextLast = nextLog.length > 0 ? nextLog[nextLog.length - 1] : '';
+          const grew =
+            nextLog.length > prevLogLenRef.current
+              ? nextLog.length - prevLogLenRef.current
+              : nextLast && nextLast !== prevLastLineRef.current
+                ? 1
+                : 0;
+          prevLogLenRef.current = nextLog.length;
+          prevLastLineRef.current = nextLast;
+          if (grew > 0) {
+            setUnreadCount((prev) => prev + grew);
+          }
+          setLogs(nextLog);
+        }
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        setLastRefreshed(`${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`);
         setErrorMsg('');
         if (!silent && onToast) onToast('已刷新任务日志', 'success');
       } catch (e) {
@@ -175,6 +255,7 @@ export default function TaskLogsModal({
       setFollowTail((prev) => (prev ? false : prev));
     } else if (el.scrollHeight > el.clientHeight && distanceFromBottom <= 8) {
       setFollowTail((prev) => (prev ? prev : true));
+      setUnreadCount(0);
     }
   }, []);
 
@@ -183,10 +264,10 @@ export default function TaskLogsModal({
     let warnPlus = 0;
     for (const raw of logs) {
       const text = String(raw ?? '');
-      if (/\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i.test(text)) {
+      if (LOG_ERROR_RE.test(text)) {
         err += 1;
         warnPlus += 1;
-      } else if (/\[WARN\s*\]|WARN|警告/i.test(text)) {
+      } else if (LOG_WARN_RE.test(text)) {
         warnPlus += 1;
       }
     }
@@ -198,10 +279,10 @@ export default function TaskLogsModal({
     return logs
       .map((line, idx) => ({ no: idx + 1, text: String(line ?? '') }))
       .filter(({ text }) => {
-        if (level === 'ERROR' && !/\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i.test(text)) {
+        if (level === 'ERROR' && !LOG_ERROR_RE.test(text)) {
           return false;
         }
-        if (level === 'WARN' && !/\[WARN\s*\]|WARN|\[ERROR\]|ERROR|Exception|失败|警告|ORA-/i.test(text)) {
+        if (level === 'WARN' && !LOG_ERROR_RE.test(text) && !LOG_WARN_RE.test(text)) {
           return false;
         }
         if (kw && !text.toLowerCase().includes(kw)) return false;
@@ -212,11 +293,16 @@ export default function TaskLogsModal({
   const lastLogLine = logs.length > 0 ? logs[logs.length - 1] : '';
 
   useEffect(() => {
-    if (followTail) scrollToBottom();
-  }, [logs, lastLogLine, filteredLines.length, followTail, scrollToBottom]);
+    if (effectiveFollow) {
+      scrollToBottom();
+      setUnreadCount(0);
+    }
+  }, [logs, lastLogLine, filteredLines.length, effectiveFollow, scrollToBottom]);
 
   const handleCopy = async () => {
-    const fullText = [task?.error, ...logs].filter(Boolean).join('\n');
+    const fullText = isFiltering
+      ? filteredLines.map((l) => l.text).join('\n')
+      : [task?.error, ...logs].filter(Boolean).join('\n');
     if (!fullText) {
       if (onToast) onToast('暂无可复制的日志', 'warn');
       return;
@@ -225,13 +311,28 @@ export default function TaskLogsModal({
     if (!mountedRef.current) return;
     if (ok) {
       setCopied(true);
-      if (onToast) onToast('任务日志已复制到剪贴板', 'success');
+      if (onToast) {
+        onToast(
+          isFiltering
+            ? `已复制当前筛选的 ${filteredLines.length} 行日志`
+            : '任务日志已复制到剪贴板',
+          'success',
+        );
+      }
       if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = window.setTimeout(() => {
         if (mountedRef.current) setCopied(false);
       }, 1600);
     } else if (onToast) {
       onToast('复制失败，请手动选中复制', 'warn');
+    }
+  };
+
+  const handleCopyTaskError = async () => {
+    if (!task?.error) return;
+    const ok = await copyTextSafe(task.error);
+    if (onToast) {
+      onToast(ok ? '任务异常信息已复制' : '复制失败，请手动选中复制', ok ? 'success' : 'warn');
     }
   };
 
@@ -251,22 +352,30 @@ export default function TaskLogsModal({
     if (onToast) onToast('日志已开始下载', 'success');
   };
 
-  const pct = task?.total
-    ? Math.min(100, Math.round(((task.count || 0) / task.total) * 100))
-    : null;
+  const isRingCapped = logs.length >= 100;
+  const remaining = task?.total ? Math.max(0, task.total - (task.count || 0)) : 0;
+  const canResume = Boolean(
+    !running && task && task.state !== '完成' && task.type !== '执行' && onResume,
+  );
 
   return (
     <div className="flex flex-col h-full min-h-0">
       {/* Sticky Header */}
       <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-[#f7fafc] border-b border-[#dde7ef]">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
-          <h2 className="m-0 text-[15px] font-semibold text-[#132a3e] truncate max-w-[460px]">
+          {task?.type ? <TaskTypeBadge type={task.type} compact /> : null}
+          <h2 className="m-0 text-[15px] font-semibold text-[#132a3e] truncate max-w-[420px]">
             {task?.name || '任务日志'}
           </h2>
           {task?.state ? <Badge text={task.state} /> : null}
-          {pct !== null ? (
-            <span className="text-xs font-mono text-[#52687c] tabular-nums">
-              {pct}% · {task.count || 0}/{task.total}
+          {running ? (
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-[#e6f7f5] text-[#0b6b5c] border border-[#b7e4dd]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#0d9488] kpi-pulse-green" />
+              <span>自动刷新 · 2.5s</span>
+            </span>
+          ) : lastRefreshed ? (
+            <span className="text-xs font-mono text-[#647b8f] tabular-nums">
+              更新于 {lastRefreshed}
             </span>
           ) : null}
         </div>
@@ -310,8 +419,32 @@ export default function TaskLogsModal({
         </div>
       </div>
 
+      {/* Compact Progress & Summary Strip (preserves full context in fullscreen mode) */}
+      {task ? (
+        <div className="shrink-0 px-5 py-2.5 bg-white border-b border-[#e6eff5] space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 flex-wrap font-mono tabular-nums text-[#28455c]">
+              <span>
+                <strong>{task.count ?? 0}</strong> / {task.total || '—'}{' '}
+                {task.type === '扫描' ? '个文件' : '条用例'}
+              </span>
+              {running && task.epoch ? (
+                <>
+                  <span className="text-[#647b8f]">·</span>
+                  <strong className="text-[#0369a1]">
+                    已用 {formatElapsed(task.epoch, nowMs)}
+                  </strong>
+                </>
+              ) : null}
+            </div>
+            <TaskStatPills task={task} compact />
+          </div>
+          <TaskProgressBar task={task} compact />
+        </div>
+      ) : null}
+
       {/* Main Content */}
-      <div className="flex-1 min-h-0 flex flex-col p-4 gap-3 overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col p-4 gap-2.5 overflow-hidden">
         {chrome?.error || errorMsg ? (
           <div
             role="alert"
@@ -323,22 +456,35 @@ export default function TaskLogsModal({
         ) : null}
 
         {task?.error ? (
-          <div className="shrink-0 px-3.5 py-2.5 rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] text-[#991b1b] text-xs flex items-start gap-2 break-words">
-            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#dc2626]" />
-            <div className="min-w-0 flex-1">
-              <strong className="font-semibold">任务异常：</strong>
-              <span>{task.error}</span>
+          <div className="shrink-0 px-3.5 py-2 rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] text-[#991b1b] text-xs flex items-start justify-between gap-2 break-words">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-[#dc2626]" />
+              <div className="min-w-0 flex-1">
+                <strong className="font-semibold">任务异常：</strong>
+                <span>{task.error}</span>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={handleCopyTaskError}
+              className="ui-btn shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#f5c6c4] bg-white hover:bg-[#fff5f5] text-[#991b1b] text-[11px] cursor-pointer"
+            >
+              <Copy className="h-3 w-3" />
+              <span>复制异常</span>
+            </button>
           </div>
         ) : null}
 
         {task?.current && running ? (
-          <div className="shrink-0 px-3.5 py-2 rounded-[7px] border border-[#b7e4dd] bg-[#eefaf8] text-[#005c57] text-xs font-mono truncate" title={task.current}>
+          <div
+            className="shrink-0 px-3.5 py-1.5 rounded-[7px] border border-[#b7e4dd] bg-[#eefaf8] text-[#005c57] text-xs font-mono truncate"
+            title={task.current}
+          >
             当前处理：{task.current}
           </div>
         ) : null}
 
-        {/* Toolbar */}
+        {/* Clean 2-Group Toolbar */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap">
             <SearchInput
@@ -361,6 +507,20 @@ export default function TaskLogsModal({
             <span className="text-xs font-mono text-[#647b8f] tabular-nums">
               显示 {filteredLines.length} / {logs.length} 行
             </span>
+            {isRingCapped ? (
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[#fff7e0] text-[#9a5b00] border border-[#f4dca0]"
+                title="后端任务日志内存环形缓冲区保留最新 100 条运行记录"
+              >
+                <Info className="h-3 w-3 shrink-0" />
+                <span>仅保留最近 100 条</span>
+              </span>
+            ) : null}
+            {isFiltering && running ? (
+              <span className="px-2 py-0.5 rounded-full text-[11px] bg-[#eef2ff] text-[#4338ca] border border-[#c7d2fe]">
+                筛选中 · 已暂停自动滚底
+              </span>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -369,7 +529,14 @@ export default function TaskLogsModal({
                 id={followId}
                 label="实时追踪"
                 checked={followTail}
-                onCheckedChange={setFollowTail}
+                onCheckedChange={(checked) => {
+                  const next = Boolean(checked);
+                  setFollowTail(next);
+                  if (next) {
+                    setUnreadCount(0);
+                    scrollToBottom();
+                  }
+                }}
               />
             ) : null}
             <Checkbox
@@ -378,24 +545,19 @@ export default function TaskLogsModal({
               checked={wrapLines}
               onCheckedChange={setWrapLines}
             />
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() => {
-                setFollowTail(true);
-                scrollToBottom();
-              }}
-            >
-              <ArrowDownToLine className="h-3.5 w-3.5" />
-              <span>滚到底部</span>
-            </Button>
             <Button variant="outline" size="xs" onClick={handleCopy}>
               {copied ? (
                 <Check className="h-3.5 w-3.5 text-[#0f766e]" />
               ) : (
                 <Copy className="h-3.5 w-3.5" />
               )}
-              <span>{copied ? '已复制' : '复制日志'}</span>
+              <span>
+                {copied
+                  ? '已复制'
+                  : isFiltering
+                    ? `复制筛选 (${filteredLines.length}行)`
+                    : '复制日志'}
+              </span>
             </Button>
             <Button variant="outline" size="xs" onClick={handleDownload}>
               <Download className="h-3.5 w-3.5" />
@@ -404,53 +566,72 @@ export default function TaskLogsModal({
           </div>
         </div>
 
-        {/* Full-height Dark Console Log Viewer */}
-        <div
-          ref={consoleRef}
-          onScroll={handleConsoleScroll}
-          className="flex-1 min-h-[260px] overflow-auto rounded-[8px] bg-[#0f1f2e] text-[#d9e5f0] p-3 font-mono text-xs leading-6"
-        >
-          {filteredLines.length ? (
-            filteredLines.map(({ no, text }) => {
-              const isErr = /\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i.test(text);
-              const isWarn = !isErr && /\[WARN\s*\]|警告|WARN/i.test(text);
-              return (
-                <div
-                  key={no}
-                  className={cn(
-                    'flex gap-3 px-2 rounded',
-                    isErr
-                      ? 'bg-[#45151a]/80 text-[#fecaca]'
-                      : isWarn
-                        ? 'bg-[#3d2d0d]/70 text-[#fde68a]'
-                        : 'hover:bg-white/[0.04]',
-                  )}
-                >
-                  <span className="min-w-[2.5rem] text-right text-[#638099] select-none shrink-0 tabular-nums">
-                    {no}
-                  </span>
-                  <span
-                    className={
-                      wrapLines
-                        ? 'whitespace-pre-wrap break-all'
-                        : 'whitespace-pre'
-                    }
+        {/* Full-height Dark Console Log Viewer + Floating Scroll-to-Bottom Pill */}
+        <div className="flex-1 min-h-[260px] relative rounded-[8px] overflow-hidden border border-[#1d3448]">
+          <div
+            ref={consoleRef}
+            onScroll={handleConsoleScroll}
+            className="h-full overflow-auto bg-[#0f1f2e] text-[#d9e5f0] p-3 font-mono text-xs leading-6"
+          >
+            {filteredLines.length ? (
+              filteredLines.map(({ no, text }) => {
+                const isErr = LOG_ERROR_RE.test(text);
+                const isWarn = !isErr && LOG_WARN_RE.test(text);
+                return (
+                  <div
+                    key={no}
+                    className={cn(
+                      'flex gap-3 px-2 rounded',
+                      isErr
+                        ? 'bg-[#45151a]/80 text-[#fecaca]'
+                        : isWarn
+                          ? 'bg-[#3d2d0d]/70 text-[#fde68a]'
+                          : 'hover:bg-white/[0.04]',
+                    )}
                   >
-                    {highlightLine(text, search.trim())}
-                  </span>
-                </div>
-              );
-            })
-          ) : (
-            <div className="py-12 text-center text-[#7d97ad]">
-              {logs.length === 0 ? '暂无输出日志。' : '没有匹配当前筛选条件的日志行。'}
-            </div>
-          )}
+                    <span className="min-w-[2.5rem] text-right text-[#638099] select-none shrink-0 tabular-nums">
+                      {no}
+                    </span>
+                    <span
+                      className={
+                        wrapLines
+                          ? 'whitespace-pre-wrap break-all'
+                          : 'whitespace-pre'
+                      }
+                    >
+                      {renderFormattedLogLine(text, search.trim())}
+                    </span>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="py-12 text-center text-[#7d97ad]">
+                {logs.length === 0 ? '暂无输出日志。' : '没有匹配当前筛选条件的日志行。'}
+              </div>
+            )}
+          </div>
+
+          {!effectiveFollow && filteredLines.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => {
+                setFollowTail(true);
+                setUnreadCount(0);
+                scrollToBottom();
+              }}
+              className="ui-btn inline-flex items-center gap-1.5 absolute bottom-3.5 right-4 px-3 py-1.5 rounded-full text-xs font-medium bg-[#0d9488] hover:bg-[#0f766e] text-white shadow-lg border border-white/15 cursor-pointer"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+              <span>
+                {unreadCount > 0 ? `有 ${unreadCount} 条新日志 · 回到底部` : '回到底部'}
+              </span>
+            </button>
+          ) : null}
         </div>
       </div>
 
-      {/* Sticky Footer */}
-      <div className="shrink-0 flex items-center justify-between gap-2 px-5 py-3 bg-[#f7fafc] border-t border-[#dde7ef]">
+      {/* Closed-Loop Sticky Footer */}
+      <div className="shrink-0 flex items-center justify-between gap-2 flex-wrap px-5 py-3 bg-[#f7fafc] border-t border-[#dde7ef]">
         <div className="flex items-center gap-2">
           {running && onStop ? (
             <Button
@@ -466,7 +647,7 @@ export default function TaskLogsModal({
                   if (!mountedRef.current || activeTaskIdRef.current !== taskId) {
                     return;
                   }
-                  if (stopped !== false) {
+                  if (stopped === true) {
                     await fetchLogs(true);
                   }
                 } finally {
@@ -479,14 +660,43 @@ export default function TaskLogsModal({
             </Button>
           ) : (
             <span className="text-xs text-[#647b8f]">
-              提示：支持关键字高亮检索与右上角全屏展开查看长堆栈
+              提示：支持关键字高亮、级别筛选与右上角全屏展开查看长堆栈
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {canResume ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-[#006e68]/45 bg-[#eefaf8] text-[#005c57] hover:bg-[#dcf4f0]"
+              loading={resuming}
+              onClick={async () => {
+                setResuming(true);
+                try {
+                  const resumed = await onResume(taskId);
+                  if (!mountedRef.current || activeTaskIdRef.current !== taskId) {
+                    return;
+                  }
+                  if (resumed !== false) {
+                    await fetchLogs(true);
+                  }
+                } finally {
+                  if (mountedRef.current) setResuming(false);
+                }
+              }}
+            >
+              {!resuming ? <Play className="h-3.5 w-3.5" /> : null}
+              <span>
+                {task.type === '扫描' ? '断点续扫' : '继续补参'}
+                {remaining > 0 ? ` (剩 ${remaining} 项)` : ''}
+              </span>
+            </Button>
+          ) : null}
+
           {!running &&
           task?.type === '扫描' &&
-          task?.state === '完成' &&
+          (task.found || 0) > 0 &&
           onResults ? (
             <Button
               variant="primary"
@@ -496,10 +706,57 @@ export default function TaskLogsModal({
                 onResults(taskId);
               }}
             >
-              <span>查看扫描结果</span>
-              <ArrowRight className="h-3.5 w-3.5" />
+              <SearchCheck className="h-3.5 w-3.5" />
+              <span>查看扫描结果 ({task.found})</span>
             </Button>
           ) : null}
+
+          {task?.type === '执行' && (task.count || 0) > 0 && onShowBatch ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                if (chrome?.onClose) chrome.onClose();
+                onShowBatch(taskId);
+              }}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>查看批次报告 ({task.count})</span>
+            </Button>
+          ) : null}
+
+          {!running &&
+          task?.type === '参数' &&
+          (task.count || 0) > 0 &&
+          (onGoPendingCases || onGoCases) ? (
+            (task.pending || 0) > 0 && onGoPendingCases ? (
+              <Button
+                variant="primary"
+                size="sm"
+                className="bg-[#d97706] border-[#d97706] hover:bg-[#b45309] hover:border-[#b45309] text-white"
+                onClick={() => {
+                  if (chrome?.onClose) chrome.onClose();
+                  onGoPendingCases();
+                }}
+              >
+                <span>处理待补充用例 ({task.pending})</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            ) : onGoCases ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  if (chrome?.onClose) chrome.onClose();
+                  onGoCases();
+                }}
+              >
+                <span>查看用例库</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            ) : null
+          ) : null}
+
           {chrome?.onClose ? (
             <Button
               id="close-dialog"

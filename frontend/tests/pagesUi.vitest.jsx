@@ -1514,11 +1514,27 @@ describe('全量页面交互与组件升级测试', () => {
     expect(document.getElementById('defaults')).toHaveValue('{}');
   });
 
-  it('JobsPage 分段筛选标签、数量统计、空态与重置按钮交互正常', async () => {
+  it('JobsPage 支持双页签（正在进行/历史记录）、空闲自动落点、防消失留驻、紧凑表格筛选勾选批量删除与按条件清理弹窗', async () => {
     const user = userEvent.setup();
-    renderWithConfirm(
+    const onBatchDelete = vi.fn().mockResolvedValue(true);
+    const onResume = vi.fn().mockResolvedValue(true);
+    const onGoPendingCases = vi.fn();
+
+    const { rerender } = renderWithConfirm(
       <JobsPage
         tasks={[
+          {
+            id: 'job-run-1',
+            type: '执行',
+            name: '执行批次 #1',
+            state: '运行中',
+            count: 3,
+            total: 5,
+            found: 3,
+            passed: 2,
+            failed: 1,
+            updated: '2026-12-26 12:10:00',
+          },
           {
             id: 'job-done-1',
             type: '扫描',
@@ -1526,36 +1542,157 @@ describe('全量页面交互与组件升级测试', () => {
             state: '完成',
             count: 3,
             total: 3,
+            found: 2,
+            services: ['acct-core'],
+            deep: true,
+            updated: '2026-12-26 11:20:00',
           },
           {
-            id: 'job-done-2',
-            type: '执行',
-            name: '批量执行 5 条用例',
+            id: 'job-fail-1',
+            type: '扫描',
+            name: '扫描 billing-svc',
+            state: '失败',
+            count: 1,
+            total: 4,
+            found: 0,
+            services: ['billing-svc'],
+            error: 'Git 仓库无法解析对象',
+            updated: '2026-12-26 11:00:00',
+          },
+          {
+            id: 'job-param-1',
+            type: '参数',
+            name: '参数采样 #1',
             state: '完成',
-            count: 5,
-            total: 5,
+            count: 4,
+            total: 4,
+            found: 3,
+            pending: 1,
+            updated: '2026-12-26 10:30:00',
           },
         ]}
         busyKey=""
+        activeScanTaskId="job-fail-1"
         onLogs={vi.fn()}
         onStop={vi.fn()}
-        onResume={vi.fn()}
+        onResume={onResume}
         onDelete={vi.fn()}
+        onBatchDelete={onBatchDelete}
         onResults={vi.fn()}
         onShowBatch={vi.fn()}
         onNavigate={vi.fn()}
+        onGoPendingCases={onGoPendingCases}
       />,
     );
 
-    expect(screen.getByRole('radio', { name: '全部任务 (2)' })).toBeInTheDocument();
-    expect(screen.getByRole('radio', { name: '运行中 (0)' })).toBeInTheDocument();
-    expect(screen.getByRole('radio', { name: '已结束 (2)' })).toBeInTheDocument();
-
-    await user.click(screen.getByRole('radio', { name: '运行中 (0)' }));
+    // 有活跃任务时默认停留在「正在进行」页签，展示活跃任务卡片
+    expect(screen.getByRole('tab', { name: /正在进行/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('执行批次 #1')).toBeInTheDocument();
     expect(screen.queryByText('扫描 acct-core')).not.toBeInTheDocument();
-    const resetBtn = screen.getByRole('button', { name: '查看全部任务' });
-    await user.click(resetBtn);
+
+    // 模拟运行中的任务变为「完成」-> 留驻在「刚刚结束（本次会话留驻）」区，不会凭空消失
+    rerender(
+      <ConfirmProvider>
+        <JobsPage
+          tasks={[
+            {
+              id: 'job-run-1',
+              type: '执行',
+              name: '执行批次 #1',
+              state: '完成',
+              count: 5,
+              total: 5,
+              found: 5,
+              passed: 4,
+              failed: 1,
+              updated: '2026-12-26 12:12:00',
+            },
+            {
+              id: 'job-done-1',
+              type: '扫描',
+              name: '扫描 acct-core',
+              state: '完成',
+              count: 3,
+              total: 3,
+              found: 2,
+              services: ['acct-core'],
+              deep: true,
+              updated: '2026-12-26 11:20:00',
+            },
+            {
+              id: 'job-fail-1',
+              type: '扫描',
+              name: '扫描 billing-svc',
+              state: '失败',
+              count: 1,
+              total: 4,
+              found: 0,
+              services: ['billing-svc'],
+              error: 'Git 仓库无法解析对象',
+              updated: '2026-12-26 11:00:00',
+            },
+            {
+              id: 'job-param-1',
+              type: '参数',
+              name: '参数采样 #1',
+              state: '完成',
+              count: 4,
+              total: 4,
+              found: 3,
+              pending: 1,
+              updated: '2026-12-26 10:30:00',
+            },
+          ]}
+          busyKey=""
+          activeScanTaskId="job-fail-1"
+          onLogs={vi.fn()}
+          onStop={vi.fn()}
+          onResume={onResume}
+          onDelete={vi.fn()}
+          onBatchDelete={onBatchDelete}
+          onResults={vi.fn()}
+          onShowBatch={vi.fn()}
+          onNavigate={vi.fn()}
+          onGoPendingCases={onGoPendingCases}
+        />
+      </ConfirmProvider>,
+    );
+
+    // 留在「正在进行」页签中直接展示防消失留驻区（不把用户强行切走）
+    expect(screen.getByRole('tab', { name: /正在进行/ })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('刚刚结束（本次会话留驻）')).toBeInTheDocument();
+    expect(screen.getByText('执行批次 #1')).toBeInTheDocument();
+
+    // 切换到「历史记录」紧凑表格，验证筛选、搜索、待补参联动与勾选批量删除
+    await user.click(screen.getByRole('tab', { name: /历史记录/ }));
     expect(screen.getByText('扫描 acct-core')).toBeInTheDocument();
+    expect(screen.getByText('扫描 billing-svc')).toBeInTheDocument();
+
+    // 点击参数任务的「待补参 (1)」触发精准跳转
+    await user.click(screen.getByRole('button', { name: /待补参 \(1\)/ }));
+    expect(onGoPendingCases).toHaveBeenCalledTimes(1);
+
+    // 状态分段筛选「失败/已中止」
+    await user.click(screen.getByRole('radio', { name: /失败\/已中止 \(1\)/ }));
+    expect(screen.queryByText('扫描 acct-core')).not.toBeInTheDocument();
+    expect(screen.getByText('扫描 billing-svc')).toBeInTheDocument();
+
+    // 勾选当前行并触发批量删除确认弹窗（含当前扫描批次告警）
+    await user.click(screen.getByRole('checkbox', { name: '选择任务 扫描 billing-svc' }));
+    await user.click(screen.getByRole('button', { name: /删除所选 \(1\)/ }));
+    expect(screen.getByText('确认删除选中的 1 条历史任务？')).toBeInTheDocument();
+    expect(screen.getByText(/当前视图联动影响/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '确认删除 1 条' }));
+    expect(onBatchDelete).toHaveBeenCalledWith(['job-fail-1']);
+
+    // 打开「按条件清理历史」弹窗并确认提交
+    onBatchDelete.mockClear();
+    await user.click(screen.getByRole('button', { name: /按条件清理历史/ }));
+    expect(screen.getByText('按条件批量清理历史任务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /确认清理 4 条任务/ }));
+    expect(onBatchDelete).toHaveBeenCalledWith(
+      expect.arrayContaining(['job-run-1', 'job-done-1', 'job-fail-1', 'job-param-1']),
+    );
   });
 
   it('DriversPage 与 SourcesPage 支持内网 HTTP 剪贴板降级、JDBC 参数保留往返与 SQL 用例引用拦截', async () => {
