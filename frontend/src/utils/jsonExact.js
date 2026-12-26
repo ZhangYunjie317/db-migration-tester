@@ -52,3 +52,26 @@ export function isPlainJsonObject(val) {
   if (typeof JSON.isRawJSON === 'function' && JSON.isRawJSON(val)) return false;
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
+
+/**
+ * Safely converts a JSON value (including JSON.rawJSON / legacy { $type: 'decimal' }
+ * wrappers produced by parseExact) to a finite JS number without throwing
+ * TypeError: Cannot convert object to primitive value.
+ */
+export function toExactNumber(v, fallback = 0) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
+  if (v === null || v === undefined || v === '') return fallback;
+  if (typeof JSON.isRawJSON === 'function' && JSON.isRawJSON(v)) {
+    const n = Number(v.rawJSON);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  if (typeof v === 'object') {
+    if (v.$type === 'decimal') {
+      const n = Number(v.value);
+      return Number.isFinite(n) ? n : fallback;
+    }
+    return fallback;
+  }
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}

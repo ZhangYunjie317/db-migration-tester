@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import * as apiClient from '../api/client';
 import { copyTextSafe } from '../utils/clipboard';
-import { formatCell, prettyJson } from '../utils/jsonExact';
+import { formatCell, prettyJson, toExactNumber } from '../utils/jsonExact';
 import { cn } from '../lib/utils';
 import DiffBox from '../components/DiffBox';
 import ModalDialog from '../components/ModalDialog';
@@ -245,12 +245,12 @@ export function estimateTokens(text) {
  * 对纯字符上限预算（尚无具体文本）按中英文+JSON/SQL 混排加权经验系数（0.42）估算 Token。
  */
 function estimateBudgetTokens(chars) {
-  const n = Number(chars) || 0;
+  const n = toExactNumber(chars, 0);
   return n <= 0 ? 0 : Math.max(1, Math.ceil(n * 0.42));
 }
 
 function formatPct128k(tokens) {
-  const n = Number(tokens) || 0;
+  const n = toExactNumber(tokens, 0);
   if (n <= 0) return '0%';
   const pct = (n / CONTEXT_WINDOW_128K) * 100;
   if (pct < 0.1) return '<0.1%';
@@ -262,8 +262,8 @@ function formatPct128k(tokens) {
  * < 24000 -> 24000；>= 24000 且 < 36000 -> 36000；>= 36000 且 < 48000 -> 48000；再往上是 maxLimit。
  */
 export function getNextBudgetStep(current, maxLimit = MAX_BUDGET) {
-  const cur = Number(current) || 0;
-  const max = Math.max(MIN_BUDGET, Number(maxLimit) || MAX_BUDGET);
+  const cur = toExactNumber(current, 0);
+  const max = Math.max(MIN_BUDGET, toExactNumber(maxLimit, MAX_BUDGET));
   if (cur < 24000 && 24000 <= max) return 24000;
   if (cur < 36000 && 36000 <= max) return 36000;
   if (cur < 48000 && 48000 <= max) return 48000;
@@ -279,7 +279,7 @@ function normalizeDisabledList(arr) {
 }
 
 function clampInt(val, min, max, fallback) {
-  const num = Number(val);
+  const num = toExactNumber(val, NaN);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.round(num)));
 }
@@ -329,18 +329,16 @@ function formatHitRate(rate, hits, misses) {
       return trimmed;
     }
   }
-  let num = NaN;
-  if (typeof rate === 'number' && Number.isFinite(rate)) {
-    num = rate;
-  } else if (rate && typeof rate === 'object') {
+  let num = toExactNumber(rate, NaN);
+  if (!Number.isFinite(num) && rate && typeof rate === 'object') {
     const raw = formatCell(rate).trim();
     if (raw) {
       num = Number(raw);
     }
   }
   if (!Number.isFinite(num)) {
-    const h = Number(hits) || 0;
-    const m = Number(misses) || 0;
+    const h = toExactNumber(hits, 0);
+    const m = toExactNumber(misses, 0);
     if (h + m > 0) {
       num = h / (h + m);
     }
@@ -438,7 +436,7 @@ function getToolSafety(toolName, schemaObj) {
 function buildClientSnippet(clientType, url, serverName, timeout, cliDialect = 'powershell') {
   const name =
     String(serverName || 'migration-tester').trim() || 'migration-tester';
-  const to = Math.max(5, Math.min(300, Number(timeout) || 60));
+  const to = Math.max(5, Math.min(300, toExactNumber(timeout, 60)));
   if (clientType === 'idea') {
     return prettyJson({
       mcpServers: {
@@ -1379,15 +1377,13 @@ function McpPage({
       else errorCount += 1;
       if (x.truncated) truncatedCount += 1;
       if (x.fallbackUsed) fallbackCount += 1;
-      const ms = typeof x.ms === 'number' ? x.ms : 0;
+      const ms = toExactNumber(x.ms, 0);
       totalMs += ms;
       if (ms > maxMs) maxMs = ms;
-      const rc = typeof x.responseChars === 'number' ? x.responseChars : 0;
+      const rc = toExactNumber(x.responseChars, 0);
       totalResponseChars += rc;
-      totalTokens +=
-        typeof x.approxTokens === 'number'
-          ? x.approxTokens
-          : estimateBudgetTokens(rc);
+      const tok = toExactNumber(x.approxTokens, NaN);
+      totalTokens += Number.isFinite(tok) ? tok : estimateBudgetTokens(rc);
       if (x.cacheHit) cacheHits += 1;
     }
     const avgMs = total ? Math.round(totalMs / total) : 0;
@@ -1417,21 +1413,21 @@ function McpPage({
         ? mcp.auditSummary
         : null) ||
       clientComputedSummary;
-    const total = Number(src.total) || 0;
-    const okCount = Number(src.okCount) || 0;
-    const softFailCount = Number(src.softFailCount) || 0;
+    const total = toExactNumber(src.total, 0);
+    const okCount = toExactNumber(src.okCount, 0);
+    const softFailCount = toExactNumber(src.softFailCount, 0);
     const errorCount =
       src.errorCount !== undefined
-        ? Number(src.errorCount) || 0
+        ? toExactNumber(src.errorCount, 0)
         : Math.max(0, total - okCount - softFailCount);
     const failCount = softFailCount + errorCount;
-    const truncCount = Number(src.truncatedCount) || 0;
-    const fallbackCount = Number(src.fallbackCount) || 0;
-    const avgMs = Math.round(Number(src.avgMs) || 0);
-    const maxMs = Math.round(Number(src.maxMs) || 0);
-    const totalTokens = Number(src.totalTokens) || 0;
-    const totalResponseChars = Number(src.totalResponseChars) || 0;
-    const cacheHits = Number(src.cacheHits) || 0;
+    const truncCount = toExactNumber(src.truncatedCount, 0);
+    const fallbackCount = toExactNumber(src.fallbackCount, 0);
+    const avgMs = Math.round(toExactNumber(src.avgMs, 0));
+    const maxMs = Math.round(toExactNumber(src.maxMs, 0));
+    const totalTokens = toExactNumber(src.totalTokens, 0);
+    const totalResponseChars = toExactNumber(src.totalResponseChars, 0);
+    const cacheHits = toExactNumber(src.cacheHits, 0);
     const successRate =
       total > 0 ? Math.round((okCount / total) * 1000) / 10 : 100;
     return {
@@ -1498,25 +1494,25 @@ function McpPage({
       let va = 0;
       let vb = 0;
       if (auditSortBy === 'ms') {
-        va = Number(a.ms) || 0;
-        vb = Number(b.ms) || 0;
+        va = toExactNumber(a.ms, 0);
+        vb = toExactNumber(b.ms, 0);
       } else if (auditSortBy === 'responseChars') {
-        va = Number(a.responseChars) || 0;
-        vb = Number(b.responseChars) || 0;
+        va = toExactNumber(a.responseChars, 0);
+        vb = toExactNumber(b.responseChars, 0);
       } else if (auditSortBy === 'approxTokens') {
-        va =
-          typeof a.approxTokens === 'number'
-            ? a.approxTokens
-            : estimateBudgetTokens(a.responseChars);
-        vb =
-          typeof b.approxTokens === 'number'
-            ? b.approxTokens
-            : estimateBudgetTokens(b.responseChars);
+        const aTok = toExactNumber(a.approxTokens, NaN);
+        const bTok = toExactNumber(b.approxTokens, NaN);
+        va = Number.isFinite(aTok) ? aTok : estimateBudgetTokens(a.responseChars);
+        vb = Number.isFinite(bTok) ? bTok : estimateBudgetTokens(b.responseChars);
       } else {
         va =
-          a.seq !== undefined && a.seq !== null ? Number(a.seq) : Number(a._idx) || 0;
+          a.seq !== undefined && a.seq !== null
+            ? toExactNumber(a.seq, 0)
+            : toExactNumber(a._idx, 0);
         vb =
-          b.seq !== undefined && b.seq !== null ? Number(b.seq) : Number(b._idx) || 0;
+          b.seq !== undefined && b.seq !== null
+            ? toExactNumber(b.seq, 0)
+            : toExactNumber(b._idx, 0);
       }
       return (va - vb) * dir;
     });
@@ -1543,7 +1539,7 @@ function McpPage({
   ]);
 
   const auditTotalFiltered = usingServerAudit
-    ? Number(serverAudit.total) || 0
+    ? toExactNumber(serverAudit.total, 0)
     : localFilteredSortedAudit.length;
   const auditTotalPages = Math.max(
     1,
@@ -2402,7 +2398,7 @@ function McpPage({
   const handleClearMetadataCache = async () => {
     const ok = await confirm({
       title: '确认清空表元数据缓存？',
-      description: `将清空当前缓存的 ${metadataCache?.size ?? 0} 张双端表结构元数据与命中统计，下次调用 get_table_metadata 时会自动重新读取最新表结构。`,
+      description: `将清空当前缓存的 ${toExactNumber(metadataCache?.size, 0)} 张双端表结构元数据与命中统计，下次调用 get_table_metadata 时会自动重新读取最新表结构。`,
       confirmText: '确认清空缓存',
       cancelText: '取消',
       variant: 'default',
@@ -2586,14 +2582,18 @@ function McpPage({
   const selectedAuditStatus = selectedAudit
     ? normalizeAuditStatus(selectedAudit)
     : 'ok';
+  const selectedAuditMs = toExactNumber(selectedAudit?.ms, NaN);
+  const selectedAuditRespChars = toExactNumber(selectedAudit?.responseChars, NaN);
+  const selectedAuditApproxTokens = toExactNumber(selectedAudit?.approxTokens, NaN);
+  const selectedAuditRawChars = toExactNumber(selectedAudit?.rawChars, NaN);
+  const selectedAuditOmittedItems = toExactNumber(selectedAudit?.omittedItems, 0);
+  const rawSelectedAuditBudget = toExactNumber(selectedAudit?.budgetChars, NaN);
   const selectedAuditBudgetCap =
-    typeof selectedAudit?.budgetChars === 'number' &&
-    selectedAudit.budgetChars > 0
-      ? selectedAudit.budgetChars
+    Number.isFinite(rawSelectedAuditBudget) && rawSelectedAuditBudget > 0
+      ? rawSelectedAuditBudget
       : savedBudget;
   const selectedAuditBudgetLabel =
-    typeof selectedAudit?.budgetChars === 'number' &&
-    selectedAudit.budgetChars > 0
+    Number.isFinite(rawSelectedAuditBudget) && rawSelectedAuditBudget > 0
       ? `调用时上限 ${selectedAuditBudgetCap.toLocaleString()} 字符`
       : `当前上限 ${selectedAuditBudgetCap.toLocaleString()} 字符`;
 
@@ -2786,49 +2786,53 @@ function McpPage({
         </button>
 
         {/* KPI 3: Table Metadata Cache */}
-        <div className="bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0284c7] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-xs font-medium text-[#446073] inline-flex items-center gap-1 whitespace-nowrap">
-              <Database className="h-3.5 w-3.5 text-[#0284c7]" />
-              <span>表元数据缓存</span>
-            </span>
-            <Button
-              variant="outline"
-              size="xs"
-              loading={busyKey === 'mcpClearCache'}
-              disabled={
-                !metadataCache ||
-                ((metadataCache.size ?? 0) === 0 &&
-                  (metadataCache.hits ?? 0) === 0 &&
-                  (metadataCache.misses ?? 0) === 0)
-              }
-              onClick={handleClearMetadataCache}
-            >
-              清空缓存
-            </Button>
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
-            <span className="text-2xl font-bold text-[#15364e] mon-mono">
-              {metadataCache?.size ?? 0}
-            </span>
-            <span className="text-xs text-[#647b8f]">
-              张表 · 命中率{' '}
-              <strong className="text-[#0b6b5c]">
-                {(metadataCache?.hits ?? 0) + (metadataCache?.misses ?? 0) > 0
-                  ? formatHitRate(
-                      metadataCache?.hitRate,
-                      metadataCache?.hits,
-                      metadataCache?.misses,
-                    )
-                  : '—'}
-              </strong>
-            </span>
-          </div>
-          <div className="mt-1.5 text-xs text-[#52687c] mon-mono">
-            命中 {metadataCache?.hits ?? 0} / 未命中 {metadataCache?.misses ?? 0}{' '}
-            · TTL {savedMetaCacheTtl}s
-          </div>
-        </div>
+        {(() => {
+          const cacheSize = toExactNumber(metadataCache?.size, 0);
+          const cacheHits = toExactNumber(metadataCache?.hits, 0);
+          const cacheMisses = toExactNumber(metadataCache?.misses, 0);
+          return (
+            <div className="bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0284c7] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] flex flex-col justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-medium text-[#446073] inline-flex items-center gap-1 whitespace-nowrap">
+                  <Database className="h-3.5 w-3.5 text-[#0284c7]" />
+                  <span>表元数据缓存</span>
+                </span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={busyKey === 'mcpClearCache'}
+                  disabled={
+                    !metadataCache ||
+                    (cacheSize === 0 && cacheHits === 0 && cacheMisses === 0)
+                  }
+                  onClick={handleClearMetadataCache}
+                >
+                  清空缓存
+                </Button>
+              </div>
+              <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
+                <span className="text-2xl font-bold text-[#15364e] mon-mono">
+                  {cacheSize}
+                </span>
+                <span className="text-xs text-[#647b8f]">
+                  张表 · 命中率{' '}
+                  <strong className="text-[#0b6b5c]">
+                    {cacheHits + cacheMisses > 0
+                      ? formatHitRate(
+                          metadataCache?.hitRate,
+                          cacheHits,
+                          cacheMisses,
+                        )
+                      : '—'}
+                  </strong>
+                </span>
+              </div>
+              <div className="mt-1.5 text-xs text-[#52687c] mon-mono">
+                命中 {cacheHits} / 未命中 {cacheMisses} · TTL {savedMetaCacheTtl}s
+              </div>
+            </div>
+          );
+        })()}
 
         {/* KPI 4: Recent Call Health */}
         <button
@@ -3810,16 +3814,16 @@ function McpPage({
                       </thead>
                       <tbody>
                         {auditByToolList.map((row) => {
-                          const calls = Number(row.calls) || 0;
-                          const okC = Number(row.okCount) || 0;
-                          const softC = Number(row.softFailCount) || 0;
-                          const errC = Number(row.errorCount) || 0;
-                          const truncC = Number(row.truncatedCount) || 0;
-                          const fbC = Number(row.fallbackCount) || 0;
-                          const totTok = Number(row.totalTokens) || 0;
-                          const avgMs = Math.round(Number(row.avgMs) || 0);
-                          const maxMs = Math.round(Number(row.maxMs) || 0);
-                          const hits = Number(row.cacheHits) || 0;
+                          const calls = toExactNumber(row.calls, 0);
+                          const okC = toExactNumber(row.okCount, 0);
+                          const softC = toExactNumber(row.softFailCount, 0);
+                          const errC = toExactNumber(row.errorCount, 0);
+                          const truncC = toExactNumber(row.truncatedCount, 0);
+                          const fbC = toExactNumber(row.fallbackCount, 0);
+                          const totTok = toExactNumber(row.totalTokens, 0);
+                          const avgMs = Math.round(toExactNumber(row.avgMs, 0));
+                          const maxMs = Math.round(toExactNumber(row.maxMs, 0));
+                          const hits = toExactNumber(row.cacheHits, 0);
                           const truncPct =
                             calls > 0 ? Math.round((truncC / calls) * 100) : 0;
                           const hitPct =
@@ -4112,14 +4116,17 @@ function McpPage({
                           const st = normalizeAuditStatus(x);
                           const rowKey =
                             x.seq !== undefined && x.seq !== null
-                              ? x.seq
+                              ? formatCell(x.seq)
                               : x._uid || `${x.time}-${x.tool}-${idx}`;
-                          const tokVal =
-                            typeof x.approxTokens === 'number'
-                              ? x.approxTokens
-                              : typeof x.responseChars === 'number'
-                                ? estimateBudgetTokens(x.responseChars)
-                                : null;
+                          const msVal = toExactNumber(x.ms, NaN);
+                          const respCharsVal = toExactNumber(x.responseChars, NaN);
+                          const rawTokVal = toExactNumber(x.approxTokens, NaN);
+                          const omittedVal = toExactNumber(x.omittedItems, 0);
+                          const tokVal = Number.isFinite(rawTokVal)
+                            ? rawTokVal
+                            : Number.isFinite(respCharsVal)
+                              ? estimateBudgetTokens(respCharsVal)
+                              : null;
                           return (
                             <tr
                               key={rowKey}
@@ -4182,18 +4189,18 @@ function McpPage({
                               <td
                                 className={cn(
                                   'cell-num',
-                                  typeof x.ms === 'number' &&
-                                    x.ms >= 2000 &&
+                                  Number.isFinite(msVal) &&
+                                    msVal >= 2000 &&
                                     'text-[#b45309] font-semibold',
                                 )}
                               >
-                                {typeof x.ms === 'number' ? `${x.ms} ms` : '—'}
+                                {Number.isFinite(msVal) ? `${msVal} ms` : '—'}
                               </td>
                               <td>
                                 <div className="inline-flex items-center gap-1.5 flex-wrap">
                                   <span className="mon-mono text-xs text-[#355469]">
-                                    {typeof x.responseChars === 'number'
-                                      ? `${x.responseChars.toLocaleString()} 字`
+                                    {Number.isFinite(respCharsVal)
+                                      ? `${respCharsVal.toLocaleString()} 字`
                                       : '—'}
                                     {tokVal !== null
                                       ? ` · ~${tokVal.toLocaleString()} Tok`
@@ -4202,10 +4209,9 @@ function McpPage({
                                   {x.truncated ? (
                                     <span className="badge warning">已截断</span>
                                   ) : null}
-                                  {typeof x.omittedItems === 'number' &&
-                                  x.omittedItems > 0 ? (
+                                  {omittedVal > 0 ? (
                                     <span className="text-[10.5px] mon-mono px-1.5 py-0.5 rounded bg-[#fff7e0] text-[#9a5b00] border border-[#f4dca0]">
-                                      略 {x.omittedItems} 项
+                                      略 {omittedVal} 项
                                     </span>
                                   ) : null}
                                   {x.fallbackUsed ? (
@@ -5164,19 +5170,19 @@ function McpPage({
               <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
                 <div className="text-[#647b8f]">耗时</div>
                 <div className="mt-1 mon-mono font-bold text-[#132a3e]">
-                  {typeof selectedAudit.ms === 'number'
-                    ? `${selectedAudit.ms} ms`
+                  {Number.isFinite(selectedAuditMs)
+                    ? `${selectedAuditMs} ms`
                     : '—'}
                 </div>
               </div>
               <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
                 <div className="text-[#647b8f]">响应体积 / Token</div>
                 <div className="mt-1 mon-mono font-bold text-[#132a3e]">
-                  {typeof selectedAudit.responseChars === 'number'
-                    ? `${selectedAudit.responseChars.toLocaleString()} 字`
+                  {Number.isFinite(selectedAuditRespChars)
+                    ? `${selectedAuditRespChars.toLocaleString()} 字`
                     : '—'}
-                  {typeof selectedAudit.approxTokens === 'number'
-                    ? ` / ~${selectedAudit.approxTokens.toLocaleString()} Tok`
+                  {Number.isFinite(selectedAuditApproxTokens)
+                    ? ` / ~${selectedAuditApproxTokens.toLocaleString()} Tok`
                     : ''}
                 </div>
               </div>
@@ -5190,7 +5196,7 @@ function McpPage({
               </div>
             </div>
 
-            {typeof selectedAudit.responseChars === 'number' ? (
+            {Number.isFinite(selectedAuditRespChars) ? (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
                   <span className="text-[#4b6478]">
@@ -5209,15 +5215,15 @@ function McpPage({
                     {Math.min(
                       100,
                       Math.round(
-                        (selectedAudit.responseChars /
+                        (selectedAuditRespChars /
                           Math.max(1, selectedAuditBudgetCap)) *
                           100,
                       ),
                     )}
                     %
                     {selectedAudit.truncated
-                      ? typeof selectedAudit.rawChars === 'number'
-                        ? `（原始 ${selectedAudit.rawChars.toLocaleString()} 字，已自动截断）`
+                      ? Number.isFinite(selectedAuditRawChars)
+                        ? `（原始 ${selectedAuditRawChars.toLocaleString()} 字，已自动截断）`
                         : '（触发自动截断）'
                       : ''}
                   </span>
@@ -5228,7 +5234,7 @@ function McpPage({
                       width: `${Math.min(
                         100,
                         Math.round(
-                          (selectedAudit.responseChars /
+                          (selectedAuditRespChars /
                             Math.max(1, selectedAuditBudgetCap)) *
                             100,
                         ),
@@ -5306,9 +5312,8 @@ function McpPage({
                   ? '已触发 Tier 4 紧凑骨架兜底降级（原始结果大幅超出字符预算），建议按分页或过滤条件缩小查询范围，或阶梯调大响应字符预算。'
                   : selectedAudit.truncated
                     ? `已触发 128k 单次字符预算护栏裁剪${
-                        typeof selectedAudit.omittedItems === 'number' &&
-                        selectedAudit.omittedItems > 0
-                          ? `（省略 ${selectedAudit.omittedItems} 条明细）`
+                        selectedAuditOmittedItems > 0
+                          ? `（省略 ${selectedAuditOmittedItems} 条明细）`
                           : ''
                       }；可按返回中的 resumeHint 续读或阶梯调大预算。`
                     : '未触发截断，结果已完整返回给 AI 客户端。'}

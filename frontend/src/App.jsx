@@ -55,6 +55,65 @@ function PageLoadingFallback({ compact = false }) {
   );
 }
 
+class PageErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  componentDidCatch(error, info) {
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error('[PageErrorBoundary]', error, info);
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      const msg = this.state.error?.message || String(this.state.error);
+      return (
+        <div className="card space-y-3">
+          <div className="text-sm font-semibold text-[#b91c1c]">
+            当前页面渲染发生异常
+          </div>
+          <p className="text-xs text-[#52687c] m-0 mon-mono break-all">{msg}</p>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => this.setState({ error: null })}
+            >
+              重试渲染
+            </Button>
+            {this.props.onGoHome ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onGoHome();
+                }}
+              >
+                返回工作台
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const PAGES = [
   ['home', '工作台', LayoutDashboard],
   ['drivers', '驱动管理', HardDrive],
@@ -1597,7 +1656,11 @@ function AppContent() {
               onToast={pushToast}
             />
           ) : (
-            <Suspense fallback={<PageLoadingFallback />}>
+            <PageErrorBoundary
+              resetKey={page}
+              onGoHome={() => navigate('home')}
+            >
+              <Suspense fallback={<PageLoadingFallback />}>
               {page === 'drivers' ? (
                 <DriversPage
                   drivers={state.drivers}
@@ -1806,7 +1869,8 @@ function AppContent() {
                   onDirtyChange={setMcpDirty}
                 />
               ) : null}
-            </Suspense>
+              </Suspense>
+            </PageErrorBoundary>
           )}
         </section>
       </main>

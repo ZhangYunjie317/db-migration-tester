@@ -162,7 +162,7 @@ export async function fetchMcpAudit(params = {}, options = {}) {
   let result = {};
   if (text) {
     try {
-      result = parseExact(text);
+      result = JSON.parse(text);
     } catch {
       result = {};
     }

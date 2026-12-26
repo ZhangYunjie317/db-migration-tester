@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseExact, prettyJson, formatCell } from '../src/utils/jsonExact.js';
+import { parseExact, prettyJson, formatCell, toExactNumber } from '../src/utils/jsonExact.js';
 
 const numbers = ['9007199254740993', '0.123456789012345678', '12345678901234.5678',
   '1e-400', '1e309', '-12345678901234.5678', '-4.200E+20', '1.00000000000000001'];
@@ -29,3 +29,15 @@ for (const legacy of [false, true]) {
     }
   });
 }
+
+test('toExactNumber 安全转换 JSON.rawJSON、decimal 包装与 null 原型对象', () => {
+  const parsed = parseExact('{"avgMs":105.6,"hitRate":0.0,"zero":0,"bad":"abc"}');
+  assert.equal(toExactNumber(parsed.avgMs, 0), 105.6);
+  assert.equal(toExactNumber(parsed.hitRate, NaN), 0);
+  assert.equal(toExactNumber(parsed.zero, -1), 0);
+  assert.equal(toExactNumber(parsed.bad, 42), 42);
+  assert.equal(toExactNumber({ $type: 'decimal', value: '175.33' }, 0), 175.33);
+  assert.equal(toExactNumber(Object.create(null), 7), 7);
+  assert.equal(toExactNumber(null, 9), 9);
+  assert.equal(toExactNumber(undefined, NaN), NaN);
+});

@@ -16,6 +16,7 @@ vi.mock('../src/api/client', async () => {
 });
 
 import { ConfirmProvider } from '../src/components/ui';
+import { parseExact } from '../src/utils/jsonExact';
 import McpPage, { estimateTokens, getNextBudgetStep } from '../src/pages/McpPage';
 import ResourceMonitorDrawer from '../src/components/ResourceMonitorDrawer';
 
@@ -1737,5 +1738,110 @@ describe('ResourceMonitorDrawer：MCP 运行健康面板、有界线程池队列
       expect(screen.getByText('平台内置库连接池')).toBeInTheDocument();
     });
     expect(screen.queryByText('MCP 运行健康与线程池')).not.toBeInTheDocument();
+  });
+});
+
+describe('McpPage 回归：parseExact JSON.rawJSON 浮点统计渲染防白屏', () => {
+  it('当 mcp/settings 与 mcp/audit 经 parseExact 解析含小数指标（avgMs/hitRate/pct128k）时不抛 TypeError 且三页签均可正常渲染', async () => {
+    const user = userEvent.setup();
+    const base = createSampleMcp();
+    const rawJson = JSON.stringify({
+      ...base,
+      catalogStats: { ...base.catalogStats, pct128k: 3.73 },
+      catalogStatsCompact: { ...base.catalogStatsCompact, pct128k: 3.73 },
+      catalogStatsFull: { ...base.catalogStatsFull, pct128k: 6.67 },
+      metadataCache: {
+        size: 3,
+        negativeEntries: 0,
+        hits: 8,
+        misses: 2,
+        hitRate: 0.8,
+        ttlSeconds: 300,
+      },
+      auditSummary: {
+        ...base.auditSummary,
+        avgMs: 105.6,
+        avgResponseChars: 1280.5,
+      },
+      auditByTool: [
+        {
+          tool: 'get_pending_cases',
+          calls: 6,
+          okCount: 5,
+          softFailCount: 1,
+          errorCount: 0,
+          truncatedCount: 1,
+          fallbackCount: 0,
+          totalTokens: 2100,
+          avgMs: 175.33,
+          maxMs: 420,
+          cacheHits: 2,
+          retryAlert: false,
+        },
+      ],
+    });
+    // Ensure decimal literals remain in JSON and get converted by parseExact (JSON.rawJSON in modern runtimes)
+    expect(rawJson).toContain('105.6');
+    expect(rawJson).toContain('175.33');
+    const exactMcp = parseExact(rawJson);
+
+    const onFetchMcpAudit = vi.fn(async () =>
+      parseExact(
+        JSON.stringify({
+          total: 1,
+          items: exactMcp.audit.slice(0, 1),
+          summary: {
+            ...base.auditSummary,
+            avgMs: 105.6,
+            avgResponseChars: 0.0,
+          },
+          byTool: [
+            {
+              tool: 'get_pending_cases',
+              calls: 6,
+              okCount: 5,
+              softFailCount: 1,
+              errorCount: 0,
+              truncatedCount: 1,
+              fallbackCount: 0,
+              totalTokens: 2100,
+              avgMs: 175.33,
+              maxMs: 420,
+              cacheHits: 2,
+              retryAlert: false,
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderWithConfirm(
+      <McpPage
+        mcp={exactMcp}
+        busyKey=""
+        runAction={noopRunAction}
+        setNotice={vi.fn()}
+        onEditMcp={vi.fn(async () => exactMcp)}
+        onRefreshMcp={vi.fn(async () => exactMcp)}
+        onFetchMcpAudit={onFetchMcpAudit}
+        onDirtyChange={vi.fn()}
+      />,
+    );
+
+    // Tab 1 (Policy) renders cleanly with rounded avgMs (106ms) and cache hitRate (80%)
+    expect(screen.getByText(/服务运行中/)).toBeInTheDocument();
+    expect(screen.getByText(/均 106ms/)).toBeInTheDocument();
+    expect(screen.getByText('80%')).toBeInTheDocument();
+
+    // Tab 2 (Tools) renders cleanly
+    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+    expect(screen.getByText('list_services')).toBeInTheDocument();
+
+    // Tab 3 (Audit) renders cleanly with auditByTool avgMs = 175ms
+    await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalled();
+    });
+    expect(screen.getByText('175ms')).toBeInTheDocument();
   });
 });
