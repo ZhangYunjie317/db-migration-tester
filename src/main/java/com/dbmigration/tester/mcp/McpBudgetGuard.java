@@ -47,9 +47,23 @@ public final class McpBudgetGuard {
               "importedCaseIds",
               "candidates"));
 
+  // Non-paginated batch execution tools that must NEVER receive bogus hasMore/nextOffset hints
+  private static final Set<String> NON_PAGINATED_BATCH_TOOLS =
+      new HashSet<String>(
+          Arrays.asList(
+              "run_select_tests",
+              "run_dml_rollback",
+              "validate_test_parameters",
+              "generate_test_parameters",
+              "run_api_tests"));
+
   // Top-level paginated / batch arrays trimmed outer-first in Tier 2A
   private static final Set<String> OUTER_PAGE_ARRAY_KEYS =
       new HashSet<String>(Arrays.asList("items", "results", "commits", "clusters"));
+
+  // Candidate top-level arrays evaluated by continuation contract (includes compact "rows")
+  private static final String[] CONTINUATION_ARRAY_KEYS =
+      new String[] {"items", "rows", "results", "commits", "clusters"};
 
   // Tier 2: primary and structural arrays subject to proportional / symmetric trimming
   private static final Set<String> TIER2_ARRAY_KEYS =
@@ -103,6 +117,7 @@ public final class McpBudgetGuard {
               "diffSamples",
               "beforeDiffSamples",
               "afterDiffSamples",
+              "fieldDiffs",
               "bindValues"));
 
   // Primary data arrays preserved even when empty so callers never hit missing-key issues;
@@ -236,38 +251,45 @@ public final class McpBudgetGuard {
 
   public static BudgetOutcome enforceBudget(JsonObject payload, int maxChars, String toolName) {
     JsonObject safePayload = payload == null ? new JsonObject() : payload;
-    String serialized = G_MCP.toJson(safePayload);
-    int rawChars = serialized.length();
-    if (rawChars <= maxChars) {
-      return new BudgetOutcome(serialized, false, rawChars, 0, false);
+    int estimatedRawChars = jsonLength(safePayload);
+    if (estimatedRawChars <= maxChars) {
+      String serialized = G_MCP.toJson(safePayload);
+      if (serialized.length() <= maxChars) {
+        return new BudgetOutcome(serialized, false, serialized.length(), 0, false);
+      }
+      estimatedRawChars = serialized.length();
     }
+    int rawChars = estimatedRawChars;
     if (maxChars <= 0) {
       return new BudgetOutcome("", true, rawChars, 0, true);
     }
-
-    JsonObject working = safePayload.deepCopy();
-    if (maxChars < 120) {
-      String hint = buildResumeHint(toolName, working);
-      return buildStructuredFallback(working, maxChars, rawChars, 0, hint);
+    if (maxChars == 1) {
+      return new BudgetOutcome("0", true, rawChars, 0, true);
     }
 
+    FallbackSnapshot fallbackSnap = captureFallbackSnapshot(safePayload);
+    JsonObject working = safePayload.deepCopy();
     Map<String, TrimRecord> trimRecords = new LinkedHashMap<String, TrimRecord>();
-    int[] omittedRef = new int[] {0};
+    if (maxChars < 120) {
+      String hint = buildResumeHint(toolName, working);
+      return buildStructuredFallback(working, fallbackSnap, trimRecords, maxChars, rawChars, 0, hint);
+    }
+
     int metaReserve = Math.min(380, Math.max(80, maxChars / 6));
     int targetBudget = Math.max(40, maxChars - metaReserve);
     int currentLen = rawChars;
 
     // Tier 1: Priority cleanup / shrinking of low-value decorative & noisy arrays
-    currentLen = runTier1Cleanup(working, targetBudget, currentLen, trimRecords, omittedRef);
+    currentLen = runTier1Cleanup(working, targetBudget, currentLen, trimRecords);
 
     // Tier 2A: Outer-first shrinking for top-level paginated / batch arrays
     if (currentLen > targetBudget) {
-      currentLen = runTier2OuterPages(working, targetBudget, currentLen, trimRecords, omittedRef);
+      currentLen = runTier2OuterPages(working, targetBudget, currentLen, trimRecords, toolName);
     }
 
     // Tier 2B: Sibling-symmetric proportional shrinking across remaining arrays
     if (currentLen > targetBudget) {
-      currentLen = runTier2Symmetric(working, targetBudget, currentLen, trimRecords, omittedRef);
+      currentLen = runTier2Symmetric(working, targetBudget, currentLen, trimRecords);
     }
 
     // Tier 3: Oversized array cell truncation + proportional SQL scaling + head/tail error trim
@@ -275,31 +297,34 @@ public final class McpBudgetGuard {
       currentLen = runTier3Strings(working, targetBudget, currentLen);
     }
 
+    int totalOmitted = sumOmitted(trimRecords);
+
     // Continuation contract: keep pagination / side counts consistent & attach tailored resumeHint
-    applyContinuationContract(working, trimRecords, rawChars, maxChars, omittedRef[0], toolName);
+    applyContinuationContract(working, trimRecords, rawChars, maxChars, totalOmitted, toolName);
 
     String finalJson = G_MCP.toJson(working);
     if (finalJson.length() <= maxChars) {
-      return new BudgetOutcome(finalJson, true, rawChars, omittedRef[0], false);
+      return new BudgetOutcome(finalJson, true, rawChars, totalOmitted, false);
     }
 
     // Polish pass before Tier 4: shed residual small overage caused by injected continuation metadata
-    finalJson = runFinalPolish(working, maxChars, rawChars, trimRecords, omittedRef, toolName);
+    finalJson = runFinalPolish(working, maxChars, rawChars, trimRecords, toolName);
+    totalOmitted = sumOmitted(trimRecords);
     if (finalJson != null && finalJson.length() <= maxChars) {
-      return new BudgetOutcome(finalJson, true, rawChars, omittedRef[0], false);
+      return new BudgetOutcome(finalJson, true, rawChars, totalOmitted, false);
     }
 
-    // Tier 4: Structured compact skeleton fallback (NEVER double-escaped "preview" string)
+    // Tier 4: Structured compact skeleton fallback (uses pre-mutation snapshot for error/clusters/truncatedArrays)
     String resumeHint = buildResumeHint(toolName, working);
-    return buildStructuredFallback(working, maxChars, rawChars, omittedRef[0], resumeHint);
+    return buildStructuredFallback(
+        working, fallbackSnap, trimRecords, maxChars, rawChars, totalOmitted, resumeHint);
   }
 
   private static int runTier1Cleanup(
       JsonObject working,
       int targetBudget,
       int currentLen,
-      Map<String, TrimRecord> trimRecords,
-      int[] omittedRef) {
+      Map<String, TrimRecord> trimRecords) {
     int rounds = 0;
     while (currentLen > targetBudget && rounds < 12) {
       rounds++;
@@ -338,8 +363,7 @@ public final class McpBudgetGuard {
       if (removedThisRound == 0) {
         break;
       }
-      omittedRef[0] += removedThisRound;
-      currentLen = G_MCP.toJson(working).length();
+      currentLen = jsonLength(working);
     }
     return currentLen;
   }
@@ -349,14 +373,19 @@ public final class McpBudgetGuard {
       int targetBudget,
       int currentLen,
       Map<String, TrimRecord> trimRecords,
-      int[] omittedRef) {
+      String toolName) {
+    String tool = toolName == null ? "" : toolName.trim();
+    boolean allowCompactRows =
+        !NON_PAGINATED_BATCH_TOOLS.contains(tool)
+            && !"query_test_data".equals(tool)
+            && (working.has("offset") || working.has("hasMore"));
     int rounds = 0;
     while (currentLen > targetBudget && rounds < 16) {
       rounds++;
       ArrayEntry bestOuter = null;
       for (Map.Entry<String, JsonElement> entry : working.entrySet()) {
         String key = entry.getKey();
-        if (!OUTER_PAGE_ARRAY_KEYS.contains(key)) {
+        if (!OUTER_PAGE_ARRAY_KEYS.contains(key) && !(allowCompactRows && "rows".equals(key))) {
           continue;
         }
         JsonElement val = entry.getValue();
@@ -367,7 +396,7 @@ public final class McpBudgetGuard {
         if (arr.size() <= 1) {
           continue;
         }
-        int len = G_MCP.toJson(arr).length();
+        int len = jsonLength(arr);
         if (bestOuter == null || len > bestOuter.serializedLength) {
           bestOuter = new ArrayEntry(key, key, working, arr, len);
         }
@@ -392,8 +421,7 @@ public final class McpBudgetGuard {
       if (removed == 0) {
         break;
       }
-      omittedRef[0] += removed;
-      currentLen = G_MCP.toJson(working).length();
+      currentLen = jsonLength(working);
     }
     return currentLen;
   }
@@ -402,8 +430,7 @@ public final class McpBudgetGuard {
       JsonObject working,
       int targetBudget,
       int currentLen,
-      Map<String, TrimRecord> trimRecords,
-      int[] omittedRef) {
+      Map<String, TrimRecord> trimRecords) {
     int rounds = 0;
     while (currentLen > targetBudget && rounds < MAX_TRIM_ROUNDS) {
       rounds++;
@@ -458,8 +485,7 @@ public final class McpBudgetGuard {
       if (removedThisRound == 0) {
         break;
       }
-      omittedRef[0] += removedThisRound;
-      currentLen = G_MCP.toJson(working).length();
+      currentLen = jsonLength(working);
     }
     return currentLen;
   }
@@ -497,7 +523,7 @@ public final class McpBudgetGuard {
   private static int runTier3Strings(JsonObject working, int targetBudget, int currentLen) {
     // 3A. Truncate oversized cells inside data/diff arrays (300 chars) before shrinking SQL
     if (truncateArrayCells(working, null, 300)) {
-      currentLen = G_MCP.toJson(working).length();
+      currentLen = jsonLength(working);
       if (currentLen <= targetBudget) {
         return currentLen;
       }
@@ -511,7 +537,7 @@ public final class McpBudgetGuard {
         double ratio =
             Math.max(0.15d, ((double) (sqlTotal - overage) / (double) sqlTotal) * 0.94d);
         if (scaleSqlStringsProportionally(working, ratio, 200)) {
-          currentLen = G_MCP.toJson(working).length();
+          currentLen = jsonLength(working);
           if (currentLen <= targetBudget) {
             return currentLen;
           }
@@ -520,7 +546,7 @@ public final class McpBudgetGuard {
       int[] sqlCaps = new int[] {2000, 1200, 800, 400, 200};
       for (int cap : sqlCaps) {
         if (truncateKeyedStrings(working, SQL_STRING_KEYS, cap, false)) {
-          currentLen = G_MCP.toJson(working).length();
+          currentLen = jsonLength(working);
           if (currentLen <= targetBudget) {
             return currentLen;
           }
@@ -533,7 +559,7 @@ public final class McpBudgetGuard {
       int[] errCaps = new int[] {1200, 800, 500, 300, 160};
       for (int cap : errCaps) {
         if (truncateKeyedStrings(working, ERROR_STRING_KEYS, cap, true)) {
-          currentLen = G_MCP.toJson(working).length();
+          currentLen = jsonLength(working);
           if (currentLen <= targetBudget) {
             return currentLen;
           }
@@ -544,13 +570,13 @@ public final class McpBudgetGuard {
     // 3D. Tighten array cell strings to 120 chars & trim other unusually long string fields (>400 -> 240)
     if (currentLen > targetBudget) {
       if (truncateArrayCells(working, null, 120)) {
-        currentLen = G_MCP.toJson(working).length();
+        currentLen = jsonLength(working);
         if (currentLen <= targetBudget) {
           return currentLen;
         }
       }
       if (truncateOtherLongStrings(working, 400, 240)) {
-        currentLen = G_MCP.toJson(working).length();
+        currentLen = jsonLength(working);
       }
     }
     return currentLen;
@@ -561,41 +587,47 @@ public final class McpBudgetGuard {
       int maxChars,
       int rawChars,
       Map<String, TrimRecord> trimRecords,
-      int[] omittedRef,
       String toolName) {
     // Attempt 1-2 extra rounds of trimming targeting maxChars directly
-    int currentLen = G_MCP.toJson(working).length();
+    int currentLen = jsonLength(working);
     int polishTarget = Math.max(40, maxChars - 24);
     if (currentLen > maxChars) {
-      currentLen = runTier2OuterPages(working, polishTarget, currentLen, trimRecords, omittedRef);
+      currentLen = runTier2OuterPages(working, polishTarget, currentLen, trimRecords, toolName);
       if (currentLen > polishTarget) {
-        currentLen = runTier2Symmetric(working, polishTarget, currentLen, trimRecords, omittedRef);
+        currentLen = runTier2Symmetric(working, polishTarget, currentLen, trimRecords);
       }
       if (currentLen > polishTarget) {
         currentLen = runTier3Strings(working, polishTarget, currentLen);
       }
-      applyContinuationContract(working, trimRecords, rawChars, maxChars, omittedRef[0], toolName);
-      String candidate = G_MCP.toJson(working);
-      if (candidate.length() <= maxChars) {
-        return candidate;
+      applyContinuationContract(
+          working, trimRecords, rawChars, maxChars, sumOmitted(trimRecords), toolName);
+      if (jsonLength(working) <= maxChars) {
+        String candidate = G_MCP.toJson(working);
+        if (candidate.length() <= maxChars) {
+          return candidate;
+        }
       }
     }
 
     // Drop optional truncatedArrays map if that alone fits cleanly
     if (working.has("truncatedArrays")) {
       working.remove("truncatedArrays");
-      String candidate = G_MCP.toJson(working);
-      if (candidate.length() <= maxChars) {
-        return candidate;
+      if (jsonLength(working) <= maxChars) {
+        String candidate = G_MCP.toJson(working);
+        if (candidate.length() <= maxChars) {
+          return candidate;
+        }
       }
     }
 
     // Shorten resumeHint if needed
     if (working.has("resumeHint")) {
       working.addProperty("resumeHint", "已按预算裁剪，请分页或缩小范围");
-      String candidate = G_MCP.toJson(working);
-      if (candidate.length() <= maxChars) {
-        return candidate;
+      if (jsonLength(working) <= maxChars) {
+        String candidate = G_MCP.toJson(working);
+        if (candidate.length() <= maxChars) {
+          return candidate;
+        }
       }
     }
     return null;
@@ -608,30 +640,45 @@ public final class McpBudgetGuard {
       int maxChars,
       int totalOmitted,
       String toolName) {
-    // 1. Paginated top-level arrays: sync returnedCount, recompute hasMore, set nextOffset
-    for (String pageKey : OUTER_PAGE_ARRAY_KEYS) {
+    String tool = toolName == null ? "" : toolName.trim();
+    boolean nonPaginatedTool =
+        NON_PAGINATED_BATCH_TOOLS.contains(tool) || "query_test_data".equals(tool);
+
+    // 1. Paginated top-level arrays (including compact "rows"): sync returnedCount, recompute hasMore, set nextOffset
+    for (String pageKey : CONTINUATION_ARRAY_KEYS) {
       if (trimRecords.containsKey(pageKey)
           && working.has(pageKey)
           && working.get(pageKey).isJsonArray()) {
         JsonArray arr = working.getAsJsonArray(pageKey);
         int returned = arr.size();
         working.addProperty("returnedCount", returned);
-        int offset = getIntOrDefault(working, "offset", 0);
-        int origSize = trimRecords.get(pageKey).before;
-        int total = getIntOrDefault(working, "total", offset + origSize);
-        if (total < offset + origSize) {
-          total = offset + origSize;
-        }
-        boolean hasMore = (offset + returned) < total;
-        if (working.has("total")
-            || working.has("hasMore")
-            || working.has("offset")
-            || working.has("limit")) {
-          working.addProperty("hasMore", hasMore);
-          if (hasMore) {
-            working.addProperty("nextOffset", offset + returned);
+        if (nonPaginatedTool) {
+          working.remove("nextOffset");
+        } else {
+          boolean hasExplicitPagination =
+              working.has("offset") || working.has("hasMore") || working.has("limit");
+          boolean allowPagination;
+          if ("rows".equals(pageKey)) {
+            allowPagination = working.has("offset") || working.has("hasMore");
+          } else if ("results".equals(pageKey)) {
+            allowPagination = hasExplicitPagination;
           } else {
-            working.remove("nextOffset");
+            allowPagination = hasExplicitPagination || working.has("total");
+          }
+          if (allowPagination) {
+            int offset = getIntOrDefault(working, "offset", 0);
+            int origSize = trimRecords.get(pageKey).before;
+            int total = getIntOrDefault(working, "total", offset + origSize);
+            if (total < offset + origSize) {
+              total = offset + origSize;
+            }
+            boolean hasMore = (offset + returned) < total;
+            working.addProperty("hasMore", hasMore);
+            if (hasMore) {
+              working.addProperty("nextOffset", offset + returned);
+            } else {
+              working.remove("nextOffset");
+            }
           }
         }
         break;
@@ -648,31 +695,44 @@ public final class McpBudgetGuard {
     syncSideReturnedCount(working, "target", trimRecords);
 
     // 3. Detailed per-path truncatedArrays map
-    if (!trimRecords.isEmpty()) {
-      JsonObject truncMap = new JsonObject();
-      int added = 0;
-      for (TrimRecord rec : trimRecords.values()) {
-        if (added >= MAX_TRUNCATED_ARRAY_REPORT) {
-          break;
-        }
-        JsonObject info = new JsonObject();
-        info.addProperty("returned", rec.returned);
-        info.addProperty("before", rec.before);
-        truncMap.add(rec.path, info);
-        added++;
-      }
-      if (truncMap.size() > 0) {
-        working.add("truncatedArrays", truncMap);
-      }
+    JsonObject truncMap = buildTruncatedArraysObject(trimRecords);
+    if (truncMap.size() > 0) {
+      working.add("truncatedArrays", truncMap);
+    } else {
+      working.remove("truncatedArrays");
     }
 
     working.addProperty("truncated", true);
     if (totalOmitted > 0) {
       working.addProperty("omittedItems", totalOmitted);
+    } else {
+      working.remove("omittedItems");
     }
     working.addProperty("budgetChars", maxChars);
     working.addProperty("rawChars", rawChars);
     working.addProperty("resumeHint", buildResumeHint(toolName, working));
+  }
+
+  private static JsonObject buildTruncatedArraysObject(Map<String, TrimRecord> trimRecords) {
+    JsonObject truncMap = new JsonObject();
+    if (trimRecords == null || trimRecords.isEmpty()) {
+      return truncMap;
+    }
+    int added = 0;
+    for (TrimRecord rec : trimRecords.values()) {
+      if (added >= MAX_TRUNCATED_ARRAY_REPORT) {
+        break;
+      }
+      if (rec.before <= rec.returned) {
+        continue;
+      }
+      JsonObject info = new JsonObject();
+      info.addProperty("returned", rec.returned);
+      info.addProperty("before", rec.before);
+      truncMap.add(rec.path, info);
+      added++;
+    }
+    return truncMap;
   }
 
   private static void syncSideReturnedCount(
@@ -693,7 +753,10 @@ public final class McpBudgetGuard {
   private static String buildResumeHint(String toolName, JsonObject working) {
     String tool = toolName == null ? "" : toolName.trim();
 
-    if (working.has("nextOffset") && isNumberPrimitive(working.get("nextOffset"))) {
+    if (!NON_PAGINATED_BATCH_TOOLS.contains(tool)
+        && !"query_test_data".equals(tool)
+        && working.has("nextOffset")
+        && isNumberPrimitive(working.get("nextOffset"))) {
       int nextOffset = working.get("nextOffset").getAsInt();
       int returned = getIntOrDefault(working, "returnedCount", 10);
       int suggestedLimit = Math.max(5, returned);
@@ -752,17 +815,32 @@ public final class McpBudgetGuard {
 
   /**
    * Tier 4: Structured compact skeleton fallback (NO double-escaped "preview" string).
-   * Guarantees valid JSON strictly <= maxChars (minimal JSON fallback only when maxChars < 120).
+   * Uses pre-mutation snapshot so Tier 2/3/finalPolish never degrade error (up to 400 chars),
+   * clusters (up to 5 items), summaryByCategory, or truncatedArrays before Tier 4 runs.
+   * Guarantees valid JSON strictly <= maxChars (returns "0" for maxChars==1, "" for maxChars<=0).
    */
   private static BudgetOutcome buildStructuredFallback(
-      JsonObject source, int maxChars, int rawChars, int omittedItems, String resumeHint) {
+      JsonObject working,
+      FallbackSnapshot snap,
+      Map<String, TrimRecord> trimRecords,
+      int maxChars,
+      int rawChars,
+      int omittedItems,
+      String resumeHint) {
+    if (maxChars <= 0) {
+      return new BudgetOutcome("", true, rawChars, omittedItems, true);
+    }
+    if (maxChars == 1) {
+      return new BudgetOutcome("0", true, rawChars, omittedItems, true);
+    }
+
     JsonObject skel = new JsonObject();
     skel.addProperty("truncated", true);
     skel.addProperty("fallbackUsed", true);
     skel.addProperty("budgetChars", maxChars);
     skel.addProperty("rawChars", rawChars);
 
-    if (G_MCP.toJson(skel).length() > maxChars) {
+    if (jsonLength(skel) > maxChars) {
       JsonObject compact = jo("truncated", true, "fallbackUsed", true, "budgetChars", maxChars);
       String cJson = G_MCP.toJson(compact);
       if (cJson.length() <= maxChars) {
@@ -777,9 +855,7 @@ public final class McpBudgetGuard {
         return new BudgetOutcome(bare, true, rawChars, omittedItems, true);
       }
       String emptyObj = "{}";
-      String out =
-          emptyObj.length() <= maxChars ? emptyObj : emptyObj.substring(0, Math.max(0, maxChars));
-      return new BudgetOutcome(out, true, rawChars, omittedItems, true);
+      return new BudgetOutcome(emptyObj, true, rawChars, omittedItems, true);
     }
 
     if (omittedItems > 0) {
@@ -793,12 +869,12 @@ public final class McpBudgetGuard {
       }
     }
 
-    // Preserve top-level high-value scalar & pagination fields
+    // Preserve top-level high-value scalar & pagination fields (prefer updated continuation fields in working)
     for (String key : FALLBACK_SCALAR_KEYS) {
-      if (!source.has(key)) {
-        continue;
+      JsonElement el = working.has(key) ? working.get(key) : null;
+      if ((el == null || el.isJsonNull() || !el.isJsonPrimitive()) && snap != null) {
+        el = snap.scalars.get(key);
       }
-      JsonElement el = source.get(key);
       if (el == null || el.isJsonNull() || !el.isJsonPrimitive()) {
         continue;
       }
@@ -812,16 +888,22 @@ public final class McpBudgetGuard {
       tryAdd(skel, key, val, maxChars);
     }
 
-    // Preserve truncated sanitizedError / error (head + tail) within remaining budget
-    String errKey =
-        source.has("sanitizedError")
-            ? "sanitizedError"
-            : (source.has("error") ? "error" : null);
-    if (errKey != null
-        && source.get(errKey) != null
-        && source.get(errKey).isJsonPrimitive()
-        && source.get(errKey).getAsJsonPrimitive().isString()) {
-      String errText = source.get(errKey).getAsString();
+    // Preserve truncated sanitizedError / error (head + tail, up to 400 chars from pre-Tier3 snapshot)
+    String errKey = snap != null ? snap.errorKey : null;
+    String errText = snap != null ? snap.errorText : null;
+    if (errKey == null || errText == null) {
+      errKey =
+          working.has("sanitizedError")
+              ? "sanitizedError"
+              : (working.has("error") ? "error" : null);
+      if (errKey != null
+          && working.get(errKey) != null
+          && working.get(errKey).isJsonPrimitive()
+          && working.get(errKey).getAsJsonPrimitive().isString()) {
+        errText = working.get(errKey).getAsString();
+      }
+    }
+    if (errKey != null && errText != null && !errText.isEmpty()) {
       int[] errCaps = new int[] {400, 240, 140, 80};
       for (int cap : errCaps) {
         if (tryAdd(skel, errKey, new JsonPrimitive(truncateHeadTail(errText, cap)), maxChars)) {
@@ -830,15 +912,20 @@ public final class McpBudgetGuard {
       }
     }
 
-    // Preserve summaryByCategory (all or top entries that fit)
-    if (source.has("summaryByCategory") && source.get("summaryByCategory").isJsonObject()) {
-      JsonObject summarySrc = source.getAsJsonObject("summaryByCategory");
+    // Preserve summaryByCategory (from pre-mutation snapshot)
+    JsonObject summarySrc =
+        (snap != null && snap.summaryByCategory != null)
+            ? snap.summaryByCategory
+            : (working.has("summaryByCategory") && working.get("summaryByCategory").isJsonObject()
+                ? working.getAsJsonObject("summaryByCategory")
+                : null);
+    if (summarySrc != null) {
       if (!tryAdd(skel, "summaryByCategory", summarySrc.deepCopy(), maxChars)) {
         JsonObject partial = new JsonObject();
         for (Map.Entry<String, JsonElement> e : summarySrc.entrySet()) {
           partial.add(e.getKey(), e.getValue().deepCopy());
           skel.add("summaryByCategory", partial);
-          if (G_MCP.toJson(skel).length() > maxChars) {
+          if (jsonLength(skel) > maxChars) {
             partial.remove(e.getKey());
             break;
           }
@@ -849,9 +936,14 @@ public final class McpBudgetGuard {
       }
     }
 
-    // Preserve first few compact clusters items if present
-    if (source.has("clusters") && source.get("clusters").isJsonArray()) {
-      JsonArray srcClusters = source.getAsJsonArray("clusters");
+    // Preserve up to 5 compact cluster items (from pre-Tier2 snapshot so Tier 2 doesn't trim to 1)
+    JsonArray srcClusters =
+        (snap != null && snap.clusters != null)
+            ? snap.clusters
+            : (working.has("clusters") && working.get("clusters").isJsonArray()
+                ? working.getAsJsonArray("clusters")
+                : null);
+    if (srcClusters != null && srcClusters.size() > 0) {
       JsonArray compactClusters = new JsonArray();
       int maxClusterPreview = Math.min(srcClusters.size(), 5);
       for (int i = 0; i < maxClusterPreview; i++) {
@@ -862,7 +954,7 @@ public final class McpBudgetGuard {
         JsonObject compactItem = compactClusterForFallback(el.getAsJsonObject());
         compactClusters.add(compactItem);
         skel.add("clusters", compactClusters);
-        if (G_MCP.toJson(skel).length() > maxChars) {
+        if (jsonLength(skel) > maxChars) {
           compactClusters.remove(compactClusters.size() - 1);
           break;
         }
@@ -872,13 +964,63 @@ public final class McpBudgetGuard {
       }
     }
 
-    // Include truncatedArrays if it still fits
-    if (source.has("truncatedArrays") && source.get("truncatedArrays").isJsonObject()) {
-      tryAdd(skel, "truncatedArrays", source.get("truncatedArrays").deepCopy(), maxChars);
+    // Include truncatedArrays built directly from trimRecords (survives runFinalPolish removal)
+    JsonObject truncMap = buildTruncatedArraysObject(trimRecords);
+    if (truncMap.size() == 0
+        && working.has("truncatedArrays")
+        && working.get("truncatedArrays").isJsonObject()) {
+      truncMap = working.getAsJsonObject("truncatedArrays").deepCopy();
+    }
+    if (truncMap.size() > 0) {
+      tryAdd(skel, "truncatedArrays", truncMap, maxChars);
     }
 
     String outJson = G_MCP.toJson(skel);
     return new BudgetOutcome(outJson, true, rawChars, omittedItems, true);
+  }
+
+  private static FallbackSnapshot captureFallbackSnapshot(JsonObject source) {
+    FallbackSnapshot snap = new FallbackSnapshot();
+    if (source == null) {
+      return snap;
+    }
+    for (String key : FALLBACK_SCALAR_KEYS) {
+      if (source.has(key)) {
+        JsonElement el = source.get(key);
+        if (el != null && el.isJsonPrimitive()) {
+          snap.scalars.put(key, el.deepCopy());
+        }
+      }
+    }
+    String errKey =
+        source.has("sanitizedError")
+            ? "sanitizedError"
+            : (source.has("error") ? "error" : null);
+    if (errKey != null
+        && source.get(errKey) != null
+        && source.get(errKey).isJsonPrimitive()
+        && source.get(errKey).getAsJsonPrimitive().isString()) {
+      snap.errorKey = errKey;
+      snap.errorText = source.get(errKey).getAsString();
+    }
+    if (source.has("summaryByCategory") && source.get("summaryByCategory").isJsonObject()) {
+      snap.summaryByCategory = source.getAsJsonObject("summaryByCategory").deepCopy();
+    }
+    if (source.has("clusters") && source.get("clusters").isJsonArray()) {
+      JsonArray srcClusters = source.getAsJsonArray("clusters");
+      JsonArray preview = new JsonArray();
+      int limit = Math.min(srcClusters.size(), 5);
+      for (int i = 0; i < limit; i++) {
+        JsonElement el = srcClusters.get(i);
+        if (el != null && el.isJsonObject()) {
+          preview.add(el.deepCopy());
+        }
+      }
+      if (preview.size() > 0) {
+        snap.clusters = preview;
+      }
+    }
+    return snap;
   }
 
   private static JsonObject compactClusterForFallback(JsonObject cluster) {
@@ -910,7 +1052,7 @@ public final class McpBudgetGuard {
   private static boolean tryAdd(JsonObject target, String key, JsonElement val, int maxChars) {
     JsonElement prev = target.get(key);
     target.add(key, val);
-    if (G_MCP.toJson(target).length() <= maxChars) {
+    if (jsonLength(target) <= maxChars) {
       return true;
     }
     if (prev == null) {
@@ -921,7 +1063,7 @@ public final class McpBudgetGuard {
     return false;
   }
 
-  private static void collectArrays(
+  private static int collectArrays(
       JsonElement node,
       String path,
       String currentKey,
@@ -929,32 +1071,114 @@ public final class McpBudgetGuard {
       Set<String> allowedKeys,
       int minSize,
       List<ArrayEntry> out) {
-    if (node == null || node.isJsonNull() || node.isJsonPrimitive()) {
-      return;
+    if (node == null || node.isJsonNull()) {
+      return 4;
+    }
+    if (node.isJsonPrimitive()) {
+      return jsonPrimitiveLength(node.getAsJsonPrimitive());
     }
     if (node.isJsonObject()) {
       JsonObject obj = node.getAsJsonObject();
+      int len = 2;
+      int count = 0;
       for (Map.Entry<String, JsonElement> entry : obj.entrySet()) {
+        if (count > 0) {
+          len++;
+        }
+        count++;
         String key = entry.getKey();
+        len += jsonStringLength(key) + 1;
         String childPath = path.isEmpty() ? key : (path + "." + key);
-        collectArrays(entry.getValue(), childPath, key, obj, allowedKeys, minSize, out);
+        len += collectArrays(entry.getValue(), childPath, key, obj, allowedKeys, minSize, out);
       }
-      return;
+      return len;
     }
     if (node.isJsonArray()) {
       JsonArray arr = node.getAsJsonArray();
+      int len = 2;
+      int size = arr.size();
+      for (int i = 0; i < size; i++) {
+        if (i > 0) {
+          len++;
+        }
+        JsonElement elem = arr.get(i);
+        len += collectArrays(elem, path + "[" + i + "]", null, null, allowedKeys, minSize, out);
+      }
       if (currentKey != null
           && allowedKeys.contains(currentKey)
-          && arr.size() >= minSize) {
-        out.add(new ArrayEntry(path, currentKey, parentObj, arr, G_MCP.toJson(arr).length()));
+          && size >= minSize) {
+        out.add(new ArrayEntry(path, currentKey, parentObj, arr, len));
       }
-      for (int i = 0; i < arr.size(); i++) {
-        JsonElement elem = arr.get(i);
-        if (elem != null && (elem.isJsonObject() || elem.isJsonArray())) {
-          collectArrays(elem, path + "[" + i + "]", null, null, allowedKeys, minSize, out);
+      return len;
+    }
+    return jsonLength(node);
+  }
+
+  /**
+   * 零分配精确 JSON 序列化长度估算（与 G_MCP.disableHtmlEscaping().serializeNulls() 保持一致），
+   * 避免裁剪多轮循环中反复分配整树 JSON 字符串。
+   */
+  private static int jsonLength(JsonElement node) {
+    if (node == null || node.isJsonNull()) {
+      return 4;
+    }
+    if (node.isJsonPrimitive()) {
+      return jsonPrimitiveLength(node.getAsJsonPrimitive());
+    }
+    if (node.isJsonArray()) {
+      JsonArray arr = node.getAsJsonArray();
+      int size = arr.size();
+      int len = 2 + (size > 1 ? size - 1 : 0);
+      for (int i = 0; i < size; i++) {
+        len += jsonLength(arr.get(i));
+      }
+      return len;
+    }
+    if (node.isJsonObject()) {
+      JsonObject obj = node.getAsJsonObject();
+      int len = 2;
+      int count = 0;
+      for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+        if (count > 0) {
+          len++;
         }
+        count++;
+        len += jsonStringLength(e.getKey()) + 1 + jsonLength(e.getValue());
+      }
+      return len;
+    }
+    CharCounter counter = new CharCounter();
+    G_MCP.toJson(node, counter);
+    return counter.count;
+  }
+
+  private static int jsonPrimitiveLength(JsonPrimitive p) {
+    if (p.isString()) {
+      return jsonStringLength(p.getAsString());
+    }
+    if (p.isBoolean()) {
+      return p.getAsBoolean() ? 4 : 5;
+    }
+    return p.getAsNumber().toString().length();
+  }
+
+  private static int jsonStringLength(String s) {
+    if (s == null) {
+      return 4;
+    }
+    int len = 2;
+    int n = s.length();
+    for (int i = 0; i < n; i++) {
+      char c = s.charAt(i);
+      if (c == '"' || c == '\\' || c == '\b' || c == '\t' || c == '\n' || c == '\f' || c == '\r') {
+        len += 2;
+      } else if (c < 0x20 || c == '\u2028' || c == '\u2029') {
+        len += 6;
+      } else {
+        len++;
       }
     }
+    return len;
   }
 
   private static int trimArrayToSize(
@@ -975,7 +1199,55 @@ public final class McpBudgetGuard {
       removed++;
     }
     rec.returned = entry.array.size();
+    purgeObsoleteChildRecords(entry.path, rec.returned, trimRecords);
     return removed;
+  }
+
+  /**
+   * 当父数组（如 tables/results/items）被缩容到 newSize 时，
+   * 清理已不存在的尾部元素对应的子路径 TrimRecord（避免幽灵 truncatedArrays 路径及重复计入 omittedItems）。
+   */
+  private static void purgeObsoleteChildRecords(
+      String parentPath, int newSize, Map<String, TrimRecord> trimRecords) {
+    if (parentPath == null || parentPath.isEmpty() || trimRecords.isEmpty()) {
+      return;
+    }
+    String prefix = parentPath + "[";
+    List<String> toRemove = null;
+    for (String path : trimRecords.keySet()) {
+      if (!path.startsWith(prefix)) {
+        continue;
+      }
+      int closeBracket = path.indexOf(']', prefix.length());
+      if (closeBracket <= prefix.length()) {
+        continue;
+      }
+      try {
+        int idx = Integer.parseInt(path.substring(prefix.length(), closeBracket));
+        if (idx >= newSize) {
+          if (toRemove == null) {
+            toRemove = new ArrayList<String>();
+          }
+          toRemove.add(path);
+        }
+      } catch (NumberFormatException ignored) {
+      }
+    }
+    if (toRemove != null) {
+      for (String key : toRemove) {
+        trimRecords.remove(key);
+      }
+    }
+  }
+
+  private static int sumOmitted(Map<String, TrimRecord> trimRecords) {
+    int total = 0;
+    for (TrimRecord rec : trimRecords.values()) {
+      if (rec.before > rec.returned) {
+        total += (rec.before - rec.returned);
+      }
+    }
+    return total;
   }
 
   private static String symmetryGroupKey(String path) {
@@ -1329,6 +1601,36 @@ public final class McpBudgetGuard {
       this.array = array;
       this.serializedLength = serializedLength;
     }
+  }
+
+  private static final class CharCounter implements Appendable {
+    int count = 0;
+
+    @Override
+    public Appendable append(CharSequence csq) {
+      count += csq == null ? 4 : csq.length();
+      return this;
+    }
+
+    @Override
+    public Appendable append(CharSequence csq, int start, int end) {
+      count += csq == null ? 4 : Math.max(0, end - start);
+      return this;
+    }
+
+    @Override
+    public Appendable append(char c) {
+      count++;
+      return this;
+    }
+  }
+
+  private static final class FallbackSnapshot {
+    final Map<String, JsonElement> scalars = new LinkedHashMap<String, JsonElement>();
+    String errorKey;
+    String errorText;
+    JsonObject summaryByCategory;
+    JsonArray clusters;
   }
 
   private static final class TrimRecord {

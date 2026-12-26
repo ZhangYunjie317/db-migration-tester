@@ -148,6 +148,5 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     error_message VARCHAR(512)
 );
 
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_seq ON mcp_audit_log(seq DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_tool ON mcp_audit_log(tool, status);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at DESC);

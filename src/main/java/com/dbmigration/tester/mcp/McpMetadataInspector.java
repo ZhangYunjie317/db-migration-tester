@@ -32,11 +32,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadFactory;
@@ -223,6 +225,8 @@ public class McpMetadataInspector {
   private final AtomicLong globalEpochGen = new AtomicLong(0L);
   private final ConcurrentHashMap<String, Long> localSourceEpochs =
       new ConcurrentHashMap<String, Long>();
+  private final ConcurrentHashMap<String, String> lastSeenEpochBySource =
+      new ConcurrentHashMap<String, String>();
   private volatile long removedEpochFloor = 0L;
   private final AtomicLong cacheHits = new AtomicLong(0L);
   private final AtomicLong cacheMisses = new AtomicLong(0L);
@@ -317,6 +321,7 @@ public class McpMetadataInspector {
 
   private void purgeSourceEntries(String sourceId) {
     String prefix = sourceId + "|";
+    lastSeenEpochBySource.remove(sourceId);
     for (Iterator<Map.Entry<String, CachedMeta>> it = metaCache.entrySet().iterator();
         it.hasNext(); ) {
       if (it.next().getKey().startsWith(prefix)) {
@@ -338,6 +343,73 @@ public class McpMetadataInspector {
     }
   }
 
+  private void purgeStaleEpochEntriesForSource(String sourceId, String activeEpochKey) {
+    String sourcePrefix = sourceId + "|";
+    String activeExact = sourcePrefix + activeEpochKey;
+    String activePrefix = activeExact + "|";
+    for (Iterator<Map.Entry<String, CachedMeta>> it = metaCache.entrySet().iterator();
+        it.hasNext(); ) {
+      String k = it.next().getKey();
+      if (k.startsWith(sourcePrefix) && !k.startsWith(activePrefix)) {
+        it.remove();
+      }
+    }
+    for (Iterator<Map.Entry<String, CachedSchema>> it = defaultSchemaCache.entrySet().iterator();
+        it.hasNext(); ) {
+      String k = it.next().getKey();
+      if (k.startsWith(sourcePrefix) && !k.equals(activeExact)) {
+        it.remove();
+      }
+    }
+    for (Iterator<Map.Entry<String, CachedCompatParams>> it =
+            compatParamsCache.entrySet().iterator();
+        it.hasNext(); ) {
+      String k = it.next().getKey();
+      if (k.startsWith(sourcePrefix) && !k.equals(activeExact)) {
+        it.remove();
+      }
+    }
+  }
+
+  private void trackAndPurgeEpochChange(String sourceId, String currentEpochKey) {
+    String prev = lastSeenEpochBySource.put(sourceId, currentEpochKey);
+    if (prev != null && !prev.equals(currentEpochKey)) {
+      purgeStaleEpochEntriesForSource(sourceId, currentEpochKey);
+    }
+  }
+
+  private boolean isStaleEpochKey(String cacheKey) {
+    int firstBar = cacheKey.indexOf('|');
+    if (firstBar <= 0) {
+      return false;
+    }
+    int secondBar = cacheKey.indexOf('|', firstBar + 1);
+    if (secondBar <= firstBar + 1) {
+      return false;
+    }
+    String sourceId = cacheKey.substring(0, firstBar);
+    String embeddedEpoch = cacheKey.substring(firstBar + 1, secondBar);
+    return !embeddedEpoch.equals(effectiveEpochKey(sourceId));
+  }
+
+  private void purgeExpiredAndStaleMetaEntries(long now) {
+    for (Iterator<Map.Entry<String, CachedMeta>> it = metaCache.entrySet().iterator();
+        it.hasNext(); ) {
+      Map.Entry<String, CachedMeta> entry = it.next();
+      CachedMeta cm = entry.getValue();
+      if (cm == null || isMetaExpired(cm, now) || isStaleEpochKey(entry.getKey())) {
+        metaCache.remove(entry.getKey(), cm);
+      }
+    }
+  }
+
+  private boolean isMetaExpired(CachedMeta entry, long now) {
+    long dynamicTtl =
+        entry.negative ? Math.min(NEGATIVE_CACHE_TTL_MS, this.cacheTtlMs) : this.cacheTtlMs;
+    long effectiveTtl = Math.min(entry.ttlAtPutMs, dynamicTtl);
+    return now - entry.cachedAt >= Math.max(1L, effectiveTtl);
+  }
+
   private void pruneLocalSourceEpochsIfNeeded() {
     if (localSourceEpochs.size() > 4096) {
       removedEpochFloor = globalEpochGen.incrementAndGet();
@@ -349,6 +421,7 @@ public class McpMetadataInspector {
     metaCache.clear();
     defaultSchemaCache.clear();
     compatParamsCache.clear();
+    lastSeenEpochBySource.clear();
   }
 
   public void clearCacheAndResetStats() {
@@ -358,6 +431,7 @@ public class McpMetadataInspector {
   }
 
   public JsonObject cacheStats() {
+    purgeExpiredAndStaleMetaEntries(System.currentTimeMillis());
     long hits = cacheHits.get();
     long misses = cacheMisses.get();
     long total = hits + misses;
@@ -436,11 +510,12 @@ public class McpMetadataInspector {
     }
     String sid = sourceId.trim();
     String epochKey = effectiveEpochKey(sid);
+    trackAndPurgeEpochChange(sid, epochKey);
     String cacheKey = sid + "|" + epochKey;
     long now = System.currentTimeMillis();
     CachedCompatParams cached = compatParamsCache.get(cacheKey);
     if (cached != null) {
-      if (now <= cached.expiresAt) {
+      if (now - cached.cachedAt < this.cacheTtlMs) {
         JsonObject copy = cached.payload.deepCopy();
         copy.addProperty("cached", true);
         return copy;
@@ -488,12 +563,12 @@ public class McpMetadataInspector {
       if (compatParamsCache.size() > 500) {
         compatParamsCache.clear();
       }
-      compatParamsCache.put(
-          cacheKey, new CachedCompatParams(out.deepCopy(), now + cacheTtlMs));
+      compatParamsCache.put(cacheKey, new CachedCompatParams(out.deepCopy(), now));
       out.addProperty("cached", false);
       return out;
     } catch (Exception e) {
-      return jo("ok", false, "sourceId", sid, "error", e.getMessage() == null ? e.toString() : e.getMessage());
+      String rawErr = e.getMessage() == null ? e.toString() : e.getMessage();
+      return jo("ok", false, "sourceId", sid, "error", McpSanitizer.sanitizeError(rawErr));
     }
   }
 
@@ -799,61 +874,128 @@ public class McpMetadataInspector {
     final String finalSourceId = sourceId;
     final String finalTargetId = targetId;
 
-    Future<Map<String, TableMeta>> srcFuture =
-        finalSourceId.isEmpty()
-            ? null
-            : metaExecutor.submit(
-                new Callable<Map<String, TableMeta>>() {
+    final BlockingQueue<SideLoadOutcome> completedSides =
+        new LinkedBlockingQueue<SideLoadOutcome>(2);
+    int pendingSides = 0;
+    Future<?> srcFuture = null;
+    Future<?> tgtFuture = null;
+    try {
+      if (!finalSourceId.isEmpty()) {
+        pendingSides++;
+        srcFuture =
+            metaExecutor.submit(
+                new Runnable() {
                   @Override
-                  public Map<String, TableMeta> call() throws Exception {
-                    return loadSideTables(finalSourceId, srcSpecs, refresh);
+                  public void run() {
+                    try {
+                      completedSides.offer(
+                          new SideLoadOutcome(
+                              true, loadSideTables(finalSourceId, srcSpecs, refresh), null));
+                    } catch (Throwable t) {
+                      completedSides.offer(new SideLoadOutcome(true, null, t));
+                    }
                   }
                 });
-    Future<Map<String, TableMeta>> tgtFuture =
-        finalTargetId.isEmpty()
-            ? null
-            : metaExecutor.submit(
-                new Callable<Map<String, TableMeta>>() {
+      }
+      if (!finalTargetId.isEmpty()) {
+        pendingSides++;
+        tgtFuture =
+            metaExecutor.submit(
+                new Runnable() {
                   @Override
-                  public Map<String, TableMeta> call() throws Exception {
-                    return loadSideTables(finalTargetId, tgtSpecs, refresh);
+                  public void run() {
+                    try {
+                      completedSides.offer(
+                          new SideLoadOutcome(
+                              false, loadSideTables(finalTargetId, tgtSpecs, refresh), null));
+                    } catch (Throwable t) {
+                      completedSides.offer(new SideLoadOutcome(false, null, t));
+                    }
                   }
                 });
+      }
+    } catch (RuntimeException submitEx) {
+      if (srcFuture != null) {
+        srcFuture.cancel(true);
+      }
+      if (tgtFuture != null) {
+        tgtFuture.cancel(true);
+      }
+      throw submitEx;
+    }
 
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(FUTURE_GET_TIMEOUT_SEC);
     Map<String, TableMeta> srcMap = Collections.emptyMap();
     Map<String, TableMeta> tgtMap = Collections.emptyMap();
     Throwable srcErr = null;
     Throwable tgtErr = null;
+    boolean srcDone = finalSourceId.isEmpty();
+    boolean tgtDone = finalTargetId.isEmpty();
 
-    if (srcFuture != null) {
+    for (int received = 0; received < pendingSides; received++) {
+      long remainMs =
+          Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+      SideLoadOutcome outcome;
       try {
-        long remainMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-        srcMap = srcFuture.get(remainMs, TimeUnit.MILLISECONDS);
-      } catch (TimeoutException te) {
-        srcFuture.cancel(true);
-        srcErr = new RuntimeException("源库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）", te);
-      } catch (ExecutionException ee) {
-        srcErr = ee.getCause() != null ? ee.getCause() : ee;
+        outcome = completedSides.poll(remainMs, TimeUnit.MILLISECONDS);
       } catch (InterruptedException ie) {
-        srcFuture.cancel(true);
+        if (srcFuture != null) {
+          srcFuture.cancel(true);
+        }
+        if (tgtFuture != null) {
+          tgtFuture.cancel(true);
+        }
         Thread.currentThread().interrupt();
-        srcErr = ie;
+        if (!srcDone) {
+          srcErr = ie;
+        } else {
+          tgtErr = ie;
+        }
+        break;
       }
-    }
-    if (tgtFuture != null) {
-      try {
-        long remainMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-        tgtMap = tgtFuture.get(remainMs, TimeUnit.MILLISECONDS);
-      } catch (TimeoutException te) {
-        tgtFuture.cancel(true);
-        tgtErr = new RuntimeException("目标库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）", te);
-      } catch (ExecutionException ee) {
-        tgtErr = ee.getCause() != null ? ee.getCause() : ee;
-      } catch (InterruptedException ie) {
-        tgtFuture.cancel(true);
-        Thread.currentThread().interrupt();
-        tgtErr = ie;
+      if (outcome == null) {
+        if (srcFuture != null && !srcDone) {
+          srcFuture.cancel(true);
+          srcErr = new RuntimeException("源库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
+        }
+        if (tgtFuture != null && !tgtDone) {
+          tgtFuture.cancel(true);
+          tgtErr = new RuntimeException("目标库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
+        }
+        break;
+      }
+      if (outcome.isSource) {
+        srcDone = true;
+        if (outcome.error != null) {
+          srcErr = outcome.error;
+        } else if (outcome.tables != null) {
+          srcMap = outcome.tables;
+        }
+      } else {
+        tgtDone = true;
+        if (outcome.error != null) {
+          tgtErr = outcome.error;
+        } else if (outcome.tables != null) {
+          tgtMap = outcome.tables;
+        }
+      }
+      // Fail-fast: if one side already failed, cancel the still-running sibling immediately
+      if (srcErr != null || tgtErr != null) {
+        SideLoadOutcome alreadyDone = completedSides.poll();
+        if (alreadyDone != null && alreadyDone.error != null) {
+          if (alreadyDone.isSource) {
+            srcErr = alreadyDone.error;
+          } else {
+            tgtErr = alreadyDone.error;
+          }
+        }
+        if (srcFuture != null && !srcDone) {
+          srcFuture.cancel(true);
+        }
+        if (tgtFuture != null && !tgtDone) {
+          tgtFuture.cancel(true);
+        }
+        break;
       }
     }
 
@@ -922,7 +1064,7 @@ public class McpMetadataInspector {
     if (entry == null) {
       return null;
     }
-    if (System.currentTimeMillis() > entry.expiresAt) {
+    if (System.currentTimeMillis() - entry.cachedAt >= this.cacheTtlMs) {
       defaultSchemaCache.remove(schemaEpochKey, entry);
       return null;
     }
@@ -935,13 +1077,13 @@ public class McpMetadataInspector {
     }
     defaultSchemaCache.put(
         schemaEpochKey,
-        new CachedSchema(
-            schemaLower == null ? "" : schemaLower, System.currentTimeMillis() + cacheTtlMs));
+        new CachedSchema(schemaLower == null ? "" : schemaLower, System.currentTimeMillis()));
   }
 
   private Map<String, TableMeta> loadSideTables(
       String sourceId, List<String> tableSpecs, boolean refresh) throws Exception {
     String epochKey = effectiveEpochKey(sourceId);
+    trackAndPurgeEpochChange(sourceId, epochKey);
     String schemaEpochKey = sourceId + "|" + epochKey;
     Map<String, TableMeta> results = new LinkedHashMap<String, TableMeta>();
 
@@ -1105,6 +1247,20 @@ public class McpMetadataInspector {
         if (!unresolved.isEmpty()) {
           String defaultSchema = safeGetSchema(con, product);
           defaultSchemaLower = defaultSchema.toLowerCase(Locale.ROOT);
+          // Alias unresolved flights under resolved defaultSchema BEFORE publishing defaultSchemaCache
+          // so concurrent callers after cold-start schema discovery join the exact same in-flight query.
+          for (TableRequest req : unresolved) {
+            OwnedFlight flight = ownedFlights.get(req);
+            if (flight != null) {
+              String resolvedFlightKey =
+                  buildFlightKey(
+                      sourceId, epochKey, defaultSchemaLower, req.tableCachePart(), refresh);
+              if (!resolvedFlightKey.equals(flight.key)
+                  && inFlight.putIfAbsent(resolvedFlightKey, flight.task) == null) {
+                flight.aliasKey = resolvedFlightKey;
+              }
+            }
+          }
           putCachedDefaultSchema(schemaEpochKey, defaultSchemaLower);
           for (TableRequest req : unresolved) {
             req.resolvedSchemaKey = defaultSchemaLower;
@@ -1212,8 +1368,10 @@ public class McpMetadataInspector {
               putCachedMeta(cacheKey, meta, negTtl, true);
             } else {
               putCachedMeta(cacheKey, meta, cacheTtlMs, false);
-              // Also populate resolved schema key when search_path/synonym found table in another schema
+              // Populate resolved schema alias ONLY for non-synonym search_path hits
+              // (synonym APP.EMP -> HR.EMPLOYEES_V2 must NEVER poison HR.EMP!)
               if (req.explicitSchema == null
+                  && !meta.resolvedFromSynonym
                   && meta.resolvedSchema != null
                   && !meta.resolvedSchema.isEmpty()) {
                 String resolvedLower = meta.resolvedSchema.toLowerCase(Locale.ROOT);
@@ -1242,7 +1400,7 @@ public class McpMetadataInspector {
     } finally {
       // Safety net: ensure no inFlight entry ever leaks even on unexpected control flow
       for (OwnedFlight flight : ownedFlights.values()) {
-        inFlight.remove(flight.key, flight.task);
+        removeFlightKeys(flight);
         if (!flight.task.isDone()) {
           flight.task.complete(new TableMeta());
         }
@@ -1250,17 +1408,27 @@ public class McpMetadataInspector {
     }
   }
 
-  private void completeOwnedFlight(OwnedFlight flight, TableMeta meta) {
+  private void removeFlightKeys(OwnedFlight flight) {
     if (flight == null) {
       return;
     }
     inFlight.remove(flight.key, flight.task);
+    if (flight.aliasKey != null) {
+      inFlight.remove(flight.aliasKey, flight.task);
+    }
+  }
+
+  private void completeOwnedFlight(OwnedFlight flight, TableMeta meta) {
+    if (flight == null) {
+      return;
+    }
+    removeFlightKeys(flight);
     flight.task.complete(meta);
   }
 
   private void failAllIncompleteFlights(Map<TableRequest, OwnedFlight> ownedFlights, Throwable t) {
     for (OwnedFlight flight : ownedFlights.values()) {
-      inFlight.remove(flight.key, flight.task);
+      removeFlightKeys(flight);
       if (!flight.task.isDone()) {
         flight.task.completeExceptionally(t);
       }
@@ -2417,7 +2585,7 @@ public class McpMetadataInspector {
       return null;
     }
     long now = System.currentTimeMillis();
-    if (now > entry.expiresAt) {
+    if (isMetaExpired(entry, now)) {
       metaCache.remove(key, entry);
       return null;
     }
@@ -2434,7 +2602,7 @@ public class McpMetadataInspector {
     if (metaCache.size() >= maxCacheEntries && !metaCache.containsKey(key)) {
       evictCacheIfNeeded(now);
     }
-    metaCache.put(key, new CachedMeta(meta, now, now + Math.max(1L, ttlMs), negative));
+    metaCache.put(key, new CachedMeta(meta, now, Math.max(1L, ttlMs), negative));
   }
 
   private static final class EvictionCandidate {
@@ -2454,11 +2622,7 @@ public class McpMetadataInspector {
       return;
     }
     try {
-      for (Map.Entry<String, CachedMeta> entry : metaCache.entrySet()) {
-        if (now > entry.getValue().expiresAt) {
-          metaCache.remove(entry.getKey(), entry.getValue());
-        }
-      }
+      purgeExpiredAndStaleMetaEntries(now);
       if (metaCache.size() < maxCacheEntries) {
         return;
       }
@@ -4572,9 +4736,22 @@ public class McpMetadataInspector {
     }
   }
 
+  private static final class SideLoadOutcome {
+    final boolean isSource;
+    final Map<String, TableMeta> tables;
+    final Throwable error;
+
+    SideLoadOutcome(boolean isSource, Map<String, TableMeta> tables, Throwable error) {
+      this.isSource = isSource;
+      this.tables = tables;
+      this.error = error;
+    }
+  }
+
   private static final class OwnedFlight {
     final String key;
     final SingleFlightTask task;
+    volatile String aliasKey;
 
     OwnedFlight(String key, SingleFlightTask task) {
       this.key = key;
@@ -4584,13 +4761,15 @@ public class McpMetadataInspector {
 
   private static final class CachedMeta {
     final TableMeta meta;
-    final long expiresAt;
+    final long cachedAt;
+    final long ttlAtPutMs;
     final boolean negative;
     volatile long lastAccessAt;
 
-    CachedMeta(TableMeta meta, long cachedAt, long expiresAt, boolean negative) {
+    CachedMeta(TableMeta meta, long cachedAt, long ttlAtPutMs, boolean negative) {
       this.meta = meta;
-      this.expiresAt = expiresAt;
+      this.cachedAt = cachedAt;
+      this.ttlAtPutMs = ttlAtPutMs;
       this.negative = negative;
       this.lastAccessAt = cachedAt;
     }
@@ -4598,21 +4777,21 @@ public class McpMetadataInspector {
 
   private static final class CachedSchema {
     final String schemaLower;
-    final long expiresAt;
+    final long cachedAt;
 
-    CachedSchema(String schemaLower, long expiresAt) {
+    CachedSchema(String schemaLower, long cachedAt) {
       this.schemaLower = schemaLower;
-      this.expiresAt = expiresAt;
+      this.cachedAt = cachedAt;
     }
   }
 
   private static final class CachedCompatParams {
     final JsonObject payload;
-    final long expiresAt;
+    final long cachedAt;
 
-    CachedCompatParams(JsonObject payload, long expiresAt) {
+    CachedCompatParams(JsonObject payload, long cachedAt) {
       this.payload = payload;
-      this.expiresAt = expiresAt;
+      this.cachedAt = cachedAt;
     }
   }
 

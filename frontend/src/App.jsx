@@ -164,6 +164,7 @@ function AppContent() {
   const [tasks, setTasks] = useState([]);
   const [mcp, setMcp] = useState(null);
   const [mcpDirty, setMcpDirty] = useState(false);
+  const [mcpAuditRefreshToken, setMcpAuditRefreshToken] = useState(0);
 
   const [notices, setNotices] = useState([]);
   const [busyKey, setBusyKey] = useState('');
@@ -228,6 +229,8 @@ function AppContent() {
   const refreshNumRef = useRef(0);
   const casesReqSeqRef = useRef(0);
   const runsReqSeqRef = useRef(0);
+  const mcpReqSeqRef = useRef(0);
+  const mcpRef = useRef(mcp);
   const draftsRef = useRef(drafts);
   const mcpDirtyRef = useRef(mcpDirty);
   const pinnedCaseRef = useRef(pinnedCase);
@@ -240,6 +243,7 @@ function AppContent() {
   tasksRef.current = tasks;
   modalOpenRef.current = modal.open;
   draftsRef.current = drafts;
+  mcpRef.current = mcp;
   mcpDirtyRef.current = mcpDirty;
   pinnedCaseRef.current = pinnedCase;
   activeScanTaskIdRef.current = activeScanTaskId;
@@ -357,32 +361,42 @@ function AppContent() {
     return () => window.removeEventListener('beforeunload', handler);
   }, []);
 
-  const loadMcp = useCallback(async (opts = {}) => {
-    const lightweight = Boolean(opts && opts.includeSchemas === false);
-    const data = await api(
-      'mcp/settings',
-      lightweight ? { includeSchemas: false } : {},
-    );
-    if (lightweight) {
-      setMcp((prev) =>
-        prev
-          ? {
-              ...prev,
-              ...data,
-              toolSchemas: data?.toolSchemas ?? prev.toolSchemas,
-              defaultGuide: data?.defaultGuide ?? prev.defaultGuide,
-              defaultRules: data?.defaultRules ?? prev.defaultRules,
-              defaultTools: data?.defaultTools ?? prev.defaultTools,
-              effectiveCatalogPreview:
-                data?.effectiveCatalogPreview ?? prev.effectiveCatalogPreview,
-            }
-          : data,
+  const mergeLightweightMcp = useCallback(
+    (prev, data) =>
+      prev
+        ? {
+            ...prev,
+            ...data,
+            toolSchemas: data?.toolSchemas ?? prev.toolSchemas,
+            defaultGuide: data?.defaultGuide ?? prev.defaultGuide,
+            defaultRules: data?.defaultRules ?? prev.defaultRules,
+            defaultTools: data?.defaultTools ?? prev.defaultTools,
+            effectiveCatalogPreview:
+              data?.effectiveCatalogPreview ?? prev.effectiveCatalogPreview,
+          }
+        : data,
+    [],
+  );
+
+  const loadMcp = useCallback(
+    async (opts = {}) => {
+      const seq = ++mcpReqSeqRef.current;
+      const lightweight = Boolean(opts && opts.includeSchemas === false);
+      const data = await api(
+        'mcp/settings',
+        lightweight ? { includeSchemas: false } : {},
+        { exact: false },
       );
-    } else {
-      setMcp(data);
-    }
-    return data;
-  }, []);
+      if (seq !== mcpReqSeqRef.current) return null;
+      if (lightweight) {
+        setMcp((prev) => mergeLightweightMcp(prev, data));
+      } else {
+        setMcp(data);
+      }
+      return data;
+    },
+    [mergeLightweightMcp],
+  );
 
   const loadCasesPage = useCallback(async (opts = {}) => {
     const q = {
@@ -485,7 +499,10 @@ function AppContent() {
     const num = ++refreshNumRef.current;
     const tasksList = [api('meta'), api('tasks')];
     if (where === 'mcp') {
-      tasksList.push(loadMcp());
+      const hasSchemas =
+        Array.isArray(mcpRef.current?.toolSchemas) &&
+        mcpRef.current.toolSchemas.length > 0;
+      tasksList.push(loadMcp(hasSchemas ? { includeSchemas: false } : {}));
     } else if (where === 'cases') {
       tasksList.push(loadCasesPage());
     } else if (where === 'runs') {
@@ -493,6 +510,9 @@ function AppContent() {
     }
     const [nextMeta, nextJobs] = await Promise.all(tasksList);
     if (num !== refreshNumRef.current || where !== pageRef.current) return null;
+    if (where === 'mcp') {
+      setMcpAuditRefreshToken((n) => n + 1);
+    }
     dismissNoticeByKey('service-unreachable');
     const normalized = normalizeMeta(nextMeta);
     setState(normalized);
@@ -647,7 +667,12 @@ function AppContent() {
       setPage(nextPage);
       setNotice('', false);
       if (nextPage === 'mcp') {
-        runAction('load-mcp', loadMcp);
+        const hasSchemas =
+          Array.isArray(mcpRef.current?.toolSchemas) &&
+          mcpRef.current.toolSchemas.length > 0;
+        runAction('load-mcp', () =>
+          loadMcp(hasSchemas ? { includeSchemas: false } : {}),
+        );
       } else if (nextPage === 'jobs' || nextPage === 'scan') {
         poll();
       } else if (['cases', 'runs', 'home'].includes(nextPage)) {
@@ -1522,11 +1547,42 @@ function AppContent() {
     handleAfterCaseRun,
   ]);
 
-  const handleEditMcp = useCallback(async (patch) => {
-    const data = await api('mcp/settings', patch);
-    setMcp(data);
-    return data;
-  }, []);
+  const handleEditMcp = useCallback(
+    async (patch) => {
+      const seq = ++mcpReqSeqRef.current;
+      const safePatch = patch && typeof patch === 'object' ? patch : {};
+      const touchesCatalog = Boolean(
+        safePatch.rules !== undefined ||
+          safePatch.compactCatalog !== undefined ||
+          safePatch.disabledTools !== undefined ||
+          safePatch.resetRules ||
+          safePatch.resetPolicy,
+      );
+      const hasCachedSchemas =
+        Array.isArray(mcpRef.current?.toolSchemas) &&
+        mcpRef.current.toolSchemas.length > 0;
+      const useLightweight =
+        safePatch.includeSchemas === false ||
+        (!touchesCatalog &&
+          hasCachedSchemas &&
+          safePatch.includeSchemas !== true);
+      const payload =
+        useLightweight && safePatch.includeSchemas === undefined
+          ? { ...safePatch, includeSchemas: false }
+          : safePatch;
+      const data = await api('mcp/settings', payload, { exact: false });
+      const merged = useLightweight
+        ? mergeLightweightMcp(mcpRef.current, data)
+        : data;
+      if (seq === mcpReqSeqRef.current) {
+        setMcp((prev) =>
+          useLightweight ? mergeLightweightMcp(prev, data) : data,
+        );
+      }
+      return merged;
+    },
+    [mergeLightweightMcp],
+  );
 
   openCaseRef.current = handleOpenCase;
 
@@ -1867,6 +1923,7 @@ function AppContent() {
                   onRefreshMcp={loadMcp}
                   onFetchMcpAudit={fetchMcpAudit}
                   onDirtyChange={setMcpDirty}
+                  auditRefreshToken={mcpAuditRefreshToken}
                 />
               ) : null}
               </Suspense>

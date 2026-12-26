@@ -47,11 +47,13 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.regex.Pattern;
@@ -964,7 +966,8 @@ public class StateService {
   }
 
   private void doAddScannedCases(JsonArray casesList) {
-    List<JsonObject> existingCases = listItems("cases");
+    Set<String> seenIds = new HashSet<String>();
+    Map<String, List<JsonObject>> groupHistoryCache = new HashMap<String, List<JsonObject>>();
     for (JsonElement element : casesList) {
       if (element == null || !element.isJsonObject()) {
         continue;
@@ -973,22 +976,53 @@ public class StateService {
       if (s(c, "id").isEmpty()) {
         c.addProperty("id", id());
       }
-      JsonArray history = new JsonArray();
-      boolean exists = false;
-      String group = s(c, "group");
       String cid = s(c, "id");
-      for (JsonObject old : existingCases) {
-        if (s(old, "id").equals(cid)) {
+      if (seenIds.contains(cid)) {
+        continue;
+      }
+      String group = s(c, "group");
+      boolean exists = false;
+      List<JsonObject> groupParams = Collections.emptyList();
+      if (!group.isEmpty()) {
+        List<JsonObject> cached = groupHistoryCache.get(group);
+        if (cached == null) {
+          cached = new ArrayList<JsonObject>();
+          List<TestCaseEntity> groupRows = testCaseMapper.findByGroupKey(group);
+          if (groupRows != null) {
+            for (TestCaseEntity row : groupRows) {
+              if (row == null) {
+                continue;
+              }
+              if (row.getId() != null && !row.getId().isEmpty()) {
+                seenIds.add(row.getId());
+                if (cid.equals(row.getId())) {
+                  exists = true;
+                }
+              }
+              if (row.getPayloadJson() != null && !row.getPayloadJson().isEmpty()) {
+                JsonObject old = parse(row.getPayloadJson());
+                JsonObject oldParams = obj(old, "params");
+                if (oldParams.size() > 0 && !cached.contains(oldParams)) {
+                  cached.add(oldParams);
+                }
+              }
+            }
+          }
+          groupHistoryCache.put(group, cached);
+        } else if (seenIds.contains(cid)) {
           exists = true;
         }
-        if (!group.isEmpty()
-            && group.equals(s(old, "group"))
-            && obj(old, "params").size() > 0
-            && !history.contains(obj(old, "params"))) {
-          history.add(obj(old, "params").deepCopy());
-        }
+        groupParams = cached;
+      }
+      if (!exists && testCaseMapper.findById(cid) != null) {
+        exists = true;
+        seenIds.add(cid);
       }
       if (!exists) {
+        JsonArray history = new JsonArray();
+        for (JsonObject hp : groupParams) {
+          history.add(hp.deepCopy());
+        }
         String sql = s(c, "oldScript") + " " + s(c, "newScript");
         boolean incomplete = s(c, "oldScript").trim().isEmpty() || s(c, "newScript").trim().isEmpty();
         boolean needs = needsParameters(c);
@@ -1002,7 +1036,13 @@ public class StateService {
           c.addProperty("status", "历史参数待验证");
         }
         putCaseDirect(c);
-        existingCases.add(c);
+        seenIds.add(cid);
+        if (!group.isEmpty()) {
+          JsonObject newParams = obj(c, "params");
+          if (newParams.size() > 0 && !groupParams.contains(newParams)) {
+            groupParams.add(newParams.deepCopy());
+          }
+        }
       }
     }
   }

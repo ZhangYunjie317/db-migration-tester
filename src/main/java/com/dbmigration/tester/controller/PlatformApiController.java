@@ -489,7 +489,21 @@ public class PlatformApiController {
         if (q != null && q.has(key) && !q.get(key).isJsonNull()) {
             JsonElement el = q.get(key);
             require(el.isJsonPrimitive(), "字段类型无效: " + key);
-            return Boolean.valueOf(el.getAsBoolean());
+            com.google.gson.JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isBoolean()) {
+                return Boolean.valueOf(prim.getAsBoolean());
+            }
+            if (prim.isString()) {
+                String trimmed = prim.getAsString().trim().toLowerCase(java.util.Locale.ROOT);
+                if ("true".equals(trimmed) || "1".equals(trimmed)) {
+                    return Boolean.TRUE;
+                }
+                if ("false".equals(trimmed) || "0".equals(trimmed)) {
+                    return Boolean.FALSE;
+                }
+                throw new IllegalArgumentException("字段类型无效: " + key);
+            }
+            throw new IllegalArgumentException("字段类型无效: " + key);
         }
         return null;
     }

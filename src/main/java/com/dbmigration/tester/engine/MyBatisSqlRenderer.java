@@ -77,43 +77,40 @@ public class MyBatisSqlRenderer {
               + "|<!\\[CDATA\\[");
   private static final Pattern DANGEROUS_OGNL_KEYWORD_PATTERN =
       Pattern.compile("(?i)\\b(Runtime|ProcessBuilder|ClassLoader|ScriptEngine)\\b");
-  private static final Set<String> DANGEROUS_OGNL_METHODS =
+  private static final Set<String> SAFE_OGNL_METHODS =
       new HashSet<String>(
           Arrays.asList(
-              "getclass",
-              "forname",
-              "exec",
-              "getenv",
-              "getproperty",
-              "getproperties",
-              "setproperty",
-              "exit",
-              "halt",
-              "load",
-              "loadlibrary",
-              "loadclass",
-              "defineclass",
-              "invoke",
-              "newinstance",
-              "getruntime",
-              "start",
-              "openconnection",
-              "openstream",
-              "newproxyinstance",
-              "getmethod",
-              "getdeclaredmethod",
-              "getmethods",
-              "getdeclaredmethods",
-              "getfield",
-              "getdeclaredfield",
-              "getconstructor",
-              "getdeclaredconstructor",
-              "getclassloader",
-              "getresource",
-              "getresourceasstream",
-              "setaccessible",
-              "eval",
-              "getenginebyname"));
+              "size",
+              "length",
+              "isempty",
+              "contains",
+              "equals",
+              "equalsignorecase",
+              "startswith",
+              "endswith",
+              "trim",
+              "touppercase",
+              "tolowercase",
+              "indexof",
+              "lastindexof",
+              "substring",
+              "charat",
+              "matches",
+              "split",
+              "replace",
+              "get",
+              "keyset",
+              "values",
+              "containskey",
+              "containsvalue",
+              "tostring",
+              "intvalue",
+              "longvalue",
+              "doublevalue",
+              "floatvalue",
+              "booleanvalue",
+              "compareto",
+              "comparetoignorecase"));
   private static final Set<String> DANGEROUS_OGNL_PROPERTIES =
       new HashSet<String>(
           Arrays.asList(
@@ -129,6 +126,12 @@ public class MyBatisSqlRenderer {
               "declaredmethods",
               "fields",
               "declaredfields",
+              "resources",
+              "resource",
+              "module",
+              "package",
+              "annotatedinterfaces",
+              "annotatedsuperclass",
               "runtime",
               "processbuilder",
               "scriptengine"));
@@ -435,10 +438,10 @@ public class MyBatisSqlRenderer {
     }
     if (node instanceof ASTMethod) {
       String methodName = ((ASTMethod) node).getMethodName();
-      if (methodName != null
-          && DANGEROUS_OGNL_METHODS.contains(methodName.toLowerCase(Locale.ROOT))) {
+      if (methodName == null
+          || !SAFE_OGNL_METHODS.contains(methodName.trim().toLowerCase(Locale.ROOT))) {
         throw new IllegalArgumentException(
-            "安全拦截：" + contextTag + " 禁止调用危险方法: " + methodName);
+            "安全拦截：" + contextTag + " 禁止调用未授权方法: " + methodName);
       }
     }
     if (node instanceof ASTProperty) {
@@ -452,6 +455,26 @@ public class MyBatisSqlRenderer {
 
   private static void checkDangerousProperty(ASTProperty prop, String contextTag) {
     int count = prop.jjtGetNumChildren();
+    if (prop.isIndexedAccess()) {
+      if (count != 1 || !(prop.jjtGetChild(0) instanceof ASTConst)) {
+        throw new IllegalArgumentException(
+            "安全拦截：" + contextTag + " 禁止使用动态或计算型索引属性访问");
+      }
+      Object idxVal = ((ASTConst) prop.jjtGetChild(0)).getValue();
+      if (!(idxVal instanceof Number)) {
+        if (idxVal instanceof String) {
+          String propName = ((String) idxVal).trim().toLowerCase(Locale.ROOT);
+          if (propName.isEmpty() || DANGEROUS_OGNL_PROPERTIES.contains(propName)) {
+            throw new IllegalArgumentException(
+                "安全拦截：" + contextTag + " 禁止访问反射或危险属性: " + idxVal);
+          }
+        } else {
+          throw new IllegalArgumentException(
+              "安全拦截：" + contextTag + " 禁止使用非常量数字索引属性访问");
+        }
+      }
+      return;
+    }
     for (int i = 0; i < count; i++) {
       Node child = prop.jjtGetChild(i);
       if (child instanceof ASTConst) {

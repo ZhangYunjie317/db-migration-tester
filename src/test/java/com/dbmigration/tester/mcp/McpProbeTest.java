@@ -548,6 +548,208 @@ class McpProbeTest {
                     Collections.singletonList(jo("$type", "evil", "value", "1")))));
   }
 
+  @Test
+  void p01SideTargetRoutesToTargetIdEvenWhenSourceIdPresentAndNeverFallsBackToSource()
+      throws Exception {
+    JdbcConnectionManager manager = mock(JdbcConnectionManager.class);
+    String srcUrl = "jdbc:h2:mem:p01_src_" + id() + ";DB_CLOSE_DELAY=-1";
+    String tgtUrl = "jdbc:h2:mem:p01_tgt_" + id() + ";DB_CLOSE_DELAY=-1";
+    try (Connection c1 = DriverManager.getConnection(srcUrl);
+        Statement st = c1.createStatement()) {
+      st.execute("CREATE TABLE env_t(side_name VARCHAR(20))");
+      st.execute("INSERT INTO env_t VALUES ('FROM_SOURCE')");
+    }
+    try (Connection c2 = DriverManager.getConnection(tgtUrl);
+        Statement st = c2.createStatement()) {
+      st.execute("CREATE TABLE env_t(side_name VARCHAR(20))");
+      st.execute("INSERT INTO env_t VALUES ('FROM_TARGET')");
+    }
+    when(manager.connect("src-1")).thenAnswer(inv -> DriverManager.getConnection(srcUrl));
+    when(manager.connect("tgt-1")).thenAnswer(inv -> DriverManager.getConnection(tgtUrl));
+
+    // When both sourceId and targetId are populated (as from service=...), side="target" MUST hit targetId
+    JsonObject tgtRes =
+        McpProbe.query(
+            manager,
+            (JsonObject) null,
+            jo(
+                "sourceId", "src-1",
+                "targetId", "tgt-1",
+                "side", "target",
+                "sql", "SELECT side_name FROM env_t"));
+    assertEquals("tgt-1", s(tgtRes, "sourceId"));
+    assertEquals("target", s(tgtRes, "side"));
+    assertEquals(
+        "FROM_TARGET", arr(tgtRes, "rows").get(0).getAsJsonArray().get(0).getAsString());
+
+    // When side="target" and targetId is missing (only sourceId present), MUST NOT silently query source DB
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            McpProbe.query(
+                manager,
+                (JsonObject) null,
+                jo("sourceId", "src-1", "side", "target", "sql", "SELECT side_name FROM env_t")));
+  }
+
+  @Test
+  void p17P28WrappingCommentsPgRollbackOra00918FallbackCancelZTimestampBoolAndQuotedQuestionMark()
+      throws Exception {
+    // 1. Trailing line comment + semicolon before comment wraps cleanly with newline before ')'
+    String wrappedOra =
+        McpProbe.wrapSqlWithRowLimit(
+            "SELECT id FROM demo_t; -- trailing comment", 10, McpProbe.Dialect.ORACLE);
+    assertTrue(wrappedOra.contains("\n) WHERE ROWNUM <= 11"), wrappedOra);
+    assertFalse(wrappedOra.contains(";"), wrappedOra);
+
+    String wrappedPg =
+        McpProbe.wrapSqlWithRowLimit(
+            "SELECT id FROM demo_t; /* block */ -- line", 10, McpProbe.Dialect.PG_OR_GAUSS);
+    assertTrue(wrappedPg.contains("\n) _dmt_q LIMIT 11"), wrappedPg);
+    assertFalse(wrappedPg.contains(";"), wrappedPg);
+
+    // 2. PG/openGauss: if SET TRANSACTION READ ONLY fails, rollback() is called BEFORE prepareStatement
+    {
+      JdbcConnectionManager mgr = mock(JdbcConnectionManager.class);
+      Connection con = mock(Connection.class);
+      java.sql.DatabaseMetaData md = mock(java.sql.DatabaseMetaData.class);
+      Statement roStmt = mock(Statement.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+      java.sql.ResultSetMetaData rsmd = mock(java.sql.ResultSetMetaData.class);
+
+      when(mgr.connect("pg-ro-fail")).thenReturn(con);
+      when(con.getMetaData()).thenReturn(md);
+      when(md.getURL()).thenReturn("jdbc:opengauss://10.0.0.2:5432/app");
+      when(con.getAutoCommit()).thenReturn(true);
+      when(con.createStatement()).thenReturn(roStmt);
+      when(roStmt.execute("SET TRANSACTION READ ONLY"))
+          .thenThrow(new SQLException("not supported in standby"));
+      when(con.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery()).thenReturn(rs);
+      when(rs.getMetaData()).thenReturn(rsmd);
+      when(rsmd.getColumnCount()).thenReturn(1);
+      when(rsmd.getColumnLabel(1)).thenReturn("V");
+      when(rs.next()).thenReturn(true, false);
+      when(rs.getObject(1)).thenReturn(1);
+
+      JsonObject pgRes = McpProbe.query(mgr, "pg-ro-fail", jo("sql", "SELECT 1"));
+      assertEquals(1, n(pgRes, "count", 0));
+      // Rolled back once after SET TRANSACTION READ ONLY failed, and once in finally
+      verify(con, times(2)).rollback();
+    }
+
+    // 3. Oracle ORA-00918 on wrapped query retries unwrapped with ps.setMaxRows(limit + 1)
+    {
+      JdbcConnectionManager mgr = mock(JdbcConnectionManager.class);
+      Connection con = mock(Connection.class);
+      java.sql.DatabaseMetaData md = mock(java.sql.DatabaseMetaData.class);
+      Statement roStmt = mock(Statement.class);
+      PreparedStatement psFail = mock(PreparedStatement.class);
+      PreparedStatement psOk = mock(PreparedStatement.class);
+      java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+      java.sql.ResultSetMetaData rsmd = mock(java.sql.ResultSetMetaData.class);
+
+      when(mgr.connect("ora-918")).thenReturn(con);
+      when(con.getMetaData()).thenReturn(md);
+      when(md.getURL()).thenReturn("jdbc:oracle:thin:@10.0.0.1:1521/orcl");
+      when(con.getAutoCommit()).thenReturn(true);
+      when(con.createStatement()).thenReturn(roStmt);
+      when(con.prepareStatement(contains("ROWNUM <="))).thenReturn(psFail);
+      when(psFail.executeQuery())
+          .thenThrow(new SQLException("ORA-00918: column ambiguously defined", "42000", 918));
+      when(con.prepareStatement("SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.id = b.id"))
+          .thenReturn(psOk);
+      when(psOk.executeQuery()).thenReturn(rs);
+      when(rs.getMetaData()).thenReturn(rsmd);
+      when(rsmd.getColumnCount()).thenReturn(2);
+      when(rsmd.getColumnLabel(1)).thenReturn("ID");
+      when(rsmd.getColumnLabel(2)).thenReturn("ID");
+      when(rs.next()).thenReturn(true, false);
+      when(rs.getObject(1)).thenReturn(1);
+      when(rs.getObject(2)).thenReturn(1);
+
+      JsonObject oraRes =
+          McpProbe.query(
+              mgr,
+              "ora-918",
+              jo("sql", "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.id = b.id", "limit", 5));
+      assertEquals(1, n(oraRes, "count", 0));
+      verify(psOk).setMaxRows(6);
+    }
+
+    // 4. Single-side query cancellation invokes PreparedStatement.cancel()
+    {
+      JdbcConnectionManager mgr = mock(JdbcConnectionManager.class);
+      Connection con = mock(Connection.class);
+      java.sql.DatabaseMetaData md = mock(java.sql.DatabaseMetaData.class);
+      PreparedStatement ps = mock(PreparedStatement.class);
+      CountDownLatch executing = new CountDownLatch(1);
+      CountDownLatch cancelled = new CountDownLatch(1);
+
+      when(mgr.connect("cancel-ds")).thenReturn(con);
+      when(con.getMetaData()).thenReturn(md);
+      when(md.getURL()).thenReturn("jdbc:h2:mem:cancel_mock");
+      when(con.prepareStatement(anyString())).thenReturn(ps);
+      when(ps.executeQuery())
+          .thenAnswer(
+              inv -> {
+                executing.countDown();
+                cancelled.await(5, TimeUnit.SECONDS);
+                throw new SQLException("Statement cancelled");
+              });
+      doAnswer(
+              inv -> {
+                cancelled.countDown();
+                return null;
+              })
+          .when(ps)
+          .cancel();
+
+      Thread caller =
+          new Thread(
+              () -> {
+                try {
+                  McpProbe.query(mgr, "cancel-ds", jo("sql", "SELECT 1"));
+                } catch (Exception ignored) {
+                }
+              });
+      caller.start();
+      assertTrue(executing.await(3, TimeUnit.SECONDS));
+      caller.interrupt();
+      assertTrue(
+          cancelled.await(3, TimeUnit.SECONDS),
+          "Interrupting single-side McpProbe.query must invoke PreparedStatement.cancel()");
+      caller.join(3000);
+    }
+
+    // 5. Trailing Z timestamp, $type=boolean/bool, quoted identifier with '?', and trailing comment on real H2
+    JdbcConnectionManager h2Mgr = mock(JdbcConnectionManager.class);
+    String url = "jdbc:h2:mem:probe_p28_" + id() + ";DB_CLOSE_DELAY=-1";
+    try (Connection c = DriverManager.getConnection(url);
+        Statement st = c.createStatement()) {
+      st.execute("CREATE TABLE p28_t(id INT, \"is_ok?\" BOOLEAN, ts TIMESTAMP)");
+      st.execute(
+          "INSERT INTO p28_t VALUES (1, TRUE, TIMESTAMP '2026-01-15 10:30:00')");
+    }
+    when(h2Mgr.connect("h2-p28")).thenAnswer(inv -> DriverManager.getConnection(url));
+
+    JsonArray args = new JsonArray();
+    args.add(jo("$type", "bool", "value", true));
+    args.add(jo("$type", "timestamp", "value", "2026-01-15T10:30:00Z"));
+    JsonObject p28Res =
+        McpProbe.query(
+            h2Mgr,
+            "h2-p28",
+            jo(
+                "sql",
+                "SELECT id, \"is_ok?\" FROM p28_t WHERE \"is_ok?\" = ? AND ts = ?; -- ok",
+                "args",
+                args));
+    assertEquals(1, n(p28Res, "count", 0));
+    assertFalse(b(p28Res, "truncated"));
+  }
+
   private static String repeat(char ch, int count) {
     StringBuilder sb = new StringBuilder(count);
     for (int i = 0; i < count; i++) {

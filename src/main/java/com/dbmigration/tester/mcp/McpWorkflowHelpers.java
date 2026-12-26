@@ -35,6 +35,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -65,6 +78,30 @@ public final class McpWorkflowHelpers {
   private static final int MAX_EXPLAIN_LINES = 40;
   private static final int MAX_EXPLAIN_LINE_CHARS = 200;
   private static final int EXPLAIN_QUERY_TIMEOUT_SEC = 15;
+  private static final long EXPLAIN_PARALLEL_TIMEOUT_MS = (EXPLAIN_QUERY_TIMEOUT_SEC + 10L) * 1000L;
+  private static final ExecutorService EXPLAIN_EXECUTOR = createExplainExecutor();
+
+  private static ExecutorService createExplainExecutor() {
+    final AtomicInteger seq = new AtomicInteger(1);
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            16,
+            16,
+            60L,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<Runnable>(64),
+            new ThreadFactory() {
+              @Override
+              public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "dmt-mcp-explain-" + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+              }
+            },
+            new ThreadPoolExecutor.CallerRunsPolicy());
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
 
   private static final Pattern ISO_DATE_PATTERN =
       Pattern.compile("^\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?)?$");
@@ -1036,7 +1073,9 @@ public final class McpWorkflowHelpers {
 
     String service = s(q, "service").trim();
     JsonObject serviceRepo =
-        (!service.isEmpty() && stateService != null) ? findRepoByService(stateService, service) : null;
+        (!service.isEmpty() && stateService != null)
+            ? findUniqueRepoByService(stateService, service)
+            : null;
 
     String sourceId =
         firstNonEmpty(
@@ -1067,8 +1106,8 @@ public final class McpWorkflowHelpers {
     boolean hasTarget = !targetId.isEmpty() && !"source".equals(side);
     boolean hasAnyDataSource = hasSource || hasTarget;
 
-    boolean doExplain =
-        q.has("explain") && !q.get("explain").isJsonNull() ? b(q, "explain") : hasAnyDataSource;
+    boolean explainExplicit = q.has("explain") && !q.get("explain").isJsonNull();
+    boolean doExplain = explainExplicit ? b(q, "explain") : hasAnyDataSource;
     boolean includeCompat =
         q.has("includeCompatParams") && !q.get("includeCompatParams").isJsonNull()
             ? b(q, "includeCompatParams")
@@ -1135,57 +1174,114 @@ public final class McpWorkflowHelpers {
       out.add("gaussRender", formatRenderedBound(newBound));
     }
 
-    // Step 2: Optional Read-Only EXPLAIN (strict assertReadOnlyProbeSafe BEFORE any DB access!)
+    // Step 2: Optional Read-Only EXPLAIN pre-validation
     if (doExplain) {
-      // Pre-validate read-only safety on all rendered SQLs to hard-block write/unsafe statements
-      if (oldBound != null) {
-        SqlClassifier.assertReadOnlyProbeSafe(oldBound.sql);
-      }
-      if (newBound != null && newBound != oldBound) {
-        SqlClassifier.assertReadOnlyProbeSafe(newBound.sql);
-      }
-
-      if (connManager == null) {
-        if (hasSource && oldBound != null) {
-          out.addProperty("oracleExplainError", "缺少 JdbcConnectionManager，无法执行源库 EXPLAIN");
-        }
-        if (hasTarget && newBound != null) {
-          out.addProperty("gaussExplainError", "缺少 JdbcConnectionManager，无法执行目标库 EXPLAIN");
-        }
+      String dmlKind = !explainExplicit ? detectDmlKind(oldBound, newBound) : null;
+      if (dmlKind != null) {
+        doExplain = false;
+        out.addProperty(
+            "explainSkippedReason",
+            "当前 SQL 为写操作（"
+                + dmlKind
+                + "），未显式指定 explain=true 时默认跳过只读 EXPLAIN；已返回渲染 SQL 与双库兼容参数");
       } else {
-        if (hasSource && oldBound != null) {
-          ExplainOutcome oraRes = executeReadOnlyExplain(connManager, renderer, sourceId, oldBound);
-          if (oraRes.error != null) {
-            out.addProperty("oracleExplainError", oraRes.error);
-          } else {
-            out.add("oracleExplain", oraRes.payload);
-          }
+        // Pre-validate read-only safety on all rendered SQLs to hard-block write/unsafe statements
+        if (oldBound != null) {
+          SqlClassifier.assertReadOnlyProbeSafe(oldBound.sql);
         }
-        if (hasTarget && newBound != null) {
-          ExplainOutcome gauRes = executeReadOnlyExplain(connManager, renderer, targetId, newBound);
-          if (gauRes.error != null) {
-            out.addProperty("gaussExplainError", gauRes.error);
-          } else {
-            out.add("gaussExplain", gauRes.payload);
-          }
+        if (newBound != null && newBound != oldBound) {
+          SqlClassifier.assertReadOnlyProbeSafe(newBound.sql);
         }
       }
     }
 
-    // Step 3: Optional Dual-DB Compatibility Parameters
+    // Step 2 & 3: Run EXPLAIN (source/target) + compatParams (source/target) in parallel
+    boolean runOraExplain = doExplain && connManager != null && hasSource && oldBound != null;
+    boolean runGauExplain = doExplain && connManager != null && hasTarget && newBound != null;
+    if (doExplain && connManager == null) {
+      if (hasSource && oldBound != null) {
+        out.addProperty("oracleExplainError", "缺少 JdbcConnectionManager，无法执行源库 EXPLAIN");
+      }
+      if (hasTarget && newBound != null) {
+        out.addProperty("gaussExplainError", "缺少 JdbcConnectionManager，无法执行目标库 EXPLAIN");
+      }
+    }
+
+    boolean runSrcCompat = includeCompat && metadataInspector != null && hasSource;
+    boolean runTgtCompat = includeCompat && metadataInspector != null && hasTarget;
+
+    final BoundSqlResult fOldBound = oldBound;
+    final BoundSqlResult fNewBound = newBound;
+    final String fSourceId = sourceId;
+    final String fTargetId = targetId;
+
+    ExplainTaskHandle oraExplainTask = null;
+    ExplainTaskHandle gauExplainTask = null;
+    Future<JsonObject> srcCompatFuture = null;
+    Future<JsonObject> tgtCompatFuture = null;
+
+    long deadlineNanos =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(EXPLAIN_PARALLEL_TIMEOUT_MS);
+
+    if (runOraExplain) {
+      oraExplainTask =
+          submitExplainTask(connManager, renderer, fSourceId, fOldBound);
+    }
+    if (runGauExplain) {
+      gauExplainTask =
+          submitExplainTask(connManager, renderer, fTargetId, fNewBound);
+    }
+    if (runSrcCompat) {
+      srcCompatFuture =
+          EXPLAIN_EXECUTOR.submit(
+              new Callable<JsonObject>() {
+                @Override
+                public JsonObject call() {
+                  return metadataInspector.inspectCompatParams(fSourceId);
+                }
+              });
+    }
+    if (runTgtCompat) {
+      tgtCompatFuture =
+          EXPLAIN_EXECUTOR.submit(
+              new Callable<JsonObject>() {
+                @Override
+                public JsonObject call() {
+                  return metadataInspector.inspectCompatParams(fTargetId);
+                }
+              });
+    }
+
+    if (oraExplainTask != null) {
+      ExplainOutcome oraRes = awaitExplainTask(oraExplainTask, deadlineNanos);
+      if (oraRes.error != null) {
+        out.addProperty("oracleExplainError", oraRes.error);
+      } else {
+        out.add("oracleExplain", oraRes.payload);
+      }
+    }
+    if (gauExplainTask != null) {
+      ExplainOutcome gauRes = awaitExplainTask(gauExplainTask, deadlineNanos);
+      if (gauRes.error != null) {
+        out.addProperty("gaussExplainError", gauRes.error);
+      } else {
+        out.add("gaussExplain", gauRes.payload);
+      }
+    }
+
     if (includeCompat && metadataInspector != null && hasAnyDataSource) {
       JsonObject compatParams = new JsonObject();
       JsonArray combinedHints = new JsonArray();
       JsonObject srcCompat = null;
       JsonObject tgtCompat = null;
 
-      if (hasSource) {
-        srcCompat = metadataInspector.inspectCompatParams(sourceId);
+      if (srcCompatFuture != null) {
+        srcCompat = awaitCompatFuture(srcCompatFuture, fSourceId, deadlineNanos);
         compatParams.add("source", srcCompat);
         appendUniqueHints(combinedHints, arr(srcCompat, "hints"));
       }
-      if (hasTarget) {
-        tgtCompat = metadataInspector.inspectCompatParams(targetId);
+      if (tgtCompatFuture != null) {
+        tgtCompat = awaitCompatFuture(tgtCompatFuture, fTargetId, deadlineNanos);
         compatParams.add("target", tgtCompat);
         appendUniqueHints(combinedHints, arr(tgtCompat, "hints"));
       }
@@ -1206,6 +1302,129 @@ public final class McpWorkflowHelpers {
     return out;
   }
 
+  private static String detectDmlKind(BoundSqlResult oldBound, BoundSqlResult newBound) {
+    for (BoundSqlResult b : new BoundSqlResult[] {oldBound, newBound}) {
+      if (b == null || b.sql == null || b.sql.trim().isEmpty()) {
+        continue;
+      }
+      String kind = SqlClassifier.kind(b.sql);
+      if ("INSERT".equals(kind)
+          || "UPDATE".equals(kind)
+          || "DELETE".equals(kind)
+          || "MERGE".equals(kind)) {
+        return kind;
+      }
+    }
+    return null;
+  }
+
+  private static ExplainTaskHandle submitExplainTask(
+      final JdbcConnectionManager connManager,
+      final MyBatisSqlRenderer renderer,
+      final String sourceId,
+      final BoundSqlResult bound) {
+    final AtomicReference<Statement> activeStmtRef = new AtomicReference<Statement>();
+    final AtomicReference<Connection> activeConnRef = new AtomicReference<Connection>();
+    final AtomicBoolean done = new AtomicBoolean(false);
+    Future<ExplainOutcome> future =
+        EXPLAIN_EXECUTOR.submit(
+            new Callable<ExplainOutcome>() {
+              @Override
+              public ExplainOutcome call() {
+                try {
+                  return executeReadOnlyExplain(
+                      connManager, renderer, sourceId, bound, activeStmtRef, activeConnRef);
+                } finally {
+                  done.set(true);
+                }
+              }
+            });
+    return new ExplainTaskHandle(future, activeStmtRef, activeConnRef, done);
+  }
+
+  private static ExplainOutcome awaitExplainTask(ExplainTaskHandle handle, long deadlineNanos) {
+    try {
+      long remainMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+      return handle.future.get(remainMs, TimeUnit.MILLISECONDS);
+    } catch (TimeoutException te) {
+      handle.abort();
+      return new ExplainOutcome(null, "EXPLAIN 执行超时");
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      handle.abort();
+      return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+    } catch (ExecutionException ee) {
+      handle.abort();
+      Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+      String raw = cause.getMessage() != null ? cause.getMessage() : cause.toString();
+      String sanitized = McpSanitizer.sanitizeError(raw);
+      return new ExplainOutcome(null, sanitized.isEmpty() ? "EXPLAIN 执行失败" : sanitized);
+    } catch (Exception e) {
+      handle.abort();
+      String raw = e.getMessage() != null ? e.getMessage() : e.toString();
+      String sanitized = McpSanitizer.sanitizeError(raw);
+      return new ExplainOutcome(null, sanitized.isEmpty() ? "EXPLAIN 执行失败" : sanitized);
+    }
+  }
+
+  private static JsonObject awaitCompatFuture(
+      Future<JsonObject> future, String sourceId, long deadlineNanos) {
+    try {
+      long remainMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+      return future.get(remainMs, TimeUnit.MILLISECONDS);
+    } catch (TimeoutException te) {
+      future.cancel(true);
+      return jo("ok", false, "sourceId", sourceId, "error", "兼容参数探查超时");
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      future.cancel(true);
+      return jo("ok", false, "sourceId", sourceId, "error", "兼容参数探查被中断");
+    } catch (Exception e) {
+      future.cancel(true);
+      Throwable cause = (e instanceof ExecutionException && e.getCause() != null) ? e.getCause() : e;
+      String msg = McpSanitizer.sanitizeError(cause.getMessage() != null ? cause.getMessage() : cause.toString());
+      return jo("ok", false, "sourceId", sourceId, "error", msg.isEmpty() ? "兼容参数探查失败" : msg);
+    }
+  }
+
+  private static void cancelStatementQuietly(Statement stmt) {
+    if (stmt != null) {
+      try {
+        stmt.cancel();
+      } catch (Throwable ignored) {
+      }
+    }
+  }
+
+  private static final class ExplainTaskHandle {
+    final Future<ExplainOutcome> future;
+    final AtomicReference<Statement> activeStmtRef;
+    final AtomicReference<Connection> activeConnRef;
+    final AtomicBoolean done;
+
+    ExplainTaskHandle(
+        Future<ExplainOutcome> future,
+        AtomicReference<Statement> activeStmtRef,
+        AtomicReference<Connection> activeConnRef,
+        AtomicBoolean done) {
+      this.future = future;
+      this.activeStmtRef = activeStmtRef;
+      this.activeConnRef = activeConnRef;
+      this.done = done;
+    }
+
+    void abort() {
+      if (!done.get()) {
+        future.cancel(true);
+        cancelStatementQuietly(activeStmtRef.get());
+        Connection con = activeConnRef.get();
+        if (con != null && !done.get()) {
+          JdbcConnectionManager.markPoisoned(con);
+        }
+      }
+    }
+  }
+
   private static JsonObject resolveParamsObject(JsonObject q, JsonObject baseCase) {
     JsonElement el = null;
     if (q.has("params") && !q.get("params").isJsonNull()) {
@@ -1223,26 +1442,35 @@ public final class McpWorkflowHelpers {
     return new JsonObject();
   }
 
-  private static JsonObject findRepoByService(StateService stateService, String service) {
+  private static JsonObject findUniqueRepoByService(StateService stateService, String service) {
     List<JsonObject> repos = stateService.listItems("repos");
-    if (repos == null || repos.isEmpty()) {
-      return null;
-    }
-    String want = service.trim().toLowerCase(Locale.ROOT);
-    JsonObject partialMatch = null;
-    int partialCount = 0;
-    for (int i = 0; i < repos.size(); i++) {
-      JsonObject repo = repos.get(i);
-      String name = s(repo, "name").trim();
-      if (name.equalsIgnoreCase(service.trim())) {
-        return repo;
+    List<JsonObject> exactMatches = new ArrayList<JsonObject>();
+    List<JsonObject> ciMatches = new ArrayList<JsonObject>();
+    List<String> available = new ArrayList<String>();
+    if (repos != null) {
+      for (int i = 0; i < repos.size(); i++) {
+        JsonObject repo = repos.get(i);
+        String name = s(repo, "name").trim();
+        if (!name.isEmpty() && available.size() < 15) {
+          available.add(name);
+        }
+        if (name.equals(service)) {
+          exactMatches.add(repo);
+        } else if (name.equalsIgnoreCase(service)) {
+          ciMatches.add(repo);
+        }
       }
-      if (!name.isEmpty() && name.toLowerCase(Locale.ROOT).contains(want)) {
-        partialMatch = repo;
-        partialCount++;
-      }
     }
-    return partialCount == 1 ? partialMatch : null;
+    if (exactMatches.size() == 1) {
+      return exactMatches.get(0);
+    }
+    if (exactMatches.isEmpty() && ciMatches.size() == 1) {
+      return ciMatches.get(0);
+    }
+    String availHint =
+        available.isEmpty() ? "当前尚无已配置微服务" : "可用服务: " + available;
+    throw new IllegalArgumentException(
+        "服务不存在或重名: " + service + "（" + availHint + "，请先调用 list_services 确认）");
   }
 
   private static JsonObject formatRenderedBound(BoundSqlResult bound) {
@@ -1277,9 +1505,14 @@ public final class McpWorkflowHelpers {
       JdbcConnectionManager connManager,
       MyBatisSqlRenderer renderer,
       String sourceId,
-      BoundSqlResult bound) {
+      BoundSqlResult bound,
+      AtomicReference<Statement> activeStmtRef,
+      AtomicReference<Connection> activeConnRef) {
     long start = System.nanoTime();
     try {
+      if (Thread.currentThread().isInterrupted()) {
+        return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+      }
       renderer.checkRequired(bound);
       SqlClassifier.assertReadOnlyProbeSafe(bound.sql);
       String cleanSql = bound.sql.trim();
@@ -1288,105 +1521,142 @@ public final class McpWorkflowHelpers {
       }
 
       try (Connection con = connManager.connect(sourceId)) {
-        DatabaseMetaData md = con.getMetaData();
-        String prod =
-            (md != null && md.getDatabaseProductName() != null)
-                ? md.getDatabaseProductName().toLowerCase(Locale.ROOT)
-                : "";
-        String url =
-            (md != null && md.getURL() != null) ? md.getURL().toLowerCase(Locale.ROOT) : "";
-
-        boolean isOracle = prod.contains("oracle") || url.startsWith("jdbc:oracle:");
-        boolean isPgGauss =
-            prod.contains("gauss")
-                || prod.contains("postgre")
-                || url.startsWith("jdbc:opengauss:")
-                || url.startsWith("jdbc:postgresql:");
-        boolean isH2 = prod.equals("h2") || url.startsWith("jdbc:h2:");
-
-        String explainSql;
-        if (isOracle) {
-          explainSql = "EXPLAIN PLAN FOR " + cleanSql;
-        } else if (isPgGauss) {
-          explainSql = "EXPLAIN (COSTS true) " + cleanSql;
-        } else {
-          explainSql = "EXPLAIN " + cleanSql;
-        }
-        require(SqlClassifier.isSafeExplain(explainSql), "安全拦截：EXPLAIN 语句未通过只读安全校验");
-
-        JsonArray planLines = new JsonArray();
-        boolean[] truncatedFlag = new boolean[] {false};
-        boolean txEnabled = false;
-        boolean prevAutoCommit = true;
-
-        if (isOracle || isPgGauss) {
-          try {
-            prevAutoCommit = con.getAutoCommit();
-          } catch (Throwable ignored) {
-            prevAutoCommit = true;
-          }
-          if (prevAutoCommit) {
-            con.setAutoCommit(false);
-          }
-          txEnabled = true;
-          if (isPgGauss) {
-            try (Statement ro = con.createStatement()) {
-              ro.execute("SET TRANSACTION READ ONLY");
-            }
-          }
-        }
-
+        activeConnRef.set(con);
         try {
+          DatabaseMetaData md = con.getMetaData();
+          String prod =
+              (md != null && md.getDatabaseProductName() != null)
+                  ? md.getDatabaseProductName().toLowerCase(Locale.ROOT)
+                  : "";
+          String url =
+              (md != null && md.getURL() != null) ? md.getURL().toLowerCase(Locale.ROOT) : "";
+
+          boolean isOracle = prod.contains("oracle") || url.startsWith("jdbc:oracle:");
+          boolean isPgGauss =
+              prod.contains("gauss")
+                  || prod.contains("postgre")
+                  || url.startsWith("jdbc:opengauss:")
+                  || url.startsWith("jdbc:postgresql:");
+          boolean isH2 = prod.equals("h2") || url.startsWith("jdbc:h2:");
+
+          String oracleStmtId = null;
+          String explainSql;
           if (isOracle) {
-            try (PreparedStatement ps =
-                prepareExplainStatement(con, explainSql, bound, false, EXPLAIN_QUERY_TIMEOUT_SEC)) {
-              ps.execute();
-            }
-            try (Statement disp = con.createStatement()) {
-              disp.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
-              try (ResultSet rs =
-                  disp.executeQuery(
-                      "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'BASIC +COST +PREDICATE'))")) {
-                collectPlanLines(rs, planLines, truncatedFlag);
-              }
-            }
+            oracleStmtId = "DMT_" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
+            explainSql = "EXPLAIN PLAN SET STATEMENT_ID = '" + oracleStmtId + "' FOR " + cleanSql;
+          } else if (isPgGauss) {
+            explainSql = "EXPLAIN (COSTS true) " + cleanSql;
           } else {
-            try (PreparedStatement ps =
-                prepareExplainStatement(
-                    con, explainSql, bound, isPgGauss, EXPLAIN_QUERY_TIMEOUT_SEC)) {
-              try (ResultSet rs = ps.executeQuery()) {
-                collectPlanLines(rs, planLines, truncatedFlag);
+            explainSql = "EXPLAIN " + cleanSql;
+          }
+          require(SqlClassifier.isSafeExplain(explainSql), "安全拦截：EXPLAIN 语句未通过只读安全校验");
+
+          JsonArray planLines = new JsonArray();
+          boolean[] truncatedFlag = new boolean[] {false};
+          boolean txEnabled = false;
+          boolean prevAutoCommit = true;
+          boolean autoCommitChanged = false;
+
+          try {
+            if (isOracle || isPgGauss) {
+              try {
+                prevAutoCommit = con.getAutoCommit();
+              } catch (Throwable ignored) {
+                prevAutoCommit = true;
+              }
+              if (prevAutoCommit) {
+                con.setAutoCommit(false);
+                autoCommitChanged = true;
+              }
+              txEnabled = true;
+              if (isPgGauss) {
+                try (Statement ro = con.createStatement()) {
+                  activeStmtRef.set(ro);
+                  ro.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
+                  ro.execute("SET TRANSACTION READ ONLY");
+                } finally {
+                  activeStmtRef.set(null);
+                }
               }
             }
-          }
-        } finally {
-          if (txEnabled) {
-            try {
-              con.rollback();
-            } catch (Throwable ignored) {
+
+            if (isOracle) {
+              try (PreparedStatement ps =
+                  prepareExplainStatement(
+                      con, explainSql, bound, false, EXPLAIN_QUERY_TIMEOUT_SEC)) {
+                activeStmtRef.set(ps);
+                ps.execute();
+              } finally {
+                activeStmtRef.set(null);
+              }
+              try (PreparedStatement disp =
+                  con.prepareStatement(
+                      "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, ?, 'TYPICAL'))")) {
+                activeStmtRef.set(disp);
+                disp.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
+                disp.setString(1, oracleStmtId);
+                try (ResultSet rs = disp.executeQuery()) {
+                  collectPlanLines(rs, planLines, truncatedFlag);
+                }
+              } finally {
+                activeStmtRef.set(null);
+              }
+            } else {
+              try (PreparedStatement ps =
+                  prepareExplainStatement(
+                      con, explainSql, bound, isPgGauss, EXPLAIN_QUERY_TIMEOUT_SEC)) {
+                activeStmtRef.set(ps);
+                try (ResultSet rs = ps.executeQuery()) {
+                  collectPlanLines(rs, planLines, truncatedFlag);
+                }
+              } finally {
+                activeStmtRef.set(null);
+              }
             }
-            if (prevAutoCommit) {
-              try {
-                con.setAutoCommit(true);
+          } finally {
+            activeStmtRef.set(null);
+            boolean poisoned = JdbcConnectionManager.isPoisoned(con);
+            if (isOracle && oracleStmtId != null && !poisoned) {
+              try (PreparedStatement del =
+                  con.prepareStatement("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = ?")) {
+                del.setQueryTimeout(5);
+                del.setString(1, oracleStmtId);
+                del.executeUpdate();
               } catch (Throwable ignored) {
               }
             }
+            if (txEnabled && !poisoned) {
+              try {
+                con.rollback();
+              } catch (Throwable ignored) {
+                JdbcConnectionManager.markPoisoned(con);
+              }
+              if (autoCommitChanged && !JdbcConnectionManager.isPoisoned(con)) {
+                try {
+                  con.setAutoCommit(true);
+                } catch (Throwable ignored) {
+                  JdbcConnectionManager.markPoisoned(con);
+                }
+              }
+            }
           }
-        }
 
-        long ms = (System.nanoTime() - start) / 1000000L;
-        String dialect = isOracle ? "oracle" : isPgGauss ? "gaussdb" : isH2 ? "h2" : "other";
-        JsonObject payload =
-            jo(
-                "sourceId", sourceId,
-                "dialect", dialect,
-                "lineCount", planLines.size(),
-                "plan", planLines,
-                "ms", ms);
-        if (truncatedFlag[0]) {
-          payload.addProperty("planTruncated", true);
+          long ms = (System.nanoTime() - start) / 1000000L;
+          String dialect = isOracle ? "oracle" : isPgGauss ? "gaussdb" : isH2 ? "h2" : "other";
+          JsonObject payload =
+              jo(
+                  "sourceId", sourceId,
+                  "dialect", dialect,
+                  "lineCount", planLines.size(),
+                  "plan", planLines,
+                  "ms", ms);
+          if (truncatedFlag[0]) {
+            payload.addProperty("planTruncated", true);
+          }
+          return new ExplainOutcome(payload, null);
+        } finally {
+          activeConnRef.set(null);
         }
-        return new ExplainOutcome(payload, null);
       }
     } catch (Exception e) {
       String raw = e.getMessage() != null ? e.getMessage() : e.toString();

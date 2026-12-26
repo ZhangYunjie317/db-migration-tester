@@ -48,6 +48,11 @@ public final class McpSanitizer {
               + "|\\bSQLSTATE\\s*[:=]?\\s*([0-9A-Z]{5})\\b");
   private static final Pattern PG_ERROR_PREFIX_PATTERN =
       Pattern.compile("(?i)\\bERROR\\s*:\\s*([^\\r\\n;]+)");
+  private static final Pattern GAUSS_DISTRIBUTED_PREFIX_PATTERN =
+      Pattern.compile(
+          "(?i)^\\s*(?:\\[[^\\]]+\\]\\s*)?(?:(?:dn|cn|gtm|cm)_[a-z0-9_]+\\s*:\\s*)+");
+  private static final Pattern GAUSS_BRACKET_ONLY_PREFIX_PATTERN =
+      Pattern.compile("^\\s*\\[[^\\]]+\\]\\s*");
   private static final Pattern PG_ERROR_CLAUSE_SPLIT =
       Pattern.compile("(?i)\\s+(?:Detail|Hint|Where|Position|Line|Context)\\s*:");
   private static final Pattern REFERENCED_COLUMN_TAIL =
@@ -55,14 +60,29 @@ public final class McpSanitizer {
 
   // Credential-only redaction (business data / IPs / hosts / literals remain intact for intranet)
   private static final Pattern ORACLE_URL_CRED_PATTERN =
-      Pattern.compile("(?i)(jdbc:oracle:thin:[^/@\\s]+)/([^@\\s]+)@");
+      Pattern.compile(
+          "(?i)(jdbc:oracle:(?:thin|oci\\d*|kprb):[^/@\\s;,'\")}\\]]+)/([^\\s;,'\")}\\]]+)(@)");
   private static final Pattern URL_USERINFO_CRED_PATTERN =
-      Pattern.compile("(?i)((?:jdbc:[a-z0-9_+.-]+:)?//[^/\\s:@]+:)([^@\\s/]+)(@)");
-  private static final Pattern KV_PASSWORD_PATTERN =
-      Pattern.compile("(?i)\\b(password|passwd|pwd)\\s*=\\s*[^\\s&;,\"']+");
+      Pattern.compile(
+          "(?i)((?:jdbc:[a-z0-9_+.-]+:|https?:)?//[^/\\s:@;,'\")}\\]]+:)([^/\\s;,'\")}\\]]+)(@)");
+  private static final Pattern KV_SECRET_DOUBLE_QUOTED_PATTERN =
+      Pattern.compile(
+          "(?i)([\"']?\\b(?:password|passwd|pwd|access_token|refresh_token|api_key|apikey|client_secret)\\b[\"']?\\s*[:=]\\s*)\"(?:\\\\.|[^\"\\\\])*\"");
+  private static final Pattern KV_SECRET_SINGLE_QUOTED_PATTERN =
+      Pattern.compile(
+          "(?i)([\"']?\\b(?:password|passwd|pwd|access_token|refresh_token|api_key|apikey|client_secret)\\b[\"']?\\s*[:=]\\s*)'(?:\\\\.|[^'\\\\])*'");
+  private static final Pattern KV_SECRET_UNQUOTED_PATTERN =
+      Pattern.compile(
+          "(?i)(\\b(?:password|passwd|pwd|access_token|refresh_token|api_key|apikey|client_secret)\\b\\s*[:=]\\s*)[^\\s&;,\"')}\\]]+");
   private static final Pattern AUTH_HEADER_PATTERN =
       Pattern.compile(
           "(?i)\\b(authorization\\s*[:=]\\s*)(?:(?:bearer|basic|token)\\s+)?[^\\s;,\"')}\\]]+");
+  private static final Pattern STANDALONE_BEARER_PATTERN =
+      Pattern.compile("(?i)\\b(bearer\\s+)[A-Za-z0-9._~+/=-]{4,}");
+  private static final Pattern COOKIE_QUOTED_PATTERN =
+      Pattern.compile("(?i)([\"']?\\b(?:set-)?cookie\\b[\"']?\\s*[:=]\\s*)\"(?:\\\\.|[^\"\\\\])*\"");
+  private static final Pattern COOKIE_HEADER_PATTERN =
+      Pattern.compile("(?i)(\\b(?:set-)?cookie\\s*:\\s*)[^\\r\\n\"'}]+");
 
   // Error fingerprint normalization patterns for root-cause clustering
   private static final Pattern UUID_PATTERN =
@@ -85,23 +105,29 @@ public final class McpSanitizer {
   private McpSanitizer() {}
 
   /**
-   * 仅脱敏 JDBC URL 内嵌密码、password/passwd/pwd 键值以及 Authorization 头，
+   * 仅脱敏 JDBC URL 内嵌密码（含 thin/oci 及含 @ 的密码）、password/passwd/pwd/access_token/api_key 键值
+   * （含引号与 JSON/冒号语法）、Authorization/Bearer 令牌与 Cookie 头，
    * 绝不脱敏业务表数据、IP、主机名或 SQL 参数字面量（纯内网排障需要原值）。
    */
-  private static String maskCredentials(String text) {
+  public static String maskCredentials(String text) {
     if (text == null || text.isEmpty()) {
       return "";
     }
     String out = ORACLE_URL_CRED_PATTERN.matcher(text).replaceAll("$1/***@");
     out = URL_USERINFO_CRED_PATTERN.matcher(out).replaceAll("$1***$3");
-    out = KV_PASSWORD_PATTERN.matcher(out).replaceAll("$1=***");
+    out = KV_SECRET_DOUBLE_QUOTED_PATTERN.matcher(out).replaceAll("$1\"***\"");
+    out = KV_SECRET_SINGLE_QUOTED_PATTERN.matcher(out).replaceAll("$1'***'");
+    out = KV_SECRET_UNQUOTED_PATTERN.matcher(out).replaceAll("$1***");
     out = AUTH_HEADER_PATTERN.matcher(out).replaceAll("$1***");
+    out = STANDALONE_BEARER_PATTERN.matcher(out).replaceAll("$1***");
+    out = COOKIE_QUOTED_PATTERN.matcher(out).replaceAll("$1\"***\"");
+    out = COOKIE_HEADER_PATTERN.matcher(out).replaceAll("$1***");
     return out;
   }
 
   /**
    * 提取规范错误码：优先 ORA-xxxxx / GAUSS-xxxxx / OG-xxxxx / PLS-xxxxx / SQLSTATE:XXXXX，
-   * 其次提取 openGauss/PG 规范 `ERROR: ...` 摘要头供聚类与审计使用。
+   * 其次提取 openGauss/PG/华为 GaussDB 分布式规范 `ERROR: ...` 摘要头供聚类与审计使用。
    */
   public static String extractErrorCode(String error) {
     if (error == null || error.trim().isEmpty()) {
@@ -123,6 +149,9 @@ public final class McpSanitizer {
       String body = pg.group(1);
       if (body != null) {
         body = PG_ERROR_CLAUSE_SPLIT.split(body)[0];
+        // Strip Huawei GaussDB distributed prefix like "[10.0.0.1:5432/10.0.0.2:12345] dn_6001: "
+        body = GAUSS_DISTRIBUTED_PREFIX_PATTERN.matcher(body).replaceFirst("");
+        body = GAUSS_BRACKET_ONLY_PREFIX_PATTERN.matcher(body).replaceFirst("");
         int detailColon = body.indexOf(':');
         if (detailColon > 0) {
           body = body.substring(0, detailColon);
@@ -223,30 +252,64 @@ public final class McpSanitizer {
   }
 
   public static String classify(String msg, String status, String diff) {
-    String rawUpper = msg == null ? "" : msg.toUpperCase(Locale.ROOT).trim();
+    String sanitizedMsg = sanitizeError(msg);
+    String rawUpper = sanitizedMsg.toUpperCase(Locale.ROOT).trim();
     if (!rawUpper.isEmpty()) {
       String u = REFERENCED_COLUMN_TAIL.matcher(rawUpper).replaceAll("").trim();
       if (u.isEmpty()) {
         u = rawUpper;
       }
-      if (u.matches("(?s).*(FUNCTION|PROCEDURE|NO FUNCTION MATCHES).*")) {
+      // 1. Specific DB error codes & SQLStates BEFORE generic English words
+      if (u.matches("(?s).*(ORA-00904|UNDEFINED_COLUMN|SQLSTATE[:=\\s]*42703).*")) {
+        return "字段或映射";
+      }
+      if (u.matches("(?s).*(ORA-00942|SQLSTATE[:=\\s]*(?:42P01|42501)).*")) {
+        return "表、Schema 或权限";
+      }
+      if (u.matches("(?s).*(ORA-01722|ORA-00932|SQLSTATE[:=\\s]*(?:22P02|22003|42804)).*")) {
+        return "数据类型或隐式转换";
+      }
+      if (u.matches("(?s).*(ORA-018\\d{2}|SQLSTATE[:=\\s]*(?:22007|22008)).*")) {
+        return "日期或时间参数";
+      }
+      if (u.matches("(?s).*(ORA-00933|ORA-00907|ORA-00936|SQLSTATE[:=\\s]*42601).*")) {
+        return "SQL 语法差异";
+      }
+      // 2. Specific diagnostic phrases BEFORE generic tokens (FUNCTION / RELATION / SCHEMA / TYPE)
+      if (u.matches("(?s).*\\bCOLUMN\\s+\"?[^\"\\s]+\"?\\s+DOES NOT EXIST.*")) {
+        return "字段或映射";
+      }
+      if (u.matches("(?s).*(NO FUNCTION MATCHES|\\bFUNCTION\\s+[^\\r\\n]+\\s+DOES NOT EXIST).*")) {
         return "函数不兼容";
       }
       if (u.matches(
-          "(?s).*(ORA-00942|TABLE OR VIEW|RELATION\\s+\"?\\w+\"?\\s+DOES NOT EXIST|RELATION|SCHEMA|PERMISSION|PRIVILEGE|权限).*")) {
+          "(?s).*(TABLE OR VIEW|\\bRELATION\\s+\"?[^\"\\s]+\"?\\s+DOES NOT EXIST|\\bSCHEMA\\s+\"?[^\"\\s]+\"?\\s+DOES NOT EXIST).*")) {
         return "表、Schema 或权限";
       }
       if (u.matches(
-          "(?s).*(INVALID INPUT SYNTAX|OUT OF RANGE|OPERATOR DOES NOT EXIST|ORA-01722|ORA-00932|\\bDATA\\s*TYPE\\b|\\bTYPE\\b|\\bCAST\\b|\\bNUMERIC\\b|类型).*")) {
+          "(?s).*(INVALID INPUT SYNTAX|OUT OF RANGE|OPERATOR DOES NOT EXIST|IS OF TYPE|CANNOT CAST).*")) {
         return "数据类型或隐式转换";
       }
-      if (u.matches("(?s).*(ORA-00904|COLUMN|UNDEFINED_COLUMN|字段).*")) {
+      if (u.matches("(?s).*SYNTAX\\s+ERROR.*")) {
+        return "SQL 语法差异";
+      }
+      // 3. Generic keyword fallbacks
+      if (u.matches("(?s).*(FUNCTION|PROCEDURE).*")) {
+        return "函数不兼容";
+      }
+      if (u.matches("(?s).*(RELATION|SCHEMA|PERMISSION|PRIVILEGE|权限).*")) {
+        return "表、Schema 或权限";
+      }
+      if (u.matches("(?s).*(\\bDATA\\s*TYPE\\b|\\bTYPE\\b|\\bCAST\\b|\\bNUMERIC\\b|类型).*")) {
+        return "数据类型或隐式转换";
+      }
+      if (u.matches("(?s).*(COLUMN|字段).*")) {
         return "字段或映射";
       }
       if (u.matches("(?s).*(ORA-018|DATE|TIMESTAMP|TO_DATE|INTERVAL|日期|时间).*")) {
         return "日期或时间参数";
       }
-      if (u.matches("(?s).*(SYNTAX|ORA-00933|ORA-00907|ORA-00936|语法).*")) {
+      if (u.matches("(?s).*(SYNTAX|语法).*")) {
         return "SQL 语法差异";
       }
       if (u.matches("(?s).*(缺少参数|MISSING|BIND|PARAMETER|参数).*")) {
@@ -296,7 +359,7 @@ public final class McpSanitizer {
     String diff = s(r, "difference");
     String errorCode = extractErrorCode(rawErr);
     String sanitized = sanitizeError(rawErr);
-    String category = classify(rawErr, status, diff);
+    String category = classify(sanitized, status, diff);
 
     if (!category.isEmpty()) {
       x.addProperty("category", category);
@@ -449,16 +512,41 @@ public final class McpSanitizer {
       out.add("afterComparison", compactAfter);
     }
 
+    if (run.has("customBeforeComparison") && run.get("customBeforeComparison").isJsonObject()) {
+      JsonObject customBeforeComp = obj(run, "customBeforeComparison");
+      JsonObject compactCustomBefore = compactComparisonSummary(customBeforeComp);
+      if (!b(customBeforeComp, "rowsEqual")
+          && run.has("customBeforeOracle")
+          && run.get("customBeforeOracle").isJsonObject()
+          && run.has("customBeforeGauss")
+          && run.get("customBeforeGauss").isJsonObject()) {
+        JsonObject cbo = obj(run, "customBeforeOracle");
+        JsonObject cbg = obj(run, "customBeforeGauss");
+        JsonObject align = safeAlign(cbo, cbg, verifyKeys, effectiveOpts);
+        JsonArray samples = extractDiffSamples(cbo, cbg, align, MAX_DIFF_SAMPLES, effectiveOpts);
+        if (samples.size() > 0) {
+          compactCustomBefore.add("diffSamples", samples);
+        }
+      }
+      out.add("customBeforeComparison", compactCustomBefore);
+    }
+
     if (run.has("customComparison") && run.get("customComparison").isJsonObject()) {
       JsonObject customComp = obj(run, "customComparison");
       JsonObject compactCustom = compactComparisonSummary(customComp);
-      if (!b(customComp, "rowsEqual")
-          && run.has("customOracle")
-          && run.get("customOracle").isJsonObject()
-          && run.has("customGauss")
-          && run.get("customGauss").isJsonObject()) {
-        JsonObject co = obj(run, "customOracle");
-        JsonObject cg = obj(run, "customGauss");
+      JsonObject co =
+          (run.has("customAfterOracle") && run.get("customAfterOracle").isJsonObject())
+              ? obj(run, "customAfterOracle")
+              : ((run.has("customOracle") && run.get("customOracle").isJsonObject())
+                  ? obj(run, "customOracle")
+                  : null);
+      JsonObject cg =
+          (run.has("customAfterGauss") && run.get("customAfterGauss").isJsonObject())
+              ? obj(run, "customAfterGauss")
+              : ((run.has("customGauss") && run.get("customGauss").isJsonObject())
+                  ? obj(run, "customGauss")
+                  : null);
+      if (!b(customComp, "rowsEqual") && co != null && cg != null) {
         JsonObject align = safeAlign(co, cg, verifyKeys, effectiveOpts);
         JsonArray samples = extractDiffSamples(co, cg, align, MAX_DIFF_SAMPLES, effectiveOpts);
         if (samples.size() > 0) {
@@ -482,7 +570,7 @@ public final class McpSanitizer {
       if (!sanitized.isEmpty()) {
         out.addProperty("sanitizedError", sanitized);
       }
-      String category = classify(rawErr, status, diff);
+      String category = classify(sanitized, status, diff);
       if (!category.isEmpty()) {
         out.addProperty("category", category);
       }
@@ -624,7 +712,7 @@ public final class McpSanitizer {
     if (!rawErr.isEmpty()) {
       String sanitized = sanitizeError(rawErr);
       String errorCode = extractErrorCode(rawErr);
-      String category = classify(rawErr, status, difference);
+      String category = classify(sanitized, status, difference);
       if (!sanitized.isEmpty()) {
         out.addProperty("error", sanitized);
       }
@@ -1015,7 +1103,7 @@ public final class McpSanitizer {
       if (!code.isEmpty() && !target.has("errorCode")) {
         target.addProperty("errorCode", code);
       }
-      String category = classify(combinedRaw, s(full, "status"), "");
+      String category = classify(combinedSanitized, s(full, "status"), "");
       if ("SQL 执行异常".equals(category)) {
         category = "HTTP 执行异常";
       }

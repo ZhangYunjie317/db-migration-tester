@@ -2,6 +2,7 @@ package com.dbmigration.tester.mapper;
 
 import com.dbmigration.tester.model.AsyncTaskEntity;
 import com.dbmigration.tester.model.TaskScanFileEntity;
+import com.dbmigration.tester.model.TestCaseEntity;
 import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -16,6 +17,10 @@ public interface TaskMapper {
   int insertTask(AsyncTaskEntity entity);
 
   int updateTask(AsyncTaskEntity entity);
+
+  int updateTaskProgress(AsyncTaskEntity entity);
+
+  List<TestCaseEntity> findCasesByIds(@Param("ids") List<String> ids);
 
   int deleteTaskById(@Param("id") String id);
 

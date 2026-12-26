@@ -30,6 +30,24 @@
         WHERE id = #{id}
     </update>
 
+    <update id="updateTaskProgress" parameterType="com.dbmigration.tester.model.AsyncTaskEntity">
+        UPDATE async_tasks
+        SET epoch = #{epoch},
+            type = #{type},
+            state = #{state},
+            info_json = #{infoJson}
+        WHERE id = #{id}
+    </update>
+
+    <select id="findCasesByIds" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
+        FROM test_cases
+        WHERE id IN
+        <foreach collection="ids" item="item" open="(" separator="," close=")">
+            #{item}
+        </foreach>
+    </select>
+
     <delete id="deleteTaskById">
         DELETE FROM async_tasks
         WHERE id = #{id}

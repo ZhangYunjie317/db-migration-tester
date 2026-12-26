@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { RefreshCw, Unplug, X } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Unplug, X } from 'lucide-react';
 import { api } from '../api/client';
+import { toExactNumber } from '../utils/jsonExact';
 import { Button, Switch, useConfirm } from './ui';
 
 function formatUptime(sec) {
-  const total = Math.max(0, Number(sec) || 0);
+  const total = Math.max(0, Math.floor(toExactNumber(sec, 0)));
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
@@ -15,10 +16,11 @@ function formatUptime(sec) {
 }
 
 function formatDurationMs(ms) {
-  if (!ms || ms <= 0) return '-';
-  if (ms >= 60000 && ms % 60000 === 0) return `${ms / 60000}m`;
-  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
-  return `${ms}ms`;
+  const num = toExactNumber(ms, 0);
+  if (num <= 0) return '-';
+  if (num >= 60000 && num % 60000 === 0) return `${num / 60000}m`;
+  if (num >= 1000 && num % 1000 === 0) return `${num / 1000}s`;
+  return `${num}ms`;
 }
 
 function formatClockTime(date) {
@@ -36,11 +38,17 @@ function roleMeta(role) {
   return { label: role || '通用库', cls: 'pill-blue' };
 }
 
+function readOptionalNumber(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = toExactNumber(v, NaN);
+  return Number.isFinite(n) ? n : null;
+}
+
 function PoolBar({ item }) {
-  const max = Math.max(1, item.maxPoolSize || 1);
-  const active = item.activeConnections || 0;
-  const idle = item.idleConnections || 0;
-  const awaiting = item.threadsAwaitingConnection || 0;
+  const max = Math.max(1, toExactNumber(item.maxPoolSize, 1));
+  const active = toExactNumber(item.activeConnections, 0);
+  const idle = toExactNumber(item.idleConnections, 0);
+  const awaiting = toExactNumber(item.threadsAwaitingConnection, 0);
   const rawActivePct = Math.round((active / max) * 100);
   const activePct = active > 0 ? Math.min(100, Math.max(3, rawActivePct)) : 0;
   const rawIdlePct = Math.round((idle / max) * 100);
@@ -53,7 +61,7 @@ function PoolBar({ item }) {
   return (
     <div
       className="pool-stacked-bar"
-      aria-label={`活跃 ${active}，空闲 ${idle}，上限 ${item.maxPoolSize}`}
+      aria-label={`活跃 ${active}，空闲 ${idle}，上限 ${toExactNumber(item.maxPoolSize, 0)}`}
     >
       {activePct > 0 ? (
         <div
@@ -79,26 +87,18 @@ function resolveMetadataCache(info, data) {
     data?.system,
     info,
   ];
-  let entries;
-  let hits;
+  let entries = null;
+  let hits = null;
   for (const src of candidates) {
     if (!src || typeof src !== 'object') continue;
-    if (
-      entries === undefined &&
-      typeof src.metadataCacheEntries === 'number' &&
-      Number.isFinite(src.metadataCacheEntries)
-    ) {
-      entries = src.metadataCacheEntries;
+    if (entries === null) {
+      entries = readOptionalNumber(src.metadataCacheEntries);
     }
-    if (
-      hits === undefined &&
-      typeof src.metadataCacheHits === 'number' &&
-      Number.isFinite(src.metadataCacheHits)
-    ) {
-      hits = src.metadataCacheHits;
+    if (hits === null) {
+      hits = readOptionalNumber(src.metadataCacheHits);
     }
   }
-  if (entries === undefined && hits === undefined) {
+  if (entries === null && hits === null) {
     const metaObj =
       info?.mcp?.metaCache ||
       info?.mcp?.metadataCache ||
@@ -108,49 +108,29 @@ function resolveMetadataCache(info, data) {
       data?.metadataCache ||
       data?.system?.metadataCache;
     if (metaObj && typeof metaObj === 'object') {
-      if (typeof metaObj.size === 'number' && Number.isFinite(metaObj.size)) {
-        entries = metaObj.size;
-      }
-      if (typeof metaObj.hits === 'number' && Number.isFinite(metaObj.hits)) {
-        hits = metaObj.hits;
-      }
+      entries = readOptionalNumber(metaObj.size);
+      hits = readOptionalNumber(metaObj.hits);
     }
   }
-  if (entries === undefined && hits === undefined) return null;
+  if (entries === null && hits === null) return null;
   return { entries, hits };
 }
 
 function resolveMcpHealth(info, data) {
   const raw =
-    (info?.mcp && typeof info.mcp === 'object' ? info.mcp : null) ||
     (data?.system?.mcp && typeof data.system.mcp === 'object'
       ? data.system.mcp
-      : null);
+      : null) ||
+    (info?.mcp && typeof info.mcp === 'object' ? info.mcp : null);
   if (!raw) return null;
   const hasAnySignal =
     typeof raw.enabled === 'boolean' ||
-    typeof raw.activeToolCount === 'number' ||
-    typeof raw.catalogTools === 'number' ||
-    typeof raw.totalCalls === 'number' ||
+    readOptionalNumber(raw.activeToolCount) !== null ||
+    readOptionalNumber(raw.catalogTools) !== null ||
+    readOptionalNumber(raw.totalCalls) !== null ||
     Array.isArray(raw.pools);
   if (!hasAnySignal) return null;
   return raw;
-}
-
-function buildJdbcPermitMap(info) {
-  const map = new Map();
-  const list = Array.isArray(info?.pools)
-    ? info.pools
-    : Array.isArray(info?.datasources)
-      ? info.datasources
-      : [];
-  for (const p of list) {
-    if (!p || typeof p !== 'object') continue;
-    if (p.datasourceId) map.set(p.datasourceId, p);
-    else if (p.id) map.set(p.id, p);
-    else if (p.name) map.set(`name:${p.name}`, p);
-  }
-  return map;
 }
 
 export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) {
@@ -160,10 +140,13 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const [lastUpdated, setLastUpdated] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [staleWarning, setStaleWarning] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [evictingId, setEvictingId] = useState('');
   const [evictingAll, setEvictingAll] = useState(false);
-  const inFlightRef = useRef(false);
+  const inFlightCountRef = useRef(0);
+  const manualLoadingCountRef = useRef(0);
+  const evictingRef = useRef(false);
   const openRef = useRef(open);
   const mountedRef = useRef(true);
   const dataRef = useRef(data);
@@ -173,6 +156,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const previousFocusRef = useRef(null);
   openRef.current = open;
   dataRef.current = data;
+  evictingRef.current = evictingAll || Boolean(evictingId);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -180,37 +164,56 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       mountedRef.current = false;
       openRef.current = false;
       reqSeqRef.current++;
-      inFlightRef.current = false;
     };
   }, []);
 
   const fetchPools = useCallback(async (silent = false) => {
     if (!openRef.current || !mountedRef.current) return;
-    if (silent && inFlightRef.current) return;
-    inFlightRef.current = true;
+    if (silent && (inFlightCountRef.current > 0 || evictingRef.current)) return;
+    inFlightCountRef.current += 1;
+    if (!silent) {
+      manualLoadingCountRef.current += 1;
+      setLoading(true);
+    }
     const seq = ++reqSeqRef.current;
-    if (!silent) setLoading(true);
     try {
-      const [snap, info] = await Promise.all([
-        api('system/pools'),
-        api('system/info').catch(() => null),
-      ]);
-      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) return;
+      const snap = await api('system/pools', {}, { exact: false });
+      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) {
+        return;
+      }
+      let info = null;
+      if (!snap?.system?.mcp) {
+        info = await api('system/info', {}, { exact: false }).catch(() => null);
+        if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) {
+          return;
+        }
+      }
       setData(snap);
       if (info) setSysInfo(info);
       setLastUpdated(formatClockTime(new Date()));
       setError('');
+      setStaleWarning('');
     } catch (e) {
-      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || !openRef.current || seq !== reqSeqRef.current) {
+        return;
+      }
+      const msg = e?.message || '加载资源与连接池状态失败';
       if (!silent) {
-        setError(e?.message || '加载资源与连接池状态失败');
+        setError(msg);
+        setStaleWarning('');
+      } else {
+        setStaleWarning(`自动刷新失败（${msg}），当前展示为上次缓存快照`);
       }
     } finally {
-      if (seq === reqSeqRef.current) {
-        inFlightRef.current = false;
-      }
-      if (!silent && mountedRef.current && openRef.current && seq === reqSeqRef.current) {
-        setLoading(false);
+      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+      if (!silent) {
+        manualLoadingCountRef.current = Math.max(
+          0,
+          manualLoadingCountRef.current - 1,
+        );
+        if (mountedRef.current && manualLoadingCountRef.current === 0) {
+          setLoading(false);
+        }
       }
     }
   }, []);
@@ -218,8 +221,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   useEffect(() => {
     if (!open) {
       reqSeqRef.current++;
-      inFlightRef.current = false;
+      manualLoadingCountRef.current = 0;
       setLoading(false);
+      setStaleWarning('');
       return undefined;
     }
     previousFocusRef.current =
@@ -248,7 +252,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   useEffect(() => {
     if (!open || !autoRefresh) return undefined;
     const timer = window.setInterval(() => {
-      if (!document.hidden) {
+      if (!document.hidden && !evictingRef.current) {
         fetchPools(true);
       }
     }, 3000);
@@ -310,9 +314,9 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       confirmingRef.current = false;
     }
     if (!ok || !mountedRef.current || !openRef.current) return;
+    evictingRef.current = true;
     setEvictingId(item.datasourceId);
     reqSeqRef.current++;
-    inFlightRef.current = false;
     try {
       const next = await api('system/pools/evict', { id: item.datasourceId });
       reqSeqRef.current++;
@@ -320,11 +324,14 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         setData(next);
         setLastUpdated(formatClockTime(new Date()));
         setError('');
-        api('system/info')
-          .then((info) => {
-            if (mountedRef.current && openRef.current && info) setSysInfo(info);
-          })
-          .catch(() => {});
+        setStaleWarning('');
+        if (!next?.system?.mcp) {
+          api('system/info', {}, { exact: false })
+            .then((info) => {
+              if (mountedRef.current && openRef.current && info) setSysInfo(info);
+            })
+            .catch(() => {});
+        }
       }
       if (onPoolChanged) {
         onPoolChanged();
@@ -336,6 +343,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         setError(e?.message || '释放连接池失败');
       }
     } finally {
+      evictingRef.current = false;
       if (mountedRef.current) setEvictingId('');
     }
   };
@@ -360,12 +368,15 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
     if (!ok || !mountedRef.current || !openRef.current) return;
     const latestList = dataRef.current?.datasources || [];
     const currentIdleTargets = latestList.filter(
-      (d) => d.initialized && (d.activeConnections || 0) === 0 && d.datasourceId,
+      (d) =>
+        d.initialized &&
+        toExactNumber(d.activeConnections, 0) === 0 &&
+        d.datasourceId,
     );
     if (!currentIdleTargets.length) return;
+    evictingRef.current = true;
     setEvictingAll(true);
     reqSeqRef.current++;
-    inFlightRef.current = false;
     try {
       let latestSnap = null;
       let succeededCount = 0;
@@ -387,6 +398,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         if (latestSnap) {
           setData(latestSnap);
           setLastUpdated(formatClockTime(new Date()));
+          setStaleWarning('');
         }
         if (failedNames.length > 0) {
           setError(
@@ -397,8 +409,8 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         } else {
           setError('');
         }
-        if (succeededCount > 0) {
-          api('system/info')
+        if (succeededCount > 0 && !latestSnap?.system?.mcp) {
+          api('system/info', {}, { exact: false })
             .then((info) => {
               if (mountedRef.current && openRef.current && info) setSysInfo(info);
             })
@@ -413,6 +425,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
         }
       }
     } finally {
+      evictingRef.current = false;
       if (mountedRef.current) setEvictingAll(false);
     }
   };
@@ -426,37 +439,41 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
   const activeDsPools = dsList.filter((d) => d.initialized);
   const idleDsPools = dsList.filter((d) => !d.initialized);
   const evictableIdlePools = activeDsPools.filter(
-    (d) => (d.activeConnections || 0) === 0 && d.datasourceId,
+    (d) => toExactNumber(d.activeConnections, 0) === 0 && d.datasourceId,
   );
   const metaCache = resolveMetadataCache(sysInfo, data);
   const mcpHealth = resolveMcpHealth(sysInfo, data);
-  const jdbcPermitMap = buildJdbcPermitMap(sysInfo);
+
+  const heapPct = toExactNumber(sys?.heapPct, 0);
+  const heapUsedMb = toExactNumber(sys?.heapUsedMb, 0);
+  const heapMaxMb = toExactNumber(sys?.heapMaxMb, 0);
+  const summaryPoolCount = toExactNumber(summary?.poolCount, 0);
+  const summaryActive = toExactNumber(summary?.activeConnections, 0);
+  const summaryIdle = toExactNumber(summary?.idleConnections, 0);
+  const summaryTotal = toExactNumber(summary?.totalConnections, 0);
+  const summaryMax = toExactNumber(summary?.maxPoolSize, 0);
+  const summaryAwaiting = toExactNumber(summary?.threadsAwaitingConnection, 0);
+  const summaryDynamicCount = toExactNumber(summary?.dynamicPoolCount, 0);
+  const summaryConfiguredCount = toExactNumber(
+    summary?.configuredDatasourceCount,
+    0,
+  );
 
   const renderPoolCard = (item, isControlPlane) => {
     const rm = roleMeta(item.role);
-    const awaiting = item.threadsAwaitingConnection || 0;
-    const active = item.activeConnections || 0;
-    const max = item.maxPoolSize || 0;
+    const awaiting = toExactNumber(item.threadsAwaitingConnection, 0);
+    const active = toExactNumber(item.activeConnections, 0);
+    const idle = toExactNumber(item.idleConnections, 0);
+    const total = toExactNumber(item.totalConnections, 0);
+    const max = toExactNumber(item.maxPoolSize, 0);
     const utilPct = max > 0 ? Math.round((active / max) * 100) : 0;
     const isHot = item.initialized && (awaiting > 0 || utilPct >= 80);
-    const extraPoolInfo =
-      !isControlPlane
-        ? jdbcPermitMap.get(item.datasourceId) ||
-          jdbcPermitMap.get(`name:${item.name}`) ||
-          null
-        : null;
-    const maxActivePerSource =
-      typeof item.maxActivePerSource === 'number'
-        ? item.maxActivePerSource
-        : typeof extraPoolInfo?.maxActivePerSource === 'number'
-          ? extraPoolInfo.maxActivePerSource
-          : null;
-    const availablePermits =
-      typeof item.availablePermits === 'number'
-        ? item.availablePermits
-        : typeof extraPoolInfo?.availablePermits === 'number'
-          ? extraPoolInfo.availablePermits
-          : null;
+    const maxActivePerSource = !isControlPlane
+      ? readOptionalNumber(item.maxActivePerSource)
+      : null;
+    const availablePermits = !isControlPlane
+      ? readOptionalNumber(item.availablePermits)
+      : null;
     const hasPermitInfo =
       !isControlPlane &&
       (availablePermits !== null || maxActivePerSource !== null);
@@ -464,8 +481,10 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       hasPermitInfo &&
       availablePermits !== null &&
       (availablePermits === 0 ||
-        (maxActivePerSource > 0 &&
-          availablePermits <= Math.max(1, Math.floor(maxActivePerSource * 0.2))));
+        (maxActivePerSource !== null &&
+          maxActivePerSource > 0 &&
+          availablePermits <=
+            Math.max(1, Math.floor(maxActivePerSource * 0.2))));
 
     return (
       <div
@@ -536,9 +555,8 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 <strong style={{ color: isHot ? '#b91c1c' : '#132a3e' }}>
                   {active}
                 </strong>
-                {' · '}空闲 <strong>{item.idleConnections || 0}</strong>
-                {' · '}已建 <strong>{item.totalConnections || 0}</strong> / 上限{' '}
-                {max}
+                {' · '}空闲 <strong>{idle}</strong>
+                {' · '}已建 <strong>{total}</strong> / 上限 {max}
                 {max > 0 ? ` (${utilPct}%)` : ''}
                 {hasPermitInfo
                   ? ` · 并发许可 ${availablePermits ?? '—'}/${maxActivePerSource ?? '—'}`
@@ -546,7 +564,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
               </span>
               <span className="muted">
                 {item.poolName || '-'}
-                {item.idleTimeoutMs
+                {toExactNumber(item.idleTimeoutMs, 0) > 0
                   ? ` · 空闲回收 ${formatDurationMs(item.idleTimeoutMs)}`
                   : ''}
               </span>
@@ -566,6 +584,18 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
       </div>
     );
   };
+
+  const mcpMetaCacheObj =
+    mcpHealth?.metaCache || mcpHealth?.metadataCache || null;
+  const mcpTotalTools = readOptionalNumber(mcpHealth?.totalTools);
+  const mcpActiveTools = toExactNumber(
+    mcpHealth?.activeToolCount ?? mcpHealth?.catalogTools,
+    0,
+  );
+  const mcpSoftFail = toExactNumber(mcpHealth?.softFailCount, 0);
+  const mcpErrors = toExactNumber(mcpHealth?.errorCount, 0);
+  const mcpTruncated = toExactNumber(mcpHealth?.truncatedCount, 0);
+  const mcpFallback = toExactNumber(mcpHealth?.fallbackCount, 0);
 
   return createPortal(
     <div
@@ -590,10 +620,10 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
             {summary ? (
               <span
                 className={`mon-pill mon-mono ${
-                  summary.threadsAwaitingConnection > 0 ? 'pill-red' : 'pill-blue'
+                  summaryAwaiting > 0 ? 'pill-red' : 'pill-blue'
                 }`}
               >
-                {summary.poolCount} 个活跃池
+                {summaryPoolCount} 个活跃池
               </span>
             ) : null}
           </div>
@@ -641,6 +671,15 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
 
         <div className="monitor-drawer-body">
           {error ? <div className="issue">{error}</div> : null}
+          {!error && staleWarning ? (
+            <div
+              role="status"
+              className="rounded-[8px] border border-[#f4dca0] bg-[#fffbeb] px-3 py-2 text-xs text-[#92400e] flex items-center gap-2 mb-3"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#d97706]" />
+              <span>{staleWarning}</span>
+            </div>
+          ) : null}
 
           {!data && loading ? (
             <p className="muted" style={{ textAlign: 'center', padding: 48 }}>
@@ -657,7 +696,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                 <div
                   className="pool-kpi-card"
                   style={
-                    (sys?.heapPct ?? 0) > 85
+                    heapPct > 85
                       ? { background: '#fef2f2', borderColor: '#fecaca' }
                       : undefined
                   }
@@ -667,17 +706,17 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                     className="pool-kpi-val mon-mono"
                     style={{
                       color:
-                        (sys?.heapPct ?? 0) > 85
+                        heapPct > 85
                           ? '#b91c1c'
-                          : (sys?.heapPct ?? 0) > 70
+                          : heapPct > 70
                             ? '#b45309'
                             : '#006e68',
                     }}
                   >
-                    {sys?.heapPct ?? 0}%
+                    {heapPct}%
                   </div>
                   <div className="pool-kpi-sub mon-mono">
-                    {sys?.heapUsedMb ?? 0} / {sys?.heapMaxMb ?? 0} MB
+                    {heapUsedMb} / {heapMaxMb} MB
                   </div>
                 </div>
 
@@ -687,27 +726,25 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                     className="pool-kpi-val mon-mono"
                     style={{ color: '#006e68' }}
                   >
-                    {summary?.activeConnections ?? 0}
+                    {summaryActive}
                   </div>
                   <div className="pool-kpi-sub mon-mono">
-                    上限总计 {summary?.maxPoolSize ?? 0}
+                    上限总计 {summaryMax}
                   </div>
                 </div>
 
                 <div className="pool-kpi-card">
                   <div className="pool-kpi-label">空闲连接</div>
-                  <div className="pool-kpi-val mon-mono">
-                    {summary?.idleConnections ?? 0}
-                  </div>
+                  <div className="pool-kpi-val mon-mono">{summaryIdle}</div>
                   <div className="pool-kpi-sub mon-mono">
-                    已建总计 {summary?.totalConnections ?? 0}
+                    已建总计 {summaryTotal}
                   </div>
                 </div>
 
                 <div
                   className="pool-kpi-card"
                   style={
-                    (summary?.threadsAwaitingConnection ?? 0) > 0
+                    summaryAwaiting > 0
                       ? { background: '#fef2f2', borderColor: '#fecaca' }
                       : undefined
                   }
@@ -716,18 +753,14 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   <div
                     className="pool-kpi-val mon-mono"
                     style={{
-                      color:
-                        (summary?.threadsAwaitingConnection ?? 0) > 0
-                          ? '#b91c1c'
-                          : '#15364e',
+                      color: summaryAwaiting > 0 ? '#b91c1c' : '#15364e',
                     }}
                   >
-                    {summary?.poolCount ?? 0}
+                    {summaryPoolCount}
                   </div>
                   <div className="pool-kpi-sub mon-mono">
                     管控 {ctrl?.initialized ? 1 : 0} + 业务{' '}
-                    {summary?.dynamicPoolCount ?? 0}/
-                    {summary?.configuredDatasourceCount ?? 0}
+                    {summaryDynamicCount}/{summaryConfiguredCount}
                   </div>
                 </div>
               </div>
@@ -736,8 +769,8 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
               {sys ? (
                 <div className="monitor-runtime-strip mon-mono">
                   <span>Java {sys.javaVersion}</span>
-                  <span>核心 {sys.processors}C</span>
-                  <span>线程 {sys.threadCount}</span>
+                  <span>核心 {toExactNumber(sys.processors, 0)}C</span>
+                  <span>线程 {toExactNumber(sys.threadCount, 0)}</span>
                   <span>运行 {formatUptime(sys.uptimeSec)}</span>
                   <span title={sys.dataDirFull || ''}>
                     目录 {sys.dataDir || './migration-data'}
@@ -746,25 +779,26 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                     className="underline decoration-dotted cursor-help"
                     title="批量执行同源 SQL 时跳过重复连接握手与元数据查询的复用次数"
                   >
-                    零 RTT 复用 {sys.zeroRttReuseCount ?? 0}
+                    零 RTT 复用 {toExactNumber(sys.zeroRttReuseCount, 0)}
                   </span>
                   <span
                     className="underline decoration-dotted cursor-help"
                     title="已解析的 MyBatis XML 文件缓存与 SQL 语法树 (AST) 缓存条目数"
                   >
-                    缓存 XML:{sys.xmlCacheSize ?? 0} / AST:{sys.astCacheSize ?? 0}
+                    缓存 XML:{toExactNumber(sys.xmlCacheSize, 0)} / AST:
+                    {toExactNumber(sys.astCacheSize, 0)}
                   </span>
-                  {metaCache ? (
+                  {!mcpHealth && metaCache ? (
                     <div className="monitor-runtime-cache-row">
                       <span>MCP 表元数据缓存</span>
                       <span>
-                        {metaCache.entries != null
+                        {metaCache.entries !== null
                           ? `${metaCache.entries} 条`
                           : null}
-                        {metaCache.entries != null && metaCache.hits != null
+                        {metaCache.entries !== null && metaCache.hits !== null
                           ? ' · '
                           : null}
-                        {metaCache.hits != null
+                        {metaCache.hits !== null
                           ? `命中 ${metaCache.hits} 次`
                           : null}
                       </span>
@@ -788,11 +822,8 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                       </span>
                     </div>
                     <span className="mon-pill pill-blue mon-mono">
-                      有效工具{' '}
-                      {mcpHealth.activeToolCount ?? mcpHealth.catalogTools ?? 0}
-                      {typeof mcpHealth.totalTools === 'number'
-                        ? ` / ${mcpHealth.totalTools}`
-                        : ''}
+                      有效工具 {mcpActiveTools}
+                      {mcpTotalTools !== null ? ` / ${mcpTotalTools}` : ''}
                     </span>
                   </div>
 
@@ -801,45 +832,39 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                     {[
                       {
                         label: '近期调用',
-                        val: mcpHealth.totalCalls ?? 0,
+                        val: toExactNumber(mcpHealth.totalCalls, 0),
                         cls: 'text-[#15364e]',
                       },
                       {
                         label: '成功',
-                        val: mcpHealth.okCount ?? 0,
+                        val: toExactNumber(mcpHealth.okCount, 0),
                         cls: 'text-[#0b6b5c]',
                       },
                       {
                         label: '软失败',
-                        val: mcpHealth.softFailCount ?? 0,
+                        val: mcpSoftFail,
                         cls:
-                          (mcpHealth.softFailCount ?? 0) > 0
-                            ? 'text-[#b45309]'
-                            : 'text-[#647b8f]',
+                          mcpSoftFail > 0 ? 'text-[#b45309]' : 'text-[#647b8f]',
                       },
                       {
                         label: '错误',
-                        val: mcpHealth.errorCount ?? 0,
+                        val: mcpErrors,
                         cls:
-                          (mcpHealth.errorCount ?? 0) > 0
-                            ? 'text-[#b91c1c]'
-                            : 'text-[#647b8f]',
+                          mcpErrors > 0 ? 'text-[#b91c1c]' : 'text-[#647b8f]',
                       },
                       {
                         label: '截断',
-                        val: mcpHealth.truncatedCount ?? 0,
+                        val: mcpTruncated,
                         cls:
-                          (mcpHealth.truncatedCount ?? 0) > 0
+                          mcpTruncated > 0
                             ? 'text-[#b45309]'
                             : 'text-[#647b8f]',
                       },
                       {
                         label: '降级',
-                        val: mcpHealth.fallbackCount ?? 0,
+                        val: mcpFallback,
                         cls:
-                          (mcpHealth.fallbackCount ?? 0) > 0
-                            ? 'text-[#b91c1c]'
-                            : 'text-[#647b8f]',
+                          mcpFallback > 0 ? 'text-[#b91c1c]' : 'text-[#647b8f]',
                       },
                     ].map((stat) => (
                       <div
@@ -859,21 +884,15 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   </div>
 
                   {/* MCP 元数据缓存摘要（若有） */}
-                  {mcpHealth.metaCache || mcpHealth.metadataCache ? (
+                  {mcpMetaCacheObj ? (
                     <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] mon-mono text-[#466175] px-2.5 py-1.5 rounded-[7px] bg-[#f4f8fb] border border-[#dce6ee] mb-2.5">
                       <span>MCP 表元数据缓存</span>
                       <span>
-                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
-                          .size ?? 0}{' '}
-                        条 · 命中{' '}
-                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
-                          .hits ?? 0}{' '}
-                        / 未命中{' '}
-                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
-                          .misses ?? 0}
-                        {(mcpHealth.metaCache || mcpHealth.metadataCache)
-                          .ttlSeconds
-                          ? ` · TTL ${(mcpHealth.metaCache || mcpHealth.metadataCache).ttlSeconds}s`
+                        {toExactNumber(mcpMetaCacheObj.size, 0)} 条 · 命中{' '}
+                        {toExactNumber(mcpMetaCacheObj.hits, 0)} / 未命中{' '}
+                        {toExactNumber(mcpMetaCacheObj.misses, 0)}
+                        {toExactNumber(mcpMetaCacheObj.ttlSeconds, 0) > 0
+                          ? ` · TTL ${toExactNumber(mcpMetaCacheObj.ttlSeconds, 0)}s`
                           : ''}
                       </span>
                     </div>
@@ -884,11 +903,12 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                   mcpHealth.pools.length > 0 ? (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {mcpHealth.pools.map((p, idx) => {
-                        const active = Number(p.active) || 0;
-                        const poolSize = Number(p.poolSize) || 0;
-                        const maxPool = Math.max(1, Number(p.maxPoolSize) || 1);
-                        const qSize = Number(p.queueSize) || 0;
-                        const qCap = Number(p.queueCapacity) || 0;
+                        const active = toExactNumber(p.active, 0);
+                        const poolSize = toExactNumber(p.poolSize, 0);
+                        const rawMaxPool = readOptionalNumber(p.maxPoolSize);
+                        const maxPool = Math.max(1, rawMaxPool ?? 1);
+                        const qSize = toExactNumber(p.queueSize, 0);
+                        const qCap = toExactNumber(p.queueCapacity, 0);
                         const activePct = Math.min(
                           100,
                           Math.round((active / maxPool) * 100),
@@ -944,7 +964,7 @@ export default function ResourceMonitorDrawer({ open, onClose, onPoolChanged }) 
                                 活跃 <strong className="text-[#132a3e]">{active}</strong>
                               </span>
                               <span>
-                                线程 {poolSize}/{p.maxPoolSize ?? maxPool}
+                                线程 {poolSize}/{rawMaxPool ?? maxPool}
                               </span>
                             </div>
                           </div>

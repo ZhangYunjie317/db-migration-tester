@@ -1,10 +1,21 @@
 import { parseExact } from '../utils/jsonExact';
 
+const FAST_JSON_PATHS = new Set([
+  'mcp/settings',
+  'mcp/edit',
+  'system/info',
+  'system/pools',
+  'system/pools/evict',
+]);
+
 export async function api(path, data = {}, rawOrOptions = false, extraOptions = {}) {
   const isOptionsObj =
     rawOrOptions !== null && typeof rawOrOptions === 'object';
   const raw = isOptionsObj ? Boolean(rawOrOptions.raw) : Boolean(rawOrOptions);
   const signal = isOptionsObj ? rawOrOptions.signal : extraOptions?.signal;
+  const exactOpt = isOptionsObj ? rawOrOptions.exact : extraOptions?.exact;
+  const useExact =
+    typeof exactOpt === 'boolean' ? exactOpt : !FAST_JSON_PATHS.has(path);
 
   const fetchInit = {
     method: 'POST',
@@ -32,7 +43,7 @@ export async function api(path, data = {}, rawOrOptions = false, extraOptions = 
   }
 
   const text = await r.text();
-  const result = text ? parseExact(text) : {};
+  const result = text ? (useExact ? parseExact(text) : JSON.parse(text)) : {};
   if (!r.ok) {
     throw new Error(result.error || r.statusText);
   }

@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import javax.servlet.DispatcherType;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
@@ -61,14 +62,24 @@ public class McpController {
         return handleMcp(request);
     }
 
-    @RequestMapping(value = "/mcp/__sse", method = RequestMethod.POST)
-    public ResponseEntity<SseEmitter> handleMcpSseInternal(HttpServletRequest request) {
+    @RequestMapping("/mcp/__sse")
+    public ResponseEntity<SseEmitter> handleMcpSseInternal(
+            HttpServletRequest request, HttpServletResponse response) throws IOException {
         Object attr = request.getAttribute(ATTR_SSE_BODY);
-        if (!(attr instanceof String)) {
+        boolean validForward =
+                request.getDispatcherType() == DispatcherType.FORWARD && (attr instanceof String);
+        if (!validForward) {
             HttpHeaders headers = buildCorsHeaders(request);
-            SseEmitter empty = new SseEmitter(1000L);
-            empty.complete();
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).headers(headers).body(empty);
+            for (java.util.Map.Entry<String, java.util.List<String>> e : headers.entrySet()) {
+                for (String val : e.getValue()) {
+                    response.addHeader(e.getKey(), val);
+                }
+            }
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            response.setContentType(JSON_CONTENT_TYPE);
+            response.getOutputStream()
+                    .write(JsonUtil.utf(buildJsonRpcErrorJson(null, -32601, "Not Found")));
+            return null;
         }
         String body = (String) attr;
         ResponseEntity<SseEmitter> sseResp = mcpBridgeService.handleMcpSse(request, body);
@@ -153,10 +164,7 @@ public class McpController {
         headers.set(HttpHeaders.CONTENT_TYPE, JSON_CONTENT_TYPE);
         return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
                 .headers(headers)
-                .body(
-                        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\""
-                                + msg
-                                + "\"}}");
+                .body(buildJsonRpcErrorJson(null, -32600, msg));
     }
 
     private BodyReadResult readPostBody(HttpServletRequest request) {
@@ -171,10 +179,7 @@ public class McpController {
             return BodyReadResult.error(
                     ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
                             .headers(headers)
-                            .body(
-                                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\""
-                                            + msg
-                                            + "\"}}"));
+                            .body(buildJsonRpcErrorJson(null, -32600, msg)));
         }
         try {
             return BodyReadResult.ok(readBodyUtf8(request.getInputStream(), MAX_MCP_BODY_BYTES));
@@ -189,10 +194,7 @@ public class McpController {
             return BodyReadResult.error(
                     ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
                             .headers(headers)
-                            .body(
-                                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\""
-                                            + msg
-                                            + "\"}}"));
+                            .body(buildJsonRpcErrorJson(null, -32600, msg)));
         } catch (IOException e) {
             String msg = "Parse error: failed to read request body";
             try {
@@ -204,11 +206,16 @@ public class McpController {
             return BodyReadResult.error(
                     ResponseEntity.status(HttpStatus.BAD_REQUEST)
                             .headers(headers)
-                            .body(
-                                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\""
-                                            + msg
-                                            + "\"}}"));
+                            .body(buildJsonRpcErrorJson(null, -32700, msg)));
         }
+    }
+
+    private static String buildJsonRpcErrorJson(JsonElement idEl, int code, String message) {
+        JsonObject errResp = new JsonObject();
+        errResp.addProperty("jsonrpc", "2.0");
+        errResp.add("id", idEl != null ? idEl : JsonNull.INSTANCE);
+        errResp.add("error", JsonUtil.jo("code", code, "message", message));
+        return JsonUtil.G_COMPACT.toJson(errResp);
     }
 
     private static boolean wantsSse(HttpServletRequest request) {
@@ -224,12 +231,15 @@ public class McpController {
             return false;
         }
         String lower = accept.toLowerCase(Locale.ROOT);
-        return lower.contains("text/event-stream") && !lower.contains("application/json");
+        return lower.contains("text/event-stream");
     }
 
     private static ResponseEntity<byte[]> buildPreflightResponse(HttpServletRequest request) {
         HttpHeaders headers = buildCorsHeaders(request);
         headers.set("Access-Control-Max-Age", "600");
+        headers.set(
+                HttpHeaders.VARY,
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
         return ResponseEntity.noContent().headers(headers).build();
     }
 
@@ -258,11 +268,14 @@ public class McpController {
         headers.set(
                 "Access-Control-Allow-Origin",
                 (origin != null && !origin.isEmpty()) ? origin : "*");
-        headers.set("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS");
+        headers.set("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS");
         headers.set(
                 "Access-Control-Allow-Headers",
-                "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Authorization");
+                "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID, Authorization");
         headers.set("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id");
+        if (!headers.containsKey(HttpHeaders.VARY)) {
+            headers.set(HttpHeaders.VARY, "Origin");
+        }
     }
 
     private static JsonElement tryExtractRequestId(String body) {

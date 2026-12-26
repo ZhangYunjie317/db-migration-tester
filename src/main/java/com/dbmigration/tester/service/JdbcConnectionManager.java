@@ -477,7 +477,7 @@ public class JdbcConnectionManager {
   private static final Pattern ORACLE_TNS_PORT =
       Pattern.compile("(?i)\\(\\s*PORT\\s*=\\s*(\\d+)\\s*\\)");
 
-  static boolean sameJdbcEndpoint(String savedUrl, String draftUrl) {
+  public static boolean sameJdbcEndpoint(String savedUrl, String draftUrl) {
     String a = normalizeJdbcTarget(savedUrl);
     String b = normalizeJdbcTarget(draftUrl);
     return a != null && a.equals(b);
@@ -795,13 +795,63 @@ public class JdbcConnectionManager {
       return;
     }
     evictSource(sourceId);
+    // Keep sourceEpochs monotonically increasing (never remove) so recreating a source
+    // with the same ID can never reset epoch to 0 and resurrect stale metadata cache entries.
     AtomicInteger active = activeCounts.get(sourceId);
     if (active == null || active.get() <= 0) {
-      sourceEpochs.remove(sourceId);
       Semaphore sem = sourceSemaphores.get(sourceId);
       if (sem != null && sem.availablePermits() == MAX_ACTIVE_PER_SOURCE) {
         sourceSemaphores.remove(sourceId, sem);
       }
+    }
+  }
+
+  /**
+   * 标记连接池代理连接为“已污染”，关闭时直接物理销毁而绝不归还空闲池。
+   */
+  public static boolean markPoisoned(Connection conn) {
+    if (conn == null || !Proxy.isProxyClass(conn.getClass())) {
+      return false;
+    }
+    try {
+      InvocationHandler handler = Proxy.getInvocationHandler(conn);
+      if (handler instanceof PooledConnectionHandler) {
+        ((PooledConnectionHandler) handler).poisoned.set(true);
+        return true;
+      }
+    } catch (Throwable ignored) {
+    }
+    return false;
+  }
+
+  /**
+   * 检查连接池代理连接是否已被标记为“已污染”。
+   */
+  public static boolean isPoisoned(Connection conn) {
+    if (conn == null || !Proxy.isProxyClass(conn.getClass())) {
+      return false;
+    }
+    try {
+      InvocationHandler handler = Proxy.getInvocationHandler(conn);
+      if (handler instanceof PooledConnectionHandler) {
+        return ((PooledConnectionHandler) handler).poisoned.get();
+      }
+    } catch (Throwable ignored) {
+    }
+    return false;
+  }
+
+  /**
+   * 标记连接已污染并立即关闭销毁（绝不归还连接池）。
+   */
+  public static void discardConnection(Connection conn) {
+    if (conn == null) {
+      return;
+    }
+    markPoisoned(conn);
+    try {
+      conn.close();
+    } catch (Throwable ignored) {
     }
   }
 
@@ -918,56 +968,124 @@ public class JdbcConnectionManager {
       final String appliedSchema,
       final Semaphore semaphore,
       final AtomicBoolean permitReleased) {
-    final AtomicBoolean closed = new AtomicBoolean(false);
     final AtomicInteger activeCounter = getOrCreateActiveCounter(sourceId);
     activeCounter.incrementAndGet();
-    InvocationHandler handler =
-        new InvocationHandler() {
-          @Override
-          public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-            String name = method.getName();
-            if ("equals".equals(name) && method.getParameterTypes().length == 1) {
-              return proxy == args[0];
-            }
-            if ("hashCode".equals(name) && method.getParameterTypes().length == 0) {
-              return System.identityHashCode(proxy);
-            }
-            if ("toString".equals(name) && method.getParameterTypes().length == 0) {
-              return "PooledConnectionProxy[" + sourceId + "]";
-            }
-            if ("close".equals(name) && method.getParameterTypes().length == 0) {
-              if (closed.compareAndSet(false, true)) {
-                try {
-                  returnToPool(
-                      sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
-                } finally {
-                  int remaining = activeCounter.decrementAndGet();
-                  if (permitReleased.compareAndSet(false, true)) {
-                    semaphore.release();
-                  }
-                  if (remaining <= 0 && !pools.containsKey(sourceId)) {
-                    activeCounts.remove(sourceId, activeCounter);
-                  }
-                }
-              }
-              return null;
-            }
-            if ("isClosed".equals(name) && method.getParameterTypes().length == 0) {
-              return closed.get() || physical.isClosed();
-            }
-            if (closed.get()) {
-              throw new SQLException("Connection is closed");
-            }
-            try {
-              return method.invoke(physical, args);
-            } catch (InvocationTargetException e) {
-              throw e.getTargetException();
-            }
-          }
-        };
+    PooledConnectionHandler handler =
+        new PooledConnectionHandler(
+            this,
+            sourceId,
+            physical,
+            deque,
+            capturedEpoch,
+            lastVerifiedAt,
+            appliedSchema,
+            semaphore,
+            permitReleased,
+            activeCounter);
     return (Connection)
         Proxy.newProxyInstance(
             Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, handler);
+  }
+
+  private static final class PooledConnectionHandler implements InvocationHandler {
+    private final JdbcConnectionManager owner;
+    private final String sourceId;
+    private final Connection physical;
+    private final LinkedBlockingDeque<PooledConn> deque;
+    private final long capturedEpoch;
+    private final long lastVerifiedAt;
+    private final String appliedSchema;
+    private final Semaphore semaphore;
+    private final AtomicBoolean permitReleased;
+    private final AtomicInteger activeCounter;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    final AtomicBoolean poisoned = new AtomicBoolean(false);
+
+    PooledConnectionHandler(
+        JdbcConnectionManager owner,
+        String sourceId,
+        Connection physical,
+        LinkedBlockingDeque<PooledConn> deque,
+        long capturedEpoch,
+        long lastVerifiedAt,
+        String appliedSchema,
+        Semaphore semaphore,
+        AtomicBoolean permitReleased,
+        AtomicInteger activeCounter) {
+      this.owner = owner;
+      this.sourceId = sourceId;
+      this.physical = physical;
+      this.deque = deque;
+      this.capturedEpoch = capturedEpoch;
+      this.lastVerifiedAt = lastVerifiedAt;
+      this.appliedSchema = appliedSchema;
+      this.semaphore = semaphore;
+      this.permitReleased = permitReleased;
+      this.activeCounter = activeCounter;
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+      String name = method.getName();
+      if ("equals".equals(name) && method.getParameterTypes().length == 1) {
+        return proxy == args[0];
+      }
+      if ("hashCode".equals(name) && method.getParameterTypes().length == 0) {
+        return System.identityHashCode(proxy);
+      }
+      if ("toString".equals(name) && method.getParameterTypes().length == 0) {
+        return "PooledConnectionProxy[" + sourceId + "]";
+      }
+      if ("close".equals(name) && method.getParameterTypes().length == 0) {
+        if (closed.compareAndSet(false, true)) {
+          try {
+            if (poisoned.get()) {
+              owner.discardPhysicalQuietly(physical);
+            } else {
+              owner.returnToPool(
+                  sourceId, physical, deque, capturedEpoch, lastVerifiedAt, appliedSchema);
+            }
+          } finally {
+            int remaining = activeCounter.decrementAndGet();
+            if (permitReleased.compareAndSet(false, true)) {
+              semaphore.release();
+            }
+            if (remaining <= 0 && !owner.pools.containsKey(sourceId)) {
+              owner.activeCounts.remove(sourceId, activeCounter);
+            }
+          }
+        }
+        return null;
+      }
+      if ("isClosed".equals(name) && method.getParameterTypes().length == 0) {
+        return closed.get() || physical.isClosed();
+      }
+      if (closed.get()) {
+        throw new SQLException("Connection is closed");
+      }
+      try {
+        return method.invoke(physical, args);
+      } catch (InvocationTargetException e) {
+        throw e.getTargetException();
+      }
+    }
+  }
+
+  private void discardPhysicalQuietly(Connection physical) {
+    if (physical == null) {
+      return;
+    }
+    try {
+      physical.abort(
+          new java.util.concurrent.Executor() {
+            @Override
+            public void execute(Runnable command) {
+              command.run();
+            }
+          });
+    } catch (Throwable ignored) {
+    }
+    closeQuietly(physical);
   }
 
   private void returnToPool(

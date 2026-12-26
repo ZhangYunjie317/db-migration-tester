@@ -154,7 +154,19 @@ public class SqlExecutionEngine {
     return pool;
   }
 
-  private static void cancelStatementQuietly(java.sql.Statement stmt) {
+  static void setActiveStatementHolder(AtomicReference<java.sql.Statement> holder) {
+    if (holder == null) {
+      ACTIVE_STATEMENT.remove();
+    } else {
+      ACTIVE_STATEMENT.set(holder);
+    }
+  }
+
+  static void clearActiveStatementHolder() {
+    ACTIVE_STATEMENT.remove();
+  }
+
+  static void cancelStatementQuietly(java.sql.Statement stmt) {
     if (stmt != null) {
       try {
         stmt.cancel();
@@ -316,17 +328,35 @@ public class SqlExecutionEngine {
     final T gauss;
     final Exception oracleErr;
     final Exception gaussErr;
+    final boolean oracleClean;
+    final boolean gaussClean;
 
-    DualOutcome(T oracle, T gauss, Exception oracleErr, Exception gaussErr) {
+    DualOutcome(
+        T oracle,
+        T gauss,
+        Exception oracleErr,
+        Exception gaussErr,
+        boolean oracleClean,
+        boolean gaussClean) {
       this.oracle = oracle;
       this.gauss = gauss;
       this.oracleErr = oracleErr;
       this.gaussErr = gaussErr;
+      this.oracleClean = oracleClean;
+      this.gaussClean = gaussClean;
     }
   }
 
   private <T> DualOutcome<T> executeDual(
       final Callable<T> oracleTask, final Callable<T> gaussTask) {
+    return executeDual(null, null, oracleTask, gaussTask);
+  }
+
+  private <T> DualOutcome<T> executeDual(
+      final Connection oracleConn,
+      final Connection gaussConn,
+      final Callable<T> oracleTask,
+      final Callable<T> gaussTask) {
     final Integer inheritedLimit = QUERY_LIMIT.get();
     final int baseTimeout =
         inheritedLimit == null
@@ -341,7 +371,7 @@ public class SqlExecutionEngine {
 
     final int expected = (oracleTask != null ? 1 : 0) + (gaussTask != null ? 1 : 0);
     if (expected == 0) {
-      return new DualOutcome<T>(null, null, null, null);
+      return new DualOutcome<T>(null, null, null, null, true, true);
     }
 
     final Object monitor = new Object();
@@ -459,11 +489,15 @@ public class SqlExecutionEngine {
           of.cancel(true);
         }
         cancelStatementQuietly(oracleStmtRef.get());
+        boolean oraFinished = oracleDone.get();
+        if (!oraFinished && oracleConn != null) {
+          JdbcConnectionManager.markPoisoned(oracleConn);
+        }
         Exception ex =
             submitErr instanceof Exception
                 ? (Exception) submitErr
                 : new RuntimeException(submitErr);
-        return new DualOutcome<T>(null, null, null, ex);
+        return new DualOutcome<T>(null, null, null, ex, oraFinished, true);
       }
     }
 
@@ -516,22 +550,31 @@ public class SqlExecutionEngine {
       }
     }
 
+    boolean oracleFinished = oracleDone.get();
+    boolean gaussFinished = gaussDone.get();
+    if (!oracleFinished && oracleConn != null) {
+      JdbcConnectionManager.markPoisoned(oracleConn);
+    }
+    if (!gaussFinished && gaussConn != null) {
+      JdbcConnectionManager.markPoisoned(gaussConn);
+    }
+
     Exception oracleErr = oracleErrRef.get();
     Exception gaussErr = gaussErrRef.get();
     if (interrupted != null) {
-      if (oracleTask != null && !oracleDone.get() && oracleErr == null) {
+      if (oracleTask != null && !oracleFinished && oracleErr == null) {
         oracleErr = interrupted;
       }
-      if (gaussTask != null && !gaussDone.get() && gaussErr == null) {
+      if (gaussTask != null && !gaussFinished && gaussErr == null) {
         gaussErr = interrupted;
       }
     } else if (timedOut) {
       TimeoutException te =
           new TimeoutException("SQL 执行硬超时（超过 " + hardTimeoutSec + " 秒）");
-      if (oracleTask != null && !oracleDone.get() && oracleErr == null) {
+      if (oracleTask != null && !oracleFinished && oracleErr == null) {
         oracleErr = te;
       }
-      if (gaussTask != null && !gaussDone.get() && gaussErr == null) {
+      if (gaussTask != null && !gaussFinished && gaussErr == null) {
         gaussErr = te;
       }
     } else {
@@ -544,7 +587,8 @@ public class SqlExecutionEngine {
       }
     }
 
-    return new DualOutcome<T>(oracleRes.get(), gaussRes.get(), oracleErr, gaussErr);
+    return new DualOutcome<T>(
+        oracleRes.get(), gaussRes.get(), oracleErr, gaussErr, oracleFinished, gaussFinished);
   }
 
   private static void throwIfDualFailed(DualOutcome<?> out, JsonObject result) throws Exception {
@@ -854,9 +898,10 @@ public class SqlExecutionEngine {
 
   private BoundSqlResult verificationQuery(JsonObject c, String field, JsonObject params) {
     require(!s(c, field).trim().isEmpty(), "自定义验证需要同时提供两端查询");
-    BoundSqlResult bound = renderer.render(s(c, field), params);
+    BoundSqlResult bound = renderer.render(s(c, field), params, false);
     renderer.checkRequired(bound);
     require("SELECT".equals(SqlClassifier.kind(bound.sql)), "验证语句必须为 SELECT");
+    SqlClassifier.assertReadOnlyProbeSafe(bound.sql);
     return bound;
   }
 
@@ -945,7 +990,7 @@ public class SqlExecutionEngine {
     return doRun(req, null, null);
   }
 
-  private JsonObject doRun(
+  public JsonObject doRun(
       JsonObject req, BoundSqlResult preRenderedOld, BoundSqlResult preRenderedNew)
       throws Exception {
     JsonObject c = req;
@@ -962,10 +1007,17 @@ public class SqlExecutionEngine {
     boolean write = !"SELECT".equals(k);
     boolean commit = b(req, "commit");
     require(!commit || !"MERGE".equals(k), "MERGE 仅支持回滚测试，请取消真实写入");
-    if (b(req, "requireWhereClause") && ("UPDATE".equals(k) || "DELETE".equals(k))) {
-      require(
-          SqlClassifier.hasWhereClause(old.sql) && SqlClassifier.hasWhereClause(ne.sql),
-          "安全拦截：UPDATE/DELETE 回滚测试必须包含明确 WHERE 条件，禁止无条件全表修改/锁表");
+    if (b(req, "requireWhereClause")) {
+      if ("UPDATE".equals(k) || "DELETE".equals(k)) {
+        require(
+            SqlClassifier.hasWhereClause(old.sql) && SqlClassifier.hasWhereClause(ne.sql),
+            "安全拦截：UPDATE/DELETE 回滚测试必须包含明确 WHERE 条件，禁止无条件全表修改/锁表");
+      } else if ("MERGE".equals(k)) {
+        require(
+            SqlClassifier.hasBoundedMergeFilter(old.sql)
+                && SqlClassifier.hasBoundedMergeFilter(ne.sql),
+            "安全拦截：MERGE 回滚测试必须包含明确 WHERE 过滤条件或有界 USING 来源，禁止无条件全表 MERGE");
+      }
     }
 
     JsonObject result =
@@ -991,8 +1043,11 @@ public class SqlExecutionEngine {
     if (write) {
       JsonObject sa = stateService.getItem("sources", s(c, "source"));
       JsonObject sz = stateService.getItem("sources", s(c, "target"));
+      boolean sameEndpoint =
+          JdbcConnectionManager.sameJdbcEndpoint(s(sa, "url"), s(sz, "url"))
+              || s(sa, "url").trim().equalsIgnoreCase(s(sz, "url").trim());
       require(
-          !(s(sa, "url").equals(s(sz, "url")) && s(sa, "user").equals(s(sz, "user"))),
+          !(sameEndpoint && s(sa, "user").trim().equalsIgnoreCase(s(sz, "user").trim())),
           "禁止对同一 JDBC URL 和用户执行双端写入");
     }
 
@@ -1025,6 +1080,8 @@ public class SqlExecutionEngine {
       if (!write) {
         DualOutcome<JsonObject> queryOut =
             executeDual(
+                connA,
+                connZ,
                 new Callable<JsonObject>() {
                   @Override
                   public JsonObject call() throws Exception {
@@ -1073,6 +1130,8 @@ public class SqlExecutionEngine {
 
         DualOutcome<JsonObject[]> preOut =
             executeDual(
+                connA,
+                connZ,
                 new Callable<JsonObject[]>() {
                   @Override
                   public JsonObject[] call() throws Exception {
@@ -1102,6 +1161,8 @@ public class SqlExecutionEngine {
 
         DualOutcome<Integer> updOut =
             executeDual(
+                connA,
+                connZ,
                 new Callable<Integer>() {
                   @Override
                   public Integer call() throws Exception {
@@ -1130,6 +1191,8 @@ public class SqlExecutionEngine {
 
         DualOutcome<JsonObject[]> postOut =
             executeDual(
+                connA,
+                connZ,
                 new Callable<JsonObject[]>() {
                   @Override
                   public JsonObject[] call() throws Exception {
@@ -1201,11 +1264,12 @@ public class SqlExecutionEngine {
           "status", ca && !cz ? "单边提交警告" : b(result, "commitStarted") ? "提交状态待确认" : "测试失败");
     } finally {
       if (a != null) {
-        if (write && !ca) {
+        if (write && !ca && !JdbcConnectionManager.isPoisoned(a)) {
           try {
             a.rollback();
           } catch (Exception e) {
             result.addProperty("oracleRollbackError", e.toString());
+            JdbcConnectionManager.markPoisoned(a);
           }
         }
         try {
@@ -1214,11 +1278,12 @@ public class SqlExecutionEngine {
         }
       }
       if (z != null) {
-        if (write && !cz) {
+        if (write && !cz && !JdbcConnectionManager.isPoisoned(z)) {
           try {
             z.rollback();
           } catch (Exception e) {
             result.addProperty("gaussRollbackError", e.toString());
+            JdbcConnectionManager.markPoisoned(z);
           }
         }
         try {

@@ -1221,6 +1221,423 @@ class Mcp128kComprehensiveTest {
     assertEquals(
         "http://intranet.corp.local:3000",
         plainResp.getHeaders().getFirst("Access-Control-Allow-Origin"));
+    assertTrue(
+        plainResp.getHeaders().getFirst("Access-Control-Allow-Headers").contains("Last-Event-ID"));
+    assertTrue(plainResp.getHeaders().getFirst("Vary").contains("Origin"));
+  }
+
+  @Test
+  void remediationSuiteP0P1P2ProtocolSseSessionCatalogProbeAndHandlers() throws Exception {
+    DualH2Env env = createDualH2Env("remed_all");
+    // Give target table a distinct row value so P0-1 routing is unmistakably verifiable
+    try (Connection tc = DriverManager.getConnection(env.gauUrl, "sa", "");
+        Statement st = tc.createStatement()) {
+      st.execute("UPDATE t_orders SET name = 'TargetAlice' WHERE id = 101");
+    }
+    stateService.saveItem(
+        "repos",
+        jo(
+            "name", env.service,
+            "project", "remed",
+            "path", tempRoot.toAbsolutePath().toString(),
+            "source", env.srcId,
+            "target", env.tgtId));
+
+    // 1. P0-1: query_test_data(service=..., side="target") MUST query TARGET DB, not SOURCE DB
+    JsonObject targetProbe =
+        callMcpToolOk(
+            "query_test_data",
+            jo(
+                "service", env.service,
+                "side", "target",
+                "sql", "SELECT name FROM t_orders WHERE id = 101"));
+    assertEquals("target", s(targetProbe, "side"));
+    assertEquals(env.tgtId, s(targetProbe, "sourceId"));
+    assertEquals(
+        "TargetAlice",
+        arr(targetProbe, "rows").get(0).getAsJsonArray().get(0).getAsString());
+
+    // 2. P0-3 & P1-2: runtimeStats exposes mcp-sse pool; /mcp/__sse direct access returns 404 JSON;
+    //    405 Allow includes POST, DELETE, OPTIONS; Accept: text/event-stream, application/json
+    //    returns JSON with Mcp-Session-Id for initialize and text/event-stream for long-running tool!
+    JsonObject rtStats = mcpBridgeService.getRuntimeStats();
+    boolean hasSsePool = false;
+    for (JsonElement el : arr(rtStats, "pools")) {
+      if ("mcp-sse".equals(s(el.getAsJsonObject(), "name"))) {
+        hasSsePool = true;
+      }
+    }
+    assertTrue(hasSsePool, "Runtime stats must include dedicated mcp-sse pool: " + rtStats);
+
+    HttpHeaders jsonHeaders = new HttpHeaders();
+    jsonHeaders.setContentType(MediaType.APPLICATION_JSON);
+    ResponseEntity<String> directSsePost =
+        restTemplate.exchange(
+            baseUrl() + "/mcp/__sse",
+            HttpMethod.POST,
+            new HttpEntity<String>("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", jsonHeaders),
+            String.class);
+    assertEquals(HttpStatus.NOT_FOUND, directSsePost.getStatusCode());
+
+    ResponseEntity<String> get405 =
+        restTemplate.exchange(
+            baseUrl() + "/mcp", HttpMethod.GET, new HttpEntity<String>(jsonHeaders), String.class);
+    assertEquals(HttpStatus.METHOD_NOT_ALLOWED, get405.getStatusCode());
+    assertEquals("POST, DELETE, OPTIONS", get405.getHeaders().getFirst(HttpHeaders.ALLOW));
+
+    // 3. P1-2 & P2: initialize with dual Accept header stays JSON & mints fresh session ID;
+    //    DELETE /mcp invalidates session ID so subsequent POST returns 404!
+    HttpHeaders dualAccept = new HttpHeaders();
+    dualAccept.setContentType(MediaType.APPLICATION_JSON);
+    dualAccept.set("Accept", "application/json, text/event-stream");
+    ResponseEntity<String> initDual =
+        restTemplate.exchange(
+            baseUrl() + "/mcp",
+            HttpMethod.POST,
+            new HttpEntity<String>(
+                G.toJson(
+                    jo(
+                        "jsonrpc", "2.0",
+                        "id", 101,
+                        "method", "initialize",
+                        "params", jo("protocolVersion", "2025-03-26"))),
+                dualAccept),
+            String.class);
+    assertEquals(HttpStatus.OK, initDual.getStatusCode());
+    assertTrue(
+        initDual.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE).contains("application/json"));
+    String mintedSession = initDual.getHeaders().getFirst("Mcp-Session-Id");
+    assertNotNull(mintedSession);
+    assertFalse(mintedSession.isEmpty());
+    assertEquals("2025-03-26", initDual.getHeaders().getFirst("MCP-Protocol-Version"));
+
+    // Long-running tool with dual Accept header streams SSE over mcpSsePool!
+    HttpHeaders sseCallHeaders = new HttpHeaders();
+    sseCallHeaders.setContentType(MediaType.APPLICATION_JSON);
+    sseCallHeaders.set("Accept", "application/json, text/event-stream");
+    sseCallHeaders.set("Mcp-Session-Id", mintedSession);
+    ResponseEntity<String> sseToolResp =
+        restTemplate.exchange(
+            baseUrl() + "/mcp",
+            HttpMethod.POST,
+            new HttpEntity<String>(
+                G.toJson(
+                    jo(
+                        "jsonrpc", "2.0",
+                        "id", 102,
+                        "method", "tools/call",
+                        "params",
+                        jo(
+                            "name", "run_select_tests",
+                            "arguments", jo("caseId", "nonexistent-sse-case")))),
+                sseCallHeaders),
+            String.class);
+    assertEquals(HttpStatus.OK, sseToolResp.getStatusCode());
+    assertTrue(
+        sseToolResp.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE).contains("text/event-stream"),
+        "Long-running tool with dual Accept must stream SSE: " + sseToolResp.getHeaders());
+    assertTrue(
+        sseToolResp.getBody() != null && sseToolResp.getBody().contains("event:message"),
+        "SSE response must carry JSON-RPC message event: " + sseToolResp.getBody());
+
+    // DELETE /mcp invalidates session -> subsequent POST with deleted session returns 404
+    HttpHeaders delHeaders = new HttpHeaders();
+    delHeaders.set("Mcp-Session-Id", mintedSession);
+    ResponseEntity<String> delResp =
+        restTemplate.exchange(
+            baseUrl() + "/mcp", HttpMethod.DELETE, new HttpEntity<String>(delHeaders), String.class);
+    assertEquals(HttpStatus.NO_CONTENT, delResp.getStatusCode());
+
+    HttpHeaders staleSessHeaders = new HttpHeaders();
+    staleSessHeaders.setContentType(MediaType.APPLICATION_JSON);
+    staleSessHeaders.set("Mcp-Session-Id", mintedSession);
+    ResponseEntity<String> afterDel =
+        restTemplate.exchange(
+            baseUrl() + "/mcp",
+            HttpMethod.POST,
+            new HttpEntity<String>(
+                "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"ping\"}", staleSessHeaders),
+            String.class);
+    assertEquals(HttpStatus.NOT_FOUND, afterDel.getStatusCode());
+
+    // 4. P2: id:null is rejected with -32600
+    ResponseEntity<String> nullIdErr =
+        restTemplate.exchange(
+            baseUrl() + "/mcp",
+            HttpMethod.POST,
+            new HttpEntity<String>(
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", jsonHeaders),
+            String.class);
+    assertEquals(HttpStatus.OK, nullIdErr.getStatusCode());
+    assertEquals(-32600, n(obj(parse(nullIdErr.getBody()), "error"), "code", 0));
+
+    // 5. P1-3: get_case_detail defaults metaMode="referenced" automatically; includeMeta=false skips it
+    JsonObject metaCase =
+        stateService.saveItem(
+            "cases",
+            jo(
+                "name", "default-meta-case",
+                "service", env.service,
+                "source", env.srcId,
+                "target", env.tgtId,
+                "oldScript", "SELECT id, name FROM t_orders WHERE id = #{id}",
+                "newScript", "SELECT id, name FROM t_orders WHERE id = #{id}",
+                "params", jo("id", 102),
+                "status", "参数已就绪",
+                "pending", false));
+    JsonObject detailAutoMeta = callMcpToolOk("get_case_detail", jo("caseId", s(metaCase, "id")));
+    assertTrue(detailAutoMeta.has("tableMetadata"), "Default get_case_detail must include tableMetadata");
+    assertEquals("referenced", s(obj(detailAutoMeta, "tableMetadata"), "mode"));
+
+    JsonObject detailSkipMeta =
+        callMcpToolOk("get_case_detail", jo("caseId", s(metaCase, "id"), "includeMeta", false));
+    assertFalse(detailSkipMeta.has("tableMetadata"), "includeMeta=false must skip tableMetadata");
+
+    // 6. P1-4 & P1-5: Schema accepts object in args, accurate minimums, disabled core propagates to legacy aliases
+    JsonArray fullCatalog =
+        McpCatalogSupport.buildToolsCatalog(
+            Collections.<String, String>emptyMap(),
+            Collections.singleton("manage_task"),
+            false);
+    for (JsonElement el : fullCatalog) {
+      JsonObject t = el.getAsJsonObject();
+      String name = s(t, "name");
+      assertFalse(
+          "manage_task".equals(name)
+              || "manage_scan_task".equals(name)
+              || "get_scan_results".equals(name)
+              || "import_scan_cases".equals(name),
+          "Disabling manage_task must hide legacy aliases in full catalog too: " + name);
+      if ("query_test_data".equals(name)) {
+        JsonObject props = obj(obj(t, "inputSchema"), "properties");
+        assertEquals(1, n(obj(props, "limit"), "minimum", -1));
+        assertEquals(64, n(obj(props, "maxCellChars"), "minimum", -1));
+        JsonArray anyOf = arr(obj(obj(props, "args"), "items"), "anyOf");
+        assertTrue(anyOf.toString().contains("\"object\""), "args.items.anyOf must allow object ($type)");
+      }
+      if ("get_case_detail".equals(name)) {
+        JsonObject props = obj(obj(t, "inputSchema"), "properties");
+        assertEquals(300, n(obj(props, "maxSqlChars"), "minimum", -1));
+      }
+    }
+    JsonObject preview =
+        McpCatalogSupport.buildEffectiveCatalogPreview(
+            Collections.<String, String>emptyMap(),
+            Collections.singleton("manage_task"),
+            false);
+    assertTrue(b(obj(preview, "manage_scan_task"), "disabled"));
+    assertFalse(b(obj(preview, "manage_scan_task"), "visible"));
+
+    // 7. P1-8 & P1-14: run_dml_rollback(saveOnPass=true) saves keys/values & reports savedFields;
+    //    compare_ad_hoc_sql enforces assertReadOnlyProbeSafe & forbids recordRunOnPass with saveMode=none on modified SQL
+    JsonObject dmlRbCase =
+        stateService.saveItem(
+            "cases",
+            jo(
+                "name", "dml-save-keys",
+                "service", env.service,
+                "source", env.srcId,
+                "target", env.tgtId,
+                "oldScript", "UPDATE t_orders SET status = #{st} WHERE id = #{id}",
+                "newScript", "UPDATE t_orders SET status = #{st} WHERE id = #{id}",
+                "params", jo("st", 5, "id", 102),
+                "status", "待验证",
+                "pending", true));
+    JsonObject rbSaved =
+        callMcpToolOk(
+            "run_dml_rollback",
+            jo(
+                "caseId", s(dmlRbCase, "id"),
+                "values", jo("st", 7, "id", 102),
+                "keys", "ID",
+                "saveOnPass", true));
+    assertEquals("测试通过", s(rbSaved, "status"));
+    assertTrue(b(rbSaved, "savedOnPass"));
+    assertTrue(arr(rbSaved, "savedFields").toString().contains("keys"));
+    assertTrue(arr(rbSaved, "savedFields").toString().contains("params"));
+    JsonObject reloadedDml = stateService.getItem("cases", s(dmlRbCase, "id"));
+    assertEquals("ID", s(reloadedDml, "keys"));
+    assertEquals(7, n(obj(reloadedDml, "params"), "st", -1));
+
+    JsonObject unsafeAdHoc =
+        callMcpToolExpectError(
+            "compare_ad_hoc_sql",
+            jo(
+                "sourceId", env.srcId,
+                "targetId", env.tgtId,
+                "oldScript", "SELECT id FROM t_orders WHERE id = 102 FOR UPDATE",
+                "newScript", "SELECT id FROM t_orders WHERE id = 102 FOR UPDATE"));
+    assertFalse(s(unsafeAdHoc, "error").isEmpty());
+
+    JsonObject mismatchedRecord =
+        callMcpToolExpectError(
+            "compare_ad_hoc_sql",
+            jo(
+                "caseId", s(metaCase, "id"),
+                "newScript", "SELECT id, name FROM t_orders WHERE id = #{id} /* modified */",
+                "saveMode", "none",
+                "recordRunOnPass", true));
+    assertTrue(s(mismatchedRecord, "error").contains("saveMode"), "Got: " + mismatchedRecord);
+
+    // 8. P2: resources/read maps missing case to -32002 & respects disabledTools;
+    //    extractCaseIds rejects non-primitive & treats empty caseIds[] as single-case shape;
+    //    getOrUpdateSettings validates all fields before mutating
+    JsonObject missingCaseRes =
+        callMcpRpcExpectRpcError("resources/read", jo("uri", "dmt://cases/no-such-case-999"));
+    assertEquals(-32002, n(missingCaseRes, "code", 0));
+
+    JsonObject badCaseIdsErr =
+        callMcpToolExpectError("run_select_tests", jo("caseIds", Collections.singletonList(jo("bad", 1))));
+    assertTrue(s(badCaseIdsErr, "error").contains("caseIds"), "Got: " + badCaseIdsErr);
+
+    JsonObject singleWithEmptyArr =
+        callMcpToolOk(
+            "run_select_tests",
+            jo("caseId", s(metaCase, "id"), "caseIds", Collections.emptyList()));
+    assertFalse(singleWithEmptyArr.has("results"), "Empty caseIds[] with single caseId must return single shape");
+    assertEquals("执行通过", s(singleWithEmptyArr, "status"));
+
+    int beforeBudget = n(mcpBridgeService.getOrUpdateSettings(null), "maxResponseChars", 0);
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            mcpBridgeService.getOrUpdateSettings(
+                jo("maxResponseChars", 24000, "auditRetentionCount", "not-a-number")));
+    assertEquals(
+        beforeBudget,
+        n(mcpBridgeService.getOrUpdateSettings(null), "maxResponseChars", 0),
+        "Failed settings validation must not partially mutate config");
+
+    // 9. P2: sample_test_data(dryRun=false) MUST stay strictly read-only (does not mutate pending case)
+    JsonObject roSampleCase =
+        stateService.saveItem(
+            "cases",
+            jo(
+                "name", "sample-ro-case",
+                "service", env.service,
+                "source", env.srcId,
+                "target", env.tgtId,
+                "oldScript", "SELECT id, name FROM t_orders WHERE id = #{id}",
+                "newScript", "SELECT id, name FROM t_orders WHERE id = #{id}",
+                "params", jo(),
+                "status", "待验证",
+                "pending", true));
+    JsonObject roSampleRes =
+        callMcpToolOk(
+            "sample_test_data", jo("caseId", s(roSampleCase, "id"), "dryRun", false));
+    assertTrue(b(roSampleRes, "hit"));
+    assertTrue(
+        b(stateService.getItem("cases", s(roSampleCase, "id")), "pending"),
+        "sample_test_data must always stay read-only even when dryRun=false is passed");
+
+    // 10. P2: generate_test_parameters on failing/diff parameterless SELECT returns readyToRun=false
+    JsonObject diffNoParamCase =
+        stateService.saveItem(
+            "cases",
+            jo(
+                "name", "diff-noparam-case",
+                "service", env.service,
+                "source", env.srcId,
+                "target", env.tgtId,
+                "oldScript", "SELECT id, name FROM t_orders WHERE id = 101",
+                "newScript", "SELECT id, name FROM t_orders WHERE id = 101",
+                "params", jo(),
+                "status", "待验证",
+                "pending", true));
+    JsonObject genDiffRes =
+        callMcpToolOk("generate_test_parameters", jo("caseId", s(diffNoParamCase, "id")));
+    assertFalse(
+        b(genDiffRes, "readyToRun"),
+        "Parameterless SELECT with 数据差异 must NOT report readyToRun=true: " + genDiffRes);
+    assertEquals("数据差异", s(genDiffRes, "status"));
+
+    // 11. P1-1: Session-isolated cancellation (cancelling sess-A NEVER cancels sess-B with same id)
+    McpConfigMapper cancelCfg = mock(McpConfigMapper.class);
+    when(cancelCfg.findDefault())
+        .thenReturn(new McpConfigEntity(1, true, "", null, null, "[]", 12000));
+    StateService cancelState = mock(StateService.class);
+    java.util.concurrent.CountDownLatch bothInFlight = new java.util.concurrent.CountDownLatch(2);
+    java.util.concurrent.CountDownLatch releaseB = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.atomic.AtomicBoolean sessAInterrupted =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    java.util.concurrent.atomic.AtomicBoolean sessBInterrupted =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    when(cancelState.listItems("repos"))
+        .thenAnswer(
+            inv -> {
+              bothInFlight.countDown();
+              try {
+                releaseB.await(5, java.util.concurrent.TimeUnit.SECONDS);
+              } catch (InterruptedException ie) {
+                if ("sess-A-thread".equals(Thread.currentThread().getName())) {
+                  sessAInterrupted.set(true);
+                } else {
+                  sessBInterrupted.set(true);
+                }
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("cancelled", ie);
+              }
+              return Collections.emptyList();
+            });
+    McpBridgeService cancelSvc =
+        new McpBridgeService(
+            new MigrationProperties(),
+            cancelCfg,
+            cancelState,
+            mock(TaskService.class),
+            mock(ReportService.class),
+            mock(JdbcConnectionManager.class),
+            mock(SqlExecutionEngine.class),
+            mock(SqlParameterSampler.class),
+            new MyBatisSqlRenderer(),
+            new ResultComparator(),
+            mock(GitScanEngine.class));
+    try {
+      String callBody =
+          "{\"jsonrpc\":\"2.0\",\"id\":777,\"method\":\"tools/call\","
+              + "\"params\":{\"name\":\"list_services\",\"arguments\":{}}}";
+      Thread tA =
+          new Thread(
+              () -> {
+                try {
+                  MockHttpServletRequest rA = new MockHttpServletRequest("POST", "/mcp");
+                  rA.addHeader("Mcp-Session-Id", "sess-A");
+                  cancelSvc.handleMcp(rA, callBody);
+                } catch (Exception ignored) {
+                }
+              },
+              "sess-A-thread");
+      Thread tB =
+          new Thread(
+              () -> {
+                try {
+                  MockHttpServletRequest rB = new MockHttpServletRequest("POST", "/mcp");
+                  rB.addHeader("Mcp-Session-Id", "sess-B");
+                  cancelSvc.handleMcp(rB, callBody);
+                } catch (Exception ignored) {
+                }
+              },
+              "sess-B-thread");
+      tA.start();
+      tB.start();
+      assertTrue(bothInFlight.await(3, java.util.concurrent.TimeUnit.SECONDS));
+
+      // Cancel sess-A id=777 -> MUST interrupt sess-A ONLY, NEVER sess-B!
+      MockHttpServletRequest cancelReq = new MockHttpServletRequest("POST", "/mcp");
+      cancelReq.addHeader("Mcp-Session-Id", "sess-A");
+      cancelSvc.handleMcp(
+          cancelReq,
+          "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":777}}");
+      tA.join(3000);
+      assertFalse(tA.isAlive(), "sess-A request should be cancelled promptly");
+      assertTrue(sessAInterrupted.get(), "sess-A must have been interrupted");
+      assertFalse(sessBInterrupted.get(), "sess-B must NOT be interrupted by sess-A cancel");
+      releaseB.countDown();
+      tB.join(3000);
+      assertFalse(sessBInterrupted.get(), "sess-B must complete cleanly without interruption");
+    } finally {
+      cancelSvc.shutdown();
+    }
   }
 
   // =========================================================================

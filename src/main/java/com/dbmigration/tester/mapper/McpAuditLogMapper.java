@@ -33,6 +33,8 @@ public interface McpAuditLogMapper {
 
   List<Map<String, Object>> aggregateByTool();
 
+  List<Map<String, Object>> countRecentFailsByTool(@Param("sinceCreatedAt") String sinceCreatedAt);
+
   Map<String, Object> summaryStats();
 
   int pruneKeepLatest(@Param("keepCount") int keepCount);

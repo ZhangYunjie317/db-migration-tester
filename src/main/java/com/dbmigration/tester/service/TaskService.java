@@ -20,6 +20,7 @@ import com.dbmigration.tester.engine.SqlParameterSampler;
 import com.dbmigration.tester.mapper.TaskMapper;
 import com.dbmigration.tester.model.AsyncTaskEntity;
 import com.dbmigration.tester.model.TaskScanFileEntity;
+import com.dbmigration.tester.model.TestCaseEntity;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -27,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -178,6 +180,7 @@ public class TaskService {
   public void shutdown() {
     for (Job j : jobs.values()) {
       j.stop = true;
+      j.cancelActiveFutures();
       notifyTaskWaiters(j.uid);
     }
     for (String taskId : taskWaitLocks.keySet()) {
@@ -371,12 +374,22 @@ public class TaskService {
     } else {
       JsonArray rawIds = arr(q, "ids");
       require(rawIds.size() > 0, "请选择用例");
-      JsonArray list = new JsonArray();
+      List<String> orderedIds = new ArrayList<String>(rawIds.size());
       Set<String> seen = new HashSet<String>();
       for (JsonElement el : rawIds) {
         require(el != null && el.isJsonPrimitive(), "用例编号无效");
         String caseId = el.getAsString();
         if (seen.add(caseId)) {
+          orderedIds.add(caseId);
+        }
+      }
+      Map<String, JsonObject> batchLoaded = loadCasesByIds(orderedIds);
+      JsonArray list = new JsonArray();
+      for (String caseId : orderedIds) {
+        JsonObject loaded = batchLoaded.get(caseId);
+        if (loaded != null) {
+          list.add(loaded.deepCopy());
+        } else {
           list.add(stateService.getItem("cases", caseId).deepCopy());
         }
       }
@@ -435,6 +448,7 @@ public class TaskService {
         j.stop = true;
       }
     }
+    j.cancelActiveFutures();
     notifyTaskWaiters(j.uid);
     return j.snapshot();
   }
@@ -561,9 +575,6 @@ public class TaskService {
     final String persistedRequestJson;
     synchronized (j) {
       require(!j.active && !"完成".equals(s(j.info, "state")), "任务正在执行或已完成");
-      require(
-          !"执行".equals(s(j.info, "type")) || n(j.info, "started", 0) == 0,
-          "执行批次禁止自动重放，请重新选择");
 
       if (initialRequest != null) {
         requestPayload = initialRequest.deepCopy();
@@ -576,6 +587,13 @@ public class TaskService {
         persistedRequestJson = stored.getRequestJson();
         requestPayload = parse(persistedRequestJson);
       }
+
+      boolean isWriteExec =
+          "执行".equals(s(j.info, "type"))
+              && (b(requestPayload, "confirmWrite") || b(requestPayload, "commit"));
+      require(
+          !isWriteExec || n(j.info, "started", 0) == 0,
+          "含写操作的执行批次禁止自动重放，请重新选择");
 
       long startedEpoch = System.currentTimeMillis();
       j.stop = false;
@@ -706,7 +724,7 @@ public class TaskService {
                 new ArrayList<Future<ScanFileOutcome>>(end - offset);
             for (int i = offset; i < end; i++) {
               final String path = pendingPaths.get(i);
-              futures.add(
+              Future<ScanFileOutcome> submitted =
                   batchItemPool.submit(
                       new Callable<ScanFileOutcome>() {
                         @Override
@@ -716,7 +734,9 @@ public class TaskService {
                           }
                           return analyzeScanPath(j, rp, path, a, z, deep);
                         }
-                      }));
+                      });
+              j.activeFutures.add(submitted);
+              futures.add(submitted);
             }
             boolean chunkDone = false;
             try {
@@ -740,6 +760,8 @@ public class TaskService {
                 } catch (InterruptedException ie) {
                   Thread.currentThread().interrupt();
                   throw new CancellationException();
+                } finally {
+                  j.activeFutures.remove(f);
                 }
                 j.set("current", s(rp, "name") + " / " + outcome.path);
                 persistScanOutcome(j, rp, outcome, persistedRequestJson);
@@ -748,19 +770,23 @@ public class TaskService {
             } finally {
               if (!chunkDone) {
                 for (Future<ScanFileOutcome> f : futures) {
-                  f.cancel(false);
+                  f.cancel(true);
                 }
                 boolean interrupted = false;
                 for (Future<ScanFileOutcome> f : futures) {
-                  while (true) {
-                    try {
-                      f.get();
-                      break;
-                    } catch (InterruptedException ie) {
-                      interrupted = true;
-                    } catch (CancellationException | ExecutionException ignored) {
-                      break;
+                  try {
+                    while (true) {
+                      try {
+                        f.get();
+                        break;
+                      } catch (InterruptedException ie) {
+                        interrupted = true;
+                      } catch (CancellationException | ExecutionException ignored) {
+                        break;
+                      }
                     }
+                  } finally {
+                    j.activeFutures.remove(f);
                   }
                 }
                 if (interrupted) {
@@ -879,13 +905,13 @@ public class TaskService {
         boolean submitted = false;
         try {
           j.check();
-          futures.add(
+          Future<Void> f =
               batchItemPool.submit(
                   new Callable<Void>() {
                     @Override
                     public Void call() throws Exception {
                       try {
-                        if (j.stop) {
+                        if (j.stop || Thread.currentThread().isInterrupted()) {
                           return null;
                         }
                         executeBatchItem(j, q, c, isParamJob, persistedRequestJson);
@@ -894,7 +920,12 @@ public class TaskService {
                         sem.release();
                       }
                     }
-                  }));
+                  });
+          j.activeFutures.add(f);
+          futures.add(f);
+          if (j.stop) {
+            f.cancel(true);
+          }
           submitted = true;
         } finally {
           if (!submitted) {
@@ -908,8 +939,14 @@ public class TaskService {
       Thread.currentThread().interrupt();
       cancelled = new CancellationException();
     } finally {
+      if (j.stop || cancelled != null) {
+        j.cancelActiveFutures();
+      }
       for (Future<Void> f : futures) {
         try {
+          if (j.stop || cancelled != null) {
+            f.cancel(true);
+          }
           f.get();
         } catch (InterruptedException ie) {
           Thread.currentThread().interrupt();
@@ -924,6 +961,8 @@ public class TaskService {
           if (cancelled == null) {
             cancelled = ce;
           }
+        } finally {
+          j.activeFutures.remove(f);
         }
       }
     }
@@ -1069,6 +1108,9 @@ public class TaskService {
         }
       }
     } catch (Exception e) {
+      if (j.stop || Thread.currentThread().isInterrupted()) {
+        return;
+      }
       String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
       j.tally(isParamJob ? "pending" : "skipped");
       j.log(caseName + " · " + errMsg);
@@ -1093,8 +1135,34 @@ public class TaskService {
         }
       }
     }
+    if (j.stop || Thread.currentThread().isInterrupted()) {
+      return;
+    }
     j.finish(key, caseName, added);
     persistJobThrottled(j, persistedRequestJson);
+  }
+
+  private Map<String, JsonObject> loadCasesByIds(List<String> orderedIds) {
+    Map<String, JsonObject> map = new HashMap<String, JsonObject>();
+    if (orderedIds == null || orderedIds.isEmpty()) {
+      return map;
+    }
+    int chunkSize = 500;
+    for (int i = 0; i < orderedIds.size(); i += chunkSize) {
+      List<String> chunk = orderedIds.subList(i, Math.min(i + chunkSize, orderedIds.size()));
+      List<TestCaseEntity> rows = taskMapper.findCasesByIds(chunk);
+      if (rows != null) {
+        for (TestCaseEntity row : rows) {
+          if (row != null
+              && row.getId() != null
+              && row.getPayloadJson() != null
+              && !row.getPayloadJson().isEmpty()) {
+            map.put(row.getId(), parse(row.getPayloadJson()));
+          }
+        }
+      }
+    }
+    return map;
   }
 
   private void persistJobThrottled(Job j, String requestJson) {
@@ -1115,21 +1183,25 @@ public class TaskService {
   }
 
   private void persistJobLocked(Job j, String requestJson, long nowMs) {
-    String reqJson = requestJson;
-    if (reqJson == null) {
-      AsyncTaskEntity existing = taskMapper.findTaskById(j.uid);
-      reqJson = existing == null ? null : existing.getRequestJson();
-    }
-    AsyncTaskEntity entity =
+    AsyncTaskEntity progressEntity =
         new AsyncTaskEntity(
             j.uid,
             j.epoch(),
             s(j.info, "type"),
             s(j.info, "state"),
             G_COMPACT.toJson(j.info),
-            reqJson);
-    if (taskMapper.updateTask(entity) == 0) {
-      taskMapper.insertTask(entity);
+            null);
+    // Lightweight progress update: never rewrites the multi-MB request_json CLOB on every flush.
+    if (taskMapper.updateTaskProgress(progressEntity) == 0) {
+      String reqJson = requestJson;
+      if (reqJson == null) {
+        AsyncTaskEntity existing = taskMapper.findTaskById(j.uid);
+        reqJson = existing == null ? null : existing.getRequestJson();
+      }
+      progressEntity.setRequestJson(reqJson);
+      if (taskMapper.updateTask(progressEntity) == 0) {
+        taskMapper.insertTask(progressEntity);
+      }
     }
     j.lastPersistMs = nowMs;
     j.dirtyCount = 0;
@@ -1246,11 +1318,21 @@ public class TaskService {
     final JsonObject info;
     final String uid;
     final Set<String> doneSet = new HashSet<String>();
+    final Set<Future<?>> activeFutures =
+        Collections.newSetFromMap(new ConcurrentHashMap<Future<?>, Boolean>());
     volatile boolean stop;
     volatile boolean active;
     long lastPersistMs;
     int dirtyCount;
     int logBaseIndex;
+
+    void cancelActiveFutures() {
+      for (Future<?> f : activeFutures) {
+        if (f != null) {
+          f.cancel(true);
+        }
+      }
+    }
 
     Job(JsonObject o) {
       this.info = o;

@@ -12,6 +12,8 @@ import com.dbmigration.tester.engine.CallIndex;
 import com.dbmigration.tester.engine.GitScanEngine;
 import com.dbmigration.tester.mapper.DataSourceMapper;
 import com.dbmigration.tester.mcp.McpBridgeService;
+import com.dbmigration.tester.mcp.McpMetadataInspector;
+import com.dbmigration.tester.mcp.McpSanitizer;
 import com.dbmigration.tester.model.DataSourceEntity;
 import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.google.gson.JsonArray;
@@ -54,27 +56,40 @@ public class SystemController {
   private final DataSourceMapper dataSourceMapper;
   private final MigrationProperties properties;
   private final McpBridgeService mcpBridgeService;
+  private final McpMetadataInspector metadataInspector;
 
   public SystemController(
       DataSource controlDataSource,
       JdbcConnectionManager jdbcConnectionManager,
       DataSourceMapper dataSourceMapper,
       MigrationProperties properties) {
-    this(controlDataSource, jdbcConnectionManager, dataSourceMapper, properties, null);
+    this(controlDataSource, jdbcConnectionManager, dataSourceMapper, properties, null, null);
   }
 
-  @Autowired
+  @Autowired(required = false)
   public SystemController(
       DataSource controlDataSource,
       JdbcConnectionManager jdbcConnectionManager,
       DataSourceMapper dataSourceMapper,
       MigrationProperties properties,
       McpBridgeService mcpBridgeService) {
+    this(controlDataSource, jdbcConnectionManager, dataSourceMapper, properties, mcpBridgeService, null);
+  }
+
+  @Autowired(required = false)
+  public SystemController(
+      DataSource controlDataSource,
+      JdbcConnectionManager jdbcConnectionManager,
+      DataSourceMapper dataSourceMapper,
+      MigrationProperties properties,
+      McpBridgeService mcpBridgeService,
+      McpMetadataInspector metadataInspector) {
     this.controlDataSource = controlDataSource;
     this.jdbcConnectionManager = jdbcConnectionManager;
     this.dataSourceMapper = dataSourceMapper;
     this.properties = properties;
     this.mcpBridgeService = mcpBridgeService;
+    this.metadataInspector = metadataInspector;
   }
 
   @RequestMapping(
@@ -103,6 +118,9 @@ public class SystemController {
     DataSourceEntity ds = dataSourceMapper.findById(sourceId);
     require(ds != null, "数据源不存在或已删除");
     jdbcConnectionManager.evictSource(sourceId);
+    if (metadataInspector != null) {
+      metadataInspector.evictSource(sourceId);
+    }
     return json(buildConnectionPoolsSnapshot());
   }
 
@@ -174,8 +192,8 @@ public class SystemController {
     List<DataSourceEntity> allDs = dataSourceMapper.findAll();
 
     boolean ctrlInit = ctrl.get("initialized").getAsBoolean();
-    int dynamicPoolCount = dynMap.size();
-    int poolCount = (ctrlInit ? 1 : 0) + dynamicPoolCount;
+    int activeDynamicCount = 0;
+    int configuredCount = 0;
     int active = ctrl.get("activeConnections").getAsInt();
     int idle = ctrl.get("idleConnections").getAsInt();
     int total = ctrl.get("totalConnections").getAsInt();
@@ -184,21 +202,31 @@ public class SystemController {
 
     int maxActivePerSource = jdbcConnectionManager.getMaxActivePerSource();
     int totalAvailablePermits = 0;
-    for (JdbcConnectionManager.PoolStats s : dynMap.values()) {
-      active += s.activeConnections;
-      idle += s.idleConnections;
-      total += s.totalConnections;
-      max += s.maxPoolSize;
-      totalAvailablePermits += s.availablePermits;
+    if (allDs != null) {
+      for (DataSourceEntity ds : allDs) {
+        if (ds == null || ds.getId() == null) {
+          continue;
+        }
+        configuredCount++;
+        JdbcConnectionManager.PoolStats st = dynMap.get(ds.getId());
+        if (st != null && st.initialized) {
+          activeDynamicCount++;
+          active += st.activeConnections;
+          idle += st.idleConnections;
+          total += st.totalConnections;
+          max += st.maxPoolSize;
+          totalAvailablePermits += st.availablePermits;
+        }
+      }
     }
 
     return jo(
         "poolCount",
-        poolCount,
+        (ctrlInit ? 1 : 0) + activeDynamicCount,
         "dynamicPoolCount",
-        dynamicPoolCount,
+        activeDynamicCount,
         "configuredDatasourceCount",
-        allDs == null ? 0 : allDs.size(),
+        configuredCount,
         "activeConnections",
         active,
         "idleConnections",
@@ -210,7 +238,7 @@ public class SystemController {
         "maxActivePerSource",
         maxActivePerSource,
         "availablePermits",
-        dynamicPoolCount == 0 ? maxActivePerSource : totalAvailablePermits,
+        activeDynamicCount == 0 ? maxActivePerSource : totalAvailablePermits,
         "threadsAwaitingConnection",
         awaiting);
   }
@@ -226,6 +254,8 @@ public class SystemController {
     int max = ctrl.get("maxPoolSize").getAsInt();
     int awaiting = ctrl.get("threadsAwaitingConnection").getAsInt();
     int activeDynamicCount = 0;
+    int maxActivePerSource = jdbcConnectionManager.getMaxActivePerSource();
+    int totalAvailablePermits = 0;
 
     List<JsonObject> dsItems = new ArrayList<JsonObject>();
     if (allDs != null) {
@@ -241,13 +271,14 @@ public class SystemController {
         item.addProperty("role", ds.getRole() == null ? "" : ds.getRole());
         item.addProperty("dbType", inferDbType(ds.getUrl()));
         item.addProperty("schema", ds.getSchemaName() == null ? "" : ds.getSchemaName());
-        item.addProperty("url", ds.getUrl() == null ? "" : ds.getUrl());
+        item.addProperty("url", ds.getUrl() == null ? "" : McpSanitizer.maskCredentials(ds.getUrl()));
         if (st != null && st.initialized) {
           activeDynamicCount++;
           active += st.activeConnections;
           idle += st.idleConnections;
           total += st.totalConnections;
           max += st.maxPoolSize;
+          totalAvailablePermits += st.availablePermits;
           item.addProperty("initialized", true);
           item.addProperty("poolName", "JdbcPool-" + ds.getId().substring(0, Math.min(6, ds.getId().length())));
           item.addProperty("activeConnections", st.activeConnections);
@@ -265,7 +296,7 @@ public class SystemController {
           item.addProperty("idleConnections", 0);
           item.addProperty("totalConnections", 0);
           item.addProperty("maxPoolSize", jdbcConnectionManager.getMaxIdlePerSource());
-          item.addProperty("maxActivePerSource", jdbcConnectionManager.getMaxActivePerSource());
+          item.addProperty("maxActivePerSource", maxActivePerSource);
           item.addProperty("availablePermits", jdbcConnectionManager.getAvailablePermits(ds.getId()));
           item.addProperty("threadsAwaitingConnection", 0);
           item.addProperty("idleTimeoutMs", jdbcConnectionManager.getIdleTtlMs());
@@ -318,7 +349,9 @@ public class SystemController {
             "maxPoolSize",
             max,
             "maxActivePerSource",
-            jdbcConnectionManager.getMaxActivePerSource(),
+            maxActivePerSource,
+            "availablePermits",
+            activeDynamicCount == 0 ? maxActivePerSource : totalAvailablePermits,
             "threadsAwaitingConnection",
             awaiting);
 

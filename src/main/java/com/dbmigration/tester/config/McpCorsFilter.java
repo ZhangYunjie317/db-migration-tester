@@ -19,9 +19,9 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class McpCorsFilter extends OncePerRequestFilter {
 
-    private static final String ALLOW_METHODS = "POST, GET, DELETE, OPTIONS";
+    private static final String ALLOW_METHODS = "POST, DELETE, OPTIONS";
     private static final String ALLOW_HEADERS =
-            "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Authorization";
+            "Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID, Authorization";
     private static final String EXPOSE_HEADERS = "MCP-Protocol-Version, Mcp-Session-Id";
 
     @Override
@@ -30,7 +30,12 @@ public class McpCorsFilter extends OncePerRequestFilter {
         if (uri == null) {
             return true;
         }
-        return !("/mcp".equals(uri) || uri.startsWith("/mcp/"));
+        String ctx = request.getContextPath();
+        String path =
+                (ctx != null && !ctx.isEmpty() && uri.startsWith(ctx))
+                        ? uri.substring(ctx.length())
+                        : uri;
+        return !("/mcp".equals(path) || path.startsWith("/mcp/"));
     }
 
     @Override

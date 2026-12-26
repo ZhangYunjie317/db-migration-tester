@@ -81,7 +81,17 @@ public final class McpProbe {
 
   private static final Set<String> SUPPORTED_BIND_TYPES =
       new HashSet<String>(
-          Arrays.asList("date", "timestamp", "decimal", "long", "int", "integer", "string", "bytes"));
+          Arrays.asList(
+              "date",
+              "timestamp",
+              "decimal",
+              "long",
+              "int",
+              "integer",
+              "boolean",
+              "bool",
+              "string",
+              "bytes"));
 
   private static final Pattern CTE_PREFIX_PATTERN = Pattern.compile("(?is)^\\s*WITH\\b");
 
@@ -199,20 +209,30 @@ public final class McpProbe {
     }
 
     String explicitSourceId = s(query, "sourceId").trim();
+    String explicitTargetId = s(query, "targetId").trim();
     String sourceId;
     boolean usedSide = false;
-    if (!explicitSourceId.isEmpty()) {
-      sourceId = explicitSourceId;
-    } else if ((c == null || c.size() == 0)
-        && "target".equals(side)
-        && !s(query, "targetId").trim().isEmpty()) {
-      sourceId = s(query, "targetId").trim();
-      usedSide = true;
+    if ("target".equals(side)) {
+      if (!explicitTargetId.isEmpty()) {
+        sourceId = explicitTargetId;
+        usedSide = true;
+      } else {
+        require(
+            c != null && c.size() > 0,
+            "side=target 缺少目标数据源 targetId（或传 caseId / 已配置目标库的 service）");
+        sourceId = s(c, "target").trim();
+        require(!sourceId.isEmpty(), "用例未配置 target 数据源");
+        usedSide = true;
+      }
     } else {
-      require(c != null && c.size() > 0, "缺少参数 caseId 或 sourceId");
-      sourceId = s(c, side).trim();
-      require(!sourceId.isEmpty(), "用例未配置 " + side + " 数据源");
-      usedSide = true;
+      if (!explicitSourceId.isEmpty()) {
+        sourceId = explicitSourceId;
+      } else {
+        require(c != null && c.size() > 0, "缺少参数 caseId 或 sourceId");
+        sourceId = s(c, side).trim();
+        require(!sourceId.isEmpty(), "用例未配置 " + side + " 数据源");
+        usedSide = true;
+      }
     }
     JsonObject result = query(manager, migrationProperties, sourceId, query);
     if (usedSide) {
@@ -227,20 +247,71 @@ public final class McpProbe {
   }
 
   public static JsonObject query(
-      JdbcConnectionManager manager,
+      final JdbcConnectionManager manager,
       MigrationProperties migrationProperties,
       String sourceId,
       JsonObject q)
       throws Exception {
     JsonObject query = q == null ? new JsonObject() : q;
     require(sourceId != null && !sourceId.trim().isEmpty(), "缺少数据源 sourceId");
-    String format = resolveFormat(query);
-    QuerySpec spec = validateQuerySpec(s(query, "sql"), query.get("args"), "sql", "args");
-    int limit = Math.min(MAX_LIMIT, Math.max(1, n(query, "limit", DEFAULT_LIMIT)));
-    int maxCellChars = resolveMaxCellChars(query);
-    int timeoutSeconds = resolveQueryTimeoutSeconds(migrationProperties);
-    return executeSingle(
-        manager, sourceId.trim(), spec, limit, maxCellChars, timeoutSeconds, format, true, null);
+    final String finalSourceId = sourceId.trim();
+    final String format = resolveFormat(query);
+    final QuerySpec spec = validateQuerySpec(s(query, "sql"), query.get("args"), "sql", "args");
+    final int limit = Math.min(MAX_LIMIT, Math.max(1, n(query, "limit", DEFAULT_LIMIT)));
+    final int maxCellChars = resolveMaxCellChars(query);
+    final int timeoutSeconds = resolveQueryTimeoutSeconds(migrationProperties);
+
+    final AtomicReference<PreparedStatement> activeStmtRef =
+        new AtomicReference<PreparedStatement>();
+    ThreadPoolExecutor executor = getExecutor();
+    Future<JsonObject> future;
+    try {
+      future =
+          executor.submit(
+              new Callable<JsonObject>() {
+                @Override
+                public JsonObject call() throws Exception {
+                  return executeSingle(
+                      manager,
+                      finalSourceId,
+                      spec,
+                      limit,
+                      maxCellChars,
+                      timeoutSeconds,
+                      format,
+                      true,
+                      activeStmtRef);
+                }
+              });
+    } catch (RejectedExecutionException ree) {
+      throw new IllegalStateException("探查查询并发繁忙（队列已满），请稍后重试", ree);
+    }
+
+    long waitBudgetMs = TimeUnit.SECONDS.toMillis(timeoutSeconds + 5L);
+    try {
+      return future.get(Math.max(1L, waitBudgetMs), TimeUnit.MILLISECONDS);
+    } catch (TimeoutException te) {
+      cancelSide(future, activeStmtRef);
+      throw new SQLException("查询超时，已取消活跃语句", te);
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      cancelSide(future, activeStmtRef);
+      throw ie;
+    } catch (CancellationException ce) {
+      cancelSide(future, activeStmtRef);
+      throw new SQLException("查询已取消", ce);
+    } catch (ExecutionException ee) {
+      Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+      if (cause instanceof Exception) {
+        throw (Exception) cause;
+      }
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      throw new RuntimeException(cause);
+    } finally {
+      cancelSide(future, activeStmtRef);
+    }
   }
 
   private static JsonObject queryBoth(
@@ -442,7 +513,6 @@ public final class McpProbe {
   private static void cancelSide(
       Future<?> future, AtomicReference<PreparedStatement> stmtRef) {
     if (future != null && !future.isDone()) {
-      future.cancel(true);
       if (stmtRef != null) {
         PreparedStatement ps = stmtRef.get();
         if (ps != null) {
@@ -452,6 +522,7 @@ public final class McpProbe {
           }
         }
       }
+      future.cancel(true);
     }
   }
 
@@ -469,13 +540,14 @@ public final class McpProbe {
     long start = System.nanoTime();
     JsonArray columns = new JsonArray();
     JsonArray rows = new JsonArray();
-    boolean truncated = false;
-    String truncatedReason = null;
+    AtomicBoolean truncatedFlag = new AtomicBoolean(false);
+    AtomicReference<String> truncatedReasonRef = new AtomicReference<String>(null);
     AtomicBoolean cellTruncatedFlag = new AtomicBoolean(false);
     boolean objectFormat = "objects".equals(format);
 
     try (Connection con = manager.connect(sourceId)) {
       Dialect dialect = detectDialect(con);
+      String cleanSql = stripTrailingSemicolon(spec.sql);
       String execSql = wrapSqlWithRowLimit(spec.sql, limit, dialect);
 
       // Defense-in-depth read-only transaction for production targets (Oracle / PG / openGauss / GaussDB).
@@ -496,79 +568,60 @@ public final class McpProbe {
           try (Statement roStmt = con.createStatement()) {
             roStmt.execute("SET TRANSACTION READ ONLY");
           } catch (Throwable ignored) {
-            // Gracefully ignore when driver/database does not support SET TRANSACTION READ ONLY
+            // On PG/openGauss/GaussDB, a failed statement inside an open transaction marks the tx
+            // aborted (SQLSTATE 25P02); roll back cleanly before running the actual query.
+            if (dialect == Dialect.PG_OR_GAUSS) {
+              try {
+                con.rollback();
+              } catch (Throwable ignoredRb) {
+              }
+            }
           }
         } catch (Throwable ignored) {
         }
       }
 
-      try (PreparedStatement ps = con.prepareStatement(execSql)) {
-        if (activeStmtRef != null) {
-          activeStmtRef.set(ps);
-        }
-        ps.setQueryTimeout(timeoutSeconds);
-        ps.setMaxRows(limit + 1);
+      try {
         try {
-          ps.setFetchSize(Math.max(1, Math.min(limit + 1, MAX_FETCH_SIZE)));
-        } catch (Throwable ignored) {
-        }
-        for (int i = 0; i < spec.boundValues.size(); i++) {
-          Object bound = spec.boundValues.get(i);
-          if (bound == null) {
-            if (dialect == Dialect.ORACLE) {
-              ps.setNull(i + 1, Types.VARCHAR);
-            } else {
-              try {
-                ps.setObject(i + 1, null);
-              } catch (SQLException fallbackEx) {
-                ps.setNull(i + 1, Types.VARCHAR);
-              }
-            }
+          runPreparedProbe(
+              con,
+              execSql,
+              dialect,
+              spec,
+              limit,
+              maxCellChars,
+              timeoutSeconds,
+              objectFormat,
+              activeStmtRef,
+              columns,
+              rows,
+              truncatedFlag,
+              truncatedReasonRef,
+              cellTruncatedFlag);
+        } catch (SQLException sqle) {
+          if (dialect == Dialect.ORACLE && !execSql.equals(cleanSql) && isOra00918(sqle)) {
+            columns = new JsonArray();
+            rows = new JsonArray();
+            truncatedFlag.set(false);
+            truncatedReasonRef.set(null);
+            cellTruncatedFlag.set(false);
+            runPreparedProbe(
+                con,
+                cleanSql,
+                dialect,
+                spec,
+                limit,
+                maxCellChars,
+                timeoutSeconds,
+                objectFormat,
+                activeStmtRef,
+                columns,
+                rows,
+                truncatedFlag,
+                truncatedReasonRef,
+                cellTruncatedFlag);
           } else {
-            ps.setObject(i + 1, bound);
-          }
-        }
-        try (ResultSet rs = ps.executeQuery()) {
-          ResultSetMetaData md = rs.getMetaData();
-          int colCount = md.getColumnCount();
-          List<String> colKeys = resolveColumnKeys(md, colCount);
-          for (String colKey : colKeys) {
-            columns.add(colKey);
-          }
-          int accumulatedChars = estimateElementChars(columns);
-          while (rs.next()) {
-            if (rows.size() >= limit) {
-              truncated = true;
-              truncatedReason = "row_limit";
-              break;
-            }
-            JsonElement rowEl;
-            if (objectFormat) {
-              JsonObject row = new JsonObject();
-              for (int i = 1; i <= colCount; i++) {
-                row.add(colKeys.get(i - 1), readCellValue(rs, i, maxCellChars, cellTruncatedFlag));
-              }
-              rowEl = row;
-            } else {
-              JsonArray row = new JsonArray();
-              for (int i = 1; i <= colCount; i++) {
-                row.add(readCellValue(rs, i, maxCellChars, cellTruncatedFlag));
-              }
-              rowEl = row;
-            }
-            int rowChars = estimateElementChars(rowEl);
-            if (rows.size() > 0 && accumulatedChars + rowChars > MAX_RESULT_PAYLOAD_CHARS) {
-              truncated = true;
-              truncatedReason = "payload_limit";
-              break;
-            }
-            rows.add(rowEl);
-            accumulatedChars += rowChars;
-            if (accumulatedChars >= MAX_RESULT_PAYLOAD_CHARS) {
-              truncated = true;
-              truncatedReason = "payload_limit";
-              break;
-            }
+            throw sqle;
           }
         }
       } finally {
@@ -603,10 +656,10 @@ public final class McpProbe {
             rows.size(),
             "ms",
             ms);
-    if (truncated) {
+    if (truncatedFlag.get()) {
       out.addProperty("truncated", true);
-      if (truncatedReason != null) {
-        out.addProperty("truncatedReason", truncatedReason);
+      if (truncatedReasonRef.get() != null) {
+        out.addProperty("truncatedReason", truncatedReasonRef.get());
       }
     }
     if (cellTruncatedFlag.get()) {
@@ -623,31 +676,187 @@ public final class McpProbe {
     return out;
   }
 
+  private static void runPreparedProbe(
+      Connection con,
+      String sqlToRun,
+      Dialect dialect,
+      QuerySpec spec,
+      int limit,
+      int maxCellChars,
+      int timeoutSeconds,
+      boolean objectFormat,
+      AtomicReference<PreparedStatement> activeStmtRef,
+      JsonArray columns,
+      JsonArray rows,
+      AtomicBoolean truncatedFlag,
+      AtomicReference<String> truncatedReasonRef,
+      AtomicBoolean cellTruncatedFlag)
+      throws SQLException {
+    try (PreparedStatement ps = con.prepareStatement(sqlToRun)) {
+      if (activeStmtRef != null) {
+        activeStmtRef.set(ps);
+      }
+      ps.setQueryTimeout(timeoutSeconds);
+      ps.setMaxRows(limit + 1);
+      try {
+        ps.setFetchSize(Math.max(1, Math.min(limit + 1, MAX_FETCH_SIZE)));
+      } catch (Throwable ignored) {
+      }
+      for (int i = 0; i < spec.boundValues.size(); i++) {
+        Object bound = spec.boundValues.get(i);
+        if (bound == null) {
+          if (dialect == Dialect.ORACLE) {
+            ps.setNull(i + 1, Types.VARCHAR);
+          } else {
+            try {
+              ps.setObject(i + 1, null);
+            } catch (SQLException fallbackEx) {
+              ps.setNull(i + 1, Types.VARCHAR);
+            }
+          }
+        } else {
+          ps.setObject(i + 1, bound);
+        }
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        ResultSetMetaData md = rs.getMetaData();
+        int colCount = md.getColumnCount();
+        List<String> colKeys = resolveColumnKeys(md, colCount);
+        for (String colKey : colKeys) {
+          columns.add(colKey);
+        }
+        int accumulatedChars = estimateElementChars(columns);
+        while (rs.next()) {
+          if (rows.size() >= limit) {
+            truncatedFlag.set(true);
+            truncatedReasonRef.set("row_limit");
+            break;
+          }
+          JsonElement rowEl;
+          if (objectFormat) {
+            JsonObject row = new JsonObject();
+            for (int i = 1; i <= colCount; i++) {
+              row.add(colKeys.get(i - 1), readCellValue(rs, i, maxCellChars, cellTruncatedFlag));
+            }
+            rowEl = row;
+          } else {
+            JsonArray row = new JsonArray();
+            for (int i = 1; i <= colCount; i++) {
+              row.add(readCellValue(rs, i, maxCellChars, cellTruncatedFlag));
+            }
+            rowEl = row;
+          }
+          int rowChars = estimateElementChars(rowEl);
+          if (rows.size() > 0 && accumulatedChars + rowChars > MAX_RESULT_PAYLOAD_CHARS) {
+            truncatedFlag.set(true);
+            truncatedReasonRef.set("payload_limit");
+            break;
+          }
+          rows.add(rowEl);
+          accumulatedChars += rowChars;
+          if (accumulatedChars >= MAX_RESULT_PAYLOAD_CHARS) {
+            if (rs.next()) {
+              truncatedFlag.set(true);
+              truncatedReasonRef.set("payload_limit");
+            }
+            break;
+          }
+        }
+      }
+    } finally {
+      if (activeStmtRef != null) {
+        activeStmtRef.set(null);
+      }
+    }
+  }
+
+  private static boolean isOra00918(SQLException sqle) {
+    if (sqle == null) {
+      return false;
+    }
+    if (sqle.getErrorCode() == 918) {
+      return true;
+    }
+    String msg = sqle.getMessage();
+    return msg != null && msg.toUpperCase(Locale.ROOT).contains("ORA-00918");
+  }
+
   static String wrapSqlWithRowLimit(String sql, int limit, Dialect dialect) {
     String clean = stripTrailingSemicolon(sql);
     int pushLimit = Math.max(2, Math.min(MAX_LIMIT + 1, limit + 1));
     if (dialect == Dialect.ORACLE) {
-      return "SELECT * FROM (" + clean + ") WHERE ROWNUM <= " + pushLimit;
+      return "SELECT * FROM (" + clean + "\n) WHERE ROWNUM <= " + pushLimit;
     }
     if (dialect == Dialect.PG_OR_GAUSS) {
-      return "SELECT * FROM (" + clean + ") _dmt_q LIMIT " + pushLimit;
+      return "SELECT * FROM (" + clean + "\n) _dmt_q LIMIT " + pushLimit;
     }
     if (dialect == Dialect.H2) {
       String stripped = SqlClassifier.stripCommentsAndLiterals(clean).trim();
       if (!CTE_PREFIX_PATTERN.matcher(stripped).find()) {
-        return "SELECT * FROM (" + clean + ") _dmt_q LIMIT " + pushLimit;
+        return "SELECT * FROM (" + clean + "\n) _dmt_q LIMIT " + pushLimit;
       }
     }
     return clean;
   }
 
-  private static String stripTrailingSemicolon(String sql) {
+  static String stripTrailingSemicolon(String sql) {
     if (sql == null) {
       return "";
     }
     String trimmed = sql.trim();
-    if (trimmed.endsWith(";")) {
-      return trimmed.substring(0, trimmed.length() - 1).trim();
+    if (trimmed.isEmpty()) {
+      return "";
+    }
+    int len = trimmed.length();
+    int lastCodeIdx = -1;
+    int i = 0;
+    while (i < len) {
+      char c = trimmed.charAt(i);
+      if (Character.isWhitespace(c)) {
+        i++;
+      } else if (c == '-' && i + 1 < len && trimmed.charAt(i + 1) == '-') {
+        i += 2;
+        while (i < len && trimmed.charAt(i) != '\n' && trimmed.charAt(i) != '\r') {
+          i++;
+        }
+      } else if (c == '/' && i + 1 < len && trimmed.charAt(i + 1) == '*') {
+        i += 2;
+        int depth = 1;
+        while (i < len && depth > 0) {
+          char cur = trimmed.charAt(i);
+          if (cur == '/' && i + 1 < len && trimmed.charAt(i + 1) == '*') {
+            depth++;
+            i += 2;
+          } else if (cur == '*' && i + 1 < len && trimmed.charAt(i + 1) == '/') {
+            depth--;
+            i += 2;
+          } else {
+            i++;
+          }
+        }
+      } else if (c == '\'' || c == '"') {
+        char quote = c;
+        lastCodeIdx = i;
+        i++;
+        while (i < len) {
+          if (trimmed.charAt(i) == quote) {
+            if (i + 1 < len && trimmed.charAt(i + 1) == quote) {
+              i += 2;
+              continue;
+            }
+            lastCodeIdx = i;
+            i++;
+            break;
+          }
+          i++;
+        }
+      } else {
+        lastCodeIdx = i;
+        i++;
+      }
+    }
+    if (lastCodeIdx >= 0 && trimmed.charAt(lastCodeIdx) == ';') {
+      return (trimmed.substring(0, lastCodeIdx) + trimmed.substring(lastCodeIdx + 1)).trim();
     }
     return trimmed;
   }
@@ -777,6 +986,18 @@ public final class McpProbe {
         if ("int".equals(type) || "integer".equals(type)) {
           return Integer.valueOf(raw);
         }
+        if ("boolean".equals(type) || "bool".equals(type)) {
+          if (valEl.isJsonPrimitive() && valEl.getAsJsonPrimitive().isBoolean()) {
+            return Boolean.valueOf(valEl.getAsBoolean());
+          }
+          if ("true".equalsIgnoreCase(raw) || "1".equals(raw)) {
+            return Boolean.TRUE;
+          }
+          if ("false".equalsIgnoreCase(raw) || "0".equals(raw)) {
+            return Boolean.FALSE;
+          }
+          throw new IllegalArgumentException("无效布尔值: " + raw);
+        }
         if ("string".equals(type)) {
           return valEl.getAsString();
         }
@@ -792,7 +1013,11 @@ public final class McpProbe {
   }
 
   private static Timestamp parseTimestampValue(String raw) {
-    String normalized = raw.replace('T', ' ');
+    String normalized = raw == null ? "" : raw.trim();
+    if (normalized.endsWith("Z") || normalized.endsWith("z")) {
+      normalized = normalized.substring(0, normalized.length() - 1).trim();
+    }
+    normalized = normalized.replace('T', ' ');
     if (normalized.length() == 10 && normalized.charAt(4) == '-' && normalized.charAt(7) == '-') {
       normalized = normalized + " 00:00:00";
     }
@@ -827,10 +1052,29 @@ public final class McpProbe {
   private static int countPlaceholders(String sql) {
     String stripped = SqlClassifier.stripCommentsAndLiterals(sql);
     int count = 0;
-    for (int i = 0; i < stripped.length(); i++) {
-      if (stripped.charAt(i) == '?') {
+    int len = stripped.length();
+    int i = 0;
+    while (i < len) {
+      char c = stripped.charAt(i);
+      if (c == '"') {
+        i++;
+        while (i < len) {
+          if (stripped.charAt(i) == '"') {
+            if (i + 1 < len && stripped.charAt(i + 1) == '"') {
+              i += 2;
+              continue;
+            }
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (c == '?') {
         count++;
       }
+      i++;
     }
     return count;
   }

@@ -154,10 +154,21 @@ public final class McpCatalogSupport {
     return DEFAULT_PROTOCOL_VERSION;
   }
 
+  public static boolean isToolEffectivelyDisabled(String toolName, Set<String> disabledTools) {
+    if (disabledTools == null || disabledTools.isEmpty() || toolName == null) {
+      return false;
+    }
+    if (disabledTools.contains(toolName)) {
+      return true;
+    }
+    String aliasTarget = LEGACY_TOOL_ALIASES.get(toolName);
+    return aliasTarget != null && disabledTools.contains(aliasTarget);
+  }
+
   /**
    * 构造暴露给 MCP {@code tools/list} 的工具目录数组：
    * - {@code compact=true} 仅暴露 21 个核心工具（扣除 {@code disabledTools}），隐藏 5 个旧入口；
-   * - {@code compact=false} 暴露全部工具（扣除 {@code disabledTools}）并附完整参数描述。
+   * - {@code compact=false} 暴露全部工具（扣除 {@code disabledTools} 及其受核心禁用传播影响的旧入口）并附完整参数描述。
    */
   public static JsonArray buildToolsCatalog(
       Map<String, String> customRules, Set<String> disabledTools, boolean compact) {
@@ -165,7 +176,7 @@ public final class McpCatalogSupport {
     Set<String> disabled =
         disabledTools == null ? Collections.<String>emptySet() : disabledTools;
 
-    if (!disabled.contains("list_services")) {
+    if (!isToolEffectivelyDisabled("list_services", disabled)) {
       list.add(
           toolDef(
               "list_services",
@@ -216,6 +227,7 @@ public final class McpCatalogSupport {
                       "waitSeconds",
                       "事件驱动等待秒数(0-25,默认5)",
                       DEFAULT_SCAN_WAIT_SECONDS,
+                      0,
                       MAX_SCAN_WAIT_SECONDS,
                       compact),
                   propBool("autoImport", "完成后自动导入候选SQL(≤50)", compact)),
@@ -244,7 +256,7 @@ public final class McpCatalogSupport {
                           "list",
                           "scan_results",
                           "import_cases")),
-                  propInt("waitSeconds", "等待完成秒数(0-25)", 0, MAX_SCAN_WAIT_SECONDS, compact),
+                  propInt("waitSeconds", "等待完成秒数(0-25)", 0, 0, MAX_SCAN_WAIT_SECONDS, compact),
                   propOffset("logCursor", "增量日志游标(action=logs)", compact),
                   prop("type", "string", "类型过滤(action=list:scan/exec/param)", compact),
                   prop("keyword", "string", "关键字(action=scan_results)", compact),
@@ -341,11 +353,11 @@ public final class McpCatalogSupport {
                       "metaMode",
                       "默认referenced",
                       Arrays.asList("referenced", "diff", "none")),
-                  propBool("includeMeta", "附带关联表元数据", compact),
+                  propBool("includeMeta", "附带关联表元数据(默认true,false跳过)", compact),
                   propBool("refreshMeta", "穿透缓存刷新元数据", compact),
                   propBool("includeAttempts", "是否返回历史采样尝试(默认false)", compact),
                   propBool("includeReviewHistory", "是否返回审核历史(默认false)", compact),
-                  propInt("maxSqlChars", "单侧SQL最大字符数", 3000, 8000, compact)),
+                  propInt("maxSqlChars", "单侧SQL最大字符数", 3000, 300, 8000, compact)),
               Collections.<String>emptyList(),
               true,
               false,
@@ -616,6 +628,7 @@ public final class McpCatalogSupport {
                       "maxCellChars",
                       "单格最大字符数(64-4096,默认512)",
                       McpProbe.DEFAULT_MAX_CELL_CHARS,
+                      McpProbe.MIN_CELL_CHARS,
                       McpProbe.MAX_CELL_CHARS,
                       compact)),
               Collections.singletonList("sql"),
@@ -638,9 +651,9 @@ public final class McpCatalogSupport {
               false));
     }
 
-    // Legacy tools are hidden in Smart-Compact mode but exposed in full mode (unless disabled)
+    // Legacy tools are hidden in Smart-Compact mode but exposed in full mode (unless disabled directly or via core target)
     if (!compact) {
-      if (!disabled.contains("manage_scan_task")) {
+      if (!isToolEffectivelyDisabled("manage_scan_task", disabled)) {
         list.add(
             toolDef(
                 "manage_scan_task",
@@ -657,7 +670,7 @@ public final class McpCatalogSupport {
                 false,
                 true));
       }
-      if (!disabled.contains("get_scan_results")) {
+      if (!isToolEffectivelyDisabled("get_scan_results", disabled)) {
         list.add(
             toolDef(
                 "get_scan_results",
@@ -672,7 +685,7 @@ public final class McpCatalogSupport {
                 false,
                 true));
       }
-      if (!disabled.contains("import_scan_cases")) {
+      if (!isToolEffectivelyDisabled("import_scan_cases", disabled)) {
         list.add(
             toolDef(
                 "import_scan_cases",
@@ -687,7 +700,7 @@ public final class McpCatalogSupport {
                 false,
                 true));
       }
-      if (!disabled.contains("sample_test_data")) {
+      if (!isToolEffectivelyDisabled("sample_test_data", disabled)) {
         list.add(
             toolDef(
                 "sample_test_data",
@@ -698,7 +711,7 @@ public final class McpCatalogSupport {
                 false,
                 true));
       }
-      if (!disabled.contains("update_test_cases")) {
+      if (!isToolEffectivelyDisabled("update_test_cases", disabled)) {
         list.add(
             toolDef(
                 "update_test_cases",
@@ -735,7 +748,10 @@ public final class McpCatalogSupport {
     for (String toolName : DEFAULT_TOOL_DESCRIPTIONS.keySet()) {
       JsonObject compactTool = compactMap.get(toolName);
       JsonObject fullTool = fullMap.get(toolName);
-      boolean isDisabled = disabled.contains(toolName);
+      boolean isDirectlyDisabled = disabled.contains(toolName);
+      boolean isInheritedDisabled =
+          !isDirectlyDisabled && isToolEffectivelyDisabled(toolName, disabled);
+      boolean isDisabled = isDirectlyDisabled || isInheritedDisabled;
       boolean isLegacy = LEGACY_TOOL_ALIASES.containsKey(toolName);
       boolean isVisible = !isDisabled && (!compact || !isLegacy);
 
@@ -752,6 +768,9 @@ public final class McpCatalogSupport {
               : resolveDesc(customRules, toolName));
       entry.addProperty("visible", isVisible);
       entry.addProperty("disabled", isDisabled);
+      if (isInheritedDisabled) {
+        entry.addProperty("disabledByCoreTool", LEGACY_TOOL_ALIASES.get(toolName));
+      }
       entry.addProperty("legacy", isLegacy);
       entry.addProperty("compactChars", compactChars);
       entry.addProperty("fullChars", fullChars);
@@ -1055,6 +1074,11 @@ public final class McpCatalogSupport {
 
   private static Map.Entry<String, JsonObject> propInt(
       String name, String desc, int defaultVal, int maxVal, boolean compact) {
+    return propInt(name, desc, defaultVal, 1, maxVal, compact);
+  }
+
+  private static Map.Entry<String, JsonObject> propInt(
+      String name, String desc, int defaultVal, int minVal, int maxVal, boolean compact) {
     JsonObject o = new JsonObject();
     o.addProperty("type", "integer");
     if (!compact) {
@@ -1062,7 +1086,7 @@ public final class McpCatalogSupport {
         o.addProperty("description", desc);
       }
       o.addProperty("default", defaultVal);
-      o.addProperty("minimum", 0);
+      o.addProperty("minimum", minVal);
     }
     o.addProperty("maximum", maxVal);
     return new AbstractMap.SimpleImmutableEntry<String, JsonObject>(name, o);
@@ -1124,6 +1148,7 @@ public final class McpCatalogSupport {
     anyOf.add(jo("type", "number"));
     anyOf.add(jo("type", "boolean"));
     anyOf.add(jo("type", "null"));
+    anyOf.add(jo("type", "object"));
     JsonObject o = jo("type", "array", "items", jo("anyOf", anyOf));
     if (desc != null && !desc.isEmpty()) {
       o.addProperty("description", desc);

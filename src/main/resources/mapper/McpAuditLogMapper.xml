@@ -35,6 +35,11 @@
         <result column="last_called_at" property="lastCalledAt" javaType="java.lang.String"/>
     </resultMap>
 
+    <resultMap id="recentFailCountMap" type="java.util.LinkedHashMap">
+        <result column="tool" property="tool" javaType="java.lang.String"/>
+        <result column="cnt" property="cnt" javaType="java.lang.Long"/>
+    </resultMap>
+
     <sql id="auditColumns">
         seq, created_at, tool, status, ok, ms,
         response_chars, raw_chars, budget_chars, approx_tokens,
@@ -46,10 +51,10 @@
     <sql id="auditFilterWhere">
         <where>
             <if test="tool != null and tool != ''">
-                AND LOWER(tool) = LOWER(#{tool})
+                AND tool = #{tool}
             </if>
             <if test="status != null and status != ''">
-                AND LOWER(status) = LOWER(#{status})
+                AND status = #{status}
             </if>
             <if test="keyword != null and keyword != ''">
                 AND (
@@ -58,6 +63,7 @@
                     OR LOWER(COALESCE(error_code, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
                     OR LOWER(COALESCE(error_category, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
                     OR LOWER(COALESCE(error_message, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                    OR LOWER(COALESCE(client_ip, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
                 )
             </if>
             <if test="minMs != null">
@@ -190,6 +196,16 @@
         ORDER BY total_tokens DESC, calls DESC, tool ASC
     </select>
 
+    <select id="countRecentFailsByTool" resultMap="recentFailCountMap">
+        SELECT
+            tool,
+            COUNT(*) AS cnt
+        FROM mcp_audit_log
+        WHERE created_at &gt;= #{sinceCreatedAt}
+          AND status != 'ok'
+        GROUP BY tool
+    </select>
+
     <select id="summaryStats" resultMap="auditSummaryMap">
         SELECT
             COUNT(*) AS total,
@@ -214,10 +230,13 @@
             </when>
             <otherwise>
                 DELETE FROM mcp_audit_log
-                WHERE seq NOT IN (
-                    SELECT seq FROM mcp_audit_log
-                    ORDER BY seq DESC
-                    LIMIT #{keepCount}
+                WHERE seq &lt; COALESCE(
+                    (SELECT MIN(t.seq) FROM (
+                        SELECT seq FROM mcp_audit_log
+                        ORDER BY seq DESC
+                        LIMIT #{keepCount}
+                    ) t),
+                    0
                 )
             </otherwise>
         </choose>

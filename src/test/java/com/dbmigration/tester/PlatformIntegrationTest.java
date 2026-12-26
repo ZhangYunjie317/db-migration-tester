@@ -727,7 +727,8 @@ class PlatformIntegrationTest {
                 Statement st2 = c2.createStatement()) {
             st2.execute("ALTER TABLE users ADD COLUMN extra_col VARCHAR(20)");
         }
-        JsonObject metaDiff = callMcpTool(mcpHeaders, "get_table_metadata", jo("caseId", s(pendingCase, "id")));
+        JsonObject metaDiff =
+                callMcpTool(mcpHeaders, "get_table_metadata", jo("caseId", s(pendingCase, "id"), "refresh", true));
         assertEquals("diff", s(metaDiff, "mode"));
         assertEquals(1, arr(metaDiff, "onlyInGauss").size());
         assertTrue(arr(metaDiff, "commonColumns").size() >= 3);

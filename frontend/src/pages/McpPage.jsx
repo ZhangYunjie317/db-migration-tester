@@ -1,6 +1,5 @@
 import React, {
   useCallback,
-  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -33,542 +32,63 @@ import * as apiClient from '../api/client';
 import { copyTextSafe } from '../utils/clipboard';
 import { formatCell, prettyJson, toExactNumber } from '../utils/jsonExact';
 import { cn } from '../lib/utils';
-import DiffBox from '../components/DiffBox';
-import ModalDialog from '../components/ModalDialog';
 import {
   Button,
   Checkbox,
   CodeTextarea,
-  FormField,
-  Input,
   NumberStepper,
   SearchInput,
   Segmented,
   Switch,
   SwitchCard,
-  Textarea,
   useConfirm,
 } from '../components/ui';
+import McpAuditDetailModal from '../components/mcp/McpAuditDetailModal';
+import McpConnectModal from '../components/mcp/McpConnectModal';
+import McpGuideDiffModal from '../components/mcp/McpGuideDiffModal';
+import McpInfoModal from '../components/mcp/McpInfoModal';
+import McpResetModal from '../components/mcp/McpResetModal';
+import McpToolEditorModal from '../components/mcp/McpToolEditorModal';
+import {
+  AUDIT_PAGE_SIZE_OPTIONS,
+  AUDIT_RETENTION_PRESETS,
+  BUDGET_PRESETS,
+  CACHE_TTL_PRESETS,
+  CONTEXT_WINDOW_128K,
+  DEFAULT_AUDIT_RETENTION,
+  DEFAULT_BUDGET,
+  DEFAULT_CACHE_TTL,
+  DEFAULT_LEGACY_HIDDEN_TOOLS,
+  EMPTY_ARRAY,
+  LEGACY_TOOL_ALIASES,
+  MAX_AUDIT_RETENTION,
+  MAX_BUDGET,
+  MAX_CACHE_TTL,
+  MCP_MUTATION_KEYS,
+  MIN_AUDIT_RETENTION,
+  MIN_BUDGET,
+  MIN_CACHE_TTL,
+  SAFETY_META,
+  TOOL_GROUPS,
+  TOOL_TO_GROUP,
+  clampInt,
+  estimateBudgetTokens,
+  estimateTokens,
+  extractMetaCache,
+  extractParamsFromInputSchema,
+  extractSavedSnapshot,
+  extractToolDescMap,
+  formatHitRate,
+  formatPct128k,
+  formatRelativeTime,
+  getNextBudgetStep,
+  getToolSafety,
+  normalizeAuditStatus,
+  normalizeDisabledList,
+  parseAuditTimeMs,
+} from '../components/mcp/mcpUtils';
 
-const MIN_BUDGET = 2000;
-const MAX_BUDGET = 60000;
-const DEFAULT_BUDGET = 12000;
-const MIN_CACHE_TTL = 30;
-const MAX_CACHE_TTL = 3600;
-const DEFAULT_CACHE_TTL = 300;
-const MIN_AUDIT_RETENTION = 100;
-const MAX_AUDIT_RETENTION = 10000;
-const DEFAULT_AUDIT_RETENTION = 1000;
-const CONTEXT_WINDOW_128K = 128000;
-const PROBE_TIMEOUT_MS = 10000;
-const EMPTY_ARRAY = [];
-
-const AUDIT_PAGE_SIZE_OPTIONS = [
-  { value: 20, label: '20 条/页' },
-  { value: 50, label: '50 条/页' },
-  { value: 100, label: '100 条/页' },
-];
-
-const BUDGET_PRESETS = [
-  { val: 8000, label: '8k 紧凑' },
-  { val: 12000, label: '12k 均衡 (默认)' },
-  { val: 24000, label: '24k 宽松' },
-  { val: 36000, label: '36k 宽表' },
-  { val: 48000, label: '48k 超宽' },
-  { val: 60000, label: '60k 全量' },
-];
-
-const CACHE_TTL_PRESETS = [
-  { val: 60, label: '60s' },
-  { val: 300, label: '300s (默认)' },
-  { val: 900, label: '15m' },
-  { val: 1800, label: '30m' },
-];
-
-const AUDIT_RETENTION_PRESETS = [
-  { val: 500, label: '500' },
-  { val: 1000, label: '1,000 (默认)' },
-  { val: 3000, label: '3,000' },
-  { val: 5000, label: '5,000' },
-];
-
-const DEFAULT_LEGACY_HIDDEN_TOOLS = [
-  'sample_test_data',
-  'update_test_cases',
-  'manage_scan_task',
-  'get_scan_results',
-  'import_scan_cases',
-];
-
-const TOOL_GROUPS = [
-  {
-    id: 'scan',
-    label: '仓库、Git 扫描与任务编排',
-    desc: '服务检索、提交历史、MyBatis SQL 变更扫描、统一任务控制与批次管理',
-    tools: [
-      'list_services',
-      'list_git_commits',
-      'scan_sql_changes',
-      'manage_task',
-      'start_batch_task',
-      'list_batches',
-    ],
-  },
-  {
-    id: 'case',
-    label: '用例与参数治理',
-    desc: '待补参排查、表元数据比对、并发参数采样与双库参数验证',
-    tools: [
-      'get_pending_cases',
-      'get_case_detail',
-      'get_table_metadata',
-      'generate_test_parameters',
-      'validate_test_parameters',
-      'mark_case_status',
-    ],
-  },
-  {
-    id: 'exec',
-    label: '双库执行、沙箱与 SQL 诊断',
-    desc: '并发 SELECT 比对、临时改写沙箱、OGNL 渲染/EXPLAIN 诊断、DML 回滚实测与审核登记',
-    tools: [
-      'run_select_tests',
-      'compare_ad_hoc_sql',
-      'render_and_explain_sql',
-      'run_dml_rollback',
-      'create_dml_task',
-    ],
-  },
-  {
-    id: 'report',
-    label: '诊断、探查与报告',
-    desc: '执行记录查询、根因聚类分析、只读双端数据探查与多格式报告导出',
-    tools: [
-      'get_test_results',
-      'analyze_failed_cases',
-      'query_test_data',
-      'export_test_report',
-    ],
-  },
-  {
-    id: 'legacy',
-    label: '兼容旧入口（Smart-Compact 默认隐藏）',
-    desc: '已收口合并至核心工具，精简模式不暴露于 tools/list，但 tools/call 仍 100% 兼容',
-    tools: [
-      'manage_scan_task',
-      'get_scan_results',
-      'import_scan_cases',
-      'sample_test_data',
-      'update_test_cases',
-    ],
-  },
-];
-
-const TOOL_TO_GROUP = (() => {
-  const map = new Map();
-  for (const g of TOOL_GROUPS) {
-    for (const name of g.tools) {
-      map.set(name, g.id);
-    }
-  }
-  return map;
-})();
-
-const SAFETY_META = {
-  readonly: {
-    label: '只读安全',
-    cls: 'bg-[#e6f7f2] text-[#0b6b5c] border-[#b7e6da]',
-  },
-  sandbox: {
-    label: '沙箱/可选回写',
-    cls: 'bg-[#fef3c7] text-[#92400e] border-[#f5d08a]',
-  },
-  rollback: {
-    label: '回滚实测',
-    cls: 'bg-[#fff7e0] text-[#9a5b00] border-[#f4dca0]',
-  },
-  draft: {
-    label: '草稿转人工审核',
-    cls: 'bg-[#ede9fe] text-[#5b21b6] border-[#ddd6fe]',
-  },
-  task: {
-    label: '本地状态/任务',
-    cls: 'bg-[#e0f2fe] text-[#075985] border-[#bae6fd]',
-  },
-};
-
-const READONLY_FALLBACK_TOOLS = new Set([
-  'list_services',
-  'list_git_commits',
-  'list_batches',
-  'get_pending_cases',
-  'get_case_detail',
-  'get_table_metadata',
-  'get_test_results',
-  'analyze_failed_cases',
-  'query_test_data',
-  'render_and_explain_sql',
-  'get_scan_results',
-  'sample_test_data',
-]);
-
-/**
- * 与后端 McpBudgetGuard.estimateTokens 精确对齐的 128k BPE 加权 Token 估算器：
- * CJK (>= 0x2E80) * 0.75 + JSON 标点 ({}[]":,) * 0.55 + 其余 ASCII * 0.28，向上取整。
- */
-export function estimateTokens(text) {
-  if (!text) return 0;
-  const s = String(text);
-  let sum = 0;
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code >= 0x2e80) {
-      sum += 0.75;
-    } else if (
-      code === 0x7b ||
-      code === 0x7d ||
-      code === 0x5b ||
-      code === 0x5d ||
-      code === 0x22 ||
-      code === 0x3a ||
-      code === 0x2c
-    ) {
-      sum += 0.55;
-    } else {
-      sum += 0.28;
-    }
-  }
-  return Math.ceil(sum);
-}
-
-/**
- * 对纯字符上限预算（尚无具体文本）按中英文+JSON/SQL 混排加权经验系数（0.42）估算 Token。
- */
-function estimateBudgetTokens(chars) {
-  const n = toExactNumber(chars, 0);
-  return n <= 0 ? 0 : Math.max(1, Math.ceil(n * 0.42));
-}
-
-function formatPct128k(tokens) {
-  const n = toExactNumber(tokens, 0);
-  if (n <= 0) return '0%';
-  const pct = (n / CONTEXT_WINDOW_128K) * 100;
-  if (pct < 0.1) return '<0.1%';
-  return `${pct.toFixed(pct >= 10 ? 1 : 2)}%`;
-}
-
-/**
- * 阶梯式响应预算升级推荐：
- * < 24000 -> 24000；>= 24000 且 < 36000 -> 36000；>= 36000 且 < 48000 -> 48000；再往上是 maxLimit。
- */
-export function getNextBudgetStep(current, maxLimit = MAX_BUDGET) {
-  const cur = toExactNumber(current, 0);
-  const max = Math.max(MIN_BUDGET, toExactNumber(maxLimit, MAX_BUDGET));
-  if (cur < 24000 && 24000 <= max) return 24000;
-  if (cur < 36000 && 36000 <= max) return 36000;
-  if (cur < 48000 && 48000 <= max) return 48000;
-  if (cur < max) return max;
-  return null;
-}
-
-function normalizeDisabledList(arr) {
-  if (!Array.isArray(arr)) return [];
-  return Array.from(
-    new Set(arr.map((x) => String(x || '').trim()).filter(Boolean)),
-  ).sort();
-}
-
-function clampInt(val, min, max, fallback) {
-  const num = toExactNumber(val, NaN);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(num)));
-}
-
-function extractToolDescMap(mcpObj) {
-  if (!mcpObj || typeof mcpObj !== 'object') return {};
-  const raw =
-    mcpObj.rules &&
-    typeof mcpObj.rules === 'object' &&
-    !Array.isArray(mcpObj.rules)
-      ? mcpObj.rules
-      : mcpObj.tools &&
-          typeof mcpObj.tools === 'object' &&
-          !Array.isArray(mcpObj.tools)
-        ? mcpObj.tools
-        : {};
-  const clean = {};
-  Object.keys(raw)
-    .filter((k) => !k.startsWith('_'))
-    .forEach((k) => {
-      clean[k] = typeof raw[k] === 'string' ? raw[k] : '';
-    });
-  return clean;
-}
-
-function extractMetaCache(mcpObj) {
-  if (!mcpObj || typeof mcpObj !== 'object') return null;
-  if (mcpObj.metadataCache && typeof mcpObj.metadataCache === 'object') {
-    return mcpObj.metadataCache;
-  }
-  if (mcpObj.metaCache && typeof mcpObj.metaCache === 'object') {
-    return mcpObj.metaCache;
-  }
-  return null;
-}
-
-function formatHitRate(rate, hits, misses) {
-  if (typeof rate === 'string') {
-    const trimmed = rate.trim();
-    if (trimmed.endsWith('%')) return trimmed;
-    if (trimmed) {
-      const parsed = Number(trimmed);
-      if (Number.isFinite(parsed)) {
-        const pct = parsed <= 1 ? parsed * 100 : parsed;
-        return `${Math.round(pct * 10) / 10}%`;
-      }
-      return trimmed;
-    }
-  }
-  let num = toExactNumber(rate, NaN);
-  if (!Number.isFinite(num) && rate && typeof rate === 'object') {
-    const raw = formatCell(rate).trim();
-    if (raw) {
-      num = Number(raw);
-    }
-  }
-  if (!Number.isFinite(num)) {
-    const h = toExactNumber(hits, 0);
-    const m = toExactNumber(misses, 0);
-    if (h + m > 0) {
-      num = h / (h + m);
-    }
-  }
-  if (Number.isFinite(num)) {
-    const pct = num <= 1 ? num * 100 : num;
-    return `${Math.round(pct * 10) / 10}%`;
-  }
-  return '—';
-}
-
-function parseAuditTimeMs(timeStr) {
-  if (!timeStr) return NaN;
-  const normalized = String(timeStr).trim().replace(' ', 'T');
-  return Date.parse(normalized);
-}
-
-function formatRelativeTime(timeStr) {
-  const ts = parseAuditTimeMs(timeStr);
-  if (Number.isNaN(ts)) return timeStr || '—';
-  const diffSec = Math.floor((Date.now() - ts) / 1000);
-  if (diffSec < 0 && diffSec >= -60) return '刚刚';
-  if (diffSec < 0 || diffSec > 86400 * 7) return timeStr;
-  if (diffSec < 45) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
-}
-
-function normalizeAuditStatus(row) {
-  if (!row || typeof row !== 'object') return 'error';
-  if (row.status === 'soft_fail') return 'soft_fail';
-  if (row.status === 'error') return 'error';
-  if (row.status === 'ok') return 'ok';
-  return row.ok ? 'ok' : 'error';
-}
-
-function formatParamType(propObj) {
-  if (!propObj || typeof propObj !== 'object') return 'any';
-  if (Array.isArray(propObj.enum) && propObj.enum.length > 0) {
-    return `enum(${propObj.enum.join(' | ')})`;
-  }
-  if (propObj.type === 'array') {
-    const rawItems = propObj.items;
-    if (Array.isArray(rawItems?.anyOf) && rawItems.anyOf.length > 0) {
-      const union = rawItems.anyOf
-        .map((x) => x?.type || 'any')
-        .filter(Boolean)
-        .join(' | ');
-      return `(${union})[]`;
-    }
-    const rawItemType = rawItems?.type;
-    const itemType = Array.isArray(rawItemType)
-      ? rawItemType.length > 0
-        ? `(${rawItemType.join(' | ')})`
-        : 'any'
-      : rawItemType || 'any';
-    return `${itemType}[]`;
-  }
-  if (
-    propObj.type === 'integer' &&
-    (propObj.minimum !== undefined || propObj.maximum !== undefined)
-  ) {
-    const min = propObj.minimum ?? '';
-    const max = propObj.maximum ?? '';
-    return `integer (${min}..${max})`;
-  }
-  return propObj.type || 'any';
-}
-
-function extractParamsFromInputSchema(inputSchema) {
-  const props = inputSchema?.properties;
-  if (!props || typeof props !== 'object') return [];
-  const reqSet = new Set(
-    Array.isArray(inputSchema?.required) ? inputSchema.required : [],
-  );
-  return Object.entries(props).map(([name, def]) => ({
-    name,
-    type: formatParamType(def),
-    required: reqSet.has(name),
-    desc: def?.description || '',
-  }));
-}
-
-function getToolSafety(toolName, schemaObj) {
-  if (toolName === 'compare_ad_hoc_sql') return 'sandbox';
-  if (toolName === 'run_dml_rollback') return 'rollback';
-  if (toolName === 'create_dml_task') return 'draft';
-  if (schemaObj?.annotations?.readOnlyHint === true) return 'readonly';
-  if (schemaObj?.annotations?.readOnlyHint === false) return 'task';
-  if (READONLY_FALLBACK_TOOLS.has(toolName)) return 'readonly';
-  return 'task';
-}
-
-function buildClientSnippet(clientType, url, serverName, timeout, cliDialect = 'powershell') {
-  const name =
-    String(serverName || 'migration-tester').trim() || 'migration-tester';
-  const to = Math.max(5, Math.min(300, toExactNumber(timeout, 60)));
-  if (clientType === 'idea') {
-    return prettyJson({
-      mcpServers: {
-        [name]: {
-          type: 'streamable-http',
-          url,
-          timeout: to,
-        },
-      },
-    });
-  }
-  if (clientType === 'cursor') {
-    return prettyJson({
-      mcpServers: {
-        [name]: {
-          url,
-        },
-      },
-    });
-  }
-  if (clientType === 'cline') {
-    return prettyJson({
-      mcpServers: {
-        [name]: {
-          type: 'streamableHttp',
-          url,
-          timeout: to,
-        },
-      },
-    });
-  }
-  if (clientType === 'generic') {
-    return prettyJson({
-      mcpServers: {
-        [name]: {
-          transportType: 'streamable-http',
-          timeout: to,
-          url,
-        },
-      },
-    });
-  }
-  if (cliDialect === 'curl') {
-    return [
-      `URL="${url}"`,
-      '# 1. initialize 握手（读取协议版本与 Mcp-Session-Id）',
-      `curl -sS -i -X POST "$URL" \\`,
-      '  -H "Content-Type: application/json" \\',
-      '  -H "Accept: application/json, text/event-stream" \\',
-      '  -d \'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl-probe","version":"1.0"}}}\'',
-      '',
-      '# 2. 发送 notifications/initialized（期望 HTTP 202）',
-      `curl -sS -i -X POST "$URL" \\`,
-      '  -H "Content-Type: application/json" \\',
-      '  -H "MCP-Protocol-Version: 2025-03-26" \\',
-      '  -d \'{"jsonrpc":"2.0","method":"notifications/initialized"}\'',
-      '',
-      '# 3. 拉取 tools/list 工具目录',
-      `curl -sS -X POST "$URL" \\`,
-      '  -H "Content-Type: application/json" \\',
-      '  -H "MCP-Protocol-Version: 2025-03-26" \\',
-      '  -d \'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\'',
-    ].join('\n');
-  }
-  // Default CLI: Windows PowerShell 5.1 (Invoke-RestMethod / Invoke-WebRequest)
-  return [
-    `$url = "${url}"`,
-    '# 1. initialize 握手并读取协商协议与 Mcp-Session-Id',
-    '$initBody = \'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ps-probe","version":"1.0"}}}\'',
-    '$initResp = Invoke-WebRequest -Method Post -Uri $url -ContentType "application/json; charset=utf-8" -Headers @{ Accept = "application/json, text/event-stream" } -Body $initBody -UseBasicParsing',
-    '$initData = $initResp.Content | ConvertFrom-Json',
-    '$proto = $initData.result.protocolVersion',
-    '$hdrs = @{ Accept = "application/json, text/event-stream"; "MCP-Protocol-Version" = $proto }',
-    '$sid = $initResp.Headers["Mcp-Session-Id"]',
-    'if ($sid) { $hdrs["Mcp-Session-Id"] = $sid }',
-    '',
-    '# 2. 发送 notifications/initialized（期望 HTTP 202）',
-    'Invoke-WebRequest -Method Post -Uri $url -ContentType "application/json; charset=utf-8" -Headers $hdrs -Body \'{"jsonrpc":"2.0","method":"notifications/initialized"}\' -UseBasicParsing | Select-Object StatusCode',
-    '',
-    '# 3. 拉取 tools/list 与 ping 探测',
-    'Invoke-RestMethod -Method Post -Uri $url -ContentType "application/json; charset=utf-8" -Headers $hdrs -Body \'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\' | ConvertTo-Json -Depth 4',
-  ].join('\n');
-}
-
-function extractSavedSnapshot(mcpObj) {
-  if (!mcpObj) return null;
-  const metaCache = extractMetaCache(mcpObj);
-  const minBudget =
-    typeof mcpObj.minResponseChars === 'number'
-      ? mcpObj.minResponseChars
-      : MIN_BUDGET;
-  const maxBudget =
-    typeof mcpObj.maxResponseCharsLimit === 'number'
-      ? mcpObj.maxResponseCharsLimit
-      : MAX_BUDGET;
-  return {
-    guide: mcpObj.guide || '',
-    rules: extractToolDescMap(mcpObj),
-    maxResponseChars: clampInt(
-      mcpObj.maxResponseChars,
-      minBudget,
-      maxBudget,
-      DEFAULT_BUDGET,
-    ),
-    compactCatalog:
-      typeof mcpObj.compactCatalog === 'boolean' ? mcpObj.compactCatalog : true,
-    disabledTools: normalizeDisabledList(mcpObj.disabledTools),
-    metaCacheTtlSeconds: clampInt(
-      mcpObj.metaCacheTtlSeconds ?? metaCache?.ttlSeconds,
-      MIN_CACHE_TTL,
-      MAX_CACHE_TTL,
-      DEFAULT_CACHE_TTL,
-    ),
-    auditRetentionCount: clampInt(
-      mcpObj.auditRetentionCount,
-      MIN_AUDIT_RETENTION,
-      MAX_AUDIT_RETENTION,
-      DEFAULT_AUDIT_RETENTION,
-    ),
-  };
-}
-
-function getHeaderSafe(resp, name) {
-  try {
-    if (resp && resp.headers && typeof resp.headers.get === 'function') {
-      return resp.headers.get(name) || '';
-    }
-  } catch {
-    // ignore missing headers in lightweight mocks
-  }
-  return '';
-}
+export { estimateTokens, getNextBudgetStep } from '../components/mcp/mcpUtils';
 
 function McpPage({
   mcp,
@@ -579,6 +99,7 @@ function McpPage({
   onRefreshMcp,
   onFetchMcpAudit,
   onDirtyChange,
+  auditRefreshToken = 0,
 }) {
   const confirm = useConfirm();
 
@@ -610,6 +131,8 @@ function McpPage({
     DEFAULT_AUDIT_RETENTION,
   );
   const prevSavedRef = useRef(null);
+  const busyKeyRef = useRef(busyKey);
+  busyKeyRef.current = busyKey;
 
   // Workspace tabs & filters
   const [activeTab, setActiveTab] = useState('policy'); // policy | tools | audit
@@ -631,66 +154,40 @@ function McpPage({
   const [serverAudit, setServerAudit] = useState(null);
   const [auditLoading, setAuditLoading] = useState(false);
   const auditReqSeqRef = useRef(0);
+  const activeManualAuditCountRef = useRef(0);
+  const debouncedAuditSearchRef = useRef(debouncedAuditSearch);
+  debouncedAuditSearchRef.current = debouncedAuditSearch;
 
   // Inline micro-feedback
   const [copiedUrl, setCopiedUrl] = useState(false);
   const copyUrlTimerRef = useRef(null);
 
-  // Modal 1: Client Onboarding & Standard Streamable HTTP Probe
+  // Modal open states
   const [connectOpen, setConnectOpen] = useState(false);
-  const [connectTab, setConnectTab] = useState('idea'); // idea | cursor | cline | generic | cli
-  const [cliDialect, setCliDialect] = useState('powershell'); // powershell | curl
-  const [serverName, setServerName] = useState('migration-tester');
-  const [clientTimeout, setClientTimeout] = useState(60);
-  const [copiedSnippet, setCopiedSnippet] = useState(false);
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState(null);
-  const copySnippetTimerRef = useRef(null);
-  const probeSeqRef = useRef(0);
-  const probeAbortRef = useRef(null);
-
-  // Modal 3: Granular Reset Default Config
   const [resetOpen, setResetOpen] = useState(false);
   const [resetGuideChk, setResetGuideChk] = useState(false);
   const [resetRulesChk, setResetRulesChk] = useState(false);
   const [resetPolicyChk, setResetPolicyChk] = useState(false);
-
-  // Modal 4: Tool Detail & Schema Editor
   const [editingToolName, setEditingToolName] = useState('');
-  const [editingToolText, setEditingToolText] = useState('');
-  const [modalSchemaView, setModalSchemaView] = useState('effective'); // effective | full
-
-  // Modal 5: AI Guide Diff vs Default
   const [guideDiffOpen, setGuideDiffOpen] = useState(false);
-  const [guideDiffText, setGuideDiffText] = useState('');
-  const deferredGuideDiffText = useDeferredValue(guideDiffText);
-
-  // Modal 6: Capabilities & Safety Guardrails
   const [infoOpen, setInfoOpen] = useState(false);
-
-  // Modal 7: Audit Call Diagnosis Detail
   const [selectedAudit, setSelectedAudit] = useState(null);
 
-  // Debounce audit search keyword for server queries
+  // Debounce audit search keyword and reset page to 0 in the same batch (no double fetch)
   useEffect(() => {
+    const trimmed = auditSearch.trim();
+    if (trimmed === debouncedAuditSearchRef.current) return undefined;
     const t = window.setTimeout(() => {
-      setDebouncedAuditSearch(auditSearch.trim());
+      setDebouncedAuditSearch(trimmed);
+      setAuditPage(0);
     }, 220);
     return () => window.clearTimeout(t);
   }, [auditSearch]);
 
-  // Cleanup timers, active probe & dirty indicator on unmount
+  // Cleanup timers & dirty indicator on unmount
   useEffect(
     () => () => {
       if (copyUrlTimerRef.current) window.clearTimeout(copyUrlTimerRef.current);
-      if (copySnippetTimerRef.current) {
-        window.clearTimeout(copySnippetTimerRef.current);
-      }
-      probeSeqRef.current += 1;
-      if (probeAbortRef.current) {
-        probeAbortRef.current.abort();
-        probeAbortRef.current = null;
-      }
       onDirtyChange?.(false);
     },
     [onDirtyChange],
@@ -799,7 +296,11 @@ function McpPage({
       };
       if (toolVal) params.tool = toolVal;
       if (kwVal) params.keyword = kwVal;
-      if (filterVal === 'ok' || filterVal === 'soft_fail' || filterVal === 'error') {
+      if (
+        filterVal === 'ok' ||
+        filterVal === 'soft_fail' ||
+        filterVal === 'error'
+      ) {
         params.status = filterVal;
       } else if (filterVal === 'truncated') {
         params.truncatedOnly = true;
@@ -822,8 +323,13 @@ function McpPage({
   const loadServerAudit = useCallback(
     async (opts = {}) => {
       if (!auditFetcher) return null;
+      const silent = Boolean(opts.silent);
+      const throwOnError = Boolean(opts.throwOnError);
       const seq = ++auditReqSeqRef.current;
-      if (!opts.silent) setAuditLoading(true);
+      if (!silent) {
+        activeManualAuditCountRef.current += 1;
+        setAuditLoading(true);
+      }
       try {
         const res = await auditFetcher(buildAuditParams(opts.overrides));
         if (seq !== auditReqSeqRef.current) return null;
@@ -832,11 +338,18 @@ function McpPage({
           return res;
         }
         return null;
-      } catch {
+      } catch (err) {
+        if (throwOnError) throw err;
         return null;
       } finally {
-        if (seq === auditReqSeqRef.current && !opts.silent) {
-          setAuditLoading(false);
+        if (!silent) {
+          activeManualAuditCountRef.current = Math.max(
+            0,
+            activeManualAuditCountRef.current - 1,
+          );
+          if (activeManualAuditCountRef.current === 0) {
+            setAuditLoading(false);
+          }
         }
       }
     },
@@ -849,7 +362,17 @@ function McpPage({
     loadServerAudit();
   }, [activeTab, auditFetcher, loadServerAudit]);
 
-  // Auto-refresh audit every 5s when enabled and Audit tab is active; pause on document.hidden
+  // React to global topbar "刷新数据" trigger so Tab 3 serverAudit refreshes cleanly
+  const prevAuditRefreshTokenRef = useRef(auditRefreshToken);
+  useEffect(() => {
+    if (auditRefreshToken === prevAuditRefreshTokenRef.current) return;
+    prevAuditRefreshTokenRef.current = auditRefreshToken;
+    if (activeTab === 'audit' && auditFetcher) {
+      loadServerAudit();
+    }
+  }, [auditRefreshToken, activeTab, auditFetcher, loadServerAudit]);
+
+  // Auto-refresh audit every 5s when enabled and Audit tab is active; pause on document.hidden or active MCP mutation
   useEffect(() => {
     if (!autoRefreshAudit || activeTab !== 'audit') return undefined;
     if (!onRefreshMcp && !auditFetcher) return undefined;
@@ -858,7 +381,14 @@ function McpPage({
     let timerId = null;
 
     const tick = async () => {
-      if (cancelled || running || document.hidden) return;
+      if (
+        cancelled ||
+        running ||
+        document.hidden ||
+        MCP_MUTATION_KEYS.has(busyKeyRef.current)
+      ) {
+        return;
+      }
       running = true;
       try {
         await Promise.all([
@@ -919,6 +449,19 @@ function McpPage({
       ? mcp.maxResponseCharsLimit
       : MAX_BUDGET;
 
+  const defaultMetaCacheTtl = clampInt(
+    mcp?.defaultMetaCacheTtlSeconds,
+    MIN_CACHE_TTL,
+    MAX_CACHE_TTL,
+    DEFAULT_CACHE_TTL,
+  );
+  const defaultAuditRetention = clampInt(
+    mcp?.defaultAuditRetentionCount,
+    MIN_AUDIT_RETENTION,
+    MAX_AUDIT_RETENTION,
+    DEFAULT_AUDIT_RETENTION,
+  );
+
   const savedGuide = mcp?.guide || '';
   const savedRules = useMemo(() => extractToolDescMap(mcp), [mcp]);
   const savedBudget = clampInt(
@@ -938,13 +481,13 @@ function McpPage({
     mcp?.metaCacheTtlSeconds ?? metadataCache?.ttlSeconds,
     MIN_CACHE_TTL,
     MAX_CACHE_TTL,
-    DEFAULT_CACHE_TTL,
+    defaultMetaCacheTtl,
   );
   const savedAuditRetention = clampInt(
     mcp?.auditRetentionCount,
     MIN_AUDIT_RETENTION,
     MAX_AUDIT_RETENTION,
-    DEFAULT_AUDIT_RETENTION,
+    defaultAuditRetention,
   );
 
   const instructionsSuffix =
@@ -1043,20 +586,6 @@ function McpPage({
     };
   }, [toolSchemaMap, effectiveCatalogPreview]);
 
-  const connectSnippet = useMemo(
-    () =>
-      connectOpen
-        ? buildClientSnippet(
-            connectTab,
-            url,
-            serverName,
-            clientTimeout,
-            cliDialect,
-          )
-        : '',
-    [connectOpen, connectTab, url, serverName, clientTimeout, cliDialect],
-  );
-
   const ruleKeys = useMemo(() => {
     const set = new Set(Object.keys(rules).filter((k) => !k.startsWith('_')));
     if (effectiveCatalogPreview) {
@@ -1086,13 +615,13 @@ function McpPage({
     metaCacheTtlSeconds,
     MIN_CACHE_TTL,
     MAX_CACHE_TTL,
-    DEFAULT_CACHE_TTL,
+    defaultMetaCacheTtl,
   );
   const safeAuditRetention = clampInt(
     auditRetentionCount,
     MIN_AUDIT_RETENTION,
     MAX_AUDIT_RETENTION,
-    DEFAULT_AUDIT_RETENTION,
+    defaultAuditRetention,
   );
 
   // Dirty diff tracking (draft vs server saved)
@@ -1160,25 +689,44 @@ function McpPage({
     onDirtyChange?.(dirty.isDirty);
   }, [dirty.isDirty, onDirtyChange]);
 
-  // Custom vs system defaults tracking
+  // Custom vs system defaults tracking (compares BOTH server-saved and draft state against defaults
+  // so editing draft back to default never disables resetting a still-customized server config)
   const customStats = useMemo(() => {
     const hasDefaults =
       Boolean(defaultGuide) || Object.keys(defaultRules).length > 0;
-    const guideCustom =
+    const savedGuideCustom =
+      hasDefaults && Boolean(defaultGuide) && savedGuide !== defaultGuide;
+    const draftGuideCustom =
       hasDefaults && Boolean(defaultGuide) && guide !== defaultGuide;
+    const guideCustom = savedGuideCustom || draftGuideCustom;
+
     const customTools = ruleKeys.filter(
-      (k) => defaultRules[k] !== undefined && (rules[k] || '') !== defaultRules[k],
+      (k) =>
+        defaultRules[k] !== undefined &&
+        ((savedRules[k] || '') !== defaultRules[k] ||
+          (rules[k] || '') !== defaultRules[k]),
     );
-    const policyCustom =
+    const savedPolicyCustom =
+      savedCompact !== defaultCompact ||
+      savedBudget !== defaultBudget ||
+      savedMetaCacheTtl !== defaultMetaCacheTtl ||
+      savedAuditRetention !== defaultAuditRetention ||
+      savedDisabledTools.length > 0;
+    const draftPolicyCustom =
       compactCatalog !== defaultCompact ||
       safeBudget !== defaultBudget ||
-      safeMetaCacheTtl !== DEFAULT_CACHE_TTL ||
-      safeAuditRetention !== DEFAULT_AUDIT_RETENTION ||
+      safeMetaCacheTtl !== defaultMetaCacheTtl ||
+      safeAuditRetention !== defaultAuditRetention ||
       normalizedDisabledDraft.length > 0;
+    const policyCustom = savedPolicyCustom || draftPolicyCustom;
+
     return {
       hasDefaults,
+      savedGuideCustom,
+      draftGuideCustom,
       guideCustom,
       customTools,
+      savedPolicyCustom,
       policyCustom,
       anyCustom:
         !hasDefaults || guideCustom || customTools.length > 0 || policyCustom,
@@ -1188,13 +736,22 @@ function McpPage({
     defaultRules,
     defaultCompact,
     defaultBudget,
+    defaultMetaCacheTtl,
+    defaultAuditRetention,
+    savedGuide,
     guide,
+    savedRules,
     rules,
     ruleKeys,
+    savedCompact,
     compactCatalog,
+    savedBudget,
     safeBudget,
+    savedMetaCacheTtl,
     safeMetaCacheTtl,
+    savedAuditRetention,
     safeAuditRetention,
+    savedDisabledTools,
     normalizedDisabledDraft,
   ]);
 
@@ -1213,27 +770,25 @@ function McpPage({
       : null;
 
   const savePct = useMemo(() => {
-    const cTok = catalogStatsCompact?.approxTokens;
-    const fTok = catalogStatsFull?.approxTokens;
-    if (typeof cTok === 'number' && typeof fTok === 'number' && fTok > 0) {
+    const cTok = toExactNumber(catalogStatsCompact?.approxTokens, NaN);
+    const fTok = toExactNumber(catalogStatsFull?.approxTokens, NaN);
+    if (Number.isFinite(cTok) && Number.isFinite(fTok) && fTok > 0) {
       return Math.max(0, Math.round((1 - cTok / fTok) * 100));
     }
     return null;
   }, [catalogStatsCompact, catalogStatsFull]);
 
-  // Live 128k BPE resident token calculation (reacts instantaneously to guide / rules / compactCatalog / disabledTools)
-  const draftTokenStats = useMemo(() => {
-    const guideTokens = estimateTokens(guide);
-    const suffixTokens = estimateTokens(instructionsSuffix);
+  // Split heavy 26-tool catalog token estimation into its own memo (never re-runs on guide keystrokes!)
+  const catalogTokenStats = useMemo(() => {
     const perToolTokens = new Map();
     let exposedCount = 0;
     let catalogTokens = 0;
 
+    const cStatTok = toExactNumber(catalogStatsCompact?.approxTokens, NaN);
+    const fStatTok = toExactNumber(catalogStatsFull?.approxTokens, NaN);
     const compactRatio =
-      catalogStatsCompact?.approxTokens &&
-      catalogStatsFull?.approxTokens &&
-      catalogStatsFull.approxTokens > 0
-        ? catalogStatsCompact.approxTokens / catalogStatsFull.approxTokens
+      Number.isFinite(cStatTok) && Number.isFinite(fStatTok) && fStatTok > 0
+        ? cStatTok / fStatTok
         : 0.45;
 
     for (const name of ruleKeys) {
@@ -1251,37 +806,71 @@ function McpPage({
           ? preview.description
           : draftDesc || preview?.description || '';
 
-      let schemaObj = null;
-      if (compactCatalog && preview?.inputSchema) {
-        schemaObj = preview.inputSchema;
-      } else if (toolSchemaMap.get(name)?.inputSchema) {
-        schemaObj = toolSchemaMap.get(name).inputSchema;
-      }
+      const compactPreviewAvailable =
+        compactCatalog && savedCompact && Boolean(preview?.inputSchema);
+      const fullSchemaObj = toolSchemaMap.get(name)?.inputSchema || null;
+      const schemaObj = compactPreviewAvailable
+        ? preview.inputSchema
+        : fullSchemaObj || preview?.inputSchema || null;
 
       let toolTok;
-      if (schemaObj) {
+      if (compactCatalog && !savedCompact) {
+        // Live compact preview when toggling false -> true in draft:
+        // preview.inputSchema currently holds the full schema, so prefer compactChars or compactRatio scaling
+        const pCompactChars = toExactNumber(preview?.compactChars, NaN);
+        const pFullChars = toExactNumber(preview?.fullChars, NaN);
+        const deltaChars = descDirty ? draftDesc.length - savedDesc.length : 0;
+        if (Number.isFinite(pCompactChars) && pCompactChars > 0) {
+          if (schemaObj && Number.isFinite(pFullChars) && pFullChars > 0) {
+            const fullEntryJson = JSON.stringify({
+              name,
+              description: effDesc,
+              inputSchema: schemaObj,
+            });
+            const ratio = Math.min(1, pCompactChars / pFullChars);
+            toolTok = Math.max(
+              estimateTokens(effDesc) + 12,
+              Math.round(estimateTokens(fullEntryJson) * ratio),
+            );
+          } else {
+            toolTok = estimateBudgetTokens(
+              Math.max(20, pCompactChars + deltaChars),
+            );
+          }
+        } else if (schemaObj) {
+          const entryJson = JSON.stringify({
+            name,
+            description: effDesc,
+            inputSchema: schemaObj,
+          });
+          toolTok = Math.max(
+            estimateTokens(effDesc) + 12,
+            Math.round(estimateTokens(entryJson) * compactRatio),
+          );
+        } else {
+          toolTok = estimateTokens(JSON.stringify({ name, description: effDesc }));
+        }
+      } else if (schemaObj) {
         const entryJson = JSON.stringify({
           name,
           description: effDesc,
           inputSchema: schemaObj,
         });
         toolTok = estimateTokens(entryJson);
-        // If user toggled compactCatalog in draft and preview didn't carry compact schema separately, estimate scaling
-        if (
-          compactCatalog !== savedCompact &&
-          compactCatalog &&
-          !preview?.inputSchema
-        ) {
-          toolTok = Math.max(
-            estimateTokens(effDesc) + 12,
-            Math.round(toolTok * compactRatio),
-          );
-        }
-      } else if (preview && typeof preview.compactChars === 'number' && compactCatalog) {
+      } else if (
+        preview &&
+        typeof preview.compactChars === 'number' &&
+        preview.compactChars > 0 &&
+        compactCatalog
+      ) {
         const deltaChars = descDirty ? draftDesc.length - savedDesc.length : 0;
         const estChars = Math.max(20, preview.compactChars + deltaChars);
         toolTok = estimateBudgetTokens(estChars);
-      } else if (preview && typeof preview.fullChars === 'number' && !compactCatalog) {
+      } else if (
+        preview &&
+        typeof preview.fullChars === 'number' &&
+        !compactCatalog
+      ) {
         const deltaChars = descDirty ? draftDesc.length - savedDesc.length : 0;
         const estChars = Math.max(20, preview.fullChars + deltaChars);
         toolTok = estimateBudgetTokens(estChars);
@@ -1296,35 +885,28 @@ function McpPage({
       }
     }
 
-    // When nothing affecting catalog is dirty and backend provided authoritative catalogStats.approxTokens, prefer it
     const catalogDirty =
       dirty.compactChanged ||
       dirty.disabledChanged ||
       dirty.changedToolsCount > 0;
+    const serverCatalogTokens = toExactNumber(catalogStats?.approxTokens, NaN);
+    const serverExposedCount = toExactNumber(catalogStats?.exposedTools, NaN);
     const effectiveCatalogTokens =
-      !catalogDirty && typeof catalogStats?.approxTokens === 'number'
-        ? catalogStats.approxTokens
+      !catalogDirty && Number.isFinite(serverCatalogTokens)
+        ? serverCatalogTokens
         : catalogTokens;
     const effectiveExposedCount =
-      !catalogDirty && typeof catalogStats?.exposedTools === 'number'
-        ? catalogStats.exposedTools
+      !catalogDirty && Number.isFinite(serverExposedCount)
+        ? serverExposedCount
         : exposedCount;
 
-    const totalResidentTokens =
-      guideTokens + suffixTokens + effectiveCatalogTokens;
     return {
-      guideTokens,
-      suffixTokens,
       catalogTokens: effectiveCatalogTokens,
       exposedCount: effectiveExposedCount,
-      totalResidentTokens,
-      pct128k: formatPct128k(totalResidentTokens),
       perToolTokens,
       catalogDirty,
     };
   }, [
-    guide,
-    instructionsSuffix,
     ruleKeys,
     effectiveCatalogPreview,
     disabledSet,
@@ -1341,6 +923,28 @@ function McpPage({
     dirty.disabledChanged,
     dirty.changedToolsCount,
   ]);
+
+  // Cheap guide/suffix token memo combined with catalogTokenStats
+  const suffixTokens = useMemo(
+    () => estimateTokens(instructionsSuffix),
+    [instructionsSuffix],
+  );
+  const guideTokens = useMemo(() => estimateTokens(guide), [guide]);
+
+  const draftTokenStats = useMemo(() => {
+    const totalResidentTokens =
+      guideTokens + suffixTokens + catalogTokenStats.catalogTokens;
+    return {
+      guideTokens,
+      suffixTokens,
+      catalogTokens: catalogTokenStats.catalogTokens,
+      exposedCount: catalogTokenStats.exposedCount,
+      totalResidentTokens,
+      pct128k: formatPct128k(totalResidentTokens),
+      perToolTokens: catalogTokenStats.perToolTokens,
+      catalogDirty: catalogTokenStats.catalogDirty,
+    };
+  }, [guideTokens, suffixTokens, catalogTokenStats]);
 
   // Audit metrics & rows (server-backed preferred, graceful client fallback for legacy mocks)
   const localAuditRows = useMemo(
@@ -1469,7 +1073,7 @@ function McpPage({
       if (auditFilter === 'soft_fail' && st !== 'soft_fail') return false;
       if (auditFilter === 'error' && st !== 'error') return false;
       if (auditFilter === 'truncated' && !r.truncated) return false;
-      if (auditFilter === 'slow' && !(typeof r.ms === 'number' && r.ms >= 2000)) {
+      if (auditFilter === 'slow' && !(toExactNumber(r.ms, 0) >= 2000)) {
         return false;
       }
       if (kw) {
@@ -1490,7 +1094,7 @@ function McpPage({
     });
 
     const dir = auditSortDir === 'asc' ? 1 : -1;
-    const sorted = [...list].sort((a, b) => {
+    return [...list].sort((a, b) => {
       let va = 0;
       let vb = 0;
       if (auditSortBy === 'ms') {
@@ -1516,7 +1120,6 @@ function McpPage({
       }
       return (va - vb) * dir;
     });
-    return sorted;
   }, [
     usingServerAudit,
     localAuditRows,
@@ -1525,17 +1128,6 @@ function McpPage({
     auditSearch,
     auditSortBy,
     auditSortDir,
-  ]);
-
-  useEffect(() => {
-    setAuditPage(0);
-  }, [
-    auditFilter,
-    auditToolFilter,
-    debouncedAuditSearch,
-    auditSortBy,
-    auditSortDir,
-    auditPageSize,
   ]);
 
   const auditTotalFiltered = usingServerAudit
@@ -1592,7 +1184,6 @@ function McpPage({
     };
   }, [ruleKeys, disabledSet, compactCatalog, hiddenToolSet, defaultRules, rules]);
 
-  // All non-empty groups for group filter pills
   const availableToolGroups = useMemo(() => {
     const counts = new Map();
     for (const k of ruleKeys) {
@@ -1677,6 +1268,127 @@ function McpPage({
     toolParamsSearchMap,
   ]);
 
+  // Callbacks for extracted modals (kept stable with useCallback)
+  const closeConnectModal = useCallback(() => setConnectOpen(false), []);
+  const closeResetModal = useCallback(() => setResetOpen(false), []);
+  const closeToolModal = useCallback(() => setEditingToolName(''), []);
+  const closeGuideDiffModal = useCallback(() => setGuideDiffOpen(false), []);
+  const closeInfoModal = useCallback(() => setInfoOpen(false), []);
+  const closeAuditDetailModal = useCallback(() => setSelectedAudit(null), []);
+
+  const handleApplyGuideDiff = useCallback(
+    (nextGuideText) => {
+      setGuide(nextGuideText);
+      setGuideDiffOpen(false);
+      setNotice?.('已更新 AI 分析指引草稿', 'info');
+    },
+    [setNotice],
+  );
+
+  const handleApplyToolToDraft = useCallback(
+    (targetName, nextText, nextEnabled) => {
+      if (!targetName) return;
+      setRules((prev) => ({ ...prev, [targetName]: nextText }));
+      setDisabledTools((prev) => {
+        const next = new Set(prev);
+        if (nextEnabled) next.delete(targetName);
+        else next.add(targetName);
+        return Array.from(next).sort();
+      });
+      setEditingToolName('');
+      setNotice?.(`已更新 ${targetName} 配置到草稿`, 'info');
+    },
+    [setNotice],
+  );
+
+  const handleSaveSingleToolNow = useCallback(
+    (targetName, nextText, nextEnabled) =>
+      runAction('mcpSaveSingleTool', async () => {
+        if (!targetName) return;
+        const wasSavedEnabled = !savedDisabledTools.includes(targetName);
+        const switchChanged = Boolean(nextEnabled) !== wasSavedEnabled;
+        const patch = { rules: { [targetName]: nextText } };
+        let nextDisabledList = null;
+        if (switchChanged) {
+          const nextSet = new Set(savedDisabledTools);
+          if (nextEnabled) nextSet.delete(targetName);
+          else nextSet.add(targetName);
+          nextDisabledList = Array.from(nextSet).sort();
+          patch.disabledTools = nextDisabledList;
+        }
+        const updated = await onEditMcp(patch);
+        const nextSaved = extractSavedSnapshot(updated);
+        const effectiveText =
+          nextSaved && targetName in nextSaved.rules
+            ? nextSaved.rules[targetName]
+            : nextText;
+        const effectiveDisabled = nextSaved
+          ? nextSaved.disabledTools
+          : nextDisabledList;
+
+        if (nextSaved) {
+          prevSavedRef.current = nextSaved;
+        } else if (prevSavedRef.current) {
+          prevSavedRef.current = {
+            ...prevSavedRef.current,
+            rules: {
+              ...prevSavedRef.current.rules,
+              [targetName]: effectiveText,
+            },
+            ...(effectiveDisabled ? { disabledTools: [...effectiveDisabled] } : {}),
+          };
+        }
+        setRules((prev) => ({ ...prev, [targetName]: effectiveText }));
+        if (switchChanged) {
+          setDisabledTools((prev) => {
+            const next = new Set(prev);
+            if (nextEnabled) next.delete(targetName);
+            else next.add(targetName);
+            return Array.from(next).sort();
+          });
+        }
+        setEditingToolName('');
+        setNotice?.(
+          switchChanged
+            ? `已保存 ${targetName} 开关与调用说明并立即生效`
+            : `已保存 ${targetName} 调用说明并立即生效`,
+          'success',
+        );
+      }),
+    [runAction, savedDisabledTools, onEditMcp, setNotice],
+  );
+
+  const nextSavedBudgetStep = getNextBudgetStep(savedBudget, maxBudgetLimit);
+  const nextDraftBudgetStep = getNextBudgetStep(safeBudget, maxBudgetLimit);
+
+  const handleBumpBudgetFromAudit = useCallback(
+    () =>
+      runAction('mcpBumpBudget', async () => {
+        const nextBudget = nextSavedBudgetStep;
+        if (!nextBudget) return;
+        const updated = await onEditMcp({ maxResponseChars: nextBudget });
+        const nextSaved = extractSavedSnapshot(updated);
+        const effectiveBudget = nextSaved
+          ? nextSaved.maxResponseChars
+          : nextBudget;
+        if (nextSaved) {
+          prevSavedRef.current = nextSaved;
+        } else if (prevSavedRef.current) {
+          prevSavedRef.current = {
+            ...prevSavedRef.current,
+            maxResponseChars: effectiveBudget,
+          };
+        }
+        setMaxResponseChars(effectiveBudget);
+        setSelectedAudit(null);
+        setNotice?.(
+          `已将单次响应最大字符预算提升至 ${effectiveBudget.toLocaleString()} 字符`,
+          'success',
+        );
+      }),
+    [runAction, nextSavedBudgetStep, onEditMcp, setNotice],
+  );
+
   if (!mcp) {
     return (
       <div id="mcp-body" className="card">
@@ -1696,15 +1408,6 @@ function McpPage({
     } else {
       setNotice?.('复制失败，请手动复制接入地址', 'warn');
     }
-  };
-
-  const abortActiveProbe = () => {
-    probeSeqRef.current += 1;
-    if (probeAbortRef.current) {
-      probeAbortRef.current.abort();
-      probeAbortRef.current = null;
-    }
-    setProbing(false);
   };
 
   const handleToggleToolEnabled = (toolName, nextEnabled) => {
@@ -1728,6 +1431,22 @@ function McpPage({
     });
   };
 
+  // Direct page-reset handlers to avoid double /api/mcp/audit fetches on page 2+
+  const handleAuditFilterChange = (nextFilter) => {
+    setAuditFilter(nextFilter);
+    setAuditPage(0);
+  };
+
+  const handleAuditToolFilterChange = (nextTool) => {
+    setAuditToolFilter(nextTool);
+    setAuditPage(0);
+  };
+
+  const handleAuditPageSizeChange = (nextSize) => {
+    setAuditPageSize(Number(nextSize));
+    setAuditPage(0);
+  };
+
   const handleToggleAuditSort = (col) => {
     if (auditSortBy === col) {
       setAuditSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
@@ -1735,12 +1454,28 @@ function McpPage({
       setAuditSortBy(col);
       setAuditSortDir('desc');
     }
+    setAuditPage(0);
   };
 
   const handleToggleService = async () => {
     if (mcp.enabled) {
       const cutoff = Date.now() - 5 * 60000;
-      const recentActiveCount = localAuditRows.filter((x) => {
+      const seenKeys = new Set();
+      const candidateRows = [];
+      const primaryRows = Array.isArray(serverAudit?.items)
+        ? serverAudit.items
+        : EMPTY_ARRAY;
+      for (const row of [...primaryRows, ...localAuditRows]) {
+        if (!row) continue;
+        const k =
+          row.seq !== undefined && row.seq !== null
+            ? `seq:${row.seq}`
+            : `${row.time || ''}|${row.tool || ''}`;
+        if (seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        candidateRows.push(row);
+      }
+      const recentActiveCount = candidateRows.filter((x) => {
         const ts = parseAuditTimeMs(x.time);
         return !Number.isNaN(ts) && ts >= cutoff;
       }).length;
@@ -1813,508 +1548,6 @@ function McpPage({
       setNotice?.('MCP 运行策略与工具规则已保存并实时生效', 'success');
     });
 
-  const openConnectModal = () => {
-    abortActiveProbe();
-    setCopiedSnippet(false);
-    setProbeResult(null);
-    setConnectOpen(true);
-  };
-
-  const closeConnectModal = () => {
-    abortActiveProbe();
-    setConnectOpen(false);
-  };
-
-  /**
-   * 标准 Streamable HTTP 三步握手 + ping 探活（带 10s AbortController 超时与响应头校验）：
-   * ① POST initialize -> ② POST notifications/initialized (202) -> ③ POST tools/list -> ④ POST ping
-   */
-  const handleRunProbe = async () => {
-    abortActiveProbe();
-    const seq = ++probeSeqRef.current;
-    const controller =
-      typeof AbortController !== 'undefined' ? new AbortController() : null;
-    probeAbortRef.current = controller;
-    let timedOut = false;
-    const timeoutId = window.setTimeout(() => {
-      timedOut = true;
-      controller?.abort();
-    }, PROBE_TIMEOUT_MS);
-
-    setProbing(true);
-    const steps = [];
-    const totalStart = performance.now();
-
-    const pushProgress = (partial) => {
-      if (seq !== probeSeqRef.current) return;
-      setProbeResult({
-        ...partial,
-        steps: [...steps],
-      });
-    };
-
-    try {
-      // Step 1: POST initialize
-      const s1Start = performance.now();
-      const initResp = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'dmt-web-probe', version: '1.0' },
-          },
-        }),
-        signal: controller?.signal,
-      });
-      if (seq !== probeSeqRef.current) return;
-      const s1Ms = Math.max(1, Math.round(performance.now() - s1Start));
-
-      if (!initResp || !initResp.ok) {
-        const status = initResp?.status || 0;
-        const text =
-          typeof initResp?.text === 'function'
-            ? (await initResp.text()).trim()
-            : '';
-        if (seq !== probeSeqRef.current) return;
-        const errMsg =
-          status === 404
-            ? 'MCP 服务当前已停用（HTTP 404 Disabled），请先启用服务后再探测。'
-            : `HTTP ${status}${text ? `：${text}` : ''}`;
-        steps.push({
-          id: 'init',
-          label: '① initialize',
-          ok: false,
-          ms: s1Ms,
-          detail: status === 404 ? 'HTTP 404' : `HTTP ${status || '网络异常'}`,
-        });
-        pushProgress({
-          ok: false,
-          status,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errMsg,
-        });
-        return;
-      }
-
-      const initContentType = getHeaderSafe(initResp, 'content-type');
-      const initProtoHeader = getHeaderSafe(initResp, 'mcp-protocol-version');
-      const sessionId = getHeaderSafe(initResp, 'mcp-session-id');
-
-      const initData = await initResp.json();
-      if (seq !== probeSeqRef.current) return;
-
-      // Support legacy batch mock responses gracefully while preferring standard Streamable HTTP object response
-      if (Array.isArray(initData)) {
-        const rpcErrorItem = initData.find((x) => x && x.error);
-        if (rpcErrorItem?.error) {
-          const code = rpcErrorItem.error.code;
-          const msg = rpcErrorItem.error.message || 'JSON-RPC 调用返回错误';
-          const errStr = `JSON-RPC 错误${code !== undefined ? ` (${code})` : ''}：${msg}`;
-          steps.push({
-            id: 'init',
-            label: '① initialize',
-            ok: false,
-            ms: s1Ms,
-            detail: code !== undefined ? `RPC ${code}` : 'RPC 异常',
-          });
-          pushProgress({
-            ok: false,
-            status: initResp.status,
-            ms: Math.max(1, Math.round(performance.now() - totalStart)),
-            error: errStr,
-          });
-          return;
-        }
-        const initRes = initData.find((x) => x?.id === 1)?.result;
-        const listRes = initData.find((x) => x?.id === 2)?.result;
-        if (
-          !initRes ||
-          typeof initRes.protocolVersion !== 'string' ||
-          !initRes.protocolVersion ||
-          !listRes ||
-          !Array.isArray(listRes.tools)
-        ) {
-          const errStr =
-            '响应不符合 MCP JSON-RPC 2.0 协议（缺少 initialize.protocolVersion 或 tools/list.tools）。';
-          steps.push({
-            id: 'init',
-            label: '① initialize',
-            ok: false,
-            ms: s1Ms,
-            detail: '响应格式异常',
-          });
-          pushProgress({
-            ok: false,
-            status: initResp.status,
-            ms: Math.max(1, Math.round(performance.now() - totalStart)),
-            error: errStr,
-          });
-          return;
-        }
-        const listJson = JSON.stringify(listRes);
-        steps.push(
-          {
-            id: 'init',
-            label: '① initialize',
-            ok: true,
-            ms: s1Ms,
-            detail: '已握手',
-          },
-          {
-            id: 'list',
-            label: '③ tools/list',
-            ok: true,
-            ms: s1Ms,
-            detail: `${listRes.tools.length} 项工具`,
-          },
-        );
-        pushProgress({
-          ok: true,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          protocol: initRes.protocolVersion,
-          serverVersion: initRes.serverInfo?.version || '',
-          sessionId,
-          contentType: initContentType,
-          headerProtocol: initProtoHeader,
-          exposed: listRes.tools.length,
-          chars: listJson.length,
-          tokens: estimateTokens(listJson),
-        });
-        return;
-      }
-
-      if (initData?.error) {
-        const code = initData.error.code;
-        const msg = initData.error.message || 'JSON-RPC 调用返回错误';
-        const errStr = `JSON-RPC 错误${code !== undefined ? ` (${code})` : ''}：${msg}`;
-        steps.push({
-          id: 'init',
-          label: '① initialize',
-          ok: false,
-          ms: s1Ms,
-          detail: code !== undefined ? `RPC ${code}` : 'RPC 异常',
-        });
-        pushProgress({
-          ok: false,
-          status: initResp.status,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
-        });
-        return;
-      }
-
-      const initRes = initData?.result;
-      if (
-        !initRes ||
-        typeof initRes.protocolVersion !== 'string' ||
-        !initRes.protocolVersion
-      ) {
-        const errStr =
-          'initialize 响应不符合 MCP JSON-RPC 2.0 协议（缺少 result.protocolVersion）。';
-        steps.push({
-          id: 'init',
-          label: '① initialize',
-          ok: false,
-          ms: s1Ms,
-          detail: '缺少 protocolVersion',
-        });
-        pushProgress({
-          ok: false,
-          status: initResp.status,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
-        });
-        return;
-      }
-
-      const negotiatedProtocol = initRes.protocolVersion;
-      const contentTypeWarn =
-        initContentType && !initContentType.toLowerCase().includes('application/json')
-          ? `Content-Type 异常 (${initContentType})`
-          : '';
-      steps.push({
-        id: 'init',
-        label: '① initialize',
-        ok: true,
-        ms: s1Ms,
-        detail: [
-          sessionId ? `Session ${sessionId.slice(0, 8)}…` : '已握手',
-          initProtoHeader ? '版本头校验通过' : '',
-          contentTypeWarn,
-        ]
-          .filter(Boolean)
-          .join(' · '),
-      });
-      pushProgress({
-        ok: null,
-        ms: Math.max(1, Math.round(performance.now() - totalStart)),
-        protocol: negotiatedProtocol,
-      });
-
-      const sessionHeaders = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
-        'MCP-Protocol-Version': negotiatedProtocol,
-        ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
-      };
-
-      // Step 2: POST notifications/initialized (expects HTTP 202)
-      const s2Start = performance.now();
-      const notifResp = await fetch(url, {
-        method: 'POST',
-        headers: sessionHeaders,
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'notifications/initialized',
-        }),
-        signal: controller?.signal,
-      });
-      if (seq !== probeSeqRef.current) return;
-      const s2Ms = Math.max(1, Math.round(performance.now() - s2Start));
-      const notifStatus = notifResp?.status || 0;
-      if (!notifResp || notifStatus >= 400) {
-        const errStr = `notifications/initialized 返回 HTTP ${notifStatus}（期望 202 Accepted）`;
-        steps.push({
-          id: 'initialized',
-          label: '② notifications/initialized',
-          ok: false,
-          ms: s2Ms,
-          detail: `HTTP ${notifStatus}`,
-        });
-        pushProgress({
-          ok: false,
-          status: notifStatus,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
-        });
-        return;
-      }
-      steps.push({
-        id: 'initialized',
-        label: '② notifications/initialized',
-        ok: true,
-        ms: s2Ms,
-        warn: notifStatus !== 202,
-        detail:
-          notifStatus === 202
-            ? 'HTTP 202 Accepted'
-            : `HTTP ${notifStatus}（规范推荐 202）`,
-      });
-      pushProgress({
-        ok: null,
-        ms: Math.max(1, Math.round(performance.now() - totalStart)),
-        protocol: negotiatedProtocol,
-      });
-
-      // Step 3: POST tools/list
-      const s3Start = performance.now();
-      const listResp = await fetch(url, {
-        method: 'POST',
-        headers: sessionHeaders,
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 2,
-          method: 'tools/list',
-          params: {},
-        }),
-        signal: controller?.signal,
-      });
-      if (seq !== probeSeqRef.current) return;
-      const s3Ms = Math.max(1, Math.round(performance.now() - s3Start));
-      if (!listResp || !listResp.ok) {
-        const errStr = `tools/list 返回 HTTP ${listResp?.status || 0}`;
-        steps.push({
-          id: 'list',
-          label: '③ tools/list',
-          ok: false,
-          ms: s3Ms,
-          detail: `HTTP ${listResp?.status || 0}`,
-        });
-        pushProgress({
-          ok: false,
-          status: listResp?.status || 0,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
-        });
-        return;
-      }
-      const listProtoHeader = getHeaderSafe(listResp, 'mcp-protocol-version');
-      const listContentType = getHeaderSafe(listResp, 'content-type');
-      const listData = await listResp.json();
-      if (seq !== probeSeqRef.current) return;
-      if (listData?.error) {
-        const code = listData.error.code;
-        const msg = listData.error.message || 'tools/list 返回错误';
-        const errStr = `JSON-RPC 错误${code !== undefined ? ` (${code})` : ''}：${msg}`;
-        steps.push({
-          id: 'list',
-          label: '③ tools/list',
-          ok: false,
-          ms: s3Ms,
-          detail: code !== undefined ? `RPC ${code}` : 'RPC 异常',
-        });
-        pushProgress({
-          ok: false,
-          status: listResp.status,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
-        });
-        return;
-      }
-      const listRes = listData?.result;
-      if (!listRes || !Array.isArray(listRes.tools)) {
-        const errStr = 'tools/list 响应缺少 result.tools 数组';
-        steps.push({
-          id: 'list',
-          label: '③ tools/list',
-          ok: false,
-          ms: s3Ms,
-          detail: '缺少 tools 数组',
-        });
-        pushProgress({
-          ok: false,
-          status: listResp.status,
-          ms: Math.max(1, Math.round(performance.now() - totalStart)),
-          error: errStr,
-        });
-        return;
-      }
-      const listJson = JSON.stringify(listRes);
-      const listTokens = estimateTokens(listJson);
-      steps.push({
-        id: 'list',
-        label: '③ tools/list',
-        ok: true,
-        ms: s3Ms,
-        detail: `${listRes.tools.length} 项工具 · ${listJson.length.toLocaleString()} 字 (~${listTokens.toLocaleString()} Tokens)`,
-      });
-
-      // Step 4: POST ping (measure RTT)
-      let pingMs = null;
-      const s4Start = performance.now();
-      try {
-        const pingResp = await fetch(url, {
-          method: 'POST',
-          headers: sessionHeaders,
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 3,
-            method: 'ping',
-            params: {},
-          }),
-          signal: controller?.signal,
-        });
-        if (seq !== probeSeqRef.current) return;
-        const elapsed4 = Math.max(1, Math.round(performance.now() - s4Start));
-        if (pingResp && pingResp.ok) {
-          const pingData = await pingResp.json();
-          if (seq !== probeSeqRef.current) return;
-          if (pingData?.error) {
-            steps.push({
-              id: 'ping',
-              label: '④ ping',
-              ok: false,
-              ms: elapsed4,
-              detail: `ping 返回错误 (${pingData.error.code})`,
-            });
-          } else {
-            pingMs = elapsed4;
-            steps.push({
-              id: 'ping',
-              label: '④ ping',
-              ok: true,
-              ms: elapsed4,
-              detail: `RTT ${elapsed4} ms`,
-            });
-          }
-        } else {
-          steps.push({
-            id: 'ping',
-            label: '④ ping',
-            ok: false,
-            ms: elapsed4,
-            detail: `HTTP ${pingResp?.status || 0}`,
-          });
-        }
-      } catch (pingErr) {
-        if (pingErr?.name === 'AbortError' && !timedOut) return;
-        const elapsed4 = Math.max(1, Math.round(performance.now() - s4Start));
-        steps.push({
-          id: 'ping',
-          label: '④ ping',
-          ok: false,
-          ms: elapsed4,
-          detail: pingErr?.message || 'ping 失败',
-        });
-      }
-
-      pushProgress({
-        ok: true,
-        ms: Math.max(1, Math.round(performance.now() - totalStart)),
-        pingMs,
-        protocol: negotiatedProtocol,
-        serverVersion: initRes.serverInfo?.version || '',
-        sessionId,
-        contentType: listContentType || initContentType,
-        headerProtocol: listProtoHeader || initProtoHeader,
-        exposed: listRes.tools.length,
-        chars: listJson.length,
-        tokens: listTokens,
-      });
-    } catch (err) {
-      if (seq !== probeSeqRef.current) return;
-      if (err?.name === 'AbortError' && !timedOut) return;
-      const elapsed = Math.max(1, Math.round(performance.now() - totalStart));
-      const errMsg = timedOut
-        ? `探测超时（超过 ${PROBE_TIMEOUT_MS / 1000}s），请检查服务端口或网络连通性。`
-        : err?.message || '网络连接失败，请确认服务端口可访问。';
-      pushProgress({
-        ok: false,
-        status: 0,
-        ms: elapsed,
-        error: errMsg,
-      });
-    } finally {
-      window.clearTimeout(timeoutId);
-      if (seq === probeSeqRef.current) {
-        probeAbortRef.current = null;
-        setProbing(false);
-      }
-    }
-  };
-
-  const handleCopyConnectSnippet = async () => {
-    const snippet = buildClientSnippet(
-      connectTab,
-      url,
-      serverName,
-      clientTimeout,
-      cliDialect,
-    );
-    const ok = await copyTextSafe(snippet);
-    if (ok) {
-      setCopiedSnippet(true);
-      setNotice?.('已复制客户端接入配置', 'success');
-      if (copySnippetTimerRef.current) {
-        window.clearTimeout(copySnippetTimerRef.current);
-      }
-      copySnippetTimerRef.current = window.setTimeout(
-        () => setCopiedSnippet(false),
-        1800,
-      );
-    } else {
-      setNotice?.('复制失败，请手动选中配置内容复制', 'warn');
-    }
-  };
-
   const openResetModal = () => {
     setResetGuideChk(customStats.guideCustom || !customStats.hasDefaults);
     setResetRulesChk(
@@ -2360,8 +1593,8 @@ function McpPage({
                 maxResponseChars: defaultBudget,
                 compactCatalog: defaultCompact,
                 disabledTools: [],
-                metaCacheTtlSeconds: DEFAULT_CACHE_TTL,
-                auditRetentionCount: DEFAULT_AUDIT_RETENTION,
+                metaCacheTtlSeconds: defaultMetaCacheTtl,
+                auditRetentionCount: defaultAuditRetention,
               }
             : {}),
         };
@@ -2385,10 +1618,10 @@ function McpPage({
         );
         setDisabledTools(nextSaved ? [...nextSaved.disabledTools] : []);
         setMetaCacheTtlSeconds(
-          nextSaved ? nextSaved.metaCacheTtlSeconds : DEFAULT_CACHE_TTL,
+          nextSaved ? nextSaved.metaCacheTtlSeconds : defaultMetaCacheTtl,
         );
         setAuditRetentionCount(
-          nextSaved ? nextSaved.auditRetentionCount : DEFAULT_AUDIT_RETENTION,
+          nextSaved ? nextSaved.auditRetentionCount : defaultAuditRetention,
         );
       }
       setResetOpen(false);
@@ -2420,7 +1653,9 @@ function McpPage({
     });
     if (!ok) return;
     await runAction('mcpClearAudit', async () => {
+      auditReqSeqRef.current += 1;
       await onEditMcp({ clearAudit: true });
+      auditReqSeqRef.current += 1;
       setServerAudit(null);
       setAuditToolFilter('');
       setAuditPage(0);
@@ -2428,28 +1663,79 @@ function McpPage({
     });
   };
 
-  const buildDiagnosticPayload = () => ({
-    exportedAt: new Date().toISOString(),
-    endpoint: url,
-    enabled: Boolean(mcp.enabled),
-    compactCatalog: savedCompact,
-    maxResponseChars: savedBudget,
-    metaCacheTtlSeconds: savedMetaCacheTtl,
-    auditRetentionCount: savedAuditRetention,
-    disabledTools: savedDisabledTools,
-    residentContext128k: {
-      exposedTools: draftTokenStats.exposedCount,
-      guideTokens: draftTokenStats.guideTokens,
-      instructionsSuffixTokens: draftTokenStats.suffixTokens,
-      catalogTokens: draftTokenStats.catalogTokens,
-      totalResidentTokens: draftTokenStats.totalResidentTokens,
-      pctOf128k: draftTokenStats.pct128k,
-    },
-    metaCache: metadataCache || null,
-    auditSummary,
-    auditByTool: auditByToolList,
-    recentDisplayedCalls: pagedAuditRows.slice(0, 20),
-  });
+  const handleManualRefreshAudit = () =>
+    runAction('mcpAuditRefresh', async () => {
+      const results = await Promise.allSettled([
+        onRefreshMcp
+          ? onRefreshMcp({ includeSchemas: false })
+          : Promise.resolve(),
+        auditFetcher
+          ? loadServerAudit({ throwOnError: true })
+          : Promise.resolve(),
+      ]);
+      const failed = results.find((r) => r.status === 'rejected');
+      if (failed) {
+        const msg =
+          failed.reason?.message || String(failed.reason || '刷新 MCP 审计失败');
+        setNotice?.(msg, 'error');
+        return;
+      }
+      setNotice?.('调用审计已刷新', 'success');
+    });
+
+  const buildDiagnosticPayload = () => {
+    const savedGuideTok = estimateTokens(savedGuide);
+    const savedCatalogTok = toExactNumber(
+      catalogStats?.approxTokens,
+      draftTokenStats.catalogTokens,
+    );
+    const savedExposed = toExactNumber(
+      catalogStats?.exposedTools,
+      draftTokenStats.exposedCount,
+    );
+    const savedTotalTok = savedGuideTok + suffixTokens + savedCatalogTok;
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      endpoint: url,
+      enabled: Boolean(mcp.enabled),
+      compactCatalog: savedCompact,
+      maxResponseChars: savedBudget,
+      metaCacheTtlSeconds: savedMetaCacheTtl,
+      auditRetentionCount: savedAuditRetention,
+      disabledTools: savedDisabledTools,
+      residentContext128k: {
+        exposedTools: savedExposed,
+        guideTokens: savedGuideTok,
+        instructionsSuffixTokens: suffixTokens,
+        catalogTokens: savedCatalogTok,
+        totalResidentTokens: savedTotalTok,
+        pctOf128k: formatPct128k(savedTotalTok),
+      },
+      metaCache: metadataCache || null,
+      auditSummary,
+      auditByTool: auditByToolList,
+      recentDisplayedCalls: pagedAuditRows.slice(0, 20),
+    };
+    if (dirty.isDirty) {
+      payload.unsavedDraft = {
+        dirtyFields: dirty.labels,
+        compactCatalog,
+        maxResponseChars: safeBudget,
+        metaCacheTtlSeconds: safeMetaCacheTtl,
+        auditRetentionCount: safeAuditRetention,
+        disabledTools: normalizedDisabledDraft,
+        residentContext128k: {
+          exposedTools: draftTokenStats.exposedCount,
+          guideTokens: draftTokenStats.guideTokens,
+          instructionsSuffixTokens: draftTokenStats.suffixTokens,
+          catalogTokens: draftTokenStats.catalogTokens,
+          totalResidentTokens: draftTokenStats.totalResidentTokens,
+          pctOf128k: draftTokenStats.pct128k,
+        },
+      };
+    }
+    return payload;
+  };
 
   const handleCopyDiagnosticJson = async () => {
     const text = prettyJson(buildDiagnosticPayload());
@@ -2472,105 +1758,24 @@ function McpPage({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(dlUrl);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(dlUrl);
+    }, 1000);
     setNotice?.('已导出 MCP 诊断 JSON 文件', 'success');
   };
 
-  const openToolModal = (toolName) => {
-    setEditingToolName(toolName);
-    setEditingToolText(rules[toolName] || '');
-    setModalSchemaView(compactCatalog ? 'effective' : 'full');
+  const pctPos = (v) => {
+    const ratio =
+      (v - minBudgetLimit) / Math.max(1, maxBudgetLimit - minBudgetLimit);
+    const clamped = Math.max(0, Math.min(1, ratio));
+    return `${(clamped * 100).toFixed(2)}%`;
   };
 
-  const handleApplyToolToDraft = () => {
-    if (!editingToolName) return;
-    setRules((prev) => ({ ...prev, [editingToolName]: editingToolText }));
-    setEditingToolName('');
-    setNotice?.(`已更新 ${editingToolName} 说明到草稿`, 'info');
-  };
-
-  const handleSaveSingleToolNow = () =>
-    runAction('mcpSaveSingleTool', async () => {
-      if (!editingToolName) return;
-      const targetName = editingToolName;
-      const nextText = editingToolText;
-      const updated = await onEditMcp({ rules: { [targetName]: nextText } });
-      const nextSaved = extractSavedSnapshot(updated);
-      const effectiveText =
-        nextSaved && targetName in nextSaved.rules
-          ? nextSaved.rules[targetName]
-          : nextText;
-      if (nextSaved) {
-        prevSavedRef.current = nextSaved;
-      } else if (prevSavedRef.current) {
-        prevSavedRef.current = {
-          ...prevSavedRef.current,
-          rules: {
-            ...prevSavedRef.current.rules,
-            [targetName]: effectiveText,
-          },
-        };
-      }
-      setRules((prev) => ({ ...prev, [targetName]: effectiveText }));
-      setEditingToolName('');
-      setNotice?.(`已保存 ${targetName} 调用说明并立即生效`, 'success');
-    });
-
-  const nextSavedBudgetStep = getNextBudgetStep(savedBudget, maxBudgetLimit);
-  const nextDraftBudgetStep = getNextBudgetStep(safeBudget, maxBudgetLimit);
-
-  const handleBumpBudgetFromAudit = () =>
-    runAction('mcpBumpBudget', async () => {
-      const nextBudget = nextSavedBudgetStep;
-      if (!nextBudget) return;
-      const updated = await onEditMcp({ maxResponseChars: nextBudget });
-      const nextSaved = extractSavedSnapshot(updated);
-      const effectiveBudget = nextSaved
-        ? nextSaved.maxResponseChars
-        : nextBudget;
-      if (nextSaved) {
-        prevSavedRef.current = nextSaved;
-      } else if (prevSavedRef.current) {
-        prevSavedRef.current = {
-          ...prevSavedRef.current,
-          maxResponseChars: effectiveBudget,
-        };
-      }
-      setMaxResponseChars(effectiveBudget);
-      setSelectedAudit(null);
-      setNotice?.(
-        `已将单次响应最大字符预算提升至 ${effectiveBudget.toLocaleString()} 字符`,
-        'success',
-      );
-    });
-
-  const pctPos = (v) =>
-    `${(((v - minBudgetLimit) / Math.max(1, maxBudgetLimit - minBudgetLimit)) * 100).toFixed(2)}%`;
-
-  const editingSchemaObj = editingToolName
-    ? toolSchemaMap.get(editingToolName)
-    : null;
-  const editingPreviewObj = editingToolName
-    ? effectiveCatalogPreview?.[editingToolName] || null
-    : null;
-  const editingParams = editingToolName
-    ? modalSchemaView === 'effective' && compactCatalog
-      ? toolParamsEffectiveMap.get(editingToolName) || EMPTY_ARRAY
-      : toolParamsFullMap.get(editingToolName) || EMPTY_ARRAY
-    : EMPTY_ARRAY;
-  const editingDefaultDesc = editingToolName
-    ? defaultRules[editingToolName] ?? ''
-    : '';
-  const editingSafety = editingToolName
-    ? SAFETY_META[getToolSafety(editingToolName, editingSchemaObj)]
-    : null;
-  const editingHidden =
-    Boolean(editingToolName) && compactCatalog && hiddenToolSet.has(editingToolName);
-  const editingDisabled =
-    Boolean(editingToolName) && disabledSet.has(editingToolName);
-
-  const resetSelCount =
-    (resetGuideChk ? 1 : 0) + (resetRulesChk ? 1 : 0) + (resetPolicyChk ? 1 : 0);
+  const sliderIntermediateTicks = [
+    { val: 12000, label: '12k↑', highlight: true },
+    { val: 24000, label: '24k', highlight: false },
+    { val: 36000, label: '36k', highlight: false },
+  ].filter((t) => t.val > minBudgetLimit && t.val < maxBudgetLimit);
 
   const defaultCompactLabel = defaultCompact ? '精简开启' : '全量目录';
   const auditRangeStart =
@@ -2579,23 +1784,14 @@ function McpPage({
     auditTotalFiltered,
     (safeAuditPage + 1) * auditPageSize,
   );
-  const selectedAuditStatus = selectedAudit
-    ? normalizeAuditStatus(selectedAudit)
-    : 'ok';
-  const selectedAuditMs = toExactNumber(selectedAudit?.ms, NaN);
-  const selectedAuditRespChars = toExactNumber(selectedAudit?.responseChars, NaN);
-  const selectedAuditApproxTokens = toExactNumber(selectedAudit?.approxTokens, NaN);
-  const selectedAuditRawChars = toExactNumber(selectedAudit?.rawChars, NaN);
-  const selectedAuditOmittedItems = toExactNumber(selectedAudit?.omittedItems, 0);
-  const rawSelectedAuditBudget = toExactNumber(selectedAudit?.budgetChars, NaN);
-  const selectedAuditBudgetCap =
-    Number.isFinite(rawSelectedAuditBudget) && rawSelectedAuditBudget > 0
-      ? rawSelectedAuditBudget
-      : savedBudget;
-  const selectedAuditBudgetLabel =
-    Number.isFinite(rawSelectedAuditBudget) && rawSelectedAuditBudget > 0
-      ? `调用时上限 ${selectedAuditBudgetCap.toLocaleString()} 字符`
-      : `当前上限 ${selectedAuditBudgetCap.toLocaleString()} 字符`;
+
+  const editingAliasTarget = editingToolName
+    ? LEGACY_TOOL_ALIASES[editingToolName] || ''
+    : '';
+  const editingInheritedDisabledTarget =
+    editingAliasTarget && disabledSet.has(editingAliasTarget)
+      ? editingAliasTarget
+      : '';
 
   const renderSortIcon = (col) => {
     if (auditSortBy !== col) {
@@ -2681,7 +1877,11 @@ function McpPage({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap shrink-0">
-            <Button variant="primary" size="sm" onClick={openConnectModal}>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setConnectOpen(true)}
+            >
               <Link2 className="h-3.5 w-3.5" />
               <span>接入配置与自检</span>
             </Button>
@@ -2736,7 +1936,7 @@ function McpPage({
               {draftTokenStats.exposedCount}
             </span>
             <span className="text-xs text-[#647b8f] mon-mono whitespace-nowrap">
-              / {catalogStats?.totalTools ?? ruleKeys.length} 项
+              / {toExactNumber(catalogStats?.totalTools, ruleKeys.length)} 项
               {normalizedDisabledDraft.length > 0
                 ? ` · ${normalizedDisabledDraft.length} 禁用`
                 : ''}
@@ -3090,7 +2290,7 @@ function McpPage({
                     description={
                       catalogStatsCompact?.approxTokens &&
                       catalogStatsFull?.approxTokens
-                        ? `向 AI 隐藏重叠旧入口并精简 Schema 样板，tools/list 从 ~${catalogStatsFull.approxTokens.toLocaleString()} 压缩至 ~${catalogStatsCompact.approxTokens.toLocaleString()} Tokens；老工具名 tools/call 仍 100% 兼容。`
+                        ? `向 AI 隐藏重叠旧入口并精简 Schema 样板，tools/list 从 ~${toExactNumber(catalogStatsFull.approxTokens, 0).toLocaleString()} 压缩至 ~${toExactNumber(catalogStatsCompact.approxTokens, 0).toLocaleString()} Tokens；老工具名 tools/call 仍 100% 兼容。`
                         : '默认向 AI 隐藏重叠旧入口，节省约 55%~60% 每轮 System Prompt 工具目录 Token；老工具名 tools/call 仍 100% 兼容。'
                     }
                     checked={compactCatalog}
@@ -3192,24 +2392,18 @@ function McpPage({
                         <span style={{ left: '0%' }} className="absolute top-0">
                           {Math.round(minBudgetLimit / 1000)}k
                         </span>
-                        <span
-                          style={{ left: pctPos(12000) }}
-                          className="absolute top-0 -translate-x-1/2 text-[#0f766e] font-semibold"
-                        >
-                          12k↑
-                        </span>
-                        <span
-                          style={{ left: pctPos(24000) }}
-                          className="absolute top-0 -translate-x-1/2"
-                        >
-                          24k
-                        </span>
-                        <span
-                          style={{ left: pctPos(36000) }}
-                          className="absolute top-0 -translate-x-1/2"
-                        >
-                          36k
-                        </span>
+                        {sliderIntermediateTicks.map((tick) => (
+                          <span
+                            key={tick.val}
+                            style={{ left: pctPos(tick.val) }}
+                            className={cn(
+                              'absolute top-0 -translate-x-1/2',
+                              tick.highlight && 'text-[#0f766e] font-semibold',
+                            )}
+                          >
+                            {tick.label}
+                          </span>
+                        ))}
                         <span
                           style={{ left: '100%' }}
                           className="absolute top-0 -translate-x-full"
@@ -3336,7 +2530,8 @@ function McpPage({
                       ) : null}
                     </div>
                     <span className="text-xs mon-mono text-[#52687c]">
-                      范围 {MIN_AUDIT_RETENTION}~{MAX_AUDIT_RETENTION.toLocaleString()} 条
+                      范围 {MIN_AUDIT_RETENTION}~
+                      {MAX_AUDIT_RETENTION.toLocaleString()} 条
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -3381,7 +2576,7 @@ function McpPage({
                   id="guide"
                   label="AI 分析指引（MCP Instructions）"
                   badge={
-                    customStats.guideCustom
+                    customStats.draftGuideCustom
                       ? 'Prompt · 已自定义'
                       : 'Prompt · 系统默认'
                   }
@@ -3399,15 +2594,12 @@ function McpPage({
                       <Button
                         variant="outline"
                         size="xs"
-                        onClick={() => {
-                          setGuideDiffText(guide);
-                          setGuideDiffOpen(true);
-                        }}
+                        onClick={() => setGuideDiffOpen(true)}
                       >
                         <GitCompareArrows className="h-3.5 w-3.5" />
                         <span>对照默认 Diff</span>
                       </Button>
-                      {customStats.guideCustom && defaultGuide ? (
+                      {customStats.draftGuideCustom && defaultGuide ? (
                         <Button
                           variant="outline"
                           size="xs"
@@ -3596,6 +2788,12 @@ function McpPage({
                             const schemaObj = toolSchemaMap.get(name);
                             const paramCount = toolParamCountMap.get(name) || 0;
                             const isDisabled = disabledSet.has(name);
+                            const aliasTarget = LEGACY_TOOL_ALIASES[name] || '';
+                            const inheritedDisabled = Boolean(
+                              aliasTarget &&
+                                !isDisabled &&
+                                disabledSet.has(aliasTarget),
+                            );
                             const isHidden =
                               compactCatalog && hiddenToolSet.has(name);
                             const isCustom =
@@ -3618,14 +2816,32 @@ function McpPage({
                             const toolTok =
                               draftTokenStats.perToolTokens.get(name) ??
                               estimateTokens(displayDesc);
+
+                            let charsHint = '';
+                            if (
+                              preview &&
+                              typeof preview.compactChars === 'number' &&
+                              typeof preview.fullChars === 'number'
+                            ) {
+                              if (
+                                preview.compactChars === 0 &&
+                                (preview.legacy || hiddenToolSet.has(name))
+                              ) {
+                                charsHint = ` (隐藏 · 完整 ${preview.fullChars}字)`;
+                              } else if (preview.fullChars > preview.compactChars) {
+                                charsHint = ` (${preview.compactChars}/${preview.fullChars}字)`;
+                              }
+                            }
+
                             return (
                               <div
                                 key={name}
-                                onClick={() => openToolModal(name)}
+                                onClick={() => setEditingToolName(name)}
                                 className={cn(
                                   'px-4 py-3 hover:bg-[#f7fbfc] flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-colors',
-                                  (isHidden || isDisabled) && 'bg-[#fafcfd]',
-                                  isDisabled && 'opacity-75',
+                                  (isHidden || isDisabled || inheritedDisabled) &&
+                                    'bg-[#fafcfd]',
+                                  (isDisabled || inheritedDisabled) && 'opacity-75',
                                 )}
                               >
                                 <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -3648,7 +2864,7 @@ function McpPage({
                                       <code
                                         className={cn(
                                           'mon-mono text-xs font-bold',
-                                          isDisabled
+                                          isDisabled || inheritedDisabled
                                             ? 'line-through text-[#94a3b8]'
                                             : isHidden
                                               ? 'text-[#647b8f]'
@@ -3668,6 +2884,14 @@ function McpPage({
                                       {isDisabled ? (
                                         <span className="text-[11px] px-1.5 py-0.5 rounded border border-[#f5c6c4] bg-[#fef1f0] text-[#b91c1c] leading-none">
                                           已禁用 · 调用拦截
+                                        </span>
+                                      ) : null}
+                                      {inheritedDisabled ? (
+                                        <span
+                                          className="text-[11px] px-1.5 py-0.5 rounded border border-[#f5d08a] bg-[#fff7e0] text-[#9a5b00] leading-none"
+                                          title={`目标核心工具 ${aliasTarget} 已禁用，旧入口调用也会被拦截`}
+                                        >
+                                          继承禁用（{aliasTarget}）
                                         </span>
                                       ) : null}
                                       {isHidden ? (
@@ -3702,20 +2926,14 @@ function McpPage({
                                 <div className="flex items-center gap-2.5 shrink-0 pl-9 sm:pl-0">
                                   <span className="text-xs mon-mono text-[#647b8f] whitespace-nowrap">
                                     {paramCount > 0 ? `${paramCount} 参 · ` : ''}~
-                                    {toolTok} Tok
-                                    {preview &&
-                                    typeof preview.compactChars === 'number' &&
-                                    typeof preview.fullChars === 'number' &&
-                                    preview.fullChars > preview.compactChars
-                                      ? ` (${preview.compactChars}/${preview.fullChars}字)`
-                                      : ''}
+                                    {toolTok} Tok{charsHint}
                                   </span>
                                   <Button
                                     variant="outline"
                                     size="xs"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      openToolModal(name);
+                                      setEditingToolName(name);
                                     }}
                                   >
                                     <Pencil className="h-3 w-3" />
@@ -3776,7 +2994,7 @@ function McpPage({
                 </div>
               ) : null}
 
-              {/* Per-Tool Aggregate Diagnostic Board (rendered when auditByTool is provided by backend) */}
+              {/* Per-Tool Aggregate Diagnostic Board */}
               {auditByToolList.length > 0 ? (
                 <div className="rounded-[10px] border border-[#dce6ee] bg-white overflow-hidden">
                   <div className="px-4 py-2.5 bg-[#f4f7fa] border-b border-[#e2ebf1] flex flex-wrap items-center justify-between gap-2">
@@ -3792,7 +3010,7 @@ function McpPage({
                     {auditToolFilter ? (
                       <button
                         type="button"
-                        onClick={() => setAuditToolFilter('')}
+                        onClick={() => handleAuditToolFilterChange('')}
                         className="ui-btn px-2 py-0.5 rounded-full bg-[#e6f7f5] border border-[#bce8e2] text-[#0f766e] text-xs font-medium cursor-pointer"
                       >
                         已按 {auditToolFilter} 筛选 ×
@@ -3835,8 +3053,8 @@ function McpPage({
                             <tr
                               key={row.tool}
                               onClick={() =>
-                                setAuditToolFilter((cur) =>
-                                  cur === row.tool ? '' : row.tool,
+                                handleAuditToolFilterChange(
+                                  auditToolFilter === row.tool ? '' : row.tool,
                                 )
                               }
                               className={cn(
@@ -3939,7 +3157,7 @@ function McpPage({
                   <Segmented
                     aria-label="审计状态筛选"
                     value={auditFilter}
-                    onChange={setAuditFilter}
+                    onChange={handleAuditFilterChange}
                     options={[
                       { value: 'all', label: `全部 (${auditSummary.total})` },
                       { value: 'ok', label: `成功 (${auditSummary.okCount})` },
@@ -3984,19 +3202,7 @@ function McpPage({
                       variant="outline"
                       size="xs"
                       loading={busyKey === 'mcpAuditRefresh' || auditLoading}
-                      onClick={() =>
-                        runAction('mcpAuditRefresh', async () => {
-                          await Promise.all([
-                            onRefreshMcp
-                              ? onRefreshMcp({ includeSchemas: false })
-                              : Promise.resolve(),
-                            auditFetcher
-                              ? loadServerAudit()
-                              : Promise.resolve(),
-                          ]);
-                          setNotice?.('调用审计已刷新', 'success');
-                        })
-                      }
+                      onClick={handleManualRefreshAudit}
                     >
                       {busyKey === 'mcpAuditRefresh' || auditLoading ? null : (
                         <RefreshCw className="h-3.5 w-3.5" />
@@ -4049,7 +3255,11 @@ function McpPage({
                       : '请尝试切换状态筛选、清除工具名筛选或调整搜索关键词。'}
                   </p>
                   {auditSummary.total === 0 ? (
-                    <Button variant="primary" size="sm" onClick={openConnectModal}>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => setConnectOpen(true)}
+                    >
                       <Link2 className="h-3.5 w-3.5" />
                       <span>查看客户端接入配置</span>
                     </Button>
@@ -4251,7 +3461,7 @@ function McpPage({
                         aria-label="每页显示审计条数"
                         size="sm"
                         value={auditPageSize}
-                        onChange={(v) => setAuditPageSize(Number(v))}
+                        onChange={handleAuditPageSizeChange}
                         options={AUDIT_PAGE_SIZE_OPTIONS}
                       />
                       <div className="inline-flex items-center gap-1.5">
@@ -4331,1005 +3541,93 @@ function McpPage({
         </div>
       ) : null}
 
-      {/* MODAL 1: Client Onboarding (IDEA First) & Standard Streamable HTTP Probe */}
-      <ModalDialog
+      {/* Extracted Memoized Modals */}
+      <McpConnectModal
         open={connectOpen}
         onClose={closeConnectModal}
-        title="客户端接入配置与连通性自检"
-        titleIcon={<Link2 className="h-4 w-4 text-[#0f766e]" />}
-        size="lg"
-        footer={
-          <>
-            <Button variant="outline" size="sm" onClick={closeConnectModal}>
-              关闭
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              className={
-                copiedSnippet
-                  ? 'bg-[#059669] border-[#059669] hover:bg-[#047857]'
-                  : undefined
-              }
-              onClick={handleCopyConnectSnippet}
-            >
-              {copiedSnippet ? (
-                <Check className="h-3.5 w-3.5" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              <span>{copiedSnippet ? '已复制到剪贴板' : '复制当前配置'}</span>
-            </Button>
-          </>
-        }
-      >
-        {connectOpen ? (
-          <div className="space-y-4">
-            {!mcp.enabled ? (
-              <div className="rounded-[8px] border border-[#f5d08a] bg-[#fffbeb] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
-                <span>
-                  <strong>注意：</strong>MCP 服务当前已停用，客户端连接此地址将收到{' '}
-                  <code className="mon-mono">404 Disabled</code>。
-                </span>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  loading={busyKey === 'mcpToggle'}
-                  onClick={() =>
-                    runAction('mcpToggle', async () => {
-                      await onEditMcp({ enabled: true });
-                      setProbeResult(null);
-                      setNotice?.('MCP 服务已启用', 'success');
-                    })
-                  }
-                >
-                  立即启用服务
-                </Button>
-              </div>
-            ) : null}
+        url={url}
+        isLocalhostHost={isLocalhostHost}
+        enabled={Boolean(mcp.enabled)}
+        busyKey={busyKey}
+        runAction={runAction}
+        onEditMcp={onEditMcp}
+        setNotice={setNotice}
+      />
 
-            {isLocalhostHost ? (
-              <div className="rounded-[8px] border border-[#f4dca0] bg-[#fffbeb] px-3.5 py-2.5 flex items-start gap-2 text-xs text-[#92400e]">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-[#d97706] mt-0.5" />
-                <span>
-                  <strong>内网共享提醒：</strong>当前地址为本机回环（
-                  <code className="mon-mono">{window.location.hostname}</code>
-                  ），<strong>分享给同事的 IDEA 插件时请将地址替换为本机内网 IP</strong>
-                  （例如{' '}
-                  <code className="mon-mono">
-                    http://10.x.x.x:{window.location.port || '8080'}/mcp
-                  </code>
-                  ）。
-                </span>
-              </div>
-            ) : null}
-
-            <Segmented
-              aria-label="客户端类型"
-              value={connectTab}
-              onChange={(next) => {
-                setConnectTab(next);
-                setCopiedSnippet(false);
-              }}
-              options={[
-                { value: 'idea', label: 'JetBrains IDEA 插件（推荐）' },
-                { value: 'cursor', label: 'Cursor' },
-                { value: 'cline', label: 'Cline / Roo' },
-                { value: 'generic', label: '通用 MCP' },
-                { value: 'cli', label: '命令行探测' },
-              ]}
-            />
-
-            {connectTab === 'idea' ? (
-              <div className="rounded-[8px] border border-[#bce8e2] bg-[#eefaf8] px-3.5 py-2.5 text-xs text-[#0b5e58] leading-relaxed">
-                <strong>JetBrains IDEA（Streamable HTTP）接入步骤：</strong>
-                打开 <code className="mon-mono">Settings → Tools → AI Assistant / MCP Servers</code>
-                ，选择 <strong>Streamable HTTP</strong> 类型，填入下方 URL 或直接导入 JSON（支持免鉴权直连、
-                <code className="mon-mono">Mcp-Session-Id</code> 与长任务保活）。
-              </div>
-            ) : null}
-
-            {connectTab === 'cli' ? (
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs text-[#52687c]">
-                  选择本机终端语法（Windows 默认 PowerShell 5.1，避免 bash 反斜杠报错）：
-                </span>
-                <Segmented
-                  aria-label="命令行语法"
-                  size="sm"
-                  value={cliDialect}
-                  onChange={(v) => {
-                    setCliDialect(v);
-                    setCopiedSnippet(false);
-                  }}
-                  options={[
-                    { value: 'powershell', label: 'Windows PowerShell 5.1' },
-                    { value: 'curl', label: 'Linux / macOS curl' },
-                  ]}
-                />
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <FormField label="Server 名称" htmlFor="mcp-connect-name">
-                  <Input
-                    id="mcp-connect-name"
-                    size="sm"
-                    mono
-                    value={serverName}
-                    onChange={(e) => {
-                      setServerName(e.target.value);
-                      setCopiedSnippet(false);
-                    }}
-                  />
-                </FormField>
-                {connectTab === 'idea' ||
-                connectTab === 'cline' ||
-                connectTab === 'generic' ? (
-                  <FormField label="请求超时（秒）" htmlFor="mcp-connect-timeout">
-                    <NumberStepper
-                      id="mcp-connect-timeout"
-                      size="sm"
-                      min={5}
-                      max={300}
-                      step={5}
-                      suffix="秒"
-                      value={clientTimeout}
-                      onChange={(val) => {
-                        setClientTimeout(val);
-                        setCopiedSnippet(false);
-                      }}
-                      className="w-full"
-                    />
-                  </FormField>
-                ) : (
-                  <div className="flex items-end pb-1.5 text-xs text-[#647b8f]">
-                    粘贴至项目或用户目录的 .cursor/mcp.json
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="rounded-[8px] border border-[#cfdce6] overflow-hidden">
-              <div className="px-3 py-1.5 bg-[#eef3f7] border-b border-[#d5e0ea] flex items-center justify-between gap-2 text-xs text-[#4b6478]">
-                <span className="mon-mono font-semibold">
-                  {connectTab === 'cli'
-                    ? cliDialect === 'powershell'
-                      ? 'PowerShell 5.1 (Invoke-RestMethod)'
-                      : 'Bash / curl'
-                    : 'Streamable HTTP JSON'}
-                </span>
-                <span className="mon-mono truncate">{url}</span>
-              </div>
-              <pre className="!m-0 !rounded-none !bg-[#10283b] !text-[#e2f1f8] !p-3.5 text-xs overflow-x-auto leading-relaxed">
-                {connectSnippet}
-              </pre>
-            </div>
-
-            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-semibold text-[#132a3e]">
-                  标准 Streamable HTTP 握手自检（initialize → initialized → tools/list → ping）
-                </span>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={probing}
-                  className="border-[#006e68] text-[#006e68] hover:bg-[#e6f7f5]"
-                  onClick={handleRunProbe}
-                >
-                  {probing ? '探测中…' : '立即探测 /mcp'}
-                </Button>
-              </div>
-              {probeResult ? (
-                <div className="space-y-2">
-                  {Array.isArray(probeResult.steps) &&
-                  probeResult.steps.length > 0 ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                      {probeResult.steps.map((st) => (
-                        <div
-                          key={st.id}
-                          className={cn(
-                            'rounded-[6px] border px-2.5 py-1.5 text-xs flex items-center justify-between gap-2',
-                            st.ok
-                              ? st.warn
-                                ? 'border-[#f4dca0] bg-[#fffbeb] text-[#92400e]'
-                                : 'border-[#b7e6da] bg-[#eefaf7] text-[#0b6b5c]'
-                              : 'border-[#f5c6c4] bg-[#fef1f0] text-[#b91c1c]',
-                          )}
-                        >
-                          <div className="min-w-0 truncate">
-                            <strong className="mon-mono">
-                              {st.ok ? '✓' : '✕'} {st.label}
-                            </strong>
-                            {st.detail ? (
-                              <span className="ml-1.5 opacity-90">
-                                {st.detail}
-                              </span>
-                            ) : null}
-                          </div>
-                          <span className="mon-mono shrink-0 opacity-80">
-                            {st.ms}ms
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                  {probeResult.ok === true ? (
-                    <div className="rounded-[7px] border border-[#b7e6da] bg-[#e6f7f2] px-3 py-2 text-xs text-[#0b6b5c] flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        <strong>✓ 握手成功</strong> · 协议{' '}
-                        <code className="mon-mono">{probeResult.protocol}</code>
-                        {probeResult.serverVersion
-                          ? ` · v${probeResult.serverVersion}`
-                          : ''}{' '}
-                        · 暴露 <strong>{probeResult.exposed}</strong> 项工具（
-                        {probeResult.chars.toLocaleString()} 字符 / ~
-                        {probeResult.tokens.toLocaleString()} Tokens）
-                        {typeof probeResult.pingMs === 'number'
-                          ? ` · ping ${probeResult.pingMs}ms`
-                          : ''}
-                      </span>
-                      <span className="mon-mono font-semibold">
-                        总计 {probeResult.ms} ms
-                      </span>
-                    </div>
-                  ) : probeResult.ok === false ? (
-                    <div className="rounded-[7px] border border-[#f5c6c4] bg-[#fef1f0] px-3 py-2 text-xs text-[#b91c1c]">
-                      <strong>✕ 探测失败</strong>（{probeResult.ms} ms）：
-                      {probeResult.error}
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <p className="text-xs text-[#647b8f] m-0">
-                  点击“立即探测 /mcp”执行标准 Streamable HTTP 三步握手与 ping（10s 超时护栏），自动校验{' '}
-                  <code className="mon-mono">Content-Type</code>、
-                  <code className="mon-mono">MCP-Protocol-Version</code> 与工具目录 BPE Token 体积。
-                </p>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
-
-      {/* MODAL 3: Granular Reset Default Config */}
-      <ModalDialog
+      <McpResetModal
         open={resetOpen}
-        onClose={() => setResetOpen(false)}
-        title="恢复 MCP 默认配置"
-        titleIcon={<RotateCcw className="h-4 w-4 text-[#d97706]" />}
-        size="md"
-        fullscreenable={false}
-        footer={
-          <>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setResetOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={resetSelCount === 0}
-              loading={busyKey === 'resetRules'}
-              className="bg-[#d97706] border-[#d97706] hover:bg-[#b45309] hover:border-[#b45309] text-white"
-              onClick={handleConfirmReset}
-            >
-              确认恢复选中项 ({resetSelCount})
-            </Button>
-          </>
+        onClose={closeResetModal}
+        customStats={customStats}
+        ruleKeysCount={ruleKeys.length}
+        defaultCompactLabel={defaultCompactLabel}
+        defaultBudget={defaultBudget}
+        defaultMetaCacheTtl={defaultMetaCacheTtl}
+        defaultAuditRetention={defaultAuditRetention}
+        resetGuideChk={resetGuideChk}
+        setResetGuideChk={setResetGuideChk}
+        resetRulesChk={resetRulesChk}
+        setResetRulesChk={setResetRulesChk}
+        resetPolicyChk={resetPolicyChk}
+        setResetPolicyChk={setResetPolicyChk}
+        busyKey={busyKey}
+        onConfirmReset={handleConfirmReset}
+      />
+
+      <McpToolEditorModal
+        toolName={editingToolName}
+        initialDesc={editingToolName ? rules[editingToolName] || '' : ''}
+        initialEnabled={
+          editingToolName ? !disabledSet.has(editingToolName) : true
         }
-      >
-        {resetOpen ? (
-          <div className="space-y-3">
-            <p className="text-xs text-[#4f667a] m-0 leading-relaxed">
-              请勾选需要恢复为系统默认值的配置范围（未勾选的项保持不变，避免误重置响应预算、缓存 TTL 或工具开关）：
-            </p>
-
-            {[
-              {
-                id: 'reset-guide',
-                checked: resetGuideChk,
-                setChecked: setResetGuideChk,
-                disabled: customStats.hasDefaults && !customStats.guideCustom,
-                title: 'AI 分析指引（Instructions）',
-                sub:
-                  !customStats.hasDefaults || customStats.guideCustom
-                    ? '将重置自定义的 128k 工作流指引文本为系统默认'
-                    : '当前已是系统默认内容',
-                tag:
-                  !customStats.hasDefaults || customStats.guideCustom
-                    ? '已自定义'
-                    : '已是默认',
-              },
-              {
-                id: 'reset-rules',
-                checked: resetRulesChk,
-                setChecked: setResetRulesChk,
-                disabled:
-                  customStats.hasDefaults && customStats.customTools.length === 0,
-                title: `工具调用说明（${ruleKeys.length} 项）`,
-                sub:
-                  customStats.customTools.length > 0
-                    ? `受影响工具：${customStats.customTools.join('、')}`
-                    : !customStats.hasDefaults
-                      ? '将重置所有 MCP 工具调用说明为系统默认'
-                      : '全部工具说明均已是系统默认值',
-                tag:
-                  customStats.customTools.length > 0
-                    ? `${customStats.customTools.length} 项已自定义`
-                    : !customStats.hasDefaults
-                      ? '可重置'
-                      : '已是默认',
-              },
-              {
-                id: 'reset-policy',
-                checked: resetPolicyChk,
-                setChecked: setResetPolicyChk,
-                disabled: !customStats.policyCustom,
-                title: '运行策略（精简目录 / 响应预算 / 缓存 TTL / 审计条数 / 禁用开关）',
-                sub: customStats.policyCustom
-                  ? `将重置为「${defaultCompactLabel} / ${defaultBudget.toLocaleString()} 字符 / TTL ${DEFAULT_CACHE_TTL}s / 保留 ${DEFAULT_AUDIT_RETENTION} 条 / 全部启用」`
-                  : `当前已是默认策略（${defaultCompactLabel} / ${defaultBudget.toLocaleString()} 字符）`,
-                tag: customStats.policyCustom ? '已修改' : '已是默认',
-              },
-            ].map((item) => (
-              <div
-                key={item.id}
-                onClick={() => {
-                  if (!item.disabled) item.setChecked(!item.checked);
-                }}
-                className={cn(
-                  'flex items-start gap-3 p-3 rounded-[8px] border transition-colors',
-                  item.disabled
-                    ? 'border-[#e2ebf1] bg-[#f8fafc] opacity-60 cursor-not-allowed'
-                    : item.checked
-                      ? 'border-[#f59e0b] bg-[#fffbeb] cursor-pointer'
-                      : 'border-[#dce6ee] bg-white hover:bg-[#f8fafc] cursor-pointer',
-                )}
-              >
-                <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
-                  <Checkbox
-                    id={item.id}
-                    checked={item.checked}
-                    disabled={item.disabled}
-                    onCheckedChange={item.setChecked}
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-xs font-semibold text-[#132a3e]">
-                      {item.title}
-                    </span>
-                    <span
-                      className={cn(
-                        'text-[11px] px-1.5 py-0.5 rounded font-medium',
-                        item.disabled
-                          ? 'bg-[#eef4f7] text-[#647b8f]'
-                          : 'bg-[#fef3c7] text-[#92400e]',
-                      )}
-                    >
-                      {item.tag}
-                    </span>
-                  </div>
-                  <div className="text-xs text-[#52687c] mt-0.5 leading-relaxed break-words">
-                    {item.sub}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </ModalDialog>
-
-      {/* MODAL 4: Single Tool Detail, Description Editor & AI-Effective/Full Schema */}
-      <ModalDialog
-        open={Boolean(editingToolName)}
-        onClose={() => setEditingToolName('')}
-        title={
-          editingToolName ? `工具详情与说明 · ${editingToolName}` : '工具详情'
+        defaultDesc={editingToolName ? defaultRules[editingToolName] ?? '' : ''}
+        compactCatalog={compactCatalog}
+        isHidden={
+          Boolean(editingToolName) &&
+          compactCatalog &&
+          hiddenToolSet.has(editingToolName)
         }
-        titleIcon={<Wrench className="h-4 w-4 text-[#0f766e]" />}
-        size="lg"
-        footer={
-          <>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setEditingToolName('')}
-            >
-              取消
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="border-[#006e68] text-[#006e68] hover:bg-[#e6f7f5]"
-              onClick={handleApplyToolToDraft}
-            >
-              应用到草稿
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              loading={busyKey === 'mcpSaveSingleTool'}
-              onClick={handleSaveSingleToolNow}
-            >
-              {busyKey === 'mcpSaveSingleTool' ? null : (
-                <Save className="h-3.5 w-3.5" />
-              )}
-              <span>应用并立即保存</span>
-            </Button>
-          </>
+        inheritedDisabledTarget={editingInheritedDisabledTarget}
+        schemaObj={editingToolName ? toolSchemaMap.get(editingToolName) : null}
+        previewObj={
+          editingToolName
+            ? effectiveCatalogPreview?.[editingToolName] || null
+            : null
         }
-      >
-        {editingToolName ? (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2 flex-wrap">
-                <code className="mon-mono text-sm font-bold text-[#132a3e] bg-[#eef4f7] px-2.5 py-1 rounded">
-                  {editingToolName}
-                </code>
-                {editingSafety ? (
-                  <span
-                    className={cn(
-                      'text-xs px-2 py-0.5 rounded border',
-                      editingSafety.cls,
-                    )}
-                  >
-                    {editingSafety.label}
-                  </span>
-                ) : null}
-                {editingDisabled ? (
-                  <span className="text-xs px-2 py-0.5 rounded border border-[#f5c6c4] bg-[#fef1f0] text-[#b91c1c]">
-                    已禁用（调用拦截）
-                  </span>
-                ) : editingHidden ? (
-                  <span className="text-xs px-2 py-0.5 rounded border border-[#d8e3ec] bg-[#f1f5f9] text-[#475569]">
-                    Smart-Compact 隐藏（tools/call 仍兼容）
-                  </span>
-                ) : (
-                  <span className="text-xs px-2 py-0.5 rounded border border-[#bce8e2] bg-[#eefaf8] text-[#0f766e]">
-                    当前对 AI 暴露
-                  </span>
-                )}
-              </div>
-              <div className="inline-flex items-center gap-2">
-                <Switch
-                  id="mcp-modal-tool-enable"
-                  size="sm"
-                  checked={!editingDisabled}
-                  onCheckedChange={(checked) =>
-                    handleToggleToolEnabled(editingToolName, checked)
-                  }
-                />
-                <label
-                  htmlFor="mcp-modal-tool-enable"
-                  className="m-0 text-xs text-[#355469] cursor-pointer"
-                >
-                  {editingDisabled ? '已禁用' : '已启用'}
-                </label>
-              </div>
-            </div>
+        effectiveParams={
+          editingToolName
+            ? toolParamsEffectiveMap.get(editingToolName) || EMPTY_ARRAY
+            : EMPTY_ARRAY
+        }
+        fullParams={
+          editingToolName
+            ? toolParamsFullMap.get(editingToolName) || EMPTY_ARRAY
+            : EMPTY_ARRAY
+        }
+        busyKey={busyKey}
+        onClose={closeToolModal}
+        onApplyToDraft={handleApplyToolToDraft}
+        onSaveNow={handleSaveSingleToolNow}
+      />
 
-            {compactCatalog ? (
-              <div className="rounded-[8px] border border-[#bce8e2] bg-[#eefaf8] px-3 py-2 text-xs text-[#0b5e58] flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  当前 Smart-Compact 模式发送的精简契约
-                  {editingPreviewObj &&
-                  typeof editingPreviewObj.compactChars === 'number' &&
-                  typeof editingPreviewObj.fullChars === 'number'
-                    ? `（精简 ${editingPreviewObj.compactChars} 字 vs 完整 ${editingPreviewObj.fullChars} 字）`
-                    : ''}
-                </span>
-                <Segmented
-                  aria-label="弹窗 Schema 视图切换"
-                  size="sm"
-                  value={modalSchemaView}
-                  onChange={setModalSchemaView}
-                  options={[
-                    { value: 'effective', label: 'AI 实际所见' },
-                    { value: 'full', label: '完整 Schema' },
-                  ]}
-                />
-              </div>
-            ) : null}
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <label
-                  htmlFor="mcp-modal-tool-desc"
-                  className="m-0 text-xs font-semibold text-[#132a3e]"
-                >
-                  工具调用说明（暴露给 AI 的 description）
-                </label>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs mon-mono text-[#52687c]">
-                    {editingToolText.length} 字符 · ~
-                    {estimateTokens(editingToolText)} Tokens
-                  </span>
-                  {editingDefaultDesc && editingToolText !== editingDefaultDesc ? (
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      className="border-[#f4dca0] bg-[#fffbeb] text-[#9a5b00] hover:bg-[#fef3c7]"
-                      onClick={() => setEditingToolText(editingDefaultDesc)}
-                    >
-                      恢复此项默认
-                    </Button>
-                  ) : editingDefaultDesc ? (
-                    <span className="text-xs text-[#0b6b5c]">与默认一致</span>
-                  ) : null}
-                </div>
-              </div>
-              <Textarea
-                id="mcp-modal-tool-desc"
-                rows={4}
-                value={editingToolText}
-                onChange={(e) => setEditingToolText(e.target.value)}
-              />
-              {compactCatalog &&
-              editingPreviewObj?.description &&
-              editingPreviewObj.description !== editingToolText ? (
-                <div className="rounded-[7px] border border-[#bce8e2] bg-[#f4fbfa] px-3 py-2 text-xs text-[#0b5e58] leading-relaxed">
-                  <strong>Smart-Compact 实际发送描述：</strong>
-                  <span className="mon-mono">{editingPreviewObj.description}</span>
-                </div>
-              ) : null}
-              {editingDefaultDesc && editingToolText !== editingDefaultDesc ? (
-                <div className="rounded-[7px] border border-[#dce6ee] bg-[#f8fafc] px-3 py-2 text-xs text-[#52687c] leading-relaxed">
-                  <strong className="text-[#355469]">系统默认说明：</strong>
-                  <span className="mon-mono">{editingDefaultDesc}</span>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#132a3e]">
-                  入参 Schema 速览（
-                  {modalSchemaView === 'effective' && compactCatalog
-                    ? 'AI 实际所见 · Smart-Compact'
-                    : '完整 Schema'}
-                  ）
-                </span>
-                <span className="text-xs mon-mono text-[#647b8f]">
-                  {editingParams.length} 个参数
-                </span>
-              </div>
-              {editingParams.length > 0 ? (
-                <div className="table-wrap !max-h-[260px]">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>参数名</th>
-                        <th>类型</th>
-                        <th>必填</th>
-                        <th>约束与说明</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {editingParams.map((p) => (
-                        <tr key={p.name}>
-                          <td className="mon-mono font-semibold text-[#132a3e] whitespace-nowrap">
-                            {p.name}
-                          </td>
-                          <td className="mon-mono text-xs text-[#0f766e]">
-                            {p.type}
-                          </td>
-                          <td className="whitespace-nowrap">
-                            {p.required ? (
-                              <span className="badge fail">必填</span>
-                            ) : (
-                              <span className="text-xs text-[#647b8f]">可选</span>
-                            )}
-                          </td>
-                          <td className="text-xs text-[#4b6478]">
-                            {p.desc || '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="rounded-[8px] border border-dashed border-[#cbd7e2] py-5 text-center text-xs text-[#647b8f]">
-                  该工具无入参或未返回 Schema。
-                </div>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
-
-      {/* MODAL 5: AI Guide Diff vs System Default */}
-      <ModalDialog
+      <McpGuideDiffModal
         open={guideDiffOpen}
-        onClose={() => setGuideDiffOpen(false)}
-        title="AI 分析指引 · 与系统默认对照"
-        titleIcon={<GitCompareArrows className="h-4 w-4 text-[#0f766e]" />}
-        size="xl"
-        footer={
-          <>
-            {defaultGuide && guideDiffText !== defaultGuide ? (
-              <Button
-                variant="outline"
-                size="sm"
-                className="border-[#f4dca0] bg-[#fffbeb] text-[#9a5b00] hover:bg-[#fef3c7]"
-                onClick={() => setGuideDiffText(defaultGuide)}
-              >
-                还原为默认
-              </Button>
-            ) : null}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setGuideDiffOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setGuide(guideDiffText);
-                setGuideDiffOpen(false);
-                setNotice?.('已更新 AI 分析指引草稿', 'info');
-              }}
-            >
-              应用到草稿
-            </Button>
-          </>
-        }
-      >
-        {guideDiffOpen ? (
-          <div className="space-y-4">
-            <DiffBox
-              left={defaultGuide || savedGuide}
-              right={deferredGuideDiffText}
-              leftTitle="系统默认指引"
-              rightTitle="当前编辑指引"
-              leftMeta={`${(defaultGuide || savedGuide).length} 字 · ~${estimateTokens(defaultGuide || savedGuide)} Tok`}
-              rightMeta={`${guideDiffText.length} 字 · ~${estimateTokens(guideDiffText)} Tok`}
-              defaultWrap
-            />
-            <CodeTextarea
-              id="mcp-guide-diff-editor"
-              label="在此直接编辑当前指引（上方 Diff 实时同步）"
-              badge={`${guideDiffText.length} 字符 · ~${estimateTokens(guideDiffText)} Tokens`}
-              minHeight={110}
-              value={guideDiffText}
-              onChange={(e) => setGuideDiffText(e.target.value)}
-            />
-          </div>
-        ) : null}
-      </ModalDialog>
+        onClose={closeGuideDiffModal}
+        defaultGuide={defaultGuide}
+        savedGuide={savedGuide}
+        initialGuide={guide}
+        onApply={handleApplyGuideDiff}
+      />
 
-      {/* MODAL 6: Capabilities & Safety Guardrails */}
-      <ModalDialog
-        open={infoOpen}
-        onClose={() => setInfoOpen(false)}
-        title="MCP 能力全景与安全护栏说明"
-        titleIcon={<ShieldCheck className="h-4 w-4 text-[#0f766e]" />}
-        size="md"
-        fullscreenable={false}
-        footer={
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => setInfoOpen(false)}
-          >
-            知道了
-          </Button>
-        }
-      >
-        {infoOpen ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
-                <div className="text-xs font-bold text-[#0f766e]">
-                  ① 128k Smart-Compact 与 BPE 预算护栏
-                </div>
-                <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
-                  精简收口核心工具目录 + 四级语义裁剪与结构化兜底骨架 + 按需{' '}
-                  <code className="mon-mono">resources/*</code> 与{' '}
-                  <code className="mon-mono">prompts/*</code>（0 常驻 Token 税）。
-                </p>
-              </div>
-              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
-                <div className="text-xs font-bold text-[#0f766e]">
-                  ② Streamable HTTP 与并发诊断闭环
-                </div>
-                <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
-                  原生适配 JetBrains IDEA 插件与 Cursor/Cline，支持{' '}
-                  <code className="mon-mono">Mcp-Session-Id</code>、
-                  <code className="mon-mono">notifications/cancelled</code> 真取消、
-                  <code className="mon-mono">render_and_explain_sql</code> 诊断与根因聚类。
-                </p>
-              </div>
-              <div className="rounded-[8px] border border-[#f4dca0] bg-[#fffbeb] p-3.5 space-y-1.5">
-                <div className="text-xs font-bold text-[#9a5b00]">
-                  ③ DML 回滚实测 · 0 提交红线
-                </div>
-                <p className="text-xs text-[#784910] m-0 leading-relaxed">
-                  <code className="mon-mono">run_dml_rollback</code>{' '}
-                  强制回滚并强校验 WHERE + 自动主键推断，绝不写入业务库；正式写入仅允许{' '}
-                  <code className="mon-mono">create_dml_task</code> 转交网页审核。
-                </p>
-              </div>
-              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3.5 space-y-1.5">
-                <div className="text-xs font-bold text-[#0f766e]">
-                  ④ 纯内网直连与独立审计可观测
-                </div>
-                <p className="text-xs text-[#4b6478] m-0 leading-relaxed">
-                  免鉴权无业务脱敏直连（报错自动脱敏 JDBC 凭据），调用明细落入独立{' '}
-                  <code className="mon-mono">mcp_audit_log</code> 表并区分软失败与异常。
-                </p>
-              </div>
-            </div>
+      <McpInfoModal open={infoOpen} onClose={closeInfoModal} />
 
-            <div className="rounded-[8px] border border-[#d5e2ea] bg-white p-3.5 space-y-2">
-              <div className="text-xs font-bold text-[#132a3e]">
-                推荐 4 步 AI 协同工作流
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                  <strong className="text-[#0f766e] block mb-0.5">
-                    1. 扫改与任务编排
-                  </strong>
-                  <span className="mon-mono text-[#4b6478]">
-                    list_services → scan_sql_changes / manage_task
-                  </span>
-                </div>
-                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                  <strong className="text-[#0f766e] block mb-0.5">
-                    2. 聚类归因与详情
-                  </strong>
-                  <span className="mon-mono text-[#4b6478]">
-                    analyze_failed_cases → get_case_detail → render_and_explain_sql
-                  </span>
-                </div>
-                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                  <strong className="text-[#0f766e] block mb-0.5">
-                    3. 并发比对与沙箱回写
-                  </strong>
-                  <span className="mon-mono text-[#4b6478]">
-                    run_select_tests / compare_ad_hoc_sql / start_batch_task
-                  </span>
-                </div>
-                <div className="p-2.5 rounded bg-[#f4f7fa] border border-[#e2ebf1]">
-                  <strong className="text-[#0f766e] block mb-0.5">
-                    4. DML 回滚实测与审核
-                  </strong>
-                  <span className="mon-mono text-[#4b6478]">
-                    run_dml_rollback → create_dml_task
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
-
-      {/* MODAL 7: Single Audit Call Diagnosis Detail */}
-      <ModalDialog
-        open={Boolean(selectedAudit)}
-        onClose={() => setSelectedAudit(null)}
-        title={
-          selectedAudit ? `调用诊断详情 · ${selectedAudit.tool}` : '调用诊断详情'
-        }
-        titleIcon={<Activity className="h-4 w-4 text-[#0f766e]" />}
-        size="md"
-        fullscreenable={false}
-        footer={
-          <>
-            {selectedAudit?.truncated && nextSavedBudgetStep ? (
-              <Button
-                variant="outline"
-                size="sm"
-                loading={busyKey === 'mcpBumpBudget'}
-                className="border-[#f4dca0] bg-[#fffbeb] text-[#9a5b00] hover:bg-[#fef3c7]"
-                onClick={handleBumpBudgetFromAudit}
-              >
-                一键调大预算至 {nextSavedBudgetStep.toLocaleString()}
-              </Button>
-            ) : null}
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => setSelectedAudit(null)}
-            >
-              关闭
-            </Button>
-          </>
-        }
-      >
-        {selectedAudit ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-              <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
-                <div className="text-[#647b8f]">状态</div>
-                <div
-                  className={cn(
-                    'mt-1 font-bold',
-                    selectedAuditStatus === 'ok'
-                      ? 'text-[#0b6b5c]'
-                      : selectedAuditStatus === 'soft_fail'
-                        ? 'text-[#b45309]'
-                        : 'text-[#b91c1c]',
-                  )}
-                >
-                  {selectedAuditStatus === 'ok'
-                    ? '调用成功'
-                    : selectedAuditStatus === 'soft_fail'
-                      ? '业务软失败'
-                      : '调用失败'}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
-                <div className="text-[#647b8f]">耗时</div>
-                <div className="mt-1 mon-mono font-bold text-[#132a3e]">
-                  {Number.isFinite(selectedAuditMs)
-                    ? `${selectedAuditMs} ms`
-                    : '—'}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
-                <div className="text-[#647b8f]">响应体积 / Token</div>
-                <div className="mt-1 mon-mono font-bold text-[#132a3e]">
-                  {Number.isFinite(selectedAuditRespChars)
-                    ? `${selectedAuditRespChars.toLocaleString()} 字`
-                    : '—'}
-                  {Number.isFinite(selectedAuditApproxTokens)
-                    ? ` / ~${selectedAuditApproxTokens.toLocaleString()} Tok`
-                    : ''}
-                </div>
-              </div>
-              <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
-                <div className="text-[#647b8f]">触发时间</div>
-                <div className="mt-1 mon-mono font-medium text-[#132a3e]">
-                  {String(selectedAudit.time || '').slice(11) ||
-                    selectedAudit.time ||
-                    '—'}
-                </div>
-              </div>
-            </div>
-
-            {Number.isFinite(selectedAuditRespChars) ? (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
-                  <span className="text-[#4b6478]">
-                    响应预算占用（{selectedAuditBudgetLabel}）
-                  </span>
-                  <span
-                    className={cn(
-                      'mon-mono font-semibold',
-                      selectedAudit.fallbackUsed
-                        ? 'text-[#b91c1c]'
-                        : selectedAudit.truncated
-                          ? 'text-[#b45309]'
-                          : 'text-[#0f766e]',
-                    )}
-                  >
-                    {Math.min(
-                      100,
-                      Math.round(
-                        (selectedAuditRespChars /
-                          Math.max(1, selectedAuditBudgetCap)) *
-                          100,
-                      ),
-                    )}
-                    %
-                    {selectedAudit.truncated
-                      ? Number.isFinite(selectedAuditRawChars)
-                        ? `（原始 ${selectedAuditRawChars.toLocaleString()} 字，已自动截断）`
-                        : '（触发自动截断）'
-                      : ''}
-                  </span>
-                </div>
-                <div className="h-2 rounded-full bg-[#e2ebf1] overflow-hidden">
-                  <div
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.round(
-                          (selectedAuditRespChars /
-                            Math.max(1, selectedAuditBudgetCap)) *
-                            100,
-                        ),
-                      )}%`,
-                    }}
-                    className={cn(
-                      'h-full rounded-full',
-                      selectedAudit.fallbackUsed
-                        ? 'bg-[#dc2626]'
-                        : selectedAudit.truncated
-                          ? 'bg-[#d97706]'
-                          : 'bg-[#0f766e]',
-                    )}
-                  />
-                </div>
-              </div>
-            ) : null}
-
-            {selectedAudit.argsSummary ? (
-              <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3 text-xs text-[#355469] space-y-1">
-                <div className="font-bold text-[#132a3e]">参数摘要</div>
-                <pre className="!m-0 !p-0 !bg-transparent !text-[#355469] whitespace-pre-wrap break-all text-xs mon-mono">
-                  {selectedAudit.argsSummary}
-                </pre>
-              </div>
-            ) : null}
-
-            {selectedAudit.error || selectedAudit.errorCode ? (
-              <div className="rounded-[8px] border border-[#f5c6c4] bg-[#fef1f0] p-3 text-xs text-[#b91c1c] space-y-1">
-                <div className="font-bold flex items-center gap-2 flex-wrap">
-                  <span>错误诊断摘要</span>
-                  {selectedAudit.errorCode ? (
-                    <code className="mon-mono px-1.5 py-0.5 rounded bg-white border border-[#f5c6c4]">
-                      {selectedAudit.errorCode}
-                    </code>
-                  ) : null}
-                  {selectedAudit.errorCategory ? (
-                    <span className="px-1.5 py-0.5 rounded bg-white border border-[#f5c6c4] text-[#991b1b]">
-                      {selectedAudit.errorCategory}
-                    </span>
-                  ) : null}
-                </div>
-                {selectedAudit.error ? (
-                  <pre className="!m-0 !p-0 !bg-transparent !text-[#b91c1c] whitespace-pre-wrap break-all text-xs">
-                    {selectedAudit.error}
-                  </pre>
-                ) : null}
-              </div>
-            ) : null}
-
-            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3 text-xs text-[#355469] leading-relaxed space-y-1">
-              <div>
-                <strong className="text-[#132a3e]">完整时间：</strong>
-                <span className="mon-mono">{selectedAudit.time || '—'}</span>
-                {selectedAudit.clientIp ? (
-                  <>
-                    {' · '}
-                    <strong className="text-[#132a3e]">来源 IP：</strong>
-                    <span className="mon-mono">{selectedAudit.clientIp}</span>
-                  </>
-                ) : null}
-                {selectedAudit.protocolVersion ? (
-                  <>
-                    {' · '}
-                    <strong className="text-[#132a3e]">协议：</strong>
-                    <span className="mon-mono">
-                      {selectedAudit.protocolVersion}
-                    </span>
-                  </>
-                ) : null}
-              </div>
-              <div>
-                <strong className="text-[#132a3e]">预算裁剪：</strong>
-                {selectedAudit.fallbackUsed
-                  ? '已触发 Tier 4 紧凑骨架兜底降级（原始结果大幅超出字符预算），建议按分页或过滤条件缩小查询范围，或阶梯调大响应字符预算。'
-                  : selectedAudit.truncated
-                    ? `已触发 128k 单次字符预算护栏裁剪${
-                        selectedAuditOmittedItems > 0
-                          ? `（省略 ${selectedAuditOmittedItems} 条明细）`
-                          : ''
-                      }；可按返回中的 resumeHint 续读或阶梯调大预算。`
-                    : '未触发截断，结果已完整返回给 AI 客户端。'}
-              </div>
-              {selectedAudit.cacheHit ? (
-                <div>
-                  <strong className="text-[#132a3e]">元数据缓存：</strong>
-                  <span className="text-[#0b6b5c] font-semibold">
-                    本次调用命中进程级表元数据缓存
-                  </span>
-                </div>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-      </ModalDialog>
+      <McpAuditDetailModal
+        selectedAudit={selectedAudit}
+        onClose={closeAuditDetailModal}
+        savedBudget={savedBudget}
+        nextSavedBudgetStep={nextSavedBudgetStep}
+        busyKey={busyKey}
+        onBumpBudget={handleBumpBudgetFromAudit}
+      />
     </div>
   );
 }

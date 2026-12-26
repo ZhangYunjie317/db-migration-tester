@@ -422,11 +422,12 @@ class McpSanitizerAndProtocolTest {
     JsonObject argsItems = obj(obj(queryProps, "args"), "items");
     assertFalse(argsItems.has("type"), "args.items must use anyOf rather than array-typed type");
     JsonArray argAnyOf = arr(argsItems, "anyOf");
-    assertEquals(4, argAnyOf.size());
+    assertEquals(5, argAnyOf.size());
     assertTrue(argAnyOf.toString().contains("\"string\""));
     assertTrue(argAnyOf.toString().contains("\"number\""));
     assertTrue(argAnyOf.toString().contains("\"boolean\""));
     assertTrue(argAnyOf.toString().contains("\"null\""));
+    assertTrue(argAnyOf.toString().contains("\"object\""));
     assertEquals("[\"sql\"]", arr(querySchema, "required").toString());
 
     // Switch compactCatalog=false -> all 26 tools exposed & Smart-Compact saves >=35% chars/tokens vs full
@@ -508,7 +509,7 @@ class McpSanitizerAndProtocolTest {
     ResponseEntity<byte[]> getResp =
         service.handleMcp(new MockHttpServletRequest("GET", "/mcp"), "");
     assertEquals(HttpStatus.METHOD_NOT_ALLOWED, getResp.getStatusCode());
-    assertEquals("POST, DELETE", getResp.getHeaders().getFirst(HttpHeaders.ALLOW));
+    assertEquals("POST, DELETE, OPTIONS", getResp.getHeaders().getFirst(HttpHeaders.ALLOW));
 
     ResponseEntity<byte[]> delResp =
         service.handleMcp(new MockHttpServletRequest("DELETE", "/mcp"), "");
@@ -1473,6 +1474,7 @@ class McpSanitizerAndProtocolTest {
       verify(fx.stateService, never()).updateCaseParams(any(), any());
 
       // 3. validate_test_parameters (single) with stale expectedVersion rejects before DB connect
+      org.mockito.Mockito.clearInvocations(fx.jdbcManager);
       JsonObject valErr =
           callToolExpectError(
               fx.service,
@@ -1610,19 +1612,12 @@ class McpSanitizerAndProtocolTest {
     assertTrue(rendered.contains("[Oracle] SELECT * FROM ora_tbl"), "Got: " + rendered);
     assertTrue(rendered.contains("[GaussDB] SELECT * FROM gau_tbl"), "Got: " + rendered);
 
-    // 4. JSON-RPC 2.0 strictness: jsonrpc="2.0" required, and id=null preserved on success
+    // 4. JSON-RPC 2.0 / MCP strictness: jsonrpc="2.0" required, and id=null rejected as -32600
     ServiceFixture fx = createFixture(true);
     try {
       assertJsonRpcError(fx.service, "{\"id\":1,\"method\":\"ping\"}", -32600);
       assertJsonRpcError(fx.service, "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}", -32600);
-
-      MockHttpServletRequest req = new MockHttpServletRequest("POST", "/mcp");
-      ResponseEntity<byte[]> nullIdResp =
-          fx.service.handleMcp(req, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}");
-      assertEquals(HttpStatus.OK, nullIdResp.getStatusCode());
-      String rawJson = new String(nullIdResp.getBody(), StandardCharsets.UTF_8);
-      assertTrue(rawJson.contains("\"id\":null"), "Success response must preserve id:null: " + rawJson);
-      assertTrue(rawJson.contains("\"result\":{}"), "Got: " + rawJson);
+      assertJsonRpcError(fx.service, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", -32600);
     } finally {
       fx.service.shutdown();
     }

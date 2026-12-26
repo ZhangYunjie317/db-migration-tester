@@ -36,13 +36,16 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -108,6 +111,11 @@ public class McpBridgeService {
   private static final long SELECT_EXEC_DEADLINE_SECONDS = 45L;
   private static final long EXEC_DEADLINE_SECONDS = 48L;
   private static final long SAMPLE_DEADLINE_SECONDS = 48L;
+  private static final long CONNECT_PAIR_TIMEOUT_SECONDS = 30L;
+  private static final long SESSION_TTL_MS = TimeUnit.HOURS.toMillis(24L);
+  private static final int MAX_TRACKED_SESSIONS = 4096;
+  private static final int MAX_EXPORTED_REPORT_FILES = 50;
+  private static final long MAX_EXPORTED_REPORT_AGE_MS = TimeUnit.HOURS.toMillis(24L);
   private static final long SSE_TIMEOUT_MS = 180_000L;
   private static final long SSE_KEEPALIVE_INTERVAL_SECONDS = 12L;
   private static final int MAX_DIFF_SAMPLES = 5;
@@ -142,6 +150,20 @@ public class McpBridgeService {
         "strictColumnNames"
       };
 
+  private static final String[] RECORD_COPY_KEYS =
+      new String[] {
+        "batch",
+        "service",
+        "retryOf",
+        "before",
+        "after",
+        "path",
+        "params",
+        "source",
+        "target",
+        "variant"
+      };
+
   private final MigrationProperties migrationProperties;
   private final McpConfigMapper mcpConfigMapper;
   private final McpAuditLogMapper mcpAuditLogMapper;
@@ -158,6 +180,8 @@ public class McpBridgeService {
   private final McpProbe mcpProbe;
   private final McpAuditManager auditManager;
 
+  private final ThreadPoolExecutor mcpSsePool =
+      createBoundedDaemonPool(8, MCP_QUEUE_CAPACITY, "dmt-mcp-sse-exec-");
   private final ThreadPoolExecutor mcpRpcBatchPool =
       createBoundedDaemonPool(8, MCP_QUEUE_CAPACITY, "dmt-mcp-rpc-");
   private final ThreadPoolExecutor mcpExecPool =
@@ -174,10 +198,14 @@ public class McpBridgeService {
   private final Object caseValidateLock = new Object();
   private final AtomicBoolean legacyAuditDirty = new AtomicBoolean(false);
 
-  private final ConcurrentHashMap<String, InFlightCall> inFlightByKey =
-      new ConcurrentHashMap<String, InFlightCall>();
+  private final ConcurrentHashMap<String, Set<InFlightCall>> inFlightByKey =
+      new ConcurrentHashMap<String, Set<InFlightCall>>();
   private final ConcurrentHashMap<String, Set<InFlightCall>> inFlightBySession =
       new ConcurrentHashMap<String, Set<InFlightCall>>();
+  private final ConcurrentHashMap<String, Long> activeSessions =
+      new ConcurrentHashMap<String, Long>();
+  private final ConcurrentHashMap<String, Long> deletedSessions =
+      new ConcurrentHashMap<String, Long>();
   private final ThreadLocal<Boolean> currentCallCacheHit = new ThreadLocal<Boolean>();
 
   private JsonObject config;
@@ -314,13 +342,20 @@ public class McpBridgeService {
 
   @PreDestroy
   public void shutdown() {
-    for (InFlightCall call : inFlightByKey.values()) {
-      call.cancel();
+    for (Set<InFlightCall> calls : inFlightByKey.values()) {
+      if (calls != null) {
+        for (InFlightCall call : calls) {
+          call.cancel();
+        }
+      }
     }
     inFlightByKey.clear();
     inFlightBySession.clear();
+    activeSessions.clear();
+    deletedSessions.clear();
     shutdownPoolsGracefully(
         2L,
+        mcpSsePool,
         mcpRpcBatchPool,
         mcpExecPool,
         mcpSamplePool,
@@ -352,28 +387,22 @@ public class McpBridgeService {
     }
   }
 
-  private static void shutdownPoolsGracefully(long timeoutSeconds, ExecutorService... pools) {
+  private static void shutdownPoolsGracefully(long perPoolTimeoutSeconds, ExecutorService... pools) {
     for (ExecutorService pool : pools) {
       if (pool != null) {
         pool.shutdown();
       }
     }
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
     for (ExecutorService pool : pools) {
-      if (pool == null) {
+      if (pool == null || pool.isTerminated()) {
         continue;
       }
-      long remaining = deadline - System.nanoTime();
-      if (remaining > 0L) {
-        try {
-          if (!pool.awaitTermination(remaining, TimeUnit.NANOSECONDS)) {
-            pool.shutdownNow();
-          }
-        } catch (InterruptedException ie) {
-          Thread.currentThread().interrupt();
+      try {
+        if (!pool.awaitTermination(perPoolTimeoutSeconds, TimeUnit.SECONDS)) {
           pool.shutdownNow();
         }
-      } else if (!pool.isTerminated()) {
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
         pool.shutdownNow();
       }
     }
@@ -422,14 +451,25 @@ public class McpBridgeService {
     if (body == null || body.trim().isEmpty()) {
       return false;
     }
-    if (req != null && "true".equalsIgnoreCase(req.getParameter("stream"))) {
-      return true;
+    if (req != null) {
+      String sid = trimOrEmpty(req.getHeader("Mcp-Session-Id"));
+      if (!sid.isEmpty() && isSessionDeleted(sid)) {
+        return false;
+      }
     }
+    boolean explicitStream = req != null && "true".equalsIgnoreCase(req.getParameter("stream"));
     try {
       JsonElement el = parseElement(body);
       if (el != null && el.isJsonObject()) {
         JsonObject rpc = el.getAsJsonObject();
-        if ("tools/call".equals(optString(rpc, "method"))) {
+        String method = optString(rpc, "method");
+        if ("initialize".equals(method)) {
+          return false;
+        }
+        if (explicitStream) {
+          return true;
+        }
+        if ("tools/call".equals(method)) {
           JsonObject params =
               rpc.has("params") && rpc.get("params").isJsonObject()
                   ? rpc.getAsJsonObject("params")
@@ -449,6 +489,8 @@ public class McpBridgeService {
             }
           }
         }
+      } else if (explicitStream) {
+        return true;
       }
     } catch (Throwable ignored) {
     }
@@ -458,6 +500,7 @@ public class McpBridgeService {
   public ResponseEntity<SseEmitter> handleMcpSse(
       final HttpServletRequest req, final String body) {
     final RuntimeSnapshot snap = getRuntimeSnapshot();
+    final String httpMethod = req != null ? trimOrEmpty(req.getMethod()) : "POST";
     final String reqProto = req != null ? req.getHeader("MCP-Protocol-Version") : null;
     final String initialProto =
         (reqProto != null && McpCatalogSupport.SUPPORTED_PROTOCOL_VERSIONS.contains(reqProto.trim()))
@@ -472,10 +515,23 @@ public class McpBridgeService {
     final AtomicBoolean finished = new AtomicBoolean(false);
     final AtomicReference<ScheduledFuture<?>> heartbeatRef =
         new AtomicReference<ScheduledFuture<?>>();
-    final InFlightCall inFlight =
-        registerInFlight(sessionId, requestIdKey, Thread.currentThread());
+    // Do NOT register the Tomcat HTTP thread; workerThread is bound inside the async runnable.
+    final InFlightCall inFlight = registerInFlight(sessionId, requestIdKey, null);
 
-    final Runnable cleanup =
+    final Runnable cleanupOnly =
+        new Runnable() {
+          @Override
+          public void run() {
+            finished.set(true);
+            ScheduledFuture<?> hb = heartbeatRef.getAndSet(null);
+            if (hb != null) {
+              hb.cancel(false);
+            }
+            unregisterInFlight(inFlight);
+          }
+        };
+
+    final Runnable cleanupAndCancel =
         new Runnable() {
           @Override
           public void run() {
@@ -489,12 +545,12 @@ public class McpBridgeService {
           }
         };
 
-    emitter.onCompletion(cleanup);
+    emitter.onCompletion(cleanupOnly);
     emitter.onTimeout(
         new Runnable() {
           @Override
           public void run() {
-            cleanup.run();
+            cleanupAndCancel.run();
             try {
               emitter.complete();
             } catch (Throwable ignored) {
@@ -505,7 +561,7 @@ public class McpBridgeService {
         new java.util.function.Consumer<Throwable>() {
           @Override
           public void accept(Throwable t) {
-            cleanup.run();
+            cleanupAndCancel.run();
           }
         });
 
@@ -525,7 +581,7 @@ public class McpBridgeService {
                     try {
                       emitter.send(SseEmitter.event().comment(" keepalive"));
                     } catch (Throwable sendErr) {
-                      cleanup.run();
+                      cleanupAndCancel.run();
                     }
                   }
                 }
@@ -539,14 +595,30 @@ public class McpBridgeService {
 
     try {
       Future<?> workerFuture =
-          mcpRpcBatchPool.submit(
+          mcpSsePool.submit(
               new Runnable() {
                 @Override
                 public void run() {
+                  if (inFlight.cancelled.get()) {
+                    unregisterInFlight(inFlight);
+                    return;
+                  }
                   inFlight.workerThread = Thread.currentThread();
+                  if (inFlight.cancelled.get()) {
+                    inFlight.markCompleted();
+                    unregisterInFlight(inFlight);
+                    return;
+                  }
                   try {
                     ResponseEntity<byte[]> resp =
-                        handleMcpInternal(req, body, snap, clientIp, sessionId, false);
+                        handleMcpInternal(
+                            httpMethod.isEmpty() ? "POST" : httpMethod,
+                            reqProto,
+                            body,
+                            snap,
+                            clientIp,
+                            sessionId,
+                            false);
                     String jsonBody =
                         (resp != null && resp.getBody() != null)
                             ? new String(resp.getBody(), StandardCharsets.UTF_8)
@@ -563,6 +635,7 @@ public class McpBridgeService {
                                   .name("message")
                                   .data(jsonBody, MediaType.TEXT_PLAIN));
                         }
+                        inFlight.markCompleted();
                         emitter.complete();
                       }
                     }
@@ -589,6 +662,7 @@ public class McpBridgeService {
                                   .data(serializeRpcObject(errObj), MediaType.TEXT_PLAIN));
                         } catch (Throwable ignored) {
                         }
+                        inFlight.markCompleted();
                         try {
                           emitter.complete();
                         } catch (Throwable ignored) {
@@ -596,13 +670,18 @@ public class McpBridgeService {
                       }
                     }
                   } finally {
+                    inFlight.markCompleted();
                     unregisterInFlight(inFlight);
+                    Thread.interrupted();
                   }
                 }
               });
       inFlight.future = workerFuture;
+      if (inFlight.cancelled.get()) {
+        workerFuture.cancel(true);
+      }
     } catch (RejectedExecutionException ree) {
-      cleanup.run();
+      cleanupAndCancel.run();
       JsonObject errObj =
           jsonRpcError(
               tryExtractJsonRpcId(body),
@@ -647,7 +726,7 @@ public class McpBridgeService {
     JsonObject stats = snap.activeCatalogStats();
     int activeTools = n(stats, "exposedTools", 0);
 
-    JsonObject auditSum = auditManager.getAuditSummary();
+    JsonObject auditSum = auditManager.getAuditSummaryCached();
     long totalCalls = longField(auditSum, "total");
     long okCount = longField(auditSum, "okCount");
     long softFailCount = longField(auditSum, "softFailCount");
@@ -671,6 +750,7 @@ public class McpBridgeService {
     out.addProperty("fallbackCount", fallbackCount);
 
     JsonArray poolsArr = new JsonArray();
+    poolsArr.add(poolMetrics("mcp-sse", mcpSsePool, MCP_QUEUE_CAPACITY));
     poolsArr.add(poolMetrics("mcp-rpc-batch", mcpRpcBatchPool, MCP_QUEUE_CAPACITY));
     poolsArr.add(poolMetrics("mcp-exec", mcpExecPool, MCP_QUEUE_CAPACITY));
     poolsArr.add(poolMetrics("mcp-sample", mcpSamplePool, MCP_QUEUE_CAPACITY));
@@ -722,84 +802,144 @@ public class McpBridgeService {
   }
 
   public JsonObject getOrUpdateSettings(JsonObject q) throws Exception {
+    // Validate ALL incoming fields BEFORE acquiring configLock or mutating in-memory config/sub-components.
+    Boolean parsedEnabled = null;
+    String parsedGuide = null;
+    Boolean parsedCompactCatalog = null;
+    Integer parsedMaxResponseChars = null;
+    Integer parsedMetaCacheTtl = null;
+    Integer parsedAuditRetention = null;
+    JsonArray parsedDisabledTools = null;
+    JsonObject parsedIncomingRules = null;
+    boolean doReset = false;
+    boolean doResetGuide = false;
+    boolean doResetRules = false;
+    boolean doResetPolicy = false;
+    boolean doClearAudit = false;
+    boolean doClearMetaCache = false;
+    boolean includeSchemas = true;
+
+    if (q != null) {
+      if (q.has("enabled") && !q.get("enabled").isJsonNull()) {
+        parsedEnabled = Boolean.valueOf(b(q, "enabled"));
+      }
+      if (q.has("guide") && !q.get("guide").isJsonNull()) {
+        parsedGuide = s(q, "guide");
+      }
+      if (q.has("compactCatalog") && !q.get("compactCatalog").isJsonNull()) {
+        parsedCompactCatalog = Boolean.valueOf(b(q, "compactCatalog"));
+      }
+      if (q.has("maxResponseChars") && !q.get("maxResponseChars").isJsonNull()) {
+        long rawBudget = parseStrictNumericLong(q.get("maxResponseChars"), "maxResponseChars");
+        parsedMaxResponseChars =
+            Integer.valueOf(
+                (int)
+                    Math.max(
+                        (long) MIN_RESPONSE_CHARS,
+                        Math.min((long) MAX_RESPONSE_CHARS, rawBudget)));
+      }
+      if (q.has("metaCacheTtlSeconds") && !q.get("metaCacheTtlSeconds").isJsonNull()) {
+        long rawTtl = parseStrictNumericLong(q.get("metaCacheTtlSeconds"), "metaCacheTtlSeconds");
+        parsedMetaCacheTtl =
+            Integer.valueOf(
+                (int)
+                    Math.max(
+                        (long) MIN_META_CACHE_TTL_SECONDS,
+                        Math.min((long) MAX_META_CACHE_TTL_SECONDS, rawTtl)));
+      }
+      if (q.has("auditRetentionCount") && !q.get("auditRetentionCount").isJsonNull()) {
+        long rawRet = parseStrictNumericLong(q.get("auditRetentionCount"), "auditRetentionCount");
+        parsedAuditRetention =
+            Integer.valueOf(
+                (int)
+                    Math.max(
+                        (long) MIN_AUDIT_RETENTION_COUNT,
+                        Math.min((long) MAX_AUDIT_RETENTION_COUNT, rawRet)));
+      }
+      if (q.has("disabledTools") && !q.get("disabledTools").isJsonNull()) {
+        require(q.get("disabledTools").isJsonArray(), "字段类型无效: disabledTools");
+        JsonArray normalizedDisabled = new JsonArray();
+        Set<String> seen = new LinkedHashSet<String>();
+        for (JsonElement el : arr(q, "disabledTools")) {
+          if (el != null && el.isJsonPrimitive()) {
+            String tName = el.getAsString().trim();
+            if (!tName.isEmpty()
+                && McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS.containsKey(tName)
+                && seen.add(tName)) {
+              normalizedDisabled.add(tName);
+            }
+          }
+        }
+        parsedDisabledTools = normalizedDisabled;
+      }
+      if (q.has("rules") && !q.get("rules").isJsonNull()) {
+        parsedIncomingRules = obj(q, "rules");
+      } else if (q.has("tools") && !q.get("tools").isJsonNull() && q.get("tools").isJsonObject()) {
+        parsedIncomingRules = obj(q, "tools");
+      }
+      if (parsedIncomingRules != null) {
+        for (String k : McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS.keySet()) {
+          if (parsedIncomingRules.has(k)) {
+            s(parsedIncomingRules, k);
+          }
+        }
+      }
+      doReset = b(q, "reset");
+      doResetGuide = b(q, "resetGuide");
+      doResetRules = b(q, "resetRules");
+      doResetPolicy = b(q, "resetPolicy");
+      doClearAudit = b(q, "clearAudit");
+      doClearMetaCache = b(q, "clearMetadataCache");
+      includeSchemas =
+          !(q.has("includeSchemas")
+              && !q.get("includeSchemas").isJsonNull()
+              && !b(q, "includeSchemas"));
+    }
+
+    JsonObject out;
+    RuntimeSnapshot snap;
+    Integer appliedMetaTtl = null;
+    Integer appliedAuditRetention = null;
+
     synchronized (configLock) {
       ensureConfigLoaded();
       boolean changed = false;
       if (q != null) {
-        if (q.has("enabled") && !q.get("enabled").isJsonNull()) {
-          config.addProperty("enabled", b(q, "enabled"));
+        if (parsedEnabled != null) {
+          config.addProperty("enabled", parsedEnabled.booleanValue());
           changed = true;
         }
-        if (q.has("guide") && !q.get("guide").isJsonNull()) {
-          config.addProperty("guide", s(q, "guide"));
+        if (parsedGuide != null) {
+          config.addProperty("guide", parsedGuide);
           changed = true;
         }
-        if (q.has("compactCatalog") && !q.get("compactCatalog").isJsonNull()) {
-          config.addProperty("compactCatalog", b(q, "compactCatalog"));
+        if (parsedCompactCatalog != null) {
+          config.addProperty("compactCatalog", parsedCompactCatalog.booleanValue());
           changed = true;
         }
-        if (q.has("maxResponseChars") && !q.get("maxResponseChars").isJsonNull()) {
-          long rawBudget = parseStrictNumericLong(q.get("maxResponseChars"), "maxResponseChars");
-          int budget =
-              (int)
-                  Math.max(
-                      (long) MIN_RESPONSE_CHARS,
-                      Math.min((long) MAX_RESPONSE_CHARS, rawBudget));
-          config.addProperty("maxResponseChars", budget);
+        if (parsedMaxResponseChars != null) {
+          config.addProperty("maxResponseChars", parsedMaxResponseChars.intValue());
           changed = true;
         }
-        if (q.has("metaCacheTtlSeconds") && !q.get("metaCacheTtlSeconds").isJsonNull()) {
-          long rawTtl =
-              parseStrictNumericLong(q.get("metaCacheTtlSeconds"), "metaCacheTtlSeconds");
-          int ttl =
-              (int)
-                  Math.max(
-                      (long) MIN_META_CACHE_TTL_SECONDS,
-                      Math.min((long) MAX_META_CACHE_TTL_SECONDS, rawTtl));
-          config.addProperty("metaCacheTtlSeconds", ttl);
-          metadataInspector.setCacheTtlSeconds(ttl);
+        if (parsedMetaCacheTtl != null) {
+          config.addProperty("metaCacheTtlSeconds", parsedMetaCacheTtl.intValue());
+          appliedMetaTtl = parsedMetaCacheTtl;
           changed = true;
         }
-        if (q.has("auditRetentionCount") && !q.get("auditRetentionCount").isJsonNull()) {
-          long rawRet =
-              parseStrictNumericLong(q.get("auditRetentionCount"), "auditRetentionCount");
-          int retention =
-              (int)
-                  Math.max(
-                      (long) MIN_AUDIT_RETENTION_COUNT,
-                      Math.min((long) MAX_AUDIT_RETENTION_COUNT, rawRet));
-          config.addProperty("auditRetentionCount", retention);
-          auditManager.setRetentionCount(retention);
+        if (parsedAuditRetention != null) {
+          config.addProperty("auditRetentionCount", parsedAuditRetention.intValue());
+          appliedAuditRetention = parsedAuditRetention;
           changed = true;
         }
-        if (q.has("disabledTools") && !q.get("disabledTools").isJsonNull()) {
-          require(q.get("disabledTools").isJsonArray(), "字段类型无效: disabledTools");
-          JsonArray normalizedDisabled = new JsonArray();
-          Set<String> seen = new LinkedHashSet<String>();
-          for (JsonElement el : arr(q, "disabledTools")) {
-            if (el != null && el.isJsonPrimitive()) {
-              String tName = el.getAsString().trim();
-              if (!tName.isEmpty()
-                  && McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS.containsKey(tName)
-                  && seen.add(tName)) {
-                normalizedDisabled.add(tName);
-              }
-            }
-          }
-          config.add("disabledTools", normalizedDisabled);
+        if (parsedDisabledTools != null) {
+          config.add("disabledTools", parsedDisabledTools);
           changed = true;
         }
-        JsonObject incomingRules = null;
-        if (q.has("rules") && !q.get("rules").isJsonNull()) {
-          incomingRules = obj(q, "rules");
-        } else if (q.has("tools") && !q.get("tools").isJsonNull() && q.get("tools").isJsonObject()) {
-          incomingRules = obj(q, "tools");
-        }
-        if (incomingRules != null) {
+        if (parsedIncomingRules != null) {
           JsonObject curRules = obj(config, "rules");
           for (String k : McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS.keySet()) {
-            if (incomingRules.has(k)) {
-              String trimmed = s(incomingRules, k).trim();
+            if (parsedIncomingRules.has(k)) {
+              String trimmed = s(parsedIncomingRules, k).trim();
               curRules.addProperty(
                   k,
                   trimmed.isEmpty()
@@ -810,7 +950,7 @@ public class McpBridgeService {
           config.add("rules", curRules);
           changed = true;
         }
-        if (b(q, "reset")) {
+        if (doReset) {
           config.add(
               "rules", McpBudgetGuard.G_MCP.toJsonTree(McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS));
           config.addProperty("guide", McpCatalogSupport.DEFAULT_GUIDE);
@@ -819,36 +959,30 @@ public class McpBridgeService {
           config.add("disabledTools", new JsonArray());
           config.addProperty("metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
           config.addProperty("auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
-          metadataInspector.setCacheTtlSeconds(DEFAULT_META_CACHE_TTL_SECONDS);
-          auditManager.setRetentionCount(DEFAULT_AUDIT_RETENTION_COUNT);
+          appliedMetaTtl = Integer.valueOf(DEFAULT_META_CACHE_TTL_SECONDS);
+          appliedAuditRetention = Integer.valueOf(DEFAULT_AUDIT_RETENTION_COUNT);
           changed = true;
         } else {
-          if (b(q, "resetGuide")) {
+          if (doResetGuide) {
             config.addProperty("guide", McpCatalogSupport.DEFAULT_GUIDE);
             changed = true;
           }
-          if (b(q, "resetRules")) {
+          if (doResetRules) {
             config.add(
                 "rules",
                 McpBudgetGuard.G_MCP.toJsonTree(McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS));
             changed = true;
           }
-          if (b(q, "resetPolicy")) {
+          if (doResetPolicy) {
             config.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
             config.addProperty("compactCatalog", true);
             config.add("disabledTools", new JsonArray());
             config.addProperty("metaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
             config.addProperty("auditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
-            metadataInspector.setCacheTtlSeconds(DEFAULT_META_CACHE_TTL_SECONDS);
-            auditManager.setRetentionCount(DEFAULT_AUDIT_RETENTION_COUNT);
+            appliedMetaTtl = Integer.valueOf(DEFAULT_META_CACHE_TTL_SECONDS);
+            appliedAuditRetention = Integer.valueOf(DEFAULT_AUDIT_RETENTION_COUNT);
             changed = true;
           }
-        }
-        if (b(q, "clearAudit")) {
-          clearAuditInternal();
-        }
-        if (b(q, "clearMetadataCache")) {
-          metadataInspector.clearCacheAndResetStats();
         }
         if (changed) {
           persistConfig();
@@ -858,63 +992,73 @@ public class McpBridgeService {
       if (this.runtimeSnapshot == null) {
         rebuildRuntimeSnapshotLocked();
       }
-      boolean includeSchemas =
-          !(q != null
-              && q.has("includeSchemas")
-              && !q.get("includeSchemas").isJsonNull()
-              && !b(q, "includeSchemas"));
-
-      JsonObject out = config.deepCopy();
-      // Keep both `rules` and `tools` aliases for frontend compatibility
-      out.add("tools", obj(config, "rules").deepCopy());
-      JsonArray recentAudit = auditManager.getRecentAuditArray(100);
-      if (recentAudit.size() == 0 && mcpAuditLogMapper != null) {
-        JsonObject dbPage =
-            auditManager.queryAudit(null, null, null, null, null, "seq", "desc", 100, 0);
-        JsonArray descItems = arr(dbPage, "items");
-        for (int i = descItems.size() - 1; i >= 0; i--) {
-          recentAudit.add(descItems.get(i));
-        }
-      }
-      out.add("audit", recentAudit);
-      out.add("auditSummary", auditManager.getAuditSummary());
-      out.add("auditByTool", auditManager.getAuditByTool());
-      out.add("catalogStats", this.runtimeSnapshot.activeCatalogStats().deepCopy());
-      out.add("catalogStatsCompact", this.runtimeSnapshot.catalogStatsCompact.deepCopy());
-      out.add("catalogStatsFull", this.runtimeSnapshot.catalogStatsFull.deepCopy());
-      out.addProperty("instructionsSuffix", McpCatalogSupport.INSTRUCTIONS_SUFFIX);
-      if (includeSchemas) {
-        out.addProperty("defaultGuide", McpCatalogSupport.DEFAULT_GUIDE);
-        JsonElement defaultToolsTree =
-            McpBudgetGuard.G_MCP.toJsonTree(McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS);
-        out.add("defaultRules", defaultToolsTree.deepCopy());
-        out.add("defaultTools", defaultToolsTree.deepCopy());
-        out.add("toolSchemas", arr(this.runtimeSnapshot.catalogFullAll, "tools").deepCopy());
-        out.add("effectiveCatalogPreview", this.runtimeSnapshot.effectiveCatalogPreview.deepCopy());
-      }
-      out.addProperty("defaultMaxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
-      out.addProperty("minResponseChars", MIN_RESPONSE_CHARS);
-      out.addProperty("maxResponseCharsLimit", MAX_RESPONSE_CHARS);
-      out.addProperty("defaultCompactCatalog", true);
-      out.addProperty("defaultMetaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
-      out.addProperty("defaultAuditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
-      JsonArray hiddenArr = new JsonArray();
-      for (String hiddenName : McpCatalogSupport.LEGACY_TOOL_ALIASES.keySet()) {
-        hiddenArr.add(hiddenName);
-      }
-      out.add("hiddenTools", hiddenArr);
-      JsonArray protoArr = new JsonArray();
-      for (String pv : McpCatalogSupport.SUPPORTED_PROTOCOL_VERSIONS) {
-        protoArr.add(pv);
-      }
-      out.add("protocolVersions", protoArr);
-      JsonObject metaCache = getMetadataCacheStats();
-      if (metaCache != null) {
-        out.add("metadataCache", metaCache.deepCopy());
-        out.add("metaCache", metaCache.deepCopy());
-      }
-      return out;
+      out = config.deepCopy();
+      snap = this.runtimeSnapshot;
     }
+
+    // Apply sub-component updates and run DB-backed audit queries OUTSIDE configLock.
+    if (appliedMetaTtl != null) {
+      metadataInspector.setCacheTtlSeconds(appliedMetaTtl.intValue());
+    }
+    if (appliedAuditRetention != null) {
+      auditManager.setRetentionCount(appliedAuditRetention.intValue());
+    }
+    if (doClearAudit) {
+      clearAuditInternal();
+    }
+    if (doClearMetaCache) {
+      metadataInspector.clearCacheAndResetStats();
+    }
+
+    // Keep both `rules` and `tools` aliases for frontend compatibility
+    out.add("tools", obj(out, "rules").deepCopy());
+    JsonArray recentAudit = auditManager.getRecentAuditArray(100);
+    if (recentAudit.size() == 0 && mcpAuditLogMapper != null) {
+      JsonObject dbPage =
+          auditManager.queryAudit(null, null, null, null, null, "seq", "desc", 100, 0);
+      JsonArray descItems = arr(dbPage, "items");
+      for (int i = descItems.size() - 1; i >= 0; i--) {
+        recentAudit.add(descItems.get(i));
+      }
+    }
+    out.add("audit", recentAudit);
+    out.add("auditSummary", auditManager.getAuditSummary());
+    out.add("auditByTool", auditManager.getAuditByTool());
+    out.add("catalogStats", snap.activeCatalogStats().deepCopy());
+    out.add("catalogStatsCompact", snap.catalogStatsCompact.deepCopy());
+    out.add("catalogStatsFull", snap.catalogStatsFull.deepCopy());
+    out.addProperty("instructionsSuffix", McpCatalogSupport.INSTRUCTIONS_SUFFIX);
+    if (includeSchemas) {
+      out.addProperty("defaultGuide", McpCatalogSupport.DEFAULT_GUIDE);
+      JsonElement defaultToolsTree =
+          McpBudgetGuard.G_MCP.toJsonTree(McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS);
+      out.add("defaultRules", defaultToolsTree.deepCopy());
+      out.add("defaultTools", defaultToolsTree.deepCopy());
+      out.add("toolSchemas", arr(snap.catalogFullAll, "tools").deepCopy());
+      out.add("effectiveCatalogPreview", snap.effectiveCatalogPreview.deepCopy());
+    }
+    out.addProperty("defaultMaxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
+    out.addProperty("minResponseChars", MIN_RESPONSE_CHARS);
+    out.addProperty("maxResponseCharsLimit", MAX_RESPONSE_CHARS);
+    out.addProperty("defaultCompactCatalog", true);
+    out.addProperty("defaultMetaCacheTtlSeconds", DEFAULT_META_CACHE_TTL_SECONDS);
+    out.addProperty("defaultAuditRetentionCount", DEFAULT_AUDIT_RETENTION_COUNT);
+    JsonArray hiddenArr = new JsonArray();
+    for (String hiddenName : McpCatalogSupport.LEGACY_TOOL_ALIASES.keySet()) {
+      hiddenArr.add(hiddenName);
+    }
+    out.add("hiddenTools", hiddenArr);
+    JsonArray protoArr = new JsonArray();
+    for (String pv : McpCatalogSupport.SUPPORTED_PROTOCOL_VERSIONS) {
+      protoArr.add(pv);
+    }
+    out.add("protocolVersions", protoArr);
+    JsonObject metaCache = getMetadataCacheStats();
+    if (metaCache != null) {
+      out.add("metadataCache", metaCache.deepCopy());
+      out.add("metaCache", metaCache.deepCopy());
+    }
+    return out;
   }
 
   private static long parseStrictNumericLong(JsonElement el, String fieldName) {
@@ -996,18 +1140,27 @@ public class McpBridgeService {
     RuntimeSnapshot snap = getRuntimeSnapshot();
     String clientIp = extractClientIp(req);
     String sessionId = req != null ? trimOrEmpty(req.getHeader("Mcp-Session-Id")) : "";
-    return handleMcpInternal(req, body, snap, clientIp, sessionId, true);
+    String httpMethod = req != null ? trimOrEmpty(req.getMethod()) : "POST";
+    String reqProto = req != null ? req.getHeader("MCP-Protocol-Version") : null;
+    return handleMcpInternal(
+        httpMethod.isEmpty() ? "POST" : httpMethod,
+        reqProto,
+        body,
+        snap,
+        clientIp,
+        sessionId,
+        true);
   }
 
   private ResponseEntity<byte[]> handleMcpInternal(
-      HttpServletRequest req,
+      String httpMethod,
+      String reqProto,
       String body,
       RuntimeSnapshot snap,
       String clientIp,
       String sessionId,
       boolean registerSyncInFlight)
       throws Exception {
-    String reqProto = req != null ? req.getHeader("MCP-Protocol-Version") : null;
     String responseProto =
         (reqProto != null && McpCatalogSupport.SUPPORTED_PROTOCOL_VERSIONS.contains(reqProto.trim()))
             ? reqProto.trim()
@@ -1023,18 +1176,28 @@ public class McpBridgeService {
                   "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"MCP service is Disabled\"}}"));
     }
 
-    String httpMethod = req != null ? req.getMethod() : "POST";
     if ("DELETE".equalsIgnoreCase(httpMethod)) {
       if (!sessionId.isEmpty()) {
-        cancelSessionCalls(sessionId);
+        invalidateSession(sessionId);
       }
       return ResponseEntity.noContent().build();
     }
     if (!"POST".equalsIgnoreCase(httpMethod)) {
       return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
-          .header(HttpHeaders.ALLOW, "POST, DELETE")
+          .header(HttpHeaders.ALLOW, "POST, DELETE, OPTIONS")
           .header(HttpHeaders.CONTENT_TYPE, "text/plain;charset=utf-8")
           .body(new byte[0]);
+    }
+
+    if (!sessionId.isEmpty()) {
+      if (isSessionDeleted(sessionId)) {
+        String msg = "MCP session terminated or not found";
+        recordProtocolError(clientIp, responseProto, -32001, msg, "session_deleted");
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+            .header(HttpHeaders.CONTENT_TYPE, "application/json;charset=utf-8")
+            .body(utf(serializeRpcObject(jsonRpcError(null, -32001, msg))));
+      }
+      touchActiveSession(sessionId);
     }
 
     if (body == null || body.trim().isEmpty()) {
@@ -1130,8 +1293,15 @@ public class McpBridgeService {
 
     List<Future<SingleRpcOutcome>> futures = new ArrayList<Future<SingleRpcOutcome>>(size);
     List<JsonElement> itemIds = new ArrayList<JsonElement>(size);
+    List<Boolean> itemIsNotification = new ArrayList<Boolean>(size);
     for (int i = 0; i < size; i++) {
       final JsonElement itemEl = batch.get(i);
+      boolean isNotif =
+          itemEl != null
+              && itemEl.isJsonObject()
+              && !itemEl.getAsJsonObject().has("id")
+              && itemEl.getAsJsonObject().has("method");
+      itemIsNotification.add(Boolean.valueOf(isNotif));
       JsonElement itemId =
           (itemEl != null && itemEl.isJsonObject() && itemEl.getAsJsonObject().has("id"))
               ? itemEl.getAsJsonObject().get("id")
@@ -1165,11 +1335,10 @@ public class McpBridgeService {
 
     for (int i = 0; i < size; i++) {
       Future<SingleRpcOutcome> f = futures.get(i);
+      boolean isNotif = Boolean.TRUE.equals(itemIsNotification.get(i));
       if (timedOut) {
         f.cancel(true);
-        if (batch.get(i) != null
-            && batch.get(i).isJsonObject()
-            && batch.get(i).getAsJsonObject().has("id")) {
+        if (!isNotif) {
           responses.add(
               jsonRpcError(
                   itemIds.get(i),
@@ -1193,32 +1362,42 @@ public class McpBridgeService {
       } catch (TimeoutException te) {
         timedOut = true;
         f.cancel(true);
-        responses.add(
-            jsonRpcError(
-                itemIds.get(i),
-                -32000,
-                "Request timed out in batch (deadline " + BATCH_RPC_DEADLINE_SECONDS + "s)"));
+        if (!isNotif) {
+          responses.add(
+              jsonRpcError(
+                  itemIds.get(i),
+                  -32000,
+                  "Request timed out in batch (deadline " + BATCH_RPC_DEADLINE_SECONDS + "s)"));
+        }
       } catch (ExecutionException ee) {
         Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
         if (cause instanceof VirtualMachineError) {
           throw (VirtualMachineError) cause;
         }
-        String rawMsg =
-            (cause.getMessage() == null || cause.getMessage().trim().isEmpty())
-                ? cause.getClass().getSimpleName()
-                : cause.getMessage();
-        responses.add(
-            jsonRpcError(
-                itemIds.get(i), -32603, "Internal error: " + McpSanitizer.sanitizeError(rawMsg)));
+        if (!isNotif) {
+          String rawMsg =
+              (cause.getMessage() == null || cause.getMessage().trim().isEmpty())
+                  ? cause.getClass().getSimpleName()
+                  : cause.getMessage();
+          responses.add(
+              jsonRpcError(
+                  itemIds.get(i),
+                  -32603,
+                  "Internal error: " + McpSanitizer.sanitizeError(rawMsg)));
+        }
       } catch (InterruptedException ie) {
         Thread.currentThread().interrupt();
         for (int j = i; j < size; j++) {
           futures.get(j).cancel(true);
+          if (!Boolean.TRUE.equals(itemIsNotification.get(j))) {
+            responses.add(jsonRpcError(itemIds.get(j), -32603, "Internal error: interrupted"));
+          }
         }
-        responses.add(jsonRpcError(itemIds.get(i), -32603, "Internal error: interrupted"));
         break;
       } catch (CancellationException ce) {
-        responses.add(jsonRpcError(itemIds.get(i), -32000, "Request cancelled"));
+        if (!isNotif) {
+          responses.add(jsonRpcError(itemIds.get(i), -32000, "Request cancelled"));
+        }
       }
     }
 
@@ -1284,7 +1463,7 @@ public class McpBridgeService {
     JsonElement idEl = rpc.get("id");
     boolean hasId = rpc.has("id");
     if (hasId && !isValidJsonRpcId(idEl)) {
-      String msg = "Invalid Request: id must be string, number, or null";
+      String msg = "Invalid Request: id must be a string or number (null is not permitted)";
       recordProtocolError(clientIp, responseProto, -32600, msg, "invalid_id");
       return new SingleRpcOutcome(jsonRpcError(null, -32600, msg), false, responseProto, null);
     }
@@ -1338,10 +1517,8 @@ public class McpBridgeService {
       String requestedVersion = optString(args, "protocolVersion");
       String negotiated = McpCatalogSupport.negotiateProtocolVersion(requestedVersion);
       effectiveProto = negotiated;
-      issuedSessionId =
-          (sessionId == null || sessionId.isEmpty())
-              ? UUID.randomUUID().toString().replace("-", "")
-              : sessionId;
+      issuedSessionId = UUID.randomUUID().toString().replace("-", "");
+      registerActiveSession(issuedSessionId);
       result =
           jo(
               "protocolVersion",
@@ -1371,7 +1548,7 @@ public class McpBridgeService {
         response.add("error", jo("code", -32602, "message", msg));
       } else {
         try {
-          result = handleResourceRead(uri);
+          result = handleResourceRead(uri, snap, clientIp, effectiveProto);
         } catch (ResourceNotFoundException rnfe) {
           response.add("error", jo("code", -32002, "message", rnfe.getMessage()));
         } catch (IllegalArgumentException iae) {
@@ -1446,54 +1623,61 @@ public class McpBridgeService {
     int budget = snap.maxResponseChars;
     JsonObject content;
     currentCallCacheHit.remove();
+    Boolean cacheHit = null;
     try {
-      String aliasTarget = McpCatalogSupport.LEGACY_TOOL_ALIASES.get(k);
-      if (snap.disabledTools.contains(k)
-          || (aliasTarget != null && snap.disabledTools.contains(aliasTarget))) {
-        throw new IllegalArgumentException(
-            "工具已在 MCP 配置中禁用: " + k + "（可在网页 MCP 配置中重新启用）");
+      try {
+        if (McpCatalogSupport.isToolEffectivelyDisabled(k, snap.disabledTools)) {
+          throw new IllegalArgumentException(
+              "工具已在 MCP 配置中禁用: " + k + "（可在网页 MCP 配置中重新启用）");
+        }
+        content = callTool(k, toolArgs);
+      } catch (IllegalArgumentException e) {
+        failed = true;
+        thrownError = e;
+        String msg = McpSanitizer.sanitizeValidationMessage(e.getMessage());
+        content = jo("error", msg, "kind", "ValidationError");
+        String hint = buildValidationRecoveryHint(k, msg);
+        if (hint != null && !hint.isEmpty()) {
+          content.addProperty("recoveryHint", hint);
+        }
+      } catch (RejectedExecutionException ree) {
+        failed = true;
+        thrownError = ree;
+        content =
+            jo(
+                "error",
+                "MCP 并发执行队列已满，请降低并发或稍后重试",
+                "kind",
+                "QueueFullError",
+                "recoveryHint",
+                "请减少单批 caseIds 数量或改用 start_batch_task 异步执行");
+      } catch (Throwable t) {
+        if (t instanceof VirtualMachineError) {
+          throw (VirtualMachineError) t;
+        }
+        failed = true;
+        thrownError = t;
+        if (t instanceof InterruptedException
+            || t instanceof CancellationException
+            || Thread.currentThread().isInterrupted()) {
+          Thread.interrupted();
+        }
+        String raw = t.getMessage() != null ? t.getMessage() : t.toString();
+        content =
+            jo(
+                "error",
+                McpSanitizer.sanitizeError(raw),
+                "errorCode",
+                McpSanitizer.extractErrorCode(raw),
+                "category",
+                McpSanitizer.classify(raw, "", ""),
+                "kind",
+                t.getClass().getSimpleName());
       }
-      content = callTool(k, toolArgs);
-    } catch (IllegalArgumentException e) {
-      failed = true;
-      thrownError = e;
-      String msg = McpSanitizer.sanitizeValidationMessage(e.getMessage());
-      content = jo("error", msg, "kind", "ValidationError");
-      String hint = buildValidationRecoveryHint(k, msg);
-      if (hint != null && !hint.isEmpty()) {
-        content.addProperty("recoveryHint", hint);
-      }
-    } catch (RejectedExecutionException ree) {
-      failed = true;
-      thrownError = ree;
-      content =
-          jo(
-              "error",
-              "MCP 并发执行队列已满，请降低并发或稍后重试",
-              "kind",
-              "QueueFullError",
-              "recoveryHint",
-              "请减少单批 caseIds 数量或改用 start_batch_task 异步执行");
-    } catch (Throwable t) {
-      if (t instanceof VirtualMachineError) {
-        throw (VirtualMachineError) t;
-      }
-      failed = true;
-      thrownError = t;
-      String raw = t.getMessage() != null ? t.getMessage() : t.toString();
-      content =
-          jo(
-              "error",
-              McpSanitizer.sanitizeError(raw),
-              "errorCode",
-              McpSanitizer.extractErrorCode(raw),
-              "category",
-              McpSanitizer.classify(raw, "", ""),
-              "kind",
-              t.getClass().getSimpleName());
+      cacheHit = currentCallCacheHit.get();
+    } finally {
+      currentCallCacheHit.remove();
     }
-    Boolean cacheHit = currentCallCacheHit.get();
-    currentCallCacheHit.remove();
 
     JsonObject cleaned = McpBudgetGuard.stripEmptyObject(content);
     McpBudgetGuard.BudgetOutcome outcome = McpBudgetGuard.enforceBudget(cleaned, budget, k);
@@ -1599,21 +1783,15 @@ public class McpBridgeService {
     if (reqKey.isEmpty()) {
       return;
     }
-    String compositeKey = sessionId + "#" + reqKey;
-    InFlightCall exact = inFlightByKey.remove(compositeKey);
-    if (exact != null) {
-      exact.cancel();
-      removeFromSessionSet(exact);
-      return;
-    }
-    // Fallback when client omitted Mcp-Session-Id: match suffix "#<reqKey>"
-    String suffix = "#" + reqKey;
-    for (Map.Entry<String, InFlightCall> e : inFlightByKey.entrySet()) {
-      if (e.getKey().endsWith(suffix)) {
-        if (inFlightByKey.remove(e.getKey(), e.getValue())) {
-          e.getValue().cancel();
-          removeFromSessionSet(e.getValue());
-        }
+    // Strictly isolate cancellation to the caller's session (or sessionless "" bucket when omitted).
+    // NEVER scan or cancel another session's requests.
+    String safeSession = sessionId == null ? "" : sessionId;
+    String compositeKey = safeSession + "#" + reqKey;
+    Set<InFlightCall> matched = inFlightByKey.remove(compositeKey);
+    if (matched != null) {
+      for (InFlightCall call : matched) {
+        call.cancel();
+        removeFromSessionSet(call);
       }
     }
   }
@@ -1623,40 +1801,55 @@ public class McpBridgeService {
     String safeReqKey =
         (requestIdKey == null || requestIdKey.isEmpty()) ? id() : requestIdKey;
     String key = safeSession + "#" + safeReqKey;
-    InFlightCall call = new InFlightCall(key, safeSession, safeReqKey, thread);
-    inFlightByKey.put(key, call);
+    final InFlightCall call = new InFlightCall(key, safeSession, safeReqKey, thread);
+    inFlightByKey.compute(
+        key,
+        (k, existing) -> {
+          Set<InFlightCall> set =
+              existing != null
+                  ? existing
+                  : Collections.newSetFromMap(new ConcurrentHashMap<InFlightCall, Boolean>());
+          set.add(call);
+          return set;
+        });
     if (!safeSession.isEmpty()) {
-      Set<InFlightCall> set = inFlightBySession.get(safeSession);
-      if (set == null) {
-        Set<InFlightCall> created =
-            Collections.newSetFromMap(new ConcurrentHashMap<InFlightCall, Boolean>());
-        Set<InFlightCall> existing = inFlightBySession.putIfAbsent(safeSession, created);
-        set = existing != null ? existing : created;
-      }
-      set.add(call);
+      inFlightBySession.compute(
+          safeSession,
+          (k, existing) -> {
+            Set<InFlightCall> set =
+                existing != null
+                    ? existing
+                    : Collections.newSetFromMap(new ConcurrentHashMap<InFlightCall, Boolean>());
+            set.add(call);
+            return set;
+          });
     }
     return call;
   }
 
-  private void unregisterInFlight(InFlightCall call) {
+  private void unregisterInFlight(final InFlightCall call) {
     if (call == null) {
       return;
     }
-    inFlightByKey.remove(call.compositeKey, call);
+    inFlightByKey.computeIfPresent(
+        call.compositeKey,
+        (k, set) -> {
+          set.remove(call);
+          return set.isEmpty() ? null : set;
+        });
     removeFromSessionSet(call);
   }
 
-  private void removeFromSessionSet(InFlightCall call) {
+  private void removeFromSessionSet(final InFlightCall call) {
     if (call.sessionId == null || call.sessionId.isEmpty()) {
       return;
     }
-    Set<InFlightCall> set = inFlightBySession.get(call.sessionId);
-    if (set != null) {
-      set.remove(call);
-      if (set.isEmpty()) {
-        inFlightBySession.remove(call.sessionId, set);
-      }
-    }
+    inFlightBySession.computeIfPresent(
+        call.sessionId,
+        (k, set) -> {
+          set.remove(call);
+          return set.isEmpty() ? null : set;
+        });
   }
 
   private void cancelSessionCalls(String sessionId) {
@@ -1664,68 +1857,235 @@ public class McpBridgeService {
     if (set == null) {
       return;
     }
-    for (InFlightCall call : set) {
-      inFlightByKey.remove(call.compositeKey, call);
+    for (final InFlightCall call : set) {
+      inFlightByKey.computeIfPresent(
+          call.compositeKey,
+          (k, bucket) -> {
+            bucket.remove(call);
+            return bucket.isEmpty() ? null : bucket;
+          });
       call.cancel();
+    }
+  }
+
+  private void registerActiveSession(String sessionId) {
+    if (sessionId == null || sessionId.isEmpty()) {
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    deletedSessions.remove(sessionId);
+    activeSessions.put(sessionId, Long.valueOf(nowMs));
+    if (activeSessions.size() > MAX_TRACKED_SESSIONS) {
+      pruneSessionMap(activeSessions, nowMs);
+    }
+  }
+
+  private void touchActiveSession(String sessionId) {
+    if (sessionId == null || sessionId.isEmpty()) {
+      return;
+    }
+    if (activeSessions.containsKey(sessionId)) {
+      activeSessions.put(sessionId, Long.valueOf(System.currentTimeMillis()));
+    }
+  }
+
+  private void invalidateSession(String sessionId) {
+    if (sessionId == null || sessionId.isEmpty()) {
+      return;
+    }
+    cancelSessionCalls(sessionId);
+    activeSessions.remove(sessionId);
+    long nowMs = System.currentTimeMillis();
+    deletedSessions.put(sessionId, Long.valueOf(nowMs));
+    if (deletedSessions.size() > MAX_TRACKED_SESSIONS) {
+      pruneSessionMap(deletedSessions, nowMs);
+    }
+  }
+
+  private boolean isSessionDeleted(String sessionId) {
+    if (sessionId == null || sessionId.isEmpty()) {
+      return false;
+    }
+    Long deletedAt = deletedSessions.get(sessionId);
+    if (deletedAt == null) {
+      return false;
+    }
+    if (System.currentTimeMillis() - deletedAt.longValue() > SESSION_TTL_MS) {
+      deletedSessions.remove(sessionId, deletedAt);
+      return false;
+    }
+    return true;
+  }
+
+  private static void pruneSessionMap(ConcurrentHashMap<String, Long> map, long nowMs) {
+    long cutoff = nowMs - SESSION_TTL_MS;
+    Iterator<Map.Entry<String, Long>> it = map.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<String, Long> e = it.next();
+      if (e.getValue() == null || e.getValue().longValue() < cutoff) {
+        it.remove();
+      }
+    }
+    if (map.size() > MAX_TRACKED_SESSIONS) {
+      int toRemove = map.size() - (MAX_TRACKED_SESSIONS / 2);
+      Iterator<String> keyIt = map.keySet().iterator();
+      while (toRemove > 0 && keyIt.hasNext()) {
+        keyIt.next();
+        keyIt.remove();
+        toRemove--;
+      }
     }
   }
 
   // ---- Resources Read Handler ----
 
-  private JsonObject handleResourceRead(String uri) throws ResourceNotFoundException {
-    if ("dmt://guide/workflow".equals(uri)) {
-      JsonArray contents = new JsonArray();
-      contents.add(
-          jo(
-              "uri",
-              uri,
-              "mimeType",
-              "text/markdown",
-              "text",
-              McpCatalogSupport.buildWorkflowGuideResourceText()));
-      return jo("contents", contents);
-    }
-    if ("dmt://services".equals(uri)) {
-      JsonObject services = handleListServices(jo("limit", MAX_PAGE_LIMIT, "offset", 0));
-      JsonArray dsArr = new JsonArray();
-      for (JsonObject src : stateService.listItems("sources")) {
-        dsArr.add(
+  private JsonObject handleResourceRead(
+      String uri, RuntimeSnapshot snap, String clientIp, String effectiveProto)
+      throws ResourceNotFoundException {
+    long start = System.currentTimeMillis();
+    int budget = snap != null ? snap.maxResponseChars : DEFAULT_MAX_RESPONSE_CHARS;
+    int rawChars = 0;
+    int finalChars = 0;
+    int approxTokens = 0;
+    boolean truncated = false;
+    boolean fallbackUsed = false;
+    int omittedItems = 0;
+    String status = "ok";
+    String errCode = "";
+    String errCategory = "";
+    String errBrief = "";
+    try {
+      if ("dmt://guide/workflow".equals(uri)) {
+        String text = McpCatalogSupport.buildWorkflowGuideResourceText();
+        rawChars = text.length();
+        finalChars = text.length();
+        approxTokens = McpBudgetGuard.estimateTokens(text);
+        JsonArray contents = new JsonArray();
+        contents.add(jo("uri", uri, "mimeType", "text/markdown", "text", text));
+        return jo("contents", contents);
+      }
+      if ("dmt://services".equals(uri)) {
+        if (snap != null
+            && McpCatalogSupport.isToolEffectivelyDisabled("list_services", snap.disabledTools)) {
+          throw new IllegalArgumentException(
+              "工具已在 MCP 配置中禁用: list_services（关联资源 dmt://services 不可读）");
+        }
+        JsonObject services = handleListServices(jo("limit", MAX_PAGE_LIMIT, "offset", 0));
+        JsonArray dsArr = new JsonArray();
+        for (JsonObject src : stateService.listItems("sources")) {
+          dsArr.add(
+              jo(
+                  "id", s(src, "id"),
+                  "name", s(src, "name"),
+                  "role", s(src, "role"),
+                  "schema", s(src, "schema")));
+        }
+        JsonObject payload =
+            McpBudgetGuard.stripEmptyObject(
+                jo("services", arr(services, "items"), "sources", dsArr));
+        McpBudgetGuard.BudgetOutcome outcome =
+            McpBudgetGuard.enforceBudget(payload, budget, "list_services");
+        rawChars = outcome.rawChars;
+        finalChars = outcome.finalChars;
+        approxTokens = outcome.approxTokens;
+        truncated = outcome.truncated;
+        fallbackUsed = outcome.fallbackUsed;
+        omittedItems = outcome.omittedItems;
+        JsonArray contents = new JsonArray();
+        contents.add(
             jo(
-                "id", s(src, "id"),
-                "name", s(src, "name"),
-                "role", s(src, "role"),
-                "schema", s(src, "schema")));
+                "uri",
+                uri,
+                "mimeType",
+                "application/json",
+                "text",
+                outcome.serializedJson));
+        return jo("contents", contents);
       }
-      JsonObject payload = jo("services", arr(services, "items"), "sources", dsArr);
-      JsonArray contents = new JsonArray();
-      contents.add(
-          jo(
-              "uri",
-              uri,
-              "mimeType",
-              "application/json",
-              "text",
-              McpBudgetGuard.G_MCP.toJson(payload)));
-      return jo("contents", contents);
-    }
-    if (uri.startsWith("dmt://cases/")) {
-      String caseId = uri.substring("dmt://cases/".length()).trim();
-      if (caseId.isEmpty() || caseId.contains("/")) {
-        throw new ResourceNotFoundException("Resource not found: " + uri);
+      if (uri.startsWith("dmt://cases/")) {
+        if (snap != null
+            && McpCatalogSupport.isToolEffectivelyDisabled(
+                "get_case_detail", snap.disabledTools)) {
+          throw new IllegalArgumentException(
+              "工具已在 MCP 配置中禁用: get_case_detail（关联资源 dmt://cases/* 不可读）");
+        }
+        String caseId = uri.substring("dmt://cases/".length()).trim();
+        if (caseId.isEmpty() || caseId.contains("/")) {
+          throw new ResourceNotFoundException("Resource not found: " + uri);
+        }
+        JsonObject detail;
+        try {
+          detail = handleGetCaseDetail(caseId, jo("sqlView", "diff", "metaMode", "none"));
+        } catch (IllegalArgumentException missing) {
+          String m = missing.getMessage() == null ? "" : missing.getMessage();
+          if (m.contains("不存在")) {
+            throw new ResourceNotFoundException("Resource not found: " + uri);
+          }
+          throw missing;
+        }
+        JsonObject cleaned = McpBudgetGuard.stripEmptyObject(detail);
+        McpBudgetGuard.BudgetOutcome outcome =
+            McpBudgetGuard.enforceBudget(cleaned, budget, "get_case_detail");
+        rawChars = outcome.rawChars;
+        finalChars = outcome.finalChars;
+        approxTokens = outcome.approxTokens;
+        truncated = outcome.truncated;
+        fallbackUsed = outcome.fallbackUsed;
+        omittedItems = outcome.omittedItems;
+        JsonArray contents = new JsonArray();
+        contents.add(
+            jo(
+                "uri",
+                uri,
+                "mimeType",
+                "application/json",
+                "text",
+                outcome.serializedJson));
+        return jo("contents", contents);
       }
-      JsonObject detail = handleGetCaseDetail(caseId, jo("sqlView", "diff"));
-      JsonArray contents = new JsonArray();
-      contents.add(
-          jo(
-              "uri",
-              uri,
-              "mimeType",
-              "application/json",
-              "text",
-              McpBudgetGuard.G_MCP.toJson(McpBudgetGuard.stripEmptyObject(detail))));
-      return jo("contents", contents);
+      throw new ResourceNotFoundException("Resource not found: " + uri);
+    } catch (ResourceNotFoundException rnfe) {
+      status = "error";
+      errCode = "-32002";
+      errCategory = "resource_not_found";
+      errBrief = rnfe.getMessage() != null ? rnfe.getMessage() : "Resource not found";
+      throw rnfe;
+    } catch (IllegalArgumentException iae) {
+      status = "error";
+      errCode = "-32602";
+      errCategory = "ValidationError";
+      errBrief = McpSanitizer.sanitizeValidationMessage(iae.getMessage());
+      throw iae;
+    } finally {
+      long elapsed = Math.max(0L, System.currentTimeMillis() - start);
+      boolean ok = "ok".equals(status);
+      McpAuditLogEntity auditEntity =
+          new McpAuditLogEntity(
+              null,
+              now(),
+              "resources/read",
+              status,
+              Boolean.valueOf(ok),
+              Long.valueOf(elapsed),
+              Integer.valueOf(Math.max(0, finalChars)),
+              Integer.valueOf(Math.max(0, rawChars)),
+              Integer.valueOf(Math.max(0, budget)),
+              Integer.valueOf(Math.max(0, approxTokens)),
+              Boolean.valueOf(truncated),
+              Boolean.valueOf(fallbackUsed),
+              Integer.valueOf(Math.max(0, omittedItems)),
+              null,
+              trimWithEllipsis(clientIp, 64),
+              trimWithEllipsis(effectiveProto == null ? "" : effectiveProto, 32),
+              trimWithEllipsis("uri=" + uri, 200),
+              trimWithEllipsis(errCode, 64),
+              trimWithEllipsis(errCategory, 64),
+              trimWithEllipsis(errBrief, 300));
+      auditManager.recordCall(auditEntity);
+      if (mcpAuditLogMapper == null) {
+        legacyAuditDirty.set(true);
+      }
     }
-    throw new ResourceNotFoundException("Resource not found: " + uri);
   }
 
   // ---- Config Lifecycle ----
@@ -2004,9 +2364,8 @@ public class McpBridgeService {
       routedName = aliasTarget;
       routedArgs = args.deepCopy();
       if ("sample_test_data".equals(k)) {
-        if (!routedArgs.has("dryRun")) {
-          routedArgs.addProperty("dryRun", true);
-        }
+        // Legacy sample_test_data declares readOnlyHint=true; always enforce dryRun=true.
+        routedArgs.addProperty("dryRun", true);
       } else if ("update_test_cases".equals(k)) {
         if (!routedArgs.has("validate")) {
           routedArgs.addProperty("validate", false);
@@ -2535,24 +2894,111 @@ public class McpBridgeService {
     require(ids.size() <= MAX_EXPORT_REPORT_IDS, "单次最多导出 " + MAX_EXPORT_REPORT_IDS + " 条执行记录");
     String fmt = s(q, "format").trim().toLowerCase(Locale.ROOT);
     require(McpCatalogSupport.ALLOWED_REPORT_FORMATS.contains(fmt), "format 仅支持 xlsx/html/pdf/json");
-    List<String> idList = new ArrayList<String>(ids.size());
+    LinkedHashSet<String> uniqueTrimmed = new LinkedHashSet<String>();
     for (JsonElement el : ids) {
-      if (el != null && el.isJsonPrimitive()) {
+      if (el != null && !el.isJsonNull()) {
+        require(el.isJsonPrimitive(), "字段类型无效: ids");
         String v = el.getAsString().trim();
         if (!v.isEmpty()) {
-          idList.add(v);
+          uniqueTrimmed.add(v);
         }
       }
     }
-    require(!idList.isEmpty(), "请选择至少一条执行记录 ids");
-    List<JsonObject> validRuns = stateService.getFullRunsByIds(idList);
-    require(validRuns != null && !validRuns.isEmpty(), "请选择测试记录");
-    byte[] data = reportService.generateReport(fmt, q);
+    require(!uniqueTrimmed.isEmpty(), "请选择至少一条执行记录 ids");
+
+    // Avoid double getFullRunsByIds CLOB load: validate IDs against lightweight run summaries first,
+    // falling back to getFullRunsByIds only when listItems("runs") is empty (e.g. partial mocks).
+    List<String> validIds = new ArrayList<String>();
+    List<JsonObject> runSummaries = stateService.listItems("runs");
+    if (runSummaries != null && !runSummaries.isEmpty()) {
+      Set<String> existingSet = new HashSet<String>(runSummaries.size() * 2);
+      for (JsonObject r : runSummaries) {
+        String rid = s(r, "id").trim();
+        if (!rid.isEmpty()) {
+          existingSet.add(rid);
+        }
+      }
+      for (String candidate : uniqueTrimmed) {
+        if (existingSet.contains(candidate)) {
+          validIds.add(candidate);
+        }
+      }
+    } else {
+      List<JsonObject> validRuns = stateService.getFullRunsByIds(new ArrayList<String>(uniqueTrimmed));
+      if (validRuns != null) {
+        for (JsonObject r : validRuns) {
+          String rid = s(r, "id").trim();
+          if (!rid.isEmpty()) {
+            validIds.add(rid);
+          }
+        }
+      }
+    }
+    require(!validIds.isEmpty(), "请选择测试记录");
+
+    JsonArray cleanIdsArr = new JsonArray();
+    for (String vid : validIds) {
+      cleanIdsArr.add(vid);
+    }
+    JsonObject cleanReq = q.deepCopy();
+    cleanReq.add("ids", cleanIdsArr);
+    byte[] data = reportService.generateReport(fmt, cleanReq);
     Path root = migrationProperties.getRootPath();
     Files.createDirectories(root);
     Path out = root.resolve("report-" + id() + "." + fmt);
     Files.write(out, data);
-    return jo("file", out.getFileName().toString(), "format", fmt, "count", validRuns.size());
+    cleanupOldExportedReports(root, out);
+    return jo("file", out.getFileName().toString(), "format", fmt, "count", validIds.size());
+  }
+
+  private static void cleanupOldExportedReports(Path root, Path justWritten) {
+    try {
+      List<Path> reports = new ArrayList<Path>();
+      try (DirectoryStream<Path> ds = Files.newDirectoryStream(root, "report-*")) {
+        for (Path p : ds) {
+          if (Files.isRegularFile(p)) {
+            reports.add(p);
+          }
+        }
+      }
+      long cutoffMs = System.currentTimeMillis() - MAX_EXPORTED_REPORT_AGE_MS;
+      List<Path> kept = new ArrayList<Path>();
+      for (Path p : reports) {
+        if (justWritten != null && p.equals(justWritten)) {
+          kept.add(p);
+          continue;
+        }
+        long modMs = Files.getLastModifiedTime(p).toMillis();
+        if (modMs < cutoffMs) {
+          Files.deleteIfExists(p);
+        } else {
+          kept.add(p);
+        }
+      }
+      if (kept.size() > MAX_EXPORTED_REPORT_FILES) {
+        Collections.sort(
+            kept,
+            new Comparator<Path>() {
+              @Override
+              public int compare(Path a, Path b) {
+                try {
+                  return Long.compare(
+                      Files.getLastModifiedTime(b).toMillis(),
+                      Files.getLastModifiedTime(a).toMillis());
+                } catch (Exception e) {
+                  return 0;
+                }
+              }
+            });
+        for (int i = MAX_EXPORTED_REPORT_FILES; i < kept.size(); i++) {
+          Path p = kept.get(i);
+          if (justWritten == null || !p.equals(justWritten)) {
+            Files.deleteIfExists(p);
+          }
+        }
+      }
+    } catch (Throwable ignored) {
+    }
   }
 
   private JsonObject handleMarkCaseStatus(JsonObject q) {
@@ -2759,18 +3205,17 @@ public class McpBridgeService {
     int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
 
-    List<JsonObject> pageSlice;
-    int total;
+    List<JsonObject> pageSlice = null;
+    int total = 0;
     int actualOffset = offset;
+    boolean usedSql = false;
 
-    JsonObject sqlPage =
-        hasParamsFilter == null
-            ? stateService.queryCasesForMcp(service, scope, statusFilter, keyword, kind, offset, limit)
-            : stateService.queryCasesForMcp(service, scope, statusFilter, keyword, kind, 0, 1000);
-
-    if (sqlPage != null) {
-      JsonArray rawArr = arr(sqlPage, "items");
-      if (hasParamsFilter == null) {
+    if (hasParamsFilter == null) {
+      JsonObject sqlPage =
+          stateService.queryCasesForMcp(service, scope, statusFilter, keyword, kind, offset, limit);
+      if (sqlPage != null) {
+        usedSql = true;
+        JsonArray rawArr = arr(sqlPage, "items");
         total = n(sqlPage, "total", rawArr.size());
         actualOffset = n(sqlPage, "offset", offset);
         pageSlice = new ArrayList<JsonObject>(rawArr.size());
@@ -2779,8 +3224,24 @@ public class McpBridgeService {
             pageSlice.add(el.getAsJsonObject());
           }
         }
-      } else {
-        List<JsonObject> filtered = new ArrayList<JsonObject>();
+      }
+    } else {
+      // Paginate through all SQL pages instead of capping at 1,000 so total & offset stay accurate.
+      final int chunkSize = 500;
+      int chunkOffset = 0;
+      int matchedCount = 0;
+      List<JsonObject> collected = new ArrayList<JsonObject>(limit);
+      while (true) {
+        JsonObject chunk =
+            stateService.queryCasesForMcp(
+                service, scope, statusFilter, keyword, kind, chunkOffset, chunkSize);
+        if (chunk == null) {
+          usedSql = false;
+          break;
+        }
+        usedSql = true;
+        JsonArray rawArr = arr(chunk, "items");
+        int sqlTotal = n(chunk, "total", chunkOffset + rawArr.size());
         for (JsonElement el : rawArr) {
           if (el == null || !el.isJsonObject()) {
             continue;
@@ -2788,16 +3249,25 @@ public class McpBridgeService {
           JsonObject x = el.getAsJsonObject();
           boolean hp = obj(x, "params").size() > 0;
           if (hp == hasParamsFilter.booleanValue()) {
-            filtered.add(x);
+            if (matchedCount >= offset && collected.size() < limit) {
+              collected.add(x);
+            }
+            matchedCount++;
           }
         }
-        total = filtered.size();
-        int from = Math.min(offset, total);
-        int to = Math.min(from + limit, total);
-        actualOffset = from;
-        pageSlice = filtered.subList(from, to);
+        chunkOffset += rawArr.size();
+        if (rawArr.size() == 0 || chunkOffset >= sqlTotal) {
+          break;
+        }
       }
-    } else {
+      if (usedSql) {
+        total = matchedCount;
+        actualOffset = Math.min(offset, total);
+        pageSlice = collected;
+      }
+    }
+
+    if (!usedSql) {
       // Fallback for unit tests that mock stateService.listItems("cases") instead of queryCasesForMcp
       String serviceLower = service.toLowerCase(Locale.ROOT);
       String statusLower = statusFilter.toLowerCase(Locale.ROOT);
@@ -2974,17 +3444,13 @@ public class McpBridgeService {
         "sqlView 仅支持 diff/full/old/new/none");
 
     String explicitMetaMode = s(q, "metaMode").trim().toLowerCase(Locale.ROOT);
-    boolean includeMeta =
-        b(q, "includeMeta")
-            || "referenced".equals(explicitMetaMode)
-            || "diff".equals(explicitMetaMode);
-    if ("none".equals(explicitMetaMode)) {
-      includeMeta = false;
-    }
     String metaMode = explicitMetaMode.isEmpty() ? "referenced" : explicitMetaMode;
     require(
         "referenced".equals(metaMode) || "diff".equals(metaMode) || "none".equals(metaMode),
         "metaMode 仅支持 referenced/diff/none");
+    boolean explicitExcludeMeta =
+        q.has("includeMeta") && !q.get("includeMeta").isJsonNull() && !b(q, "includeMeta");
+    boolean includeMeta = !explicitExcludeMeta && !"none".equals(metaMode);
     boolean refreshMeta = b(q, "refreshMeta");
     boolean includeAttempts = b(q, "includeAttempts");
     boolean includeReviewHistory = b(q, "includeReviewHistory");
@@ -3111,10 +3577,17 @@ public class McpBridgeService {
       boolean needsRendered =
           !runId.isEmpty()
               && ("执行失败".equals(runStatus)
+                  || "原 SQL 执行失败".equals(runStatus)
+                  || "迁移后 SQL 执行失败".equals(runStatus)
                   || "测试失败".equals(runStatus)
                   || "数据差异".equals(runStatus)
                   || "结构待确认".equals(runStatus)
-                  || "空结果一致".equals(runStatus));
+                  || "空结果一致".equals(runStatus)
+                  || "部分验证".equals(runStatus)
+                  || "影响行数不同".equals(runStatus)
+                  || runStatus.contains("失败")
+                  || runStatus.contains("差异")
+                  || runStatus.contains("不一致"));
       if (needsRendered) {
         try {
           fullRun = stateService.getFullRun(runId);
@@ -3251,12 +3724,10 @@ public class McpBridgeService {
 
   Connection[] connectPairParallel(final String sourceId, final String targetId)
       throws Exception {
-    ExecutorService pool =
-        Thread.currentThread().getName().startsWith(EXEC_THREAD_PREFIX) ? mcpConnPool : mcpExecPool;
     final AtomicBoolean abandoned = new AtomicBoolean(false);
     final AtomicReference<Connection> targetConnRef = new AtomicReference<Connection>();
     Future<Connection> targetFuture =
-        pool.submit(
+        mcpConnPool.submit(
             new Callable<Connection>() {
               @Override
               public Connection call() throws Exception {
@@ -3282,26 +3753,34 @@ public class McpBridgeService {
       srcCon = jdbcConnectionManager.connect(sourceId);
     } catch (Throwable t) {
       srcErr = t;
+      abandoned.set(true);
+      targetFuture.cancel(true);
     }
 
-    try {
-      tgtCon = targetFuture.get();
-    } catch (ExecutionException ee) {
-      abandoned.set(true);
-      targetFuture.cancel(true);
-      tgtErr = ee.getCause() != null ? ee.getCause() : ee;
-    } catch (InterruptedException ie) {
-      abandoned.set(true);
-      targetFuture.cancel(true);
-      Thread.currentThread().interrupt();
-      tgtErr = ie;
-    } catch (CancellationException ce) {
-      abandoned.set(true);
-      tgtErr = ce;
-    } catch (Throwable t) {
-      abandoned.set(true);
-      targetFuture.cancel(true);
-      tgtErr = t;
+    if (srcErr == null) {
+      try {
+        tgtCon = targetFuture.get(CONNECT_PAIR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      } catch (TimeoutException te) {
+        abandoned.set(true);
+        targetFuture.cancel(true);
+        tgtErr = new TimeoutException("连接目标库超时 (" + CONNECT_PAIR_TIMEOUT_SECONDS + "s)");
+      } catch (ExecutionException ee) {
+        abandoned.set(true);
+        targetFuture.cancel(true);
+        tgtErr = ee.getCause() != null ? ee.getCause() : ee;
+      } catch (InterruptedException ie) {
+        abandoned.set(true);
+        targetFuture.cancel(true);
+        Thread.currentThread().interrupt();
+        tgtErr = ie;
+      } catch (CancellationException ce) {
+        abandoned.set(true);
+        tgtErr = ce;
+      } catch (Throwable t) {
+        abandoned.set(true);
+        targetFuture.cancel(true);
+        tgtErr = t;
+      }
     }
 
     if (srcErr != null || tgtErr != null) {
@@ -3374,57 +3853,62 @@ public class McpBridgeService {
         final String preCid =
             (el != null && el.isJsonObject()) ? s(el.getAsJsonObject(), "caseId").trim() : "";
         itemIds.add(preCid);
-        futures.add(
-            mcpExecPool.submit(
-                new Callable<JsonObject>() {
-                  @Override
-                  public JsonObject call() {
-                    String itemCid = preCid;
-                    try {
-                      require(el != null && el.isJsonObject(), "items 元素必须为 JSON 对象");
-                      JsonObject itemReq = el.getAsJsonObject().deepCopy();
-                      itemCid = s(itemReq, "caseId").trim();
-                      require(!itemCid.isEmpty(), "缺少参数 caseId");
-                      if (!itemReq.has("validate")) {
-                        itemReq.addProperty("validate", defaultValidate);
+        try {
+          futures.add(
+              mcpExecPool.submit(
+                  new Callable<JsonObject>() {
+                    @Override
+                    public JsonObject call() {
+                      String itemCid = preCid;
+                      try {
+                        require(el != null && el.isJsonObject(), "items 元素必须为 JSON 对象");
+                        JsonObject itemReq = el.getAsJsonObject().deepCopy();
+                        itemCid = s(itemReq, "caseId").trim();
+                        require(!itemCid.isEmpty(), "缺少参数 caseId");
+                        if (!itemReq.has("validate")) {
+                          itemReq.addProperty("validate", defaultValidate);
+                        }
+                        if (!itemReq.has("allowEmpty")) {
+                          itemReq.addProperty("allowEmpty", b(q, "allowEmpty"));
+                        }
+                        if (!itemReq.has("saveDraft")) {
+                          itemReq.addProperty("saveDraft", defaultSaveDraft);
+                        }
+                        if (!itemReq.has("runImmediately")) {
+                          itemReq.addProperty("runImmediately", defaultRunImmediately);
+                        }
+                        if (!itemReq.has("compareOptions") && defaultCompareOpts != null) {
+                          itemReq.add("compareOptions", defaultCompareOpts.deepCopy());
+                        }
+                        JsonObject c = stateService.getItem("cases", itemCid).deepCopy();
+                        JsonObject single =
+                            b(itemReq, "validate")
+                                ? validateSingleCase(itemCid, c, itemReq)
+                                : saveDraftWithoutValidation(itemCid, c, itemReq);
+                        single.addProperty("caseId", itemCid);
+                        return single;
+                      } catch (IllegalArgumentException e) {
+                        return jo(
+                            "caseId", itemCid,
+                            "valid", false,
+                            "readyToRun", false,
+                            "error", McpSanitizer.sanitizeValidationMessage(e.getMessage()));
+                      } catch (Exception e) {
+                        String raw = e.getMessage() != null ? e.getMessage() : e.toString();
+                        return jo(
+                            "caseId", itemCid,
+                            "valid", false,
+                            "readyToRun", false,
+                            "errorCode", McpSanitizer.extractErrorCode(raw),
+                            "sanitizedError", McpSanitizer.sanitizeError(raw),
+                            "category", McpSanitizer.classify(raw, "", ""));
                       }
-                      if (!itemReq.has("allowEmpty")) {
-                        itemReq.addProperty("allowEmpty", b(q, "allowEmpty"));
-                      }
-                      if (!itemReq.has("saveDraft")) {
-                        itemReq.addProperty("saveDraft", defaultSaveDraft);
-                      }
-                      if (!itemReq.has("runImmediately")) {
-                        itemReq.addProperty("runImmediately", defaultRunImmediately);
-                      }
-                      if (!itemReq.has("compareOptions") && defaultCompareOpts != null) {
-                        itemReq.add("compareOptions", defaultCompareOpts.deepCopy());
-                      }
-                      JsonObject c = stateService.getItem("cases", itemCid).deepCopy();
-                      JsonObject single =
-                          b(itemReq, "validate")
-                              ? validateSingleCase(itemCid, c, itemReq)
-                              : saveDraftWithoutValidation(itemCid, c, itemReq);
-                      single.addProperty("caseId", itemCid);
-                      return single;
-                    } catch (IllegalArgumentException e) {
-                      return jo(
-                          "caseId", itemCid,
-                          "valid", false,
-                          "readyToRun", false,
-                          "error", McpSanitizer.sanitizeValidationMessage(e.getMessage()));
-                    } catch (Exception e) {
-                      String raw = e.getMessage() != null ? e.getMessage() : e.toString();
-                      return jo(
-                          "caseId", itemCid,
-                          "valid", false,
-                          "readyToRun", false,
-                          "errorCode", McpSanitizer.extractErrorCode(raw),
-                          "sanitizedError", McpSanitizer.sanitizeError(raw),
-                          "category", McpSanitizer.classify(raw, "", ""));
                     }
-                  }
-                }));
+                  }));
+        } catch (RejectedExecutionException ree) {
+          cancelAll(futures, 0);
+          throw ree;
+        }
       }
 
       long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(EXEC_DEADLINE_SECONDS);
@@ -3675,7 +4159,7 @@ public class McpBridgeService {
     final boolean dryRun = b(q, "dryRun");
     final boolean onlyNonPass = b(q, "onlyNonPass");
     List<String> ids = extractCaseIds(q, MAX_BATCH_CASES);
-    if (ids.size() == 1 && !q.has("caseIds")) {
+    if (ids.size() == 1 && !hasNonEmptyCaseIdsArray(q)) {
       if (dryRun) {
         return handleSampleTestData(stateService.getItem("cases", ids.get(0)).deepCopy());
       }
@@ -3684,28 +4168,33 @@ public class McpBridgeService {
 
     List<Future<JsonObject>> futures = new ArrayList<Future<JsonObject>>(ids.size());
     for (final String idVal : ids) {
-      futures.add(
-          mcpSamplePool.submit(
-              new Callable<JsonObject>() {
-                @Override
-                public JsonObject call() {
-                  try {
-                    JsonObject single =
-                        dryRun
-                            ? handleSampleTestData(stateService.getItem("cases", idVal).deepCopy())
-                            : generateForSingleCase(idVal, deadline);
-                    single.addProperty("caseId", idVal);
-                    return single;
-                  } catch (Exception e) {
-                    return jo(
-                        "caseId", idVal,
-                        "readyToRun", false,
-                        "error",
-                            McpSanitizer.sanitizeError(
-                                e.getMessage() != null ? e.getMessage() : e.toString()));
+      try {
+        futures.add(
+            mcpSamplePool.submit(
+                new Callable<JsonObject>() {
+                  @Override
+                  public JsonObject call() {
+                    try {
+                      JsonObject single =
+                          dryRun
+                              ? handleSampleTestData(stateService.getItem("cases", idVal).deepCopy())
+                              : generateForSingleCase(idVal, deadline);
+                      single.addProperty("caseId", idVal);
+                      return single;
+                    } catch (Exception e) {
+                      return jo(
+                          "caseId", idVal,
+                          "readyToRun", false,
+                          "error",
+                              McpSanitizer.sanitizeError(
+                                  e.getMessage() != null ? e.getMessage() : e.toString()));
+                    }
                   }
-                }
-              }));
+                }));
+      } catch (RejectedExecutionException ree) {
+        cancelAll(futures, 0);
+        throw ree;
+      }
     }
 
     JsonArray results = new JsonArray();
@@ -3784,12 +4273,17 @@ public class McpBridgeService {
     require(!StateService.excluded(c), "用例已处理，恢复后再取参");
     if (!StateService.needsParameters(c) && isBothSidesSelect(c)) {
       JsonObject run = runSingleSelectCase(cid, jo());
+      String runStatus = s(run, "status");
+      boolean passed = McpWorkflowHelpers.isPassStatus(runStatus);
       return jo(
           "draftId", cid,
-          "readyToRun", true,
+          "readyToRun", passed,
           "run", run,
-          "status", s(run, "status"),
-          "nextHint", "无参查询已执行，无需再次执行");
+          "status", runStatus,
+          "nextHint",
+          passed
+              ? "无参查询已执行通过，无需再次执行"
+              : "无参查询已执行但状态为「" + runStatus + "」，请查看 run 详情排查原因");
     }
     JsonObject gen = sqlParameterSampler.generate(c, 1, null, deadline);
     JsonArray candidates = arr(gen, "candidates");
@@ -3847,49 +4341,54 @@ public class McpBridgeService {
     validateCompareOptionsShape(q);
     final boolean onlyNonPass = b(q, "onlyNonPass");
     List<String> ids = extractCaseIds(q, MAX_BATCH_CASES);
-    if (ids.size() == 1 && !q.has("caseIds")) {
+    if (ids.size() == 1 && !hasNonEmptyCaseIdsArray(q)) {
       return runSingleSelectCase(ids.get(0), q);
     }
 
     List<Future<BatchCaseOutcome>> futures = new ArrayList<Future<BatchCaseOutcome>>(ids.size());
     for (final String cid : ids) {
-      futures.add(
-          mcpExecPool.submit(
-              new Callable<BatchCaseOutcome>() {
-                @Override
-                public BatchCaseOutcome call() {
-                  try {
-                    JsonObject runSummary = runSingleSelectCase(cid, q);
-                    String st = s(runSummary, "status");
-                    String bucket =
-                        ("执行通过".equals(st) || "测试通过".equals(st))
-                            ? "passed"
-                            : "空结果一致".equals(st)
-                                ? "empty"
-                                : st.contains("差异") || st.contains("待确认") || "部分验证".equals(st)
-                                    ? "review"
-                                    : "failed";
-                    return new BatchCaseOutcome(bucket, runSummary);
-                  } catch (IllegalArgumentException e) {
-                    return new BatchCaseOutcome(
-                        "skipped",
-                        jo(
-                            "caseId", cid,
-                            "status", "跳过",
-                            "error", McpSanitizer.sanitizeValidationMessage(e.getMessage())));
-                  } catch (Exception e) {
-                    String raw = e.getMessage() != null ? e.getMessage() : e.toString();
-                    return new BatchCaseOutcome(
-                        "failed",
-                        jo(
-                            "caseId", cid,
-                            "status", "执行失败",
-                            "errorCode", McpSanitizer.extractErrorCode(raw),
-                            "sanitizedError", McpSanitizer.sanitizeError(raw),
-                            "category", McpSanitizer.classify(raw, "执行失败", "")));
+      try {
+        futures.add(
+            mcpExecPool.submit(
+                new Callable<BatchCaseOutcome>() {
+                  @Override
+                  public BatchCaseOutcome call() {
+                    try {
+                      JsonObject runSummary = runSingleSelectCase(cid, q);
+                      String st = s(runSummary, "status");
+                      String bucket =
+                          ("执行通过".equals(st) || "测试通过".equals(st))
+                              ? "passed"
+                              : "空结果一致".equals(st)
+                                  ? "empty"
+                                  : st.contains("差异") || st.contains("待确认") || "部分验证".equals(st)
+                                      ? "review"
+                                      : "failed";
+                      return new BatchCaseOutcome(bucket, runSummary);
+                    } catch (IllegalArgumentException e) {
+                      return new BatchCaseOutcome(
+                          "skipped",
+                          jo(
+                              "caseId", cid,
+                              "status", "跳过",
+                              "error", McpSanitizer.sanitizeValidationMessage(e.getMessage())));
+                    } catch (Exception e) {
+                      String raw = e.getMessage() != null ? e.getMessage() : e.toString();
+                      return new BatchCaseOutcome(
+                          "failed",
+                          jo(
+                              "caseId", cid,
+                              "status", "执行失败",
+                              "errorCode", McpSanitizer.extractErrorCode(raw),
+                              "sanitizedError", McpSanitizer.sanitizeError(raw),
+                              "category", McpSanitizer.classify(raw, "执行失败", "")));
+                    }
                   }
-                }
-              }));
+                }));
+      } catch (RejectedExecutionException ree) {
+        cancelAll(futures, 0);
+        throw ree;
+      }
     }
 
     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(SELECT_EXEC_DEADLINE_SECONDS);
@@ -4069,13 +4568,24 @@ public class McpBridgeService {
     require(!sourceId.equals(targetId), "sourceId 与 targetId 必须不同");
     require(!oldScript.trim().isEmpty() && !newScript.trim().isEmpty(), "oldScript 与 newScript 均不能为空");
 
-    // Security: disable <bind> OGNL evaluation for ad-hoc SQL rendering
+    if (recordRunOnPass && "none".equals(saveMode) && baseCase != null) {
+      boolean scriptModified =
+          !oldScript.equals(s(baseCase, "oldScript"))
+              || !newScript.equals(s(baseCase, "newScript"));
+      require(
+          !scriptModified,
+          "脚本已修改且 saveMode=none 时禁止 recordRunOnPass=true，请传 saveMode='onPass' 以确保用例与运行记录一致");
+    }
+
+    // Security: disable <bind> OGNL evaluation and enforce read-only probe safety on rendered SQL
     BoundSqlResult renderedOld = myBatisSqlRenderer.render(oldScript, params, false);
     BoundSqlResult renderedNew = myBatisSqlRenderer.render(newScript, params, false);
     require(
         "SELECT".equals(SqlClassifier.kind(renderedOld.sql))
             && "SELECT".equals(SqlClassifier.kind(renderedNew.sql)),
         "compare_ad_hoc_sql 仅允许只读 SELECT（含 WITH ... SELECT）");
+    SqlClassifier.assertReadOnlyProbeSafe(renderedOld.sql);
+    SqlClassifier.assertReadOnlyProbeSafe(renderedNew.sql);
     myBatisSqlRenderer.checkRequired(renderedOld, renderedNew);
 
     JsonObject req =
@@ -4277,6 +4787,14 @@ public class McpBridgeService {
       fullRecord.addProperty("caseId", cid);
       fullRecord.addProperty("name", s(baseCase, "name"));
       fullRecord.addProperty("service", s(baseCase, "service"));
+      for (String copyKey : RECORD_COPY_KEYS) {
+        if (baseCase.has(copyKey) && !baseCase.get(copyKey).isJsonNull()) {
+          fullRecord.add(copyKey, baseCase.get(copyKey).deepCopy());
+        }
+      }
+      fullRecord.addProperty("source", sourceId);
+      fullRecord.addProperty("target", targetId);
+      fullRecord.add("params", params.deepCopy());
       fullRecord.addProperty("type", "SELECT");
       fullRecord.addProperty("mode", "查询");
       fullRecord.addProperty("status", status);
@@ -4285,6 +4803,14 @@ public class McpBridgeService {
       fullRecord.add("alignment", alignment);
       JsonObject summaryRecord = SqlExecutionEngine.summary(fullRecord);
       stateService.persistRun(fullRecord, summaryRecord);
+      JsonObject testedCase = baseCase.deepCopy();
+      testedCase.addProperty("id", cid);
+      testedCase.addProperty("source", sourceId);
+      testedCase.addProperty("target", targetId);
+      testedCase.addProperty("oldScript", oldScript);
+      testedCase.addProperty("newScript", newScript);
+      testedCase.add("params", params.deepCopy());
+      stateService.markValidated(testedCase);
       out.addProperty("recordedRunId", runId);
       out.addProperty("sandbox", false);
     }
@@ -4322,7 +4848,7 @@ public class McpBridgeService {
     }
     final boolean onlyNonPass = b(q, "onlyNonPass");
     List<String> ids = extractCaseIds(q, MAX_DML_ROLLBACK_CASES);
-    if (ids.size() == 1 && !q.has("caseIds")) {
+    if (ids.size() == 1 && !hasNonEmptyCaseIdsArray(q)) {
       return runSingleDmlRollback(ids.get(0), q);
     }
 
@@ -4445,29 +4971,42 @@ public class McpBridgeService {
     JsonObject c = baseCase.deepCopy();
 
     boolean hasOverride = false;
+    boolean valuesOverridden = false;
+    boolean oldScriptOverridden = false;
+    boolean newScriptOverridden = false;
+    boolean oldVerifyOverridden = false;
+    boolean newVerifyOverridden = false;
+    boolean keysOverridden = false;
     JsonElement valEl = resolveValuesElement(q);
     if (valEl != null && !valEl.isJsonNull()) {
       c.add("params", valEl.getAsJsonObject().deepCopy());
+      valuesOverridden = true;
       hasOverride = true;
     }
     if (!s(q, "oldScript").trim().isEmpty()) {
       c.addProperty("oldScript", s(q, "oldScript"));
+      oldScriptOverridden = true;
       hasOverride = true;
     }
     if (!s(q, "newScript").trim().isEmpty()) {
       c.addProperty("newScript", s(q, "newScript"));
+      newScriptOverridden = true;
       hasOverride = true;
     }
     if (!s(q, "oldVerify").trim().isEmpty()) {
       c.addProperty("oldVerify", s(q, "oldVerify"));
+      oldVerifyOverridden = true;
       hasOverride = true;
     }
     if (!s(q, "newVerify").trim().isEmpty()) {
       c.addProperty("newVerify", s(q, "newVerify"));
+      newVerifyOverridden = true;
       hasOverride = true;
     }
     if (!s(q, "keys").trim().isEmpty()) {
       c.addProperty("keys", s(q, "keys").trim());
+      keysOverridden = true;
+      hasOverride = true;
     }
     applyCompareOptions(c, q);
 
@@ -4527,25 +5066,39 @@ public class McpBridgeService {
     }
 
     if (saveOnPass && hasOverride && "测试通过".equals(s(summary, "status"))) {
+      JsonArray savedFields = new JsonArray();
       synchronized (caseValidateLock) {
         JsonObject updated = baseCase.deepCopy();
-        if (!s(q, "newScript").trim().isEmpty()) {
+        if (valuesOverridden) {
+          updated.add("params", obj(c, "params").deepCopy());
+          savedFields.add("params");
+        }
+        if (oldScriptOverridden) {
+          updated.addProperty("oldScript", s(q, "oldScript"));
+          savedFields.add("oldScript");
+        }
+        if (newScriptOverridden) {
           updated.addProperty("newScript", s(q, "newScript"));
+          savedFields.add("newScript");
         }
-        if (!s(q, "oldVerify").trim().isEmpty()) {
+        if (oldVerifyOverridden) {
           updated.addProperty("oldVerify", s(q, "oldVerify"));
+          savedFields.add("oldVerify");
         }
-        if (!s(q, "newVerify").trim().isEmpty()) {
+        if (newVerifyOverridden) {
           updated.addProperty("newVerify", s(q, "newVerify"));
+          savedFields.add("newVerify");
         }
-        if (!s(c, "keys").trim().isEmpty()) {
+        if (keysOverridden || (!inferredKeys.isEmpty() && s(baseCase, "keys").trim().isEmpty())) {
           updated.addProperty("keys", s(c, "keys").trim());
+          savedFields.add("keys");
         }
         stateService.updateCaseParams(baseCase, updated);
       }
       summary.addProperty("savedOnPass", true);
+      summary.add("savedFields", savedFields);
       summary.addProperty(
-          "nextHint", "双库回滚验证通过并已回写改写脚本（0 提交未修改业务库）；如需正式落库请调 create_dml_task 转交网页人工审核");
+          "nextHint", "双库回滚验证通过并已回写改写字段（0 提交未修改业务库）；如需正式落库请调 create_dml_task 转交网页人工审核");
     } else if (saveOnPass) {
       summary.addProperty("savedOnPass", false);
     }
@@ -4918,11 +5471,20 @@ public class McpBridgeService {
     return false;
   }
 
+  private static boolean hasNonEmptyCaseIdsArray(JsonObject q) {
+    return q != null
+        && q.has("caseIds")
+        && q.get("caseIds").isJsonArray()
+        && q.getAsJsonArray("caseIds").size() > 0;
+  }
+
   private static List<String> extractCaseIds(JsonObject q, int maxCount) {
     List<String> ids = new ArrayList<String>();
-    if (q.has("caseIds") && q.get("caseIds").isJsonArray()) {
+    if (q.has("caseIds") && !q.get("caseIds").isJsonNull()) {
+      require(q.get("caseIds").isJsonArray(), "字段类型无效: caseIds");
       for (JsonElement el : arr(q, "caseIds")) {
         if (el != null && !el.isJsonNull()) {
+          require(el.isJsonPrimitive(), "字段类型无效: caseIds");
           String v = el.getAsString().trim();
           if (!v.isEmpty() && !ids.contains(v)) {
             ids.add(v);
@@ -4959,7 +5521,7 @@ public class McpBridgeService {
 
   private static boolean isValidJsonRpcId(JsonElement el) {
     if (el == null || el.isJsonNull()) {
-      return true;
+      return false;
     }
     if (!el.isJsonPrimitive()) {
       return false;
@@ -5129,6 +5691,7 @@ public class McpBridgeService {
     volatile Thread workerThread;
     volatile Future<?> future;
     final AtomicBoolean cancelled = new AtomicBoolean(false);
+    final AtomicBoolean completed = new AtomicBoolean(false);
 
     InFlightCall(String compositeKey, String sessionId, String requestId, Thread workerThread) {
       this.compositeKey = compositeKey;
@@ -5137,14 +5700,22 @@ public class McpBridgeService {
       this.workerThread = workerThread;
     }
 
+    void markCompleted() {
+      completed.set(true);
+      this.workerThread = null;
+    }
+
     void cancel() {
+      if (completed.get()) {
+        return;
+      }
       if (cancelled.compareAndSet(false, true)) {
         Future<?> f = this.future;
         if (f != null) {
           f.cancel(true);
         }
         Thread t = this.workerThread;
-        if (t != null && t != Thread.currentThread()) {
+        if (t != null && t != Thread.currentThread() && !completed.get()) {
           t.interrupt();
         }
       }

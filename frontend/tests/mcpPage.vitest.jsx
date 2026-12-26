@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 const { mockApi } = vi.hoisted(() => ({
@@ -1521,6 +1521,8 @@ describe('ResourceMonitorDrawer：MCP 运行健康面板、有界线程池队列
               idleConnections: 1,
               totalConnections: 1,
               maxPoolSize: 16,
+              availablePermits: 1,
+              maxActivePerSource: 8,
               poolName: 'JdbcPool-ds-gs',
             },
             {
@@ -1637,7 +1639,8 @@ describe('ResourceMonitorDrawer：MCP 运行健康面板、有界线程池队列
     checkMetric('截断', 4);
     checkMetric('降级', 1);
 
-    // Metadata cache strip inside MCP section
+    // Metadata cache strip rendered once inside MCP section (not duplicated in runtime strip)
+    expect(within(drawer).getAllByText('MCP 表元数据缓存')).toHaveLength(1);
     expect(within(drawer).getByText(/12\s*条\s*·\s*命中\s*86\s*\/\s*未命中\s*14\s*·\s*TTL\s*300s/)).toBeInTheDocument();
 
     // 2. Bounded MCP thread pools & queue depth alerts
@@ -1665,7 +1668,7 @@ describe('ResourceMonitorDrawer：MCP 运行健康面板、有界线程池队列
     expect(oraPermitPill.className).toContain('pill-red');
     expect(within(oraCard).getByText(/并发许可 0\/8/)).toBeInTheDocument();
 
-    // GaussDB-UAT: merged from sysInfo.pools -> 1/8 -> amber badge
+    // GaussDB-UAT: 1/8 -> amber badge
     const gsCard = within(drawer).getByText('GaussDB-UAT-目标库').closest('.pool-item-card');
     const gsPermitPill = within(gsCard).getByText('许可 1/8');
     expect(gsPermitPill.className).toContain('pill-amber');
@@ -1843,5 +1846,533 @@ describe('McpPage 回归：parseExact JSON.rawJSON 浮点统计渲染防白屏',
       expect(onFetchMcpAudit).toHaveBeenCalled();
     });
     expect(screen.getByText('175ms')).toBeInTheDocument();
+  });
+});
+
+describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', () => {
+  it('Modal 4 局部开关状态：取消回滚描述与开关、应用到草稿双更新、应用并立即保存单次持久化 rules + disabledTools', async () => {
+    const user = userEvent.setup();
+    const onEditSpy = vi.fn();
+    const setNotice = vi.fn();
+
+    render(
+      <StatefulMcpHost
+        initialMcp={createSampleMcp()}
+        onEditSpy={onEditSpy}
+        setNotice={setNotice}
+      />,
+    );
+
+    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+
+    // 1. Open Modal 4 for scan_sql_changes, toggle OFF + edit desc, then Cancel -> page draft untouched
+    await user.click(screen.getByText('scan_sql_changes'));
+    const dialog1 = screen.getByRole('dialog');
+    await user.click(document.getElementById('mcp-modal-tool-enable'));
+    expect(within(dialog1).getByText('已禁用（调用拦截）')).toBeInTheDocument();
+    const descBox1 = document.getElementById('mcp-modal-tool-desc');
+    await user.type(descBox1, '不应保留的修改');
+    await user.click(within(dialog1).getByRole('button', { name: '取消' }));
+
+    expect(
+      document.getElementById('mcp-tool-enable-scan_sql_changes'),
+    ).toHaveAttribute('data-state', 'checked');
+    expect(screen.queryByRole('button', { name: /保存并生效/ })).not.toBeInTheDocument();
+    expect(onEditSpy).not.toHaveBeenCalled();
+
+    // 2. Re-open Modal 4 for scan_sql_changes, toggle OFF + edit desc, click 「应用到草稿」 -> both applied to draft
+    await user.click(screen.getByText('scan_sql_changes'));
+    const dialog2 = screen.getByRole('dialog');
+    await user.click(document.getElementById('mcp-modal-tool-enable'));
+    await user.clear(document.getElementById('mcp-modal-tool-desc'));
+    await user.type(document.getElementById('mcp-modal-tool-desc'), '草稿新说明');
+    await user.click(within(dialog2).getByRole('button', { name: '应用到草稿' }));
+
+    expect(
+      document.getElementById('mcp-tool-enable-scan_sql_changes'),
+    ).toHaveAttribute('data-state', 'unchecked');
+    expect(screen.getByText('草稿新说明')).toBeInTheDocument();
+    expect(onEditSpy).not.toHaveBeenCalled();
+
+    // 3. Open Modal 4 for list_services, toggle OFF + edit desc, click 「应用并立即保存」 -> single onEditMcp with BOTH rules & disabledTools
+    await user.click(screen.getByText('list_services'));
+    const dialog3 = screen.getByRole('dialog');
+    await user.click(document.getElementById('mcp-modal-tool-enable'));
+    await user.clear(document.getElementById('mcp-modal-tool-desc'));
+    await user.type(document.getElementById('mcp-modal-tool-desc'), '保存时同步禁用');
+    await user.click(
+      within(dialog3).getByRole('button', { name: /应用并立即保存/ }),
+    );
+
+    await waitFor(() => {
+      expect(onEditSpy).toHaveBeenCalledTimes(1);
+      expect(onEditSpy).toHaveBeenCalledWith({
+        rules: { list_services: '保存时同步禁用' },
+        disabledTools: ['list_services'],
+      });
+    });
+  });
+
+  it('Modal 1 探针：Step 4 ping 失败不显示绿色握手成功（改显示琥珀色部分通过告警），且非 JSON 响应给出清晰诊断', async () => {
+    const user = userEvent.setup();
+    const makeHeaders = (map) => ({
+      get: (key) => {
+        const lower = String(key).toLowerCase();
+        const found = Object.entries(map).find(([k]) => k.toLowerCase() === lower);
+        return found ? found[1] : null;
+      },
+    });
+
+    const fetchMock = vi
+      .fn()
+      // Probe 1: Steps 1-3 OK, Step 4 ping returns HTTP 503
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({
+          'Content-Type': 'application/json',
+          'MCP-Protocol-Version': '2025-03-26',
+          'Mcp-Session-Id': 'sess-ping-fail',
+        }),
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { protocolVersion: '2025-03-26', serverInfo: { version: '0.9.0' } },
+        }),
+      })
+      .mockResolvedValueOnce({ ok: true, status: 202, headers: makeHeaders({}) })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ 'Content-Type': 'application/json' }),
+        json: async () => ({
+          jsonrpc: '2.0',
+          id: 2,
+          result: { tools: [{ name: 'list_services' }] },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        headers: makeHeaders({ 'Content-Type': 'application/json' }),
+      })
+      // Probe 2: Step 1 returns text/html non-JSON page
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ 'Content-Type': 'text/html; charset=utf-8' }),
+        text: async () => '<html><body>Nginx Gateway</body></html>',
+      });
+    globalThis.fetch = fetchMock;
+
+    render(<StatefulMcpHost initialMcp={createSampleMcp()} />);
+    await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
+    const dialog = screen.getByRole('dialog');
+
+    // Run Probe 1 -> Step 4 ping failure must NOT render green "握手成功"
+    await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText(/部分通过（ping 探活异常）/),
+      ).toBeInTheDocument();
+    });
+    expect(within(dialog).queryByText(/握手成功/)).not.toBeInTheDocument();
+    expect(within(dialog).getAllByText(/HTTP 503/).length).toBeGreaterThanOrEqual(1);
+
+    // Run Probe 2 -> Non-JSON Content-Type produces clean diagnostic message
+    await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
+    await waitFor(() => {
+      expect(within(dialog).getByText(/探测失败/)).toBeInTheDocument();
+      expect(within(dialog).getByText(/返回了非 JSON 响应/)).toBeInTheDocument();
+    });
+  });
+
+  it('Tab 3 审计：手动刷新失败抛出错误提示、静默轮询重叠不卡死 loading、清空审计拦截在途旧响应、页码切换单次请求与全局刷新联动', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+
+    let resolveInFlight;
+    const onFetchMcpAudit = vi
+      .fn()
+      // 1. Initial load on Tab 3 (returns 25 items total so page 2 exists)
+      .mockResolvedValueOnce({
+        items: [
+          {
+            seq: 10,
+            time: '2026-12-26 15:00:00',
+            tool: 'list_services',
+            status: 'ok',
+            ok: true,
+            ms: 20,
+            responseChars: 200,
+          },
+        ],
+        total: 25,
+        summary: { total: 25, okCount: 25, softFailCount: 0, errorCount: 0, truncatedCount: 0, fallbackCount: 0, avgMs: 20, maxMs: 20, totalTokens: 100 },
+        byTool: [],
+      })
+      // 2. Manual refresh fails
+      .mockRejectedValueOnce(new Error('audit db timeout'))
+      // 3. Go to page 2
+      .mockResolvedValueOnce({
+        items: [
+          {
+            seq: 2,
+            time: '2026-12-26 14:50:00',
+            tool: 'list_services',
+            status: 'ok',
+            ok: true,
+            ms: 15,
+            responseChars: 150,
+          },
+        ],
+        total: 25,
+        summary: { total: 25, okCount: 25, softFailCount: 0, errorCount: 0, truncatedCount: 0, fallbackCount: 0, avgMs: 20, maxMs: 20, totalTokens: 100 },
+        byTool: [],
+      })
+      // 4. Filter change while on page 2 -> single fetch with offset=0 (no double fetch!)
+      .mockResolvedValueOnce({
+        items: [
+          {
+            seq: 11,
+            time: '2026-12-26 15:05:00',
+            tool: 'run_select_tests',
+            status: 'ok',
+            ok: true,
+            ms: 40,
+            responseChars: 500,
+          },
+        ],
+        total: 1,
+        summary: { total: 25, okCount: 25, softFailCount: 0, errorCount: 0, truncatedCount: 0, fallbackCount: 0, avgMs: 20, maxMs: 20, totalTokens: 100 },
+        byTool: [],
+      })
+      // 5. Global auditRefreshToken bump -> stays in-flight while user clears audit
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveInFlight = resolve;
+          }),
+      );
+
+    function TokenHost() {
+      const [token, setToken] = useState(0);
+      const [mcp, setMcp] = useState(() =>
+        createSampleMcp({
+          auditSummary: { total: 25, okCount: 25, softFailCount: 0, errorCount: 0, truncatedCount: 0, fallbackCount: 0, avgMs: 20, maxMs: 20, totalTokens: 100 },
+        }),
+      );
+      return (
+        <ConfirmProvider>
+          <button type="button" onClick={() => setToken((n) => n + 1)}>
+            trigger-global-refresh
+          </button>
+          <McpPage
+            mcp={mcp}
+            busyKey=""
+            runAction={noopRunAction}
+            setNotice={setNotice}
+            onEditMcp={async (patch) => {
+              if (patch.clearAudit) {
+                const next = {
+                  ...mcp,
+                  audit: [],
+                  auditByTool: [],
+                  auditSummary: { total: 0, okCount: 0, softFailCount: 0, errorCount: 0, truncatedCount: 0, fallbackCount: 0, avgMs: 0, maxMs: 0, totalTokens: 0 },
+                };
+                setMcp(next);
+                return next;
+              }
+              return mcp;
+            }}
+            onRefreshMcp={vi.fn().mockResolvedValue(mcp)}
+            onFetchMcpAudit={onFetchMcpAudit}
+            onDirtyChange={vi.fn()}
+            auditRefreshToken={token}
+          />
+        </ConfirmProvider>
+      );
+    }
+
+    render(<TokenHost />);
+    await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalledTimes(1);
+    });
+
+    // Manual refresh fails -> surfaces error toast, NOT green '调用审计已刷新'
+    setNotice.mockClear();
+    await user.click(screen.getByRole('button', { name: /^刷新$/ }));
+    await waitFor(() => {
+      expect(setNotice).toHaveBeenCalledWith('audit db timeout', 'error');
+    });
+    expect(setNotice).not.toHaveBeenCalledWith('调用审计已刷新', 'success');
+
+    // Go to page 2
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalledTimes(3);
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ offset: 20 }),
+      );
+    });
+
+    // Change filter while on page 2 -> resets to page 0 in ONE single fetch (total calls = 4, not 5)
+    const statusGroup = screen.getByRole('radiogroup', { name: '审计状态筛选' });
+    await user.click(within(statusGroup).getByRole('radio', { name: /成功/ }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalledTimes(4);
+      expect(onFetchMcpAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: 'ok', offset: 0 }),
+      );
+    });
+
+    // Trigger global refresh (in-flight), then clear audit BEFORE it resolves
+    await user.click(screen.getByRole('button', { name: 'trigger-global-refresh' }));
+    await waitFor(() => {
+      expect(onFetchMcpAudit).toHaveBeenCalledTimes(5);
+      expect(resolveInFlight).toBeTypeOf('function');
+    });
+
+    await user.click(screen.getByRole('button', { name: /清空审计/ }));
+    const confirmDialog = screen.getByRole('alertdialog');
+    await user.click(within(confirmDialog).getByRole('button', { name: '确认清空审计' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('暂无 MCP 调用记录')).toBeInTheDocument();
+    });
+
+    // Resolve the stale in-flight audit response -> must NOT resurrect cleared rows!
+    await act(async () => {
+      resolveInFlight({
+        items: [
+          {
+            seq: 99,
+            time: '2026-12-26 15:10:00',
+            tool: 'zombie_row_tool',
+            status: 'ok',
+            ok: true,
+            ms: 10,
+            responseChars: 50,
+          },
+        ],
+        total: 1,
+        summary: { total: 1, okCount: 1, softFailCount: 0, errorCount: 0, truncatedCount: 0, fallbackCount: 0, avgMs: 10, maxMs: 10, totalTokens: 20 },
+        byTool: [],
+      });
+    });
+    expect(screen.queryByText('zombie_row_tool')).not.toBeInTheDocument();
+    expect(screen.getByText('暂无 MCP 调用记录')).toBeInTheDocument();
+  });
+
+  it('customStats 基于服务端已保存状态比对默认值（草稿改回默认仍可重置服务端自定义配置）及旧入口继承禁用与字符数展示', async () => {
+    const user = userEvent.setup();
+    const initialMcp = createSampleMcp({
+      guide: '服务端已保存的自定义指引',
+      maxResponseChars: 24000,
+      metaCacheTtlSeconds: 600,
+      defaultMetaCacheTtlSeconds: 300,
+      defaultAuditRetentionCount: 1000,
+      compactCatalog: false,
+      rules: {
+        ...createSampleMcp().rules,
+        generate_test_parameters: '并发采样并验证用例参数',
+      },
+      defaultRules: {
+        ...createSampleMcp().defaultRules,
+        generate_test_parameters: '并发采样并验证用例参数',
+      },
+      effectiveCatalogPreview: {
+        ...createSampleMcp().effectiveCatalogPreview,
+        generate_test_parameters: {
+          description: '精简：并发采样参数',
+          compactChars: 110,
+          fullChars: 260,
+          legacy: false,
+          inputSchema: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' } } } },
+        },
+        sample_test_data: {
+          description: '旧版采样入口',
+          compactChars: 0,
+          fullChars: 200,
+          legacy: true,
+          inputSchema: { type: 'object', properties: { service: { type: 'string' } } },
+        },
+      },
+    });
+
+    render(<StatefulMcpHost initialMcp={initialMcp} />);
+
+    // Edit draft guide & budget back to exact defaults WITHOUT saving
+    const guideBox = document.getElementById('guide');
+    await user.clear(guideBox);
+    await user.type(guideBox, initialMcp.defaultGuide);
+    await user.click(screen.getByRole('button', { name: '12k 均衡 (默认)' }));
+    await user.click(screen.getByRole('button', { name: '300s (默认)' }));
+
+    // Reset button MUST remain enabled because server-saved config is still customized!
+    const resetBtn = screen.getByRole('button', { name: /恢复默认配置/ });
+    expect(resetBtn).not.toBeDisabled();
+
+    // Toggle compactCatalog false -> true in draft (live compact preview scales tokens down)
+    const compactSwitch = document.getElementById('mcp-compact-catalog');
+    expect(compactSwitch).toHaveAttribute('data-state', 'unchecked');
+    await user.click(compactSwitch);
+    expect(compactSwitch).toHaveAttribute('data-state', 'checked');
+
+    // Switch to Tab 2: legacy tool with compactChars === 0 shows 「隐藏 · 完整 200字」
+    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
+    expect(screen.getByText(/隐藏 · 完整 200字/)).toBeInTheDocument();
+    expect(screen.queryByText(/\(0\/200字\)/)).not.toBeInTheDocument();
+
+    // Disable core tool generate_test_parameters -> sample_test_data shows inherited-disabled badge
+    await user.click(
+      document.getElementById('mcp-tool-enable-generate_test_parameters'),
+    );
+    expect(
+      screen.getByText('继承禁用（generate_test_parameters）'),
+    ).toBeInTheDocument();
+  });
+
+  it('ResourceMonitorDrawer：释放连接池不导致 3s 自动刷新/刷新按钮死锁，静默失败显示过期告警，且 system.mcp 已内嵌时不重复请求 system/info', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+
+    let poolsCallCount = 0;
+    let resolveManualRefresh = null;
+    const makeSnapWithMcp = (ds1Init = true) => ({
+      system: {
+        heapPct: 32,
+        heapUsedMb: 160,
+        heapMaxMb: 512,
+        javaVersion: '1.8',
+        processors: 8,
+        threadCount: 24,
+        uptimeSec: 120,
+        mcp: {
+          enabled: true,
+          activeToolCount: 21,
+          totalTools: 26,
+          totalCalls: 10,
+          okCount: 10,
+          softFailCount: 0,
+          errorCount: 0,
+          truncatedCount: 0,
+          fallbackCount: 0,
+          pools: [],
+        },
+      },
+      summary: {
+        poolCount: ds1Init ? 2 : 1,
+        activeConnections: 0,
+        idleConnections: ds1Init ? 2 : 1,
+        totalConnections: ds1Init ? 2 : 1,
+        maxPoolSize: 36,
+        threadsAwaitingConnection: 0,
+        dynamicPoolCount: ds1Init ? 1 : 0,
+        configuredDatasourceCount: 1,
+      },
+      controlPlane: {
+        name: 'H2',
+        role: 'CONTROL_PLANE',
+        dbType: 'H2',
+        initialized: true,
+        activeConnections: 0,
+        idleConnections: 1,
+        totalConnections: 1,
+        maxPoolSize: 20,
+      },
+      datasources: [
+        {
+          datasourceId: 'ds-1',
+          name: 'Oracle-SIT',
+          role: 'source',
+          dbType: 'Oracle',
+          initialized: ds1Init,
+          activeConnections: 0,
+          idleConnections: ds1Init ? 1 : 0,
+          totalConnections: ds1Init ? 1 : 0,
+          maxPoolSize: 16,
+          availablePermits: 8,
+          maxActivePerSource: 8,
+        },
+      ],
+    });
+
+    mockApi.mockImplementation(async (endpoint) => {
+      if (endpoint === 'system/pools') {
+        poolsCallCount += 1;
+        if (poolsCallCount === 1) return makeSnapWithMcp(true);
+        if (poolsCallCount === 2) {
+          // Manual refresh held in-flight while user clicks Evict!
+          return new Promise((resolve) => {
+            resolveManualRefresh = resolve;
+          });
+        }
+        if (poolsCallCount === 3) {
+          throw new Error('network down');
+        }
+        return makeSnapWithMcp(false);
+      }
+      if (endpoint === 'system/pools/evict') {
+        return makeSnapWithMcp(false);
+      }
+      return {};
+    });
+
+    try {
+      renderWithConfirm(
+        <ResourceMonitorDrawer open onClose={vi.fn()} onPoolChanged={vi.fn()} />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Oracle-SIT')).toBeInTheDocument();
+      });
+
+      // Because snap.system.mcp is already present, system/info is NOT redundantly called!
+      expect(
+        mockApi.mock.calls.filter(([ep]) => ep === 'system/info'),
+      ).toHaveLength(0);
+
+      // Start a manual refresh that stays in-flight
+      await user.click(screen.getByRole('button', { name: '刷新' }));
+      expect(screen.getByRole('button', { name: /刷新中/ })).toBeInTheDocument();
+
+      // While manual refresh is in-flight, evict ds-1 -> bumps reqSeqRef
+      await user.click(screen.getByRole('button', { name: /释放/ }));
+      await user.click(screen.getByRole('button', { name: '确认释放' }));
+
+      await waitFor(() => {
+        expect(screen.getByText('未激活 · 懒加载')).toBeInTheDocument();
+      });
+
+      // Resolve the superseded manual refresh -> spinner MUST clear and NOT freeze!
+      await act(async () => {
+        resolveManualRefresh(makeSnapWithMcp(true));
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '刷新' })).toBeInTheDocument();
+      });
+
+      // Advance 3s -> silent auto-refresh fires (NOT deadlocked!), fails with 'network down' -> shows amber stale banner!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('status')).toHaveTextContent(
+          /自动刷新失败（network down）/,
+        );
+      });
+
+      // Advance another 3s -> next silent tick recovers and clears stale warning!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

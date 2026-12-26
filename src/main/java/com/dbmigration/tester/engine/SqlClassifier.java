@@ -40,7 +40,14 @@ public final class SqlClassifier {
   private static final Pattern EXPLAIN_UNSAFE_OPTION_PATTERN =
       Pattern.compile("(?i)\\b(?:ANALY[ZS]E|PERFORMANCE)\\b");
   private static final Pattern EXPLAIN_PLAN_FOR_PATTERN =
-      Pattern.compile("(?i)^EXPLAIN\\s+PLAN\\s+FOR\\b");
+      Pattern.compile("(?i)^EXPLAIN\\s+PLAN(?:\\s+SET\\s+STATEMENT_ID\\s*=\\s*'[^']*')?\\s+FOR\\b");
+  private static final Pattern EXPLAIN_LEADING_UNSAFE_PATTERN =
+      Pattern.compile("(?i)^(?:ANALY[ZS]E|PERFORMANCE)\\b");
+  private static final Pattern SUSPICIOUS_POST_ESCAPE_PATTERN =
+      Pattern.compile(
+          "(?i);|\\b(INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|EXEC|EXECUTE|CALL)\\b");
+  private static final Pattern DUAL_ONLY_FROM_PATTERN =
+      Pattern.compile("(?i)^(?:SYS\\.)?DUAL(?:\\s+(?:AS\\s+)?[a-zA-Z_][\\w$]*)?$");
   private static final Pattern EXPLAIN_VERBOSE_PATTERN =
       Pattern.compile("(?i)^EXPLAIN\\s+VERBOSE\\b");
   private static final Pattern EXPLAIN_PAREN_PREFIX_PATTERN =
@@ -88,23 +95,24 @@ public final class SqlClassifier {
     while (i < len) {
       char c = sql.charAt(i);
       if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-        // Nested block comments (PG/openGauss supports /* /* */ */)
+        // Reject nested block comments to prevent Oracle/H2/MySQL vs PG/openGauss lexical differential
         out.append(' ');
         i += 2;
-        int depth = 1;
-        while (i < len && depth > 0) {
+        boolean closed = false;
+        while (i < len) {
           char cur = sql.charAt(i);
           if (cur == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-            depth++;
-            i += 2;
+            throw new IllegalArgumentException(
+                "安全拦截：SQL 禁止包含嵌套块注释 /* ... /* ... */");
           } else if (cur == '*' && i + 1 < len && sql.charAt(i + 1) == '/') {
-            depth--;
             i += 2;
+            closed = true;
+            break;
           } else {
             i++;
           }
         }
-        if (depth > 0) {
+        if (!closed) {
           throw new IllegalArgumentException(UNCLOSED_MSG);
         }
       } else if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
@@ -212,20 +220,45 @@ public final class SqlClassifier {
           out.append(maskLiterals ? "''" : sql.substring(start, i));
         }
       } else if (c == '\'') {
-        // Standard SQL single-quoted string '...' with '' escape
+        // Standard SQL single-quoted string '...' with '' escape;
+        // guard against backslash-quote lexical differential (e.g. '\''; DELETE FROM t -- ')
         int start = i;
         i++;
         boolean closed = false;
+        int consecutiveBackslashes = 0;
         while (i < len) {
-          if (sql.charAt(i) == '\'') {
+          char cur = sql.charAt(i);
+          if (cur == '\\') {
+            consecutiveBackslashes++;
+            i++;
+            continue;
+          }
+          if (cur == '\'') {
             if (i + 1 < len && sql.charAt(i + 1) == '\'') {
+              if ((consecutiveBackslashes & 1) == 1) {
+                throw new IllegalArgumentException(
+                    "安全拦截：SQL 字符串字面量包含可疑的反斜杠引号转义序列");
+              }
+              consecutiveBackslashes = 0;
               i += 2;
               continue;
+            }
+            if ((consecutiveBackslashes & 1) == 1) {
+              String literalText = sql.substring(start, i + 1);
+              boolean safeEscapeLiteral =
+                  "'\\'".equals(literalText)
+                      && endsWithKeyword(out, "ESCAPE")
+                      && !hasSuspiciousPostEscapeSql(sql, i + 1);
+              if (!safeEscapeLiteral) {
+                throw new IllegalArgumentException(
+                    "安全拦截：SQL 字符串字面量包含可疑的反斜杠引号转义序列");
+              }
             }
             i++;
             closed = true;
             break;
           }
+          consecutiveBackslashes = 0;
           i++;
         }
         if (!closed) {
@@ -238,6 +271,34 @@ public final class SqlClassifier {
       }
     }
     return out.toString();
+  }
+
+  private static boolean endsWithKeyword(StringBuilder sb, String keyword) {
+    int end = sb.length();
+    while (end > 0 && Character.isWhitespace(sb.charAt(end - 1))) {
+      end--;
+    }
+    int kLen = keyword.length();
+    if (end < kLen) {
+      return false;
+    }
+    int start = end - kLen;
+    if (start > 0 && isIdentChar(sb.charAt(start - 1))) {
+      return false;
+    }
+    for (int j = 0; j < kLen; j++) {
+      if (Character.toUpperCase(sb.charAt(start + j)) != Character.toUpperCase(keyword.charAt(j))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasSuspiciousPostEscapeSql(String sql, int fromIdx) {
+    if (fromIdx >= sql.length()) {
+      return false;
+    }
+    return SUSPICIOUS_POST_ESCAPE_PATTERN.matcher(sql.substring(fromIdx)).find();
   }
 
   private static boolean isIdentChar(char c) {
@@ -442,9 +503,6 @@ public final class SqlClassifier {
       if (!EXPLAIN_START_PATTERN.matcher(strippedForCheck).find()) {
         return false;
       }
-      if (EXPLAIN_UNSAFE_OPTION_PATTERN.matcher(strippedForCheck).find()) {
-        return false;
-      }
 
       String noComments = stripComments(sql).trim();
       if (noComments.endsWith(";")) {
@@ -455,6 +513,10 @@ public final class SqlClassifier {
       Matcher verbose = EXPLAIN_VERBOSE_PATTERN.matcher(noComments);
       Matcher parenPrefix = EXPLAIN_PAREN_PREFIX_PATTERN.matcher(noComments);
       if (planFor.find()) {
+        String prefix = stripForKindCheck(noComments.substring(0, planFor.end()));
+        if (EXPLAIN_UNSAFE_OPTION_PATTERN.matcher(prefix).find()) {
+          return false;
+        }
         body = noComments.substring(planFor.end()).trim();
       } else if (parenPrefix.find()) {
         int openParen = noComments.indexOf('(', parenPrefix.start());
@@ -478,7 +540,7 @@ public final class SqlClassifier {
         }
         body = noComments.substring(plain.end()).trim();
       }
-      if (body.isEmpty()) {
+      if (body.isEmpty() || EXPLAIN_LEADING_UNSAFE_PATTERN.matcher(body).find()) {
         return false;
       }
       assertReadOnlyProbeSafe(body);
@@ -489,22 +551,161 @@ public final class SqlClassifier {
   }
 
   /**
-   * 判断 SQL（剥离注释与字面量后）是否包含独立 WHERE 子句。
+   * 判断 SQL（剥离注释与字面量后）在顶层括号深度 0 是否包含独立 WHERE 子句。
    */
   public static boolean hasWhereClause(String sql) {
     if (sql == null || sql.isEmpty()) {
       return false;
     }
-    return WHERE_PATTERN.matcher(stripForKindCheck(sql)).find();
+    return findTopLevelKeyword(stripForKindCheck(sql), 0, "WHERE") >= 0;
   }
 
   /**
-   * 判断 SQL（剥离注释与字面量后）是否包含独立 ORDER BY 子句。
+   * 判断 SQL（剥离注释与字面量后）在顶层括号深度 0 是否包含独立 ORDER BY 子句。
    */
   public static boolean hasOrderBy(String sql) {
     if (sql == null || sql.isEmpty()) {
       return false;
     }
-    return ORDER_BY_PATTERN.matcher(stripForKindCheck(sql)).find();
+    return findTopLevelKeywordSequence(stripForKindCheck(sql), 0, "ORDER", "BY") >= 0;
+  }
+
+  /**
+   * 判断 MERGE 语句是否具备明确的有界过滤条件（防止无条件全表 MERGE）：
+   * 1) USING 来源为有界子查询（含顶层 WHERE/LIMIT/FETCH）、单行 DUAL/无 FROM 投影或 VALUES；
+   * 2) 无 USING 时为 VALUES 形式（如 H2 MERGE INTO ... KEY(...) VALUES(...)）或含顶层 WHERE；
+   * 3) 否则必须具备顶层 WHERE，且若含 WHEN NOT MATCHED 分支也必须具备过滤条件。
+   */
+  public static boolean hasBoundedMergeFilter(String sql) {
+    if (sql == null || sql.trim().isEmpty()) {
+      return false;
+    }
+    String stripped = stripForKindCheck(sql).trim();
+    if (stripped.endsWith(";")) {
+      stripped = stripped.substring(0, stripped.length() - 1).trim();
+    }
+    int usingIdx = findTopLevelKeyword(stripped, 0, "USING");
+    if (usingIdx < 0) {
+      return findTopLevelKeyword(stripped, 0, "VALUES") >= 0
+          || findTopLevelKeyword(stripped, 0, "WHERE") >= 0;
+    }
+    int pos = usingIdx + 5;
+    while (pos < stripped.length() && Character.isWhitespace(stripped.charAt(pos))) {
+      pos++;
+    }
+    int afterUsing = pos;
+    if (pos < stripped.length() && stripped.charAt(pos) == '(') {
+      int closeParen = findMatchingParen(stripped, pos);
+      if (closeParen < 0) {
+        return false;
+      }
+      afterUsing = closeParen + 1;
+      String usingBody = unwrapFullOuterParens(stripped.substring(pos + 1, closeParen));
+      if (isBoundedUsingSource(usingBody)) {
+        return true;
+      }
+    }
+    int whereAfterUsing = findTopLevelKeyword(stripped, afterUsing, "WHERE");
+    if (whereAfterUsing < 0) {
+      return false;
+    }
+    int whenNotMatched =
+        findTopLevelKeywordSequence(stripped, afterUsing, "WHEN", "NOT", "MATCHED");
+    if (whenNotMatched < 0) {
+      return true;
+    }
+    return findTopLevelKeyword(stripped, whenNotMatched, "WHERE") >= 0;
+  }
+
+  private static boolean isBoundedUsingSource(String usingBody) {
+    if (usingBody == null || usingBody.isEmpty()) {
+      return false;
+    }
+    if (findTopLevelKeyword(usingBody, 0, "VALUES") == 0) {
+      return true;
+    }
+    if (SELECT_START_PATTERN.matcher(usingBody).find()) {
+      if (findTopLevelKeyword(usingBody, 0, "WHERE") >= 0
+          || findTopLevelKeyword(usingBody, 0, "LIMIT") >= 0
+          || findTopLevelKeyword(usingBody, 0, "FETCH") >= 0) {
+        return true;
+      }
+      int fromIdx = findTopLevelKeyword(usingBody, 0, "FROM");
+      if (fromIdx < 0) {
+        return true;
+      }
+      String fromTail = usingBody.substring(fromIdx + 4).trim();
+      return DUAL_ONLY_FROM_PATTERN.matcher(fromTail).matches();
+    }
+    return false;
+  }
+
+  private static int findTopLevelKeyword(String stripped, int fromIdx, String keyword) {
+    if (stripped == null || stripped.isEmpty()) {
+      return -1;
+    }
+    int len = stripped.length();
+    int kLen = keyword.length();
+    int depth = 0;
+    for (int i = Math.max(0, fromIdx); i < len; i++) {
+      char c = stripped.charAt(i);
+      if (c == '(') {
+        depth++;
+      } else if (c == ')') {
+        if (depth > 0) {
+          depth--;
+        }
+      } else if (depth == 0 && i + kLen <= len) {
+        if (stripped.regionMatches(true, i, keyword, 0, kLen)) {
+          boolean leftOk = (i == 0) || !isIdentChar(stripped.charAt(i - 1));
+          boolean rightOk = (i + kLen == len) || !isIdentChar(stripped.charAt(i + kLen));
+          if (leftOk && rightOk) {
+            return i;
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
+  private static int findTopLevelKeywordSequence(
+      String stripped, int fromIdx, String... keywords) {
+    if (stripped == null || stripped.isEmpty() || keywords == null || keywords.length == 0) {
+      return -1;
+    }
+    int searchPos = Math.max(0, fromIdx);
+    int len = stripped.length();
+    while (searchPos < len) {
+      int firstPos = findTopLevelKeyword(stripped, searchPos, keywords[0]);
+      if (firstPos < 0) {
+        return -1;
+      }
+      int cur = firstPos + keywords[0].length();
+      boolean allMatched = true;
+      for (int k = 1; k < keywords.length; k++) {
+        int wsStart = cur;
+        while (cur < len && Character.isWhitespace(stripped.charAt(cur))) {
+          cur++;
+        }
+        if (cur == wsStart) {
+          allMatched = false;
+          break;
+        }
+        String kw = keywords[k];
+        int kwLen = kw.length();
+        if (cur + kwLen > len
+            || !stripped.regionMatches(true, cur, kw, 0, kwLen)
+            || (cur + kwLen < len && isIdentChar(stripped.charAt(cur + kwLen)))) {
+          allMatched = false;
+          break;
+        }
+        cur += kwLen;
+      }
+      if (allMatched) {
+        return firstPos;
+      }
+      searchPos = firstPos + keywords[0].length();
+    }
+    return -1;
   }
 }

@@ -39,7 +39,10 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.PreDestroy;
@@ -827,8 +830,22 @@ public class SqlParameterSampler {
     return fixedCondition(db, renderer.render(s(c, "oldScript"), values).sql);
   }
 
+  private long resolveValidateTimeoutMs() {
+    int baseTimeout =
+        (props != null && props.getSampleTimeoutSeconds() > 0)
+            ? props.getSampleTimeoutSeconds()
+            : 8;
+    return Math.max(30_000L, (baseTimeout + 20L) * 1000L);
+  }
+
   public JsonObject validate(
       final Connection a, final Connection z, JsonObject c, JsonObject p) throws Exception {
+    return validate(a, z, c, p, resolveValidateTimeoutMs());
+  }
+
+  JsonObject validate(
+      final Connection a, final Connection z, JsonObject c, JsonObject p, long timeoutMs)
+      throws Exception {
     BoundSqlResult x = renderer.render(s(c, "oldScript"), p);
     BoundSqlResult y = renderer.render(s(c, "newScript"), p);
     String kind = SqlClassifier.kind(x.sql);
@@ -846,30 +863,50 @@ public class SqlParameterSampler {
 
     final BoundSqlResult fx = x;
     final BoundSqlResult fy = y;
+    final AtomicBoolean oracleDone = new AtomicBoolean(false);
+    final AtomicBoolean gaussDone = new AtomicBoolean(false);
+    final AtomicReference<java.sql.Statement> oracleStmtRef =
+        new AtomicReference<java.sql.Statement>();
+    final AtomicReference<java.sql.Statement> gaussStmtRef =
+        new AtomicReference<java.sql.Statement>();
+    final long effectiveTimeoutMs = Math.max(50L, timeoutMs);
+    final long deadlineNanos =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
+
+    Future<Integer> oracleFuture = null;
+    Future<Integer> gaussFuture = null;
     try {
-      Future<Integer> oracleFuture =
+      oracleFuture =
           validateExecutor.submit(
               new Callable<Integer>() {
                 @Override
                 public Integer call() throws Exception {
                   SqlExecutionEngine.QUERY_LIMIT.set(1);
+                  SqlExecutionEngine.setActiveStatementHolder(oracleStmtRef);
                   try {
                     return n(SqlExecutionEngine.executeQuery(a, fx, props), "count", 0);
                   } finally {
+                    oracleStmtRef.set(null);
+                    SqlExecutionEngine.clearActiveStatementHolder();
                     SqlExecutionEngine.QUERY_LIMIT.remove();
+                    oracleDone.set(true);
                   }
                 }
               });
-      Future<Integer> gaussFuture =
+      gaussFuture =
           validateExecutor.submit(
               new Callable<Integer>() {
                 @Override
                 public Integer call() throws Exception {
                   SqlExecutionEngine.QUERY_LIMIT.set(1);
+                  SqlExecutionEngine.setActiveStatementHolder(gaussStmtRef);
                   try {
                     return n(SqlExecutionEngine.executeQuery(z, fy, props), "count", 0);
                   } finally {
+                    gaussStmtRef.set(null);
+                    SqlExecutionEngine.clearActiveStatementHolder();
                     SqlExecutionEngine.QUERY_LIMIT.remove();
+                    gaussDone.set(true);
                   }
                 }
               });
@@ -878,7 +915,11 @@ public class SqlParameterSampler {
       Integer ny = null;
       Exception firstErr = null;
       try {
-        nx = oracleFuture.get();
+        long remain = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+        nx = oracleFuture.get(remain, TimeUnit.MILLISECONDS);
+      } catch (TimeoutException te) {
+        firstErr =
+            new TimeoutException("参数预查验证超时（超过 " + effectiveTimeoutMs + " ms）");
       } catch (ExecutionException ee) {
         firstErr =
             ee.getCause() instanceof Exception
@@ -888,22 +929,41 @@ public class SqlParameterSampler {
         Thread.currentThread().interrupt();
         firstErr = ie;
       }
-      try {
-        ny = gaussFuture.get();
-      } catch (ExecutionException ee) {
-        if (firstErr == null) {
+
+      if (firstErr == null) {
+        try {
+          long remain =
+              Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+          ny = gaussFuture.get(remain, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException te) {
+          firstErr =
+              new TimeoutException("参数预查验证超时（超过 " + effectiveTimeoutMs + " ms）");
+        } catch (ExecutionException ee) {
           firstErr =
               ee.getCause() instanceof Exception
                   ? (Exception) ee.getCause()
                   : new RuntimeException(ee.getCause());
-        }
-      } catch (InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        if (firstErr == null) {
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
           firstErr = ie;
         }
       }
+
       if (firstErr != null) {
+        if (!oracleDone.get()) {
+          oracleFuture.cancel(true);
+          SqlExecutionEngine.cancelStatementQuietly(oracleStmtRef.get());
+        }
+        if (!gaussDone.get()) {
+          gaussFuture.cancel(true);
+          SqlExecutionEngine.cancelStatementQuietly(gaussStmtRef.get());
+        }
+        if (!oracleDone.get()) {
+          JdbcConnectionManager.markPoisoned(a);
+        }
+        if (!gaussDone.get()) {
+          JdbcConnectionManager.markPoisoned(z);
+        }
         throw firstErr;
       }
       int leftCount = nx == null ? 0 : nx;
@@ -912,12 +972,22 @@ public class SqlParameterSampler {
           "bothEmpty", "SELECT".equals(kind) && leftCount == 0 && rightCount == 0,
           "valid", leftCount > 0 && rightCount > 0);
     } finally {
+      if (oracleFuture != null && !oracleDone.get()) {
+        oracleFuture.cancel(true);
+        SqlExecutionEngine.cancelStatementQuietly(oracleStmtRef.get());
+        JdbcConnectionManager.markPoisoned(a);
+      }
+      if (gaussFuture != null && !gaussDone.get()) {
+        gaussFuture.cancel(true);
+        SqlExecutionEngine.cancelStatementQuietly(gaussStmtRef.get());
+        JdbcConnectionManager.markPoisoned(z);
+      }
       try {
-        if (!a.getAutoCommit()) {
+        if (!JdbcConnectionManager.isPoisoned(a) && !a.getAutoCommit()) {
           a.rollback();
         }
       } finally {
-        if (!z.getAutoCommit()) {
+        if (!JdbcConnectionManager.isPoisoned(z) && !z.getAutoCommit()) {
           z.rollback();
         }
       }
