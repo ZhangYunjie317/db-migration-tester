@@ -105,6 +105,8 @@ function AppContent() {
   const [scanDeep, setScanDeep] = useState(false);
   const [scanResult, setScanResult] = useState([]);
   const [scanChanges, setScanChanges] = useState([]);
+  const [activeScanTaskId, setActiveScanTaskId] = useState('');
+  const [scanActiveTab, setScanActiveTab] = useState('config');
 
   // Cases workbench state (server-side paginated)
   const [casesPageData, setCasesPageData] = useState({
@@ -151,6 +153,7 @@ function AppContent() {
   const draftsRef = useRef(drafts);
   const pinnedCaseRef = useRef(pinnedCase);
   const runningActionsRef = useRef(new Set());
+  const activeScanTaskIdRef = useRef(activeScanTaskId);
   const scanResultsRef = useRef(null);
   const pendingScrollScanRef = useRef(false);
   const caseQueryRef = useRef({ service: '', keyword: '', filter: '', page: 0 });
@@ -161,6 +164,7 @@ function AppContent() {
   modalOpenRef.current = modal.open;
   draftsRef.current = drafts;
   pinnedCaseRef.current = pinnedCase;
+  activeScanTaskIdRef.current = activeScanTaskId;
   caseIdsRef.current = useMemo(() => {
     const list = Array.isArray(state.caseOptions)
       ? state.caseOptions
@@ -929,16 +933,22 @@ function AppContent() {
   );
 
   const handleLaunchTask = useCallback(
-    async (payload) => {
+    async (payload, opts = {}) => {
       const created = await api('start', payload);
       closeModal();
       setTasks((prev) => sortJobsDesc([created, ...prev]));
+      if (opts?.stayOnScan && payload?.type === '扫描') {
+        setScanActiveTab('tasks');
+        pushToast('扫描任务已启动，可在当前页实时查看进度。', 'info');
+        return created;
+      }
       pageRef.current = 'jobs';
       setPage('jobs');
       setNotice('任务已提交，可以切换页面。', false);
       window.scrollTo(0, 0);
+      return created;
     },
-    [closeModal, setNotice],
+    [closeModal, setNotice, pushToast],
   );
 
   const handleHomeNavigate = useCallback(
@@ -995,23 +1005,49 @@ function AppContent() {
     (id) =>
       runAction(`stop:${id}`, async () => {
         const targetTask = (tasksRef.current || []).find((t) => t.id === id);
+        const isScan = targetTask?.type === '扫描';
         const progressDesc = targetTask?.total
-          ? `当前进度 ${targetTask.count || 0}/${targetTask.total}。`
+          ? `当前进度 ${targetTask.count || 0}/${targetTask.total}${isScan ? ' 个文件' : ''}。`
           : '';
         const ok = await confirm({
-          title: '确认取消正在运行的任务？',
+          title: isScan ? '确认取消正在运行的扫描任务？' : '确认取消正在运行的任务？',
           targetText: targetTask?.name || '',
-          description: `${progressDesc}取消后将在当前文件或数据库操作结束后安全停止，已完成的部分结果仍会保留。`,
-          confirmText: '确认取消任务',
+          safetyNotice: isScan
+            ? '安全说明：扫描仅读取 Git 只读快照，取消不会影响本地 Git 仓库；已完成文件的扫描结果将被保留，后续可点击「继续任务」从断点续扫。'
+            : '',
+          description: isScan
+            ? `${progressDesc}取消后将在当前文件解析完成后安全停止。`
+            : `${progressDesc}取消后将在当前文件或数据库操作结束后安全停止，已完成的部分结果仍会保留。`,
+          confirmText: isScan ? '确认取消扫描' : '确认取消任务',
           cancelText: '继续运行',
           variant: 'warning',
         });
-        if (!ok) return;
+        if (!ok) return false;
         await api('stop', { id });
         await poll();
         pushToast('已请求取消任务，当前步骤结束后安全停止。', 'warning');
+        return true;
       }),
     [confirm, runAction, poll, pushToast],
+  );
+
+  const handleJobResults = useCallback(
+    (id, opts = {}) =>
+      runAction(`results:${id}`, async () => {
+        const res = await api('results', { id });
+        setActiveScanTaskId(id);
+        setScanResult(res.cases || []);
+        setScanChanges(res.changes || []);
+        if (!opts?.stayInTab) {
+          setScanActiveTab('results');
+        }
+        if (pageRef.current !== 'scan') {
+          pageRef.current = 'scan';
+          setPage('scan');
+          window.scrollTo(0, 0);
+        }
+      }),
+    [runAction],
   );
 
   const handleJobLogs = useCallback(
@@ -1025,12 +1061,13 @@ function AppContent() {
             initialTask={res.task}
             initialLog={res.log || []}
             onStop={handleJobStop}
+            onResults={handleJobResults}
             onToast={pushToast}
           />,
           { customChrome: true },
         );
       }),
-    [runAction, openModal, handleJobStop, pushToast],
+    [runAction, openModal, handleJobStop, handleJobResults, pushToast],
   );
 
   const handleJobResume = useCallback(
@@ -1047,10 +1084,29 @@ function AppContent() {
     (id) =>
       runAction(`deleteTask:${id}`, async () => {
         const targetTask = (tasksRef.current || []).find((t) => t.id === id);
+        const isScan = targetTask?.type === '扫描';
+        const isCurrentScanResult = isScan && activeScanTaskIdRef.current === id;
+        const serviceNames = Array.isArray(targetTask?.services)
+          ? targetTask.services.filter(Boolean)
+          : [];
+        const targetMetaLine = [
+          serviceNames.length ? `服务：${serviceNames.join('、')}` : '',
+          targetTask?.found !== undefined ? `识别 ${targetTask.found} 项` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const targetText = [targetTask?.name || '', targetMetaLine]
+          .filter(Boolean)
+          .join('\n');
         const ok = await confirm({
-          title: '确认删除此任务记录？',
-          targetText: targetTask?.name || '',
-          description: '仅清理任务记录及运行日志，不影响已导入的测试用例或历史执行报告。',
+          title: isScan ? '确认删除此扫描任务记录？' : '确认删除此任务记录？',
+          targetText,
+          safetyNotice: isScan
+            ? '安全说明：仅清理该扫描任务记录及未导入的临时快照结果，不会影响本地代码仓库、已导入的测试用例或历史执行报告。'
+            : '安全说明：仅清理任务记录及运行日志，不影响已导入的测试用例或历史执行报告。',
+          description: isCurrentScanResult
+            ? '注意：「变更结果与导入」当前正展示此扫描批次的数据，删除后将自动清空当前视图以防误导入失效结果。'
+            : '',
           confirmText: '确认删除',
           cancelText: '取消',
           variant: 'danger',
@@ -1059,22 +1115,14 @@ function AppContent() {
         await api('task/delete', { id });
         const nextJobs = sortJobsDesc(await api('tasks'));
         setTasks(nextJobs);
+        if (activeScanTaskIdRef.current === id) {
+          setActiveScanTaskId('');
+          setScanResult([]);
+          setScanChanges([]);
+        }
         pushToast('任务记录已删除。', 'info');
       }),
     [confirm, runAction, pushToast],
-  );
-
-  const handleJobResults = useCallback(
-    (id) =>
-      runAction(`results:${id}`, async () => {
-        const res = await api('results', { id });
-        setScanResult(res.cases || []);
-        setScanChanges(res.changes || []);
-        pendingScrollScanRef.current = true;
-        pageRef.current = 'scan';
-        setPage('scan');
-      }),
-    [runAction],
   );
 
   const handleShowBatch = useCallback(
@@ -1090,11 +1138,17 @@ function AppContent() {
   );
 
   const handleImportCases = useCallback(
-    async (list) => {
+    async (list, opts = {}) => {
+      if (!Array.isArray(list) || !list.length) return;
       await api('import', {
         scanId: list[0].scanId,
         ids: list.map((x) => x.id),
       });
+      await refresh();
+      if (opts?.stayOnPage) {
+        pushToast(`已成功导入 ${list.length} 条 SQL 测试用例，留在当前页继续分析。`, 'success');
+        return;
+      }
       setSelectedIds(new Set());
       setSelectedId(list[0].id);
       setCaseSearch('');
@@ -1104,8 +1158,9 @@ function AppContent() {
       setPinnedCase(null);
       caseQueryRef.current = { service: '', keyword: '', filter: '', page: 0 };
       navigate('cases');
+      pushToast(`已成功导入 ${list.length} 条 SQL 测试用例。`, 'success');
     },
-    [navigate],
+    [refresh, navigate, pushToast],
   );
 
   const handleDraftChange = useCallback((id, nextFields) => {
@@ -1395,6 +1450,8 @@ function AppContent() {
           {page === 'scan' ? (
             <ScanPage
               repos={state.repos}
+              sources={state.sources}
+              caseOptions={state.caseOptions}
               tasks={tasks}
               scanLists={scanLists}
               setScanLists={setScanLists}
@@ -1408,8 +1465,13 @@ function AppContent() {
               setScanResult={setScanResult}
               scanChanges={scanChanges}
               setScanChanges={setScanChanges}
+              activeScanTaskId={activeScanTaskId}
+              setActiveScanTaskId={setActiveScanTaskId}
+              scanActiveTab={scanActiveTab}
+              setScanActiveTab={setScanActiveTab}
               busyKey={busyKey}
               runAction={runAction}
+              setNotice={setNotice}
               onLaunch={handleLaunchTask}
               onImportCases={handleImportCases}
               onPreviewScan={openSqlDiffModal}

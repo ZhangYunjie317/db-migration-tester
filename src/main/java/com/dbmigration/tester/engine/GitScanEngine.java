@@ -356,8 +356,23 @@ public class GitScanEngine {
         }
         String shortName = Repository.shortenRefName(refName);
         boolean isCurrent = refName.equals(fullBranch);
+        ObjectId commitOid = repo.resolve(refName + "^{commit}");
+        String commitId =
+            commitOid != null
+                ? commitOid.getName()
+                : (ref.getObjectId() != null ? ref.getObjectId().getName() : "");
         JsonObject item =
-            jo("name", shortName, "ref", refName, "type", "branch", "current", isCurrent);
+            jo(
+                "name",
+                shortName,
+                "ref",
+                refName,
+                "type",
+                "branch",
+                "current",
+                isCurrent,
+                "commitId",
+                commitId);
         if (isCurrent) {
           currentList.add(item);
         } else if (refName.startsWith("refs/heads/")) {
@@ -377,7 +392,23 @@ public class GitScanEngine {
         }
         String shortName = Repository.shortenRefName(refName);
         boolean isCurrent = refName.equals(fullBranch);
-        tags.add(jo("name", shortName, "ref", refName, "type", "tag", "current", isCurrent));
+        ObjectId commitOid = repo.resolve(refName + "^{commit}");
+        String commitId =
+            commitOid != null
+                ? commitOid.getName()
+                : (ref.getObjectId() != null ? ref.getObjectId().getName() : "");
+        tags.add(
+            jo(
+                "name",
+                shortName,
+                "ref",
+                refName,
+                "type",
+                "tag",
+                "current",
+                isCurrent,
+                "commitId",
+                commitId));
       }
     }
 
@@ -406,6 +437,26 @@ public class GitScanEngine {
       out.add(item);
     }
     return out;
+  }
+
+  public String resolveCommitId(String path, String rev) throws Exception {
+    String trimmed = rev == null ? "" : rev.trim();
+    require(!trimmed.isEmpty(), "请填写对比版本号（Commit SHA、分支名、标签或相对引用）");
+    require(trimmed.length() <= 256, "版本引用长度不能超过 256 个字符");
+    require(!trimmed.startsWith("-") && !trimmed.matches(".*\\s.*"), "版本引用格式无效: " + trimmed);
+    try (Git g = openGit(path)) {
+      Repository repo = g.getRepository();
+      ObjectId targetId = null;
+      try {
+        targetId = repo.resolve(trimmed + "^{commit}");
+      } catch (Exception ignored) {
+        targetId = null;
+      }
+      require(
+          targetId != null,
+          "无法解析版本引用「" + trimmed + "」，请输入有效的 Commit SHA、分支名、标签或相对引用（如 HEAD~1）");
+      return targetId.getName();
+    }
   }
 
   public JsonArray commits(String path) throws Exception {

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import {
   AlertCircle,
   ArrowDownToLine,
+  ArrowRight,
   Check,
   Copy,
   Download,
@@ -39,6 +40,7 @@ export default function TaskLogsModal({
   initialTask = null,
   initialLog = [],
   onStop,
+  onResults,
   onToast,
 }) {
   const chrome = useModalChrome();
@@ -175,6 +177,21 @@ export default function TaskLogsModal({
       setFollowTail((prev) => (prev ? prev : true));
     }
   }, []);
+
+  const levelCounts = useMemo(() => {
+    let err = 0;
+    let warnPlus = 0;
+    for (const raw of logs) {
+      const text = String(raw ?? '');
+      if (/\[ERROR\]|ERROR|Exception|失败|ORA-|PSQLException/i.test(text)) {
+        err += 1;
+        warnPlus += 1;
+      } else if (/\[WARN\s*\]|WARN|警告/i.test(text)) {
+        warnPlus += 1;
+      }
+    }
+    return { all: logs.length, warnPlus, err };
+  }, [logs]);
 
   const filteredLines = useMemo(() => {
     const kw = search.trim().toLowerCase();
@@ -315,6 +332,12 @@ export default function TaskLogsModal({
           </div>
         ) : null}
 
+        {task?.current && running ? (
+          <div className="shrink-0 px-3.5 py-2 rounded-[7px] border border-[#b7e4dd] bg-[#eefaf8] text-[#005c57] text-xs font-mono truncate" title={task.current}>
+            当前处理：{task.current}
+          </div>
+        ) : null}
+
         {/* Toolbar */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-wrap">
@@ -330,13 +353,13 @@ export default function TaskLogsModal({
               value={level}
               onChange={setLevel}
               options={[
-                { value: 'ALL', label: '全部' },
-                { value: 'WARN', label: '警告+' },
-                { value: 'ERROR', label: '仅错误' },
+                { value: 'ALL', label: `全部 (${levelCounts.all})` },
+                { value: 'WARN', label: `警告+ (${levelCounts.warnPlus})` },
+                { value: 'ERROR', label: `仅错误 (${levelCounts.err})` },
               ]}
             />
             <span className="text-xs font-mono text-[#647b8f] tabular-nums">
-              共 {filteredLines.length} / {logs.length} 行
+              显示 {filteredLines.length} / {logs.length} 行
             </span>
           </div>
 
@@ -403,7 +426,7 @@ export default function TaskLogsModal({
                         : 'hover:bg-white/[0.04]',
                   )}
                 >
-                  <span className="w-8 text-right text-[#638099] select-none shrink-0 tabular-nums">
+                  <span className="min-w-[2.5rem] text-right text-[#638099] select-none shrink-0 tabular-nums">
                     {no}
                   </span>
                   <span
@@ -460,16 +483,34 @@ export default function TaskLogsModal({
             </span>
           )}
         </div>
-        {chrome?.onClose ? (
-          <Button
-            id="close-dialog"
-            variant="outline"
-            size="sm"
-            onClick={chrome.onClose}
-          >
-            关闭
-          </Button>
-        ) : null}
+        <div className="flex items-center gap-2">
+          {!running &&
+          task?.type === '扫描' &&
+          task?.state === '完成' &&
+          onResults ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                if (chrome?.onClose) chrome.onClose();
+                onResults(taskId);
+              }}
+            >
+              <span>查看扫描结果</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          ) : null}
+          {chrome?.onClose ? (
+            <Button
+              id="close-dialog"
+              variant="outline"
+              size="sm"
+              onClick={chrome.onClose}
+            >
+              关闭
+            </Button>
+          ) : null}
+        </div>
       </div>
     </div>
   );

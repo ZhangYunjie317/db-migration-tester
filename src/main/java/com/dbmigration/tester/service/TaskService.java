@@ -192,6 +192,7 @@ public class TaskService {
     String uid = id();
     String title = type + " · " + now() + " · " + uid.substring(0, 5);
 
+    JsonArray scanServices = new JsonArray();
     if ("扫描".equals(type)) {
       require(arr(q, "repos").size() > 0, "请选择微服务");
       for (JsonElement el : arr(q, "repos")) {
@@ -200,10 +201,14 @@ public class TaskService {
         for (String key : REPO_COPY_KEYS) {
           rp.addProperty(key, s(reg, key));
         }
-        for (String key : new String[] {"before", "after"}) {
-          require(s(rp, key).matches("[a-fA-F0-9]{7,40}"), "请输入有效 Commit ID");
-        }
-        require(!s(rp, "before").equals(s(rp, "after")), "版本相同");
+        String repoPath = s(rp, "path");
+        String repoName = s(rp, "name");
+        String resolvedBefore = gitScanEngine.resolveCommitId(repoPath, s(rp, "before"));
+        String resolvedAfter = gitScanEngine.resolveCommitId(repoPath, s(rp, "after"));
+        require(!resolvedBefore.equals(resolvedAfter), repoName + " 对比的前后版本指向同一个 Commit");
+        rp.addProperty("before", resolvedBefore);
+        rp.addProperty("after", resolvedAfter);
+        scanServices.add(repoName);
       }
     } else {
       require(arr(q, "ids").size() > 0, "请选择用例");
@@ -244,7 +249,9 @@ public class TaskService {
             "found",
             0);
     Job j = new Job(info);
-    if ("执行".equals(type)) {
+    if ("扫描".equals(type)) {
+      j.set("services", scanServices, "deep", b(q, "deep"));
+    } else if ("执行".equals(type)) {
       j.set("passed", 0, "failed", 0, "review", 0, "skipped", 0);
     }
     jobs.put(uid, j);
@@ -539,13 +546,22 @@ public class TaskService {
         o.addProperty("group", s(rp, "id") + "|" + s(o, "name"));
         o.addProperty("scanId", j.uid);
       }
+      for (JsonElement ch : arr(found, "changes")) {
+        if (ch != null && ch.isJsonObject()) {
+          JsonObject o = ch.getAsJsonObject();
+          if (s(o, "service").isEmpty()) {
+            o.addProperty("service", s(rp, "name"));
+          }
+        }
+      }
       return new ScanFileOutcome(key, path, found, null);
     } catch (Exception e) {
       String errMsg = e.getMessage() == null ? e.toString() : e.getMessage();
       JsonObject found =
           jo(
               "changes",
-              Collections.singletonList(jo("path", path, "status", "未处理 · " + errMsg)));
+              Collections.singletonList(
+                  jo("service", s(rp, "name"), "path", path, "status", "未处理 · " + errMsg)));
       return new ScanFileOutcome(key, path, found, errMsg);
     }
   }

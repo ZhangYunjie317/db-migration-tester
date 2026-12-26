@@ -146,6 +146,24 @@ class GitScanAndReportTest {
         assertTrue(foundMain, "Expected main branch in " + branches);
         assertTrue(foundFeat, "Expected feat/gauss branch in " + branches);
         assertTrue(foundTag, "Expected v1.0 tag in " + branches);
+        for (int i = 0; i < branches.size(); i++) {
+            String cid = s(branches.get(i).getAsJsonObject(), "commitId");
+            assertTrue(cid.matches("[a-f0-9]{40}"), "Expected 40-char commitId on branch/tag item: " + branches.get(i));
+        }
+
+        // 1.5 resolveCommitId() supports branch names, tags, relative refs, and short SHAs
+        String headSha = engine.resolveCommitId(repoPath, "HEAD");
+        String featSha = engine.resolveCommitId(repoPath, "feat/gauss");
+        String mainSha = engine.resolveCommitId(repoPath, "main");
+        String tagSha = engine.resolveCommitId(repoPath, "v1.0");
+        String parentSha = engine.resolveCommitId(repoPath, "HEAD~1");
+        assertEquals(headSha, featSha);
+        assertEquals(mainSha, tagSha);
+        assertEquals(mainSha, parentSha);
+        assertEquals(headSha, engine.resolveCommitId(repoPath, headSha.substring(0, 8)));
+        assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "non-existent-branch"));
+        assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "bad ref with space"));
+        assertThrows(IllegalArgumentException.class, () -> engine.resolveCommitId(repoPath, "--flag"));
 
         // 2. commits() on feat/gauss returns 2 commits, on v1.0 returns 1 commit
         JsonArray gaussCommits = engine.commits(repoPath, "feat/gauss");
