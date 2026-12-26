@@ -1559,6 +1559,75 @@ class McpSanitizerAndProtocolTest {
     }
   }
 
+  @Test
+  void settingsMetadataGranularResetClearAuditCacheAndRichAuditEntry() throws Exception {
+    ServiceFixture fx = createFixture(true);
+    try {
+      // 1. Settings response exposes defaults, compact/full catalog stats, hiddenTools & live toolSchemas
+      JsonObject initial = fx.service.getOrUpdateSettings(null);
+      assertFalse(s(initial, "defaultGuide").isEmpty());
+      assertTrue(obj(initial, "defaultRules").has("run_select_tests"));
+      assertEquals(McpBudgetGuard.DEFAULT_MAX_RESPONSE_CHARS, n(initial, "defaultMaxResponseChars", 0));
+      assertTrue(b(initial, "defaultCompactCatalog"));
+      assertTrue(arr(initial, "hiddenTools").size() >= 2);
+      assertTrue(arr(initial, "toolSchemas").size() >= 20);
+      assertTrue(n(obj(initial, "catalogStatsCompact"), "approxTokens", 0) > 0);
+      assertTrue(
+          n(obj(initial, "catalogStatsFull"), "approxTokens", 0)
+              > n(obj(initial, "catalogStatsCompact"), "approxTokens", 0));
+
+      // 2. Customize guide, rule, budget, compactCatalog then test granular reset (resetGuide & resetRules keep budget!)
+      fx.service.getOrUpdateSettings(
+          jo(
+              "guide", "CUSTOM_GUIDE",
+              "maxResponseChars", 24000,
+              "compactCatalog", false,
+              "rules", jo("run_select_tests", "CUSTOM_RULE")));
+
+      JsonObject afterPartialReset =
+          fx.service.getOrUpdateSettings(jo("resetGuide", true, "resetRules", true));
+      assertEquals(s(initial, "defaultGuide"), s(afterPartialReset, "guide"));
+      assertEquals(
+          s(obj(initial, "defaultRules"), "run_select_tests"),
+          s(obj(afterPartialReset, "rules"), "run_select_tests"));
+      assertEquals(24000, n(afterPartialReset, "maxResponseChars", 0), "Granular reset must NOT wipe budget");
+      assertFalse(b(afterPartialReset, "compactCatalog"), "Granular reset must NOT wipe compactCatalog");
+
+      // 3. Reset policy only restores budget & compactCatalog
+      JsonObject afterPolicyReset = fx.service.getOrUpdateSettings(jo("resetPolicy", true));
+      assertEquals(McpBudgetGuard.DEFAULT_MAX_RESPONSE_CHARS, n(afterPolicyReset, "maxResponseChars", 0));
+      assertTrue(b(afterPolicyReset, "compactCatalog"));
+
+      // 4. Trigger a failed tool call -> audit captures responseChars & sanitized error brief
+      MockHttpServletRequest req = new MockHttpServletRequest("POST", "/mcp");
+      ResponseEntity<byte[]> callResp =
+          fx.service.handleMcp(
+              req,
+              "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+                  + "\"params\":{\"name\":\"non_existent_tool\",\"arguments\":{}}}");
+      assertEquals(HttpStatus.OK, callResp.getStatusCode());
+
+      JsonObject withAudit = fx.service.getOrUpdateSettings(null);
+      JsonArray audit = arr(withAudit, "audit");
+      assertEquals(1, audit.size());
+      JsonObject entry = audit.get(0).getAsJsonObject();
+      assertEquals("non_existent_tool", s(entry, "tool"));
+      assertFalse(b(entry, "ok"));
+      assertTrue(n(entry, "responseChars", 0) > 0, "Audit entry must record responseChars");
+      assertFalse(s(entry, "error").isEmpty(), "Failed audit entry must record error brief");
+
+      // 5. Clear audit & clear metadata cache
+      JsonObject cleared =
+          fx.service.getOrUpdateSettings(jo("clearAudit", true, "clearMetadataCache", true));
+      assertEquals(0, arr(cleared, "audit").size());
+      assertEquals(0, n(obj(cleared, "metadataCache"), "size", -1));
+      assertEquals(0, n(obj(cleared, "metadataCache"), "hits", -1));
+      assertEquals(0, n(obj(cleared, "metadataCache"), "misses", -1));
+    } finally {
+      fx.service.shutdown();
+    }
+  }
+
   private static final class ServiceFixture {
     final MigrationProperties props;
     final McpConfigMapper configMapper;

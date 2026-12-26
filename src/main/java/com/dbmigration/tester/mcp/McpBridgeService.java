@@ -401,6 +401,26 @@ public class McpBridgeService {
           config.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
           config.addProperty("compactCatalog", true);
           changed = true;
+        } else {
+          if (b(q, "resetGuide")) {
+            config.addProperty("guide", DEFAULT_GUIDE);
+            changed = true;
+          }
+          if (b(q, "resetRules")) {
+            config.add("rules", McpBudgetGuard.G_MCP.toJsonTree(DEFAULT_TOOLS));
+            changed = true;
+          }
+          if (b(q, "resetPolicy")) {
+            config.addProperty("maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
+            config.addProperty("compactCatalog", true);
+            changed = true;
+          }
+        }
+        if (b(q, "clearAudit")) {
+          clearAuditNow();
+        }
+        if (b(q, "clearMetadataCache")) {
+          metadataInspector.clearCacheAndResetStats();
         }
         if (changed) {
           persistConfig();
@@ -413,6 +433,23 @@ public class McpBridgeService {
       JsonObject out = config.deepCopy();
       out.add("audit", snapshotAuditArray());
       out.add("catalogStats", this.runtimeSnapshot.activeCatalogStats().deepCopy());
+      out.add("catalogStatsCompact", this.runtimeSnapshot.catalogStatsCompact.deepCopy());
+      out.add("catalogStatsFull", this.runtimeSnapshot.catalogStatsFull.deepCopy());
+      out.addProperty("defaultGuide", DEFAULT_GUIDE);
+      out.add("defaultRules", McpBudgetGuard.G_MCP.toJsonTree(DEFAULT_TOOLS));
+      out.addProperty("defaultMaxResponseChars", DEFAULT_MAX_RESPONSE_CHARS);
+      out.addProperty("defaultCompactCatalog", true);
+      JsonArray hiddenArr = new JsonArray();
+      for (String hiddenName : HIDDEN_IN_COMPACT_CATALOG) {
+        hiddenArr.add(hiddenName);
+      }
+      out.add("hiddenTools", hiddenArr);
+      JsonArray protoArr = new JsonArray();
+      for (String pv : SUPPORTED_PROTOCOL_VERSIONS) {
+        protoArr.add(pv);
+      }
+      out.add("protocolVersions", protoArr);
+      out.add("toolSchemas", arr(this.runtimeSnapshot.catalogFull, "tools").deepCopy());
       JsonObject metaCache = getMetadataCacheStats();
       if (metaCache != null) {
         out.add("metadataCache", metaCache.deepCopy());
@@ -696,7 +733,9 @@ public class McpBridgeService {
         JsonObject cleaned = McpBudgetGuard.stripEmptyObject(content);
         McpBudgetGuard.BudgetOutcome outcome = McpBudgetGuard.enforceBudget(cleaned, budget);
         long elapsed = System.currentTimeMillis() - start;
-        recordAudit(k, !failed, elapsed, outcome.truncated);
+        String errorBrief = failed ? s(content, "error") : null;
+        int respChars = outcome.serializedJson != null ? outcome.serializedJson.length() : 0;
+        recordAudit(k, !failed, elapsed, outcome.truncated, respChars, outcome.rawChars, errorBrief);
 
         JsonArray contentArr = new JsonArray();
         JsonObject textItem = new JsonObject();
@@ -853,14 +892,34 @@ public class McpBridgeService {
     }
   }
 
-  private void recordAudit(String tool, boolean ok, long ms, boolean truncated) {
+  private void recordAudit(
+      String tool,
+      boolean ok,
+      long ms,
+      boolean truncated,
+      int responseChars,
+      int rawChars,
+      String errorBrief) {
     JsonObject entry = new JsonObject();
     entry.addProperty("time", now());
     entry.addProperty("tool", tool);
     entry.addProperty("ok", ok);
     entry.addProperty("ms", ms);
+    if (responseChars > 0) {
+      entry.addProperty("responseChars", responseChars);
+    }
     if (truncated) {
       entry.addProperty("truncated", true);
+      if (rawChars > responseChars) {
+        entry.addProperty("rawChars", rawChars);
+      }
+    }
+    if (!ok && errorBrief != null && !errorBrief.trim().isEmpty()) {
+      String cleanErr = errorBrief.trim();
+      if (cleanErr.length() > 300) {
+        cleanErr = cleanErr.substring(0, 300) + "...";
+      }
+      entry.addProperty("error", cleanErr);
     }
     synchronized (auditRingLock) {
       auditRing.addLast(entry);
@@ -870,6 +929,20 @@ public class McpBridgeService {
     }
     auditDirty.set(true);
     scheduleDebouncedAuditFlush();
+  }
+
+  private void clearAuditNow() {
+    synchronized (auditFlushLock) {
+      synchronized (auditRingLock) {
+        auditRing.clear();
+      }
+      auditDirty.set(false);
+      auditFlushScheduled.set(false);
+      try {
+        mcpConfigMapper.updateAudit(1, "[]");
+      } catch (Throwable ignored) {
+      }
+    }
   }
 
   private void scheduleDebouncedAuditFlush() {

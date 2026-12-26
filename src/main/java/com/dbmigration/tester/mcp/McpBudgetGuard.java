@@ -66,8 +66,9 @@ public final class McpBudgetGuard {
 
   public static BudgetOutcome enforceBudget(JsonObject payload, int maxChars) {
     String serialized = G_MCP.toJson(payload);
-    if (serialized.length() <= maxChars) {
-      return new BudgetOutcome(serialized, false);
+    int rawChars = serialized.length();
+    if (rawChars <= maxChars) {
+      return new BudgetOutcome(serialized, false, rawChars);
     }
 
     JsonObject working = payload.deepCopy();
@@ -115,12 +116,12 @@ public final class McpBudgetGuard {
 
     String finalJson = G_MCP.toJson(working);
     if (finalJson.length() <= maxChars) {
-      return new BudgetOutcome(finalJson, true);
+      return new BudgetOutcome(finalJson, true, rawChars);
     }
 
     // 3. Hard ceiling fallback — binary search on actual serialized length so output is
     //    strictly guaranteed <= maxChars regardless of JSON/Unicode escaping expansion.
-    return new BudgetOutcome(buildBoundedFallback(finalJson, maxChars), true);
+    return new BudgetOutcome(buildBoundedFallback(finalJson, maxChars), true, rawChars);
   }
 
   private static ArrayCandidate findBestCandidate(JsonElement node, String currentKey) {
@@ -308,10 +309,16 @@ public final class McpBudgetGuard {
   public static final class BudgetOutcome {
     public final String serializedJson;
     public final boolean truncated;
+    public final int rawChars;
 
     public BudgetOutcome(String serializedJson, boolean truncated) {
+      this(serializedJson, truncated, serializedJson != null ? serializedJson.length() : 0);
+    }
+
+    public BudgetOutcome(String serializedJson, boolean truncated, int rawChars) {
       this.serializedJson = serializedJson;
       this.truncated = truncated;
+      this.rawChars = rawChars;
     }
   }
 }

@@ -114,6 +114,12 @@ public class McpMetadataInspector {
     defaultSchemaCache.clear();
   }
 
+  public void clearCacheAndResetStats() {
+    clearCache();
+    cacheHits.set(0L);
+    cacheMisses.set(0L);
+  }
+
   public JsonObject cacheStats() {
     long hits = cacheHits.get();
     long misses = cacheMisses.get();

@@ -1368,9 +1368,10 @@ function AppContent() {
   ]);
 
   const handleEditMcp = useCallback(async (patch) => {
-    await api('mcp/settings', patch);
-    await loadMcp();
-  }, [loadMcp]);
+    const data = await api('mcp/settings', patch);
+    setMcp(data);
+    return data;
+  }, []);
 
   openCaseRef.current = handleOpenCase;
 
@@ -1704,6 +1705,7 @@ function AppContent() {
               runAction={runAction}
               setNotice={setNotice}
               onEditMcp={handleEditMcp}
+              onRefreshMcp={loadMcp}
             />
           ) : null}
         </section>
