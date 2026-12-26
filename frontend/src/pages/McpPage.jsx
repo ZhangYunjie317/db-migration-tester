@@ -796,7 +796,10 @@ function McpPage({
 
     for (const name of ruleKeys) {
       const preview = effectiveCatalogPreview?.[name] || null;
-      const isDisabled = disabledSet.has(name);
+      const aliasTarget = LEGACY_TOOL_ALIASES[name] || '';
+      const isDisabled =
+        disabledSet.has(name) ||
+        Boolean(aliasTarget && disabledSet.has(aliasTarget));
       const isLegacyHidden = compactCatalog && hiddenToolSet.has(name);
       const isVisible = !isDisabled && !isLegacyHidden;
 
@@ -1169,7 +1172,10 @@ function McpPage({
     let exposed = 0;
     let custom = 0;
     for (const k of ruleKeys) {
-      const isDis = disabledSet.has(k);
+      const aliasTarget = LEGACY_TOOL_ALIASES[k] || '';
+      const isDirectDis = disabledSet.has(k);
+      const isInheritedDis = Boolean(aliasTarget && disabledSet.has(aliasTarget));
+      const isDis = isDirectDis || isInheritedDis;
       const isHid = compactCatalog && hiddenToolSet.has(k);
       if (isDis) disabled += 1;
       if (isHid) hidden += 1;
@@ -1215,7 +1221,9 @@ function McpPage({
       if (toolGroupFilter !== 'all' && gid !== toolGroupFilter) return false;
       const desc = rules[k] || '';
       const effDesc = effectiveCatalogPreview?.[k]?.description || '';
-      const isDis = disabledSet.has(k);
+      const aliasTarget = LEGACY_TOOL_ALIASES[k] || '';
+      const isDis =
+        disabledSet.has(k) || Boolean(aliasTarget && disabledSet.has(aliasTarget));
       const isHidden = compactCatalog && hiddenToolSet.has(k);
       const isCustom = defaultRules[k] !== undefined && desc !== defaultRules[k];
       if (toolFilter === 'exposed' && (isDis || isHidden)) return false;

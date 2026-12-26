@@ -132,6 +132,11 @@ final class McpSettingsManager {
     poolsArr.add(poolMetrics("mcp-exec", mcpExecPool, queueCapacity));
     poolsArr.add(poolMetrics("mcp-sample", mcpSamplePool, queueCapacity));
     poolsArr.add(poolMetrics("mcp-conn", mcpConnPool, queueCapacity));
+    poolsArr.add(McpProbe.getPoolMetrics());
+    poolsArr.add(McpWorkflowHelpers.getPoolMetrics());
+    if (metadataInspector != null) {
+      poolsArr.add(metadataInspector.getPoolMetrics());
+    }
     out.add("pools", poolsArr);
 
     JsonObject metaCache = getMetadataCacheStats();
@@ -376,8 +381,8 @@ final class McpSettingsManager {
         }
       }
       out.add("audit", recentAudit);
-      out.add("auditSummary", auditManager.getAuditSummary());
-      out.add("auditByTool", auditManager.getAuditByTool());
+      out.add("auditSummary", auditManager.getAuditSummaryCached());
+      out.add("auditByTool", auditManager.getAuditByToolCached());
     }
     out.add("catalogStats", snap.activeCatalogStats().deepCopy());
     out.add("catalogStatsCompact", snap.catalogStatsCompact.deepCopy());

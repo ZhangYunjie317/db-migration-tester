@@ -71,7 +71,10 @@ final class McpProtocolHandler {
               Arrays.asList(
                   "scan_sql_changes",
                   "generate_test_parameters",
+                  "validate_test_parameters",
                   "run_select_tests",
+                  "compare_ad_hoc_sql",
+                  "render_and_explain_sql",
                   "run_dml_rollback",
                   "manage_task",
                   "manage_scan_task",
@@ -139,38 +142,53 @@ final class McpProtocolHandler {
       return false;
     }
     try {
-      JsonElement el = parseElement(body);
-      if (el == null) {
+      return isNotificationElement(parseElement(body));
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  boolean isNotificationElement(JsonElement el) {
+    if (el == null) {
+      return false;
+    }
+    if (el.isJsonObject()) {
+      JsonObject obj = el.getAsJsonObject();
+      return !obj.has("id") && obj.has("method");
+    }
+    if (el.isJsonArray()) {
+      JsonArray arrEl = el.getAsJsonArray();
+      if (arrEl.size() == 0) {
         return false;
       }
-      if (el.isJsonObject()) {
-        JsonObject obj = el.getAsJsonObject();
-        return !obj.has("id") && obj.has("method");
-      }
-      if (el.isJsonArray()) {
-        JsonArray arrEl = el.getAsJsonArray();
-        if (arrEl.size() == 0) {
+      for (int i = 0; i < arrEl.size(); i++) {
+        JsonElement item = arrEl.get(i);
+        if (item == null || !item.isJsonObject()) {
           return false;
         }
-        for (int i = 0; i < arrEl.size(); i++) {
-          JsonElement item = arrEl.get(i);
-          if (item == null || !item.isJsonObject()) {
-            return false;
-          }
-          JsonObject obj = item.getAsJsonObject();
-          if (obj.has("id") || !obj.has("method")) {
-            return false;
-          }
+        JsonObject obj = item.getAsJsonObject();
+        if (obj.has("id") || !obj.has("method")) {
+          return false;
         }
-        return true;
       }
-    } catch (Throwable ignored) {
+      return true;
     }
     return false;
   }
 
   boolean isSseEligible(HttpServletRequest req, String body) {
     if (body == null || body.trim().isEmpty()) {
+      return false;
+    }
+    try {
+      return isSseEligibleElement(req, parseElement(body));
+    } catch (Throwable ignored) {
+      return false;
+    }
+  }
+
+  boolean isSseEligibleElement(HttpServletRequest req, JsonElement el) {
+    if (el == null) {
       return false;
     }
     if (req != null) {
@@ -180,49 +198,57 @@ final class McpProtocolHandler {
       }
     }
     boolean explicitStream = req != null && "true".equalsIgnoreCase(req.getParameter("stream"));
-    try {
-      JsonElement el = parseElement(body);
-      if (el != null && el.isJsonObject()) {
-        JsonObject rpc = el.getAsJsonObject();
-        String method = optString(rpc, "method");
-        if ("initialize".equals(method)) {
-          return false;
-        }
-        if (explicitStream) {
-          return true;
-        }
-        if ("tools/call".equals(method)) {
-          JsonObject params =
-              rpc.has("params") && rpc.get("params").isJsonObject()
-                  ? rpc.getAsJsonObject("params")
-                  : null;
-          if (params != null) {
-            if (extractProgressTokenFromParams(params) != null) {
-              return true;
-            }
-            String toolName = optString(params, "name");
-            if (SSE_LONG_RUNNING_TOOLS.contains(toolName)) {
-              if ("manage_task".equals(toolName)) {
-                JsonObject toolArgs =
-                    params.has("arguments") && params.get("arguments").isJsonObject()
-                        ? params.getAsJsonObject("arguments")
-                        : new JsonObject();
-                return n(toolArgs, "waitSeconds", 0) > 0
-                    || "wait".equalsIgnoreCase(optString(toolArgs, "action"));
-              }
-              return true;
-            }
-          }
-        }
-      } else if (explicitStream) {
+    if (el.isJsonObject()) {
+      JsonObject rpc = el.getAsJsonObject();
+      String method = optString(rpc, "method");
+      if ("initialize".equals(method)) {
+        return false;
+      }
+      if (explicitStream) {
         return true;
       }
-    } catch (Throwable ignored) {
+      if ("tools/call".equals(method)) {
+        JsonObject params =
+            rpc.has("params") && rpc.get("params").isJsonObject()
+                ? rpc.getAsJsonObject("params")
+                : null;
+        if (params != null) {
+          if (extractProgressTokenFromParams(params) != null) {
+            return true;
+          }
+          String toolName = optString(params, "name");
+          if (SSE_LONG_RUNNING_TOOLS.contains(toolName)) {
+            if ("manage_task".equals(toolName)) {
+              JsonObject toolArgs =
+                  params.has("arguments") && params.get("arguments").isJsonObject()
+                      ? params.getAsJsonObject("arguments")
+                      : new JsonObject();
+              return n(toolArgs, "waitSeconds", 0) > 0
+                  || "wait".equalsIgnoreCase(optString(toolArgs, "action"));
+            }
+            return true;
+          }
+        }
+      }
+    } else if (explicitStream) {
+      return true;
     }
     return false;
   }
 
   ResponseEntity<SseEmitter> handleMcpSse(final HttpServletRequest req, final String body) {
+    JsonElement preParsed = null;
+    if (body != null && !body.trim().isEmpty()) {
+      try {
+        preParsed = parseElement(body);
+      } catch (Throwable ignored) {
+      }
+    }
+    return handleMcpSseWithParsed(req, body, preParsed);
+  }
+
+  ResponseEntity<SseEmitter> handleMcpSseWithParsed(
+      final HttpServletRequest req, final String body, final JsonElement preParsed) {
     final McpSettingsManager.RuntimeSnapshot snap = settingsManager.getRuntimeSnapshot();
     final String httpMethod = req != null ? trimOrEmpty(req.getMethod()) : "POST";
     final String reqProto = req != null ? req.getHeader("MCP-Protocol-Version") : null;
@@ -232,8 +258,13 @@ final class McpProtocolHandler {
             : null;
     final String sessionId = req != null ? trimOrEmpty(req.getHeader("Mcp-Session-Id")) : "";
     final String clientIp = extractClientIp(req);
-    final String requestIdKey = extractRequestIdKey(body);
-    final JsonElement progressToken = extractProgressToken(body);
+    final JsonElement parsedId =
+        preParsed != null ? extractJsonRpcIdFromElement(preParsed) : tryExtractJsonRpcId(body);
+    final String requestIdKey = jsonElementToIdKey(parsedId);
+    final JsonElement progressToken =
+        preParsed != null
+            ? extractProgressTokenFromElement(preParsed)
+            : extractProgressToken(body);
 
     final SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
     final Object sseWriteLock = new Object();
@@ -242,6 +273,26 @@ final class McpProtocolHandler {
         new AtomicReference<ScheduledFuture<?>>();
     // Do NOT register the Tomcat HTTP thread; workerThread is bound inside the async runnable.
     final InFlightCall inFlight = registerInFlight(sessionId, requestIdKey, null);
+
+    final Runnable closeEmitterQuietly =
+        new Runnable() {
+          @Override
+          public void run() {
+            ScheduledFuture<?> hb = heartbeatRef.getAndSet(null);
+            if (hb != null) {
+              hb.cancel(false);
+            }
+            synchronized (sseWriteLock) {
+              if (finished.compareAndSet(false, true)) {
+                inFlight.markCompleted();
+                try {
+                  emitter.complete();
+                } catch (Throwable ignored) {
+                }
+              }
+            }
+          }
+        };
 
     final Runnable cleanupOnly =
         new Runnable() {
@@ -252,6 +303,7 @@ final class McpProtocolHandler {
             if (hb != null) {
               hb.cancel(false);
             }
+            inFlight.markCompleted();
             unregisterInFlight(inFlight);
           }
         };
@@ -260,15 +312,16 @@ final class McpProtocolHandler {
         new Runnable() {
           @Override
           public void run() {
-            finished.set(true);
-            ScheduledFuture<?> hb = heartbeatRef.getAndSet(null);
-            if (hb != null) {
-              hb.cancel(false);
-            }
+            closeEmitterQuietly.run();
             inFlight.cancel();
             unregisterInFlight(inFlight);
           }
         };
+
+    inFlight.onCancel = closeEmitterQuietly;
+    if (inFlight.cancelled.get()) {
+      closeEmitterQuietly.run();
+    }
 
     emitter.onCompletion(cleanupOnly);
     emitter.onTimeout(
@@ -276,10 +329,6 @@ final class McpProtocolHandler {
           @Override
           public void run() {
             cleanupAndCancel.run();
-            try {
-              emitter.complete();
-            } catch (Throwable ignored) {
-            }
           }
         });
     emitter.onError(
@@ -290,32 +339,44 @@ final class McpProtocolHandler {
           }
         });
 
-    try {
-      ScheduledFuture<?> hb =
-          sseKeepalivePool.scheduleAtFixedRate(
-              new Runnable() {
-                @Override
-                public void run() {
-                  if (finished.get()) {
-                    return;
-                  }
-                  synchronized (sseWriteLock) {
-                    if (finished.get()) {
+    if (!finished.get() && !inFlight.cancelled.get()) {
+      try {
+        ScheduledFuture<?> hb =
+            sseKeepalivePool.scheduleAtFixedRate(
+                new Runnable() {
+                  @Override
+                  public void run() {
+                    if (finished.get() || inFlight.cancelled.get()) {
+                      ScheduledFuture<?> self = heartbeatRef.getAndSet(null);
+                      if (self != null) {
+                        self.cancel(false);
+                      }
                       return;
                     }
-                    try {
-                      emitter.send(SseEmitter.event().comment(" keepalive"));
-                    } catch (Throwable sendErr) {
-                      cleanupAndCancel.run();
+                    synchronized (sseWriteLock) {
+                      if (finished.get()) {
+                        return;
+                      }
+                      try {
+                        emitter.send(SseEmitter.event().comment(" keepalive"));
+                      } catch (Throwable sendErr) {
+                        cleanupAndCancel.run();
+                      }
                     }
                   }
-                }
-              },
-              SSE_KEEPALIVE_INTERVAL_SECONDS,
-              SSE_KEEPALIVE_INTERVAL_SECONDS,
-              TimeUnit.SECONDS);
-      heartbeatRef.set(hb);
-    } catch (RejectedExecutionException ignored) {
+                },
+                SSE_KEEPALIVE_INTERVAL_SECONDS,
+                SSE_KEEPALIVE_INTERVAL_SECONDS,
+                TimeUnit.SECONDS);
+        heartbeatRef.set(hb);
+        if (finished.get() || inFlight.cancelled.get()) {
+          ScheduledFuture<?> stale = heartbeatRef.getAndSet(null);
+          if (stale != null) {
+            stale.cancel(false);
+          }
+        }
+      } catch (RejectedExecutionException ignored) {
+      }
     }
 
     try {
@@ -325,12 +386,13 @@ final class McpProtocolHandler {
                 @Override
                 public void run() {
                   if (inFlight.cancelled.get()) {
+                    closeEmitterQuietly.run();
                     unregisterInFlight(inFlight);
                     return;
                   }
                   inFlight.workerThread = Thread.currentThread();
                   if (inFlight.cancelled.get()) {
-                    inFlight.markCompleted();
+                    closeEmitterQuietly.run();
                     unregisterInFlight(inFlight);
                     return;
                   }
@@ -370,6 +432,7 @@ final class McpProtocolHandler {
                             httpMethod.isEmpty() ? "POST" : httpMethod,
                             reqProto,
                             body,
+                            preParsed,
                             snap,
                             clientIp,
                             sessionId,
@@ -402,8 +465,7 @@ final class McpProtocolHandler {
                         McpSanitizer.sanitizeError(
                             t.getMessage() != null ? t.getMessage() : t.toString());
                     JsonObject errObj =
-                        jsonRpcError(
-                            tryExtractJsonRpcId(body), -32603, "Internal error: " + safeMsg);
+                        jsonRpcError(parsedId, -32603, "Internal error: " + safeMsg);
                     synchronized (sseWriteLock) {
                       if (finished.compareAndSet(false, true)) {
                         ScheduledFuture<?> hb = heartbeatRef.getAndSet(null);
@@ -435,12 +497,13 @@ final class McpProtocolHandler {
       inFlight.future = workerFuture;
       if (inFlight.cancelled.get()) {
         workerFuture.cancel(true);
+        closeEmitterQuietly.run();
       }
     } catch (RejectedExecutionException ree) {
       cleanupAndCancel.run();
-      JsonObject errObj =
-          jsonRpcError(
-              tryExtractJsonRpcId(body), -32000, "MCP 并发执行队列已满，请降低并发或稍后重试");
+      String msg = "MCP 并发执行队列已满，请降低并发或稍后重试";
+      settingsManager.recordProtocolError(clientIp, initialProto, -32000, msg, "sse_queue_full");
+      JsonObject errObj = jsonRpcError(parsedId, -32000, msg);
       try {
         emitter.send(
             SseEmitter.event()
@@ -473,6 +536,11 @@ final class McpProtocolHandler {
   }
 
   ResponseEntity<byte[]> handleMcp(HttpServletRequest req, String body) throws Exception {
+    return handleMcpWithParsed(req, body, null);
+  }
+
+  ResponseEntity<byte[]> handleMcpWithParsed(
+      HttpServletRequest req, String body, JsonElement preParsed) throws Exception {
     McpSettingsManager.RuntimeSnapshot snap = settingsManager.getRuntimeSnapshot();
     String clientIp = extractClientIp(req);
     String sessionId = req != null ? trimOrEmpty(req.getHeader("Mcp-Session-Id")) : "";
@@ -482,6 +550,7 @@ final class McpProtocolHandler {
         httpMethod.isEmpty() ? "POST" : httpMethod,
         reqProto,
         body,
+        preParsed,
         snap,
         clientIp,
         sessionId,
@@ -492,6 +561,7 @@ final class McpProtocolHandler {
       String httpMethod,
       String reqProto,
       String body,
+      JsonElement preParsed,
       McpSettingsManager.RuntimeSnapshot snap,
       String clientIp,
       String sessionId,
@@ -545,13 +615,17 @@ final class McpProtocolHandler {
     }
 
     JsonElement rootEl;
-    try {
-      rootEl = parseElement(body);
-    } catch (Exception e) {
-      settingsManager.recordProtocolError(
-          clientIp, responseProto, -32700, "Parse error: malformed JSON", "malformed_json");
-      return jsonRpcResponse(
-          jsonRpcError(null, -32700, "Parse error: malformed JSON"), responseProto, null);
+    if (preParsed != null) {
+      rootEl = preParsed;
+    } else {
+      try {
+        rootEl = parseElement(body);
+      } catch (Exception e) {
+        settingsManager.recordProtocolError(
+            clientIp, responseProto, -32700, "Parse error: malformed JSON", "malformed_json");
+        return jsonRpcResponse(
+            jsonRpcError(null, -32700, "Parse error: malformed JSON"), responseProto, null);
+      }
     }
 
     if (rootEl == null) {
@@ -593,8 +667,10 @@ final class McpProtocolHandler {
       return jsonRpcResponse(single.payload, single.protocolVersion, single.sessionId);
     } finally {
       if (inFlight != null) {
+        inFlight.markCompleted();
         unregisterInFlight(inFlight);
       }
+      Thread.interrupted();
     }
   }
 
@@ -787,8 +863,10 @@ final class McpProtocolHandler {
           null);
     } finally {
       if (inFlight != null) {
+        inFlight.markCompleted();
         unregisterInFlight(inFlight);
       }
+      Thread.interrupted();
     }
   }
 
@@ -1033,11 +1111,36 @@ final class McpProtocolHandler {
           McpExecutionTools.firstNonEmpty(
               s(content, "sanitizedError"),
               s(content, "error"),
+              s(content, "tableMetadataError"),
+              s(content, "oracleExplainError"),
+              s(content, "gaussExplainError"),
+              s(content, "oracleError"),
+              s(content, "gaussError"),
               s(content, "diagnosis"),
               s(content, "status"),
+              s(content, "state"),
               s(content, "nextHint"));
       if (errBrief.isEmpty() && n(content, "failed", 0) > 0) {
         errBrief = "批量执行存在 " + n(content, "failed", 0) + " 条失败";
+      }
+      if (errBrief.isEmpty() && n(content, "skipped", 0) > 0) {
+        errBrief = "批量执行存在 " + n(content, "skipped", 0) + " 条跳过";
+      }
+      if (errBrief.isEmpty()
+          && content.has("deferred")
+          && content.get("deferred").isJsonArray()
+          && content.getAsJsonArray("deferred").size() > 0) {
+        errBrief = "批量执行存在 " + content.getAsJsonArray("deferred").size() + " 条超时待续跑";
+      }
+      if (errBrief.isEmpty()
+          && content.has("compatParams")
+          && content.get("compatParams").isJsonObject()) {
+        JsonObject cp = obj(content, "compatParams");
+        String ce1 = cp.has("source") && cp.get("source").isJsonObject() ? s(obj(cp, "source"), "error") : "";
+        String ce2 = cp.has("target") && cp.get("target").isJsonObject() ? s(obj(cp, "target"), "error") : "";
+        if (!ce1.isEmpty() || !ce2.isEmpty()) {
+          errBrief = ce1 + (ce2.isEmpty() ? "" : (ce1.isEmpty() ? ce2 : " | " + ce2));
+        }
       }
       if (errBrief.isEmpty()
           && content.has("source")
@@ -1502,19 +1605,30 @@ final class McpProtocolHandler {
       return null;
     }
     try {
-      JsonElement el = parseElement(body);
-      if (el == null || !el.isJsonObject()) {
-        return null;
-      }
-      JsonObject rpc = el.getAsJsonObject();
-      JsonObject params =
-          rpc.has("params") && rpc.get("params").isJsonObject()
-              ? rpc.getAsJsonObject("params")
-              : null;
-      return extractProgressTokenFromParams(params);
+      return extractProgressTokenFromElement(parseElement(body));
     } catch (Throwable ignored) {
       return null;
     }
+  }
+
+  static JsonElement extractProgressTokenFromElement(JsonElement el) {
+    if (el == null || !el.isJsonObject()) {
+      return null;
+    }
+    JsonObject rpc = el.getAsJsonObject();
+    JsonObject params =
+        rpc.has("params") && rpc.get("params").isJsonObject()
+            ? rpc.getAsJsonObject("params")
+            : null;
+    return extractProgressTokenFromParams(params);
+  }
+
+  private static JsonElement extractJsonRpcIdFromElement(JsonElement el) {
+    if (el != null && el.isJsonObject() && el.getAsJsonObject().has("id")) {
+      JsonElement idEl = el.getAsJsonObject().get("id");
+      return isValidJsonRpcId(idEl) ? idEl : null;
+    }
+    return null;
   }
 
   static JsonElement extractProgressTokenFromParams(JsonObject params) {
@@ -1738,6 +1852,7 @@ final class McpProtocolHandler {
     final String requestId;
     volatile Thread workerThread;
     volatile Future<?> future;
+    volatile Runnable onCancel;
     final AtomicBoolean cancelled = new AtomicBoolean(false);
     final AtomicBoolean completed = new AtomicBoolean(false);
 
@@ -1748,23 +1863,36 @@ final class McpProtocolHandler {
       this.workerThread = workerThread;
     }
 
-    void markCompleted() {
+    synchronized void markCompleted() {
       completed.set(true);
       this.workerThread = null;
+      this.onCancel = null;
     }
 
     void cancel() {
-      if (completed.get()) {
-        return;
-      }
-      if (cancelled.compareAndSet(false, true)) {
-        Future<?> f = this.future;
-        if (f != null) {
-          f.cancel(true);
+      Future<?> f = null;
+      Runnable cb = null;
+      synchronized (this) {
+        if (completed.get()) {
+          return;
         }
+        if (!cancelled.compareAndSet(false, true)) {
+          return;
+        }
+        f = this.future;
+        cb = this.onCancel;
         Thread t = this.workerThread;
         if (t != null && t != Thread.currentThread() && !completed.get()) {
           t.interrupt();
+        }
+      }
+      if (f != null) {
+        f.cancel(true);
+      }
+      if (cb != null && !completed.get()) {
+        try {
+          cb.run();
+        } catch (Throwable ignored) {
         }
       }
     }

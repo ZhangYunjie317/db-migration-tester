@@ -12,6 +12,7 @@ import com.dbmigration.tester.engine.MyBatisSqlRenderer;
 import com.dbmigration.tester.engine.SqlClassifier;
 import com.dbmigration.tester.model.BoundSqlResult;
 import com.dbmigration.tester.service.JdbcConnectionManager;
+import com.dbmigration.tester.service.JdbcExecutionGuard;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.util.JsonUtil;
 import com.google.gson.JsonArray;
@@ -39,15 +40,14 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -118,6 +118,8 @@ public final class McpWorkflowHelpers {
     }
   }
 
+  private static final int EXPLAIN_QUEUE_CAPACITY = 64;
+
   private static ThreadPoolExecutor createExplainExecutor() {
     final AtomicInteger seq = new AtomicInteger(1);
     ThreadPoolExecutor pool =
@@ -126,7 +128,7 @@ public final class McpWorkflowHelpers {
             16,
             60L,
             TimeUnit.SECONDS,
-            new ArrayBlockingQueue<Runnable>(64),
+            new ArrayBlockingQueue<Runnable>(EXPLAIN_QUEUE_CAPACITY),
             new ThreadFactory() {
               @Override
               public Thread newThread(Runnable r) {
@@ -135,9 +137,35 @@ public final class McpWorkflowHelpers {
                 return t;
               }
             },
-            new ThreadPoolExecutor.CallerRunsPolicy());
+            new RejectedExecutionHandler() {
+              @Override
+              public void rejectedExecution(Runnable r, ThreadPoolExecutor executor) {
+                throw new RejectedExecutionException("EXPLAIN 诊断并发队列已满，请降低并发后重试");
+              }
+            });
     pool.allowCoreThreadTimeOut(true);
     return pool;
+  }
+
+  static JsonObject getPoolMetrics() {
+    ThreadPoolExecutor pool = explainExecutor;
+    if (pool == null) {
+      return jo(
+          "name", "mcp-explain",
+          "active", 0,
+          "poolSize", 0,
+          "maxPoolSize", 16,
+          "queueSize", 0,
+          "queueCapacity", EXPLAIN_QUEUE_CAPACITY);
+    }
+    int qSize = pool.getQueue() == null ? 0 : pool.getQueue().size();
+    return jo(
+        "name", "mcp-explain",
+        "active", pool.getActiveCount(),
+        "poolSize", pool.getPoolSize(),
+        "maxPoolSize", pool.getMaximumPoolSize(),
+        "queueSize", qSize,
+        "queueCapacity", EXPLAIN_QUEUE_CAPACITY);
   }
 
   private static final Pattern ISO_DATE_PATTERN =
@@ -620,6 +648,16 @@ public final class McpWorkflowHelpers {
           continue;
         }
       }
+      if (!codeUpper.isEmpty() && !rawErr.isEmpty()) {
+        String knownCode = McpSanitizer.extractErrorCode(rawErr);
+        if ((knownCode.startsWith("ORA-")
+                || knownCode.startsWith("GAUSS-")
+                || knownCode.startsWith("OG-")
+                || knownCode.startsWith("PLS-"))
+            && !knownCode.toUpperCase(Locale.ROOT).contains(codeUpper)) {
+          continue;
+        }
+      }
       matchedFailed.add(run);
     }
 
@@ -643,8 +681,14 @@ public final class McpWorkflowHelpers {
       int batchEnd = Math.min(batchStart + ANALYZE_FULL_RUN_BATCH_SIZE, scanLimit);
       List<String> batchIds = new ArrayList<String>(batchEnd - batchStart);
       for (int i = batchStart; i < batchEnd; i++) {
-        String rid = s(matchedFailed.get(i), "id").trim();
-        if (!rid.isEmpty()) {
+        JsonObject summary = matchedFailed.get(i);
+        boolean alreadyFull =
+            summary.has("oracle")
+                || summary.has("gauss")
+                || summary.has("old")
+                || summary.has("new");
+        String rid = s(summary, "id").trim();
+        if (!alreadyFull && !rid.isEmpty()) {
           batchIds.add(rid);
         }
       }
@@ -1316,34 +1360,48 @@ public final class McpWorkflowHelpers {
         System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(EXPLAIN_PARALLEL_TIMEOUT_MS);
 
     if (runOraExplain) {
-      oraExplainTask =
-          submitExplainTask(connManager, renderer, fSourceId, fOldBound);
+      try {
+        oraExplainTask = submitExplainTask(connManager, renderer, fSourceId, fOldBound);
+      } catch (RejectedExecutionException ree) {
+        out.addProperty("oracleExplainError", "EXPLAIN 诊断并发队列已满，请降低并发后重试");
+      }
     }
     if (runGauExplain) {
-      gauExplainTask =
-          submitExplainTask(connManager, renderer, fTargetId, fNewBound);
+      try {
+        gauExplainTask = submitExplainTask(connManager, renderer, fTargetId, fNewBound);
+      } catch (RejectedExecutionException ree) {
+        out.addProperty("gaussExplainError", "EXPLAIN 诊断并发队列已满，请降低并发后重试");
+      }
     }
     if (runSrcCompat) {
-      srcCompatFuture =
-          getExplainExecutor()
-              .submit(
-                  new Callable<JsonObject>() {
-                    @Override
-                    public JsonObject call() {
-                      return metadataInspector.inspectCompatParams(fSourceId);
-                    }
-                  });
+      try {
+        srcCompatFuture =
+            getExplainExecutor()
+                .submit(
+                    new Callable<JsonObject>() {
+                      @Override
+                      public JsonObject call() {
+                        return metadataInspector.inspectCompatParams(fSourceId);
+                      }
+                    });
+      } catch (RejectedExecutionException ree) {
+        srcCompatFuture = null;
+      }
     }
     if (runTgtCompat) {
-      tgtCompatFuture =
-          getExplainExecutor()
-              .submit(
-                  new Callable<JsonObject>() {
-                    @Override
-                    public JsonObject call() {
-                      return metadataInspector.inspectCompatParams(fTargetId);
-                    }
-                  });
+      try {
+        tgtCompatFuture =
+            getExplainExecutor()
+                .submit(
+                    new Callable<JsonObject>() {
+                      @Override
+                      public JsonObject call() {
+                        return metadataInspector.inspectCompatParams(fTargetId);
+                      }
+                    });
+      } catch (RejectedExecutionException ree) {
+        tgtCompatFuture = null;
+      }
     }
 
     if (oraExplainTask != null) {
@@ -1373,11 +1431,17 @@ public final class McpWorkflowHelpers {
         srcCompat = awaitCompatFuture(srcCompatFuture, fSourceId, deadlineNanos);
         compatParams.add("source", srcCompat);
         appendUniqueHints(combinedHints, arr(srcCompat, "hints"));
+      } else if (runSrcCompat) {
+        srcCompat = jo("ok", false, "sourceId", fSourceId, "error", "兼容参数探查并发队列已满，请稍后重试");
+        compatParams.add("source", srcCompat);
       }
       if (tgtCompatFuture != null) {
         tgtCompat = awaitCompatFuture(tgtCompatFuture, fTargetId, deadlineNanos);
         compatParams.add("target", tgtCompat);
         appendUniqueHints(combinedHints, arr(tgtCompat, "hints"));
+      } else if (runTgtCompat) {
+        tgtCompat = jo("ok", false, "sourceId", fTargetId, "error", "兼容参数探查并发队列已满，请稍后重试");
+        compatParams.add("target", tgtCompat);
       }
       if (srcCompat != null && tgtCompat != null && b(srcCompat, "ok") && b(tgtCompat, "ok")) {
         appendCrossDialectHints(combinedHints, obj(srcCompat, "params"), obj(tgtCompat, "params"));
@@ -1417,9 +1481,7 @@ public final class McpWorkflowHelpers {
       final MyBatisSqlRenderer renderer,
       final String sourceId,
       final BoundSqlResult bound) {
-    final AtomicReference<Statement> activeStmtRef = new AtomicReference<Statement>();
-    final AtomicReference<Connection> activeConnRef = new AtomicReference<Connection>();
-    final AtomicBoolean done = new AtomicBoolean(false);
+    final JdbcExecutionGuard guard = new JdbcExecutionGuard();
     Future<ExplainOutcome> future =
         getExplainExecutor()
             .submit(
@@ -1427,14 +1489,14 @@ public final class McpWorkflowHelpers {
                   @Override
                   public ExplainOutcome call() {
                     try {
-                      return executeReadOnlyExplain(
-                          connManager, renderer, sourceId, bound, activeStmtRef, activeConnRef);
+                      return executeReadOnlyExplain(connManager, renderer, sourceId, bound, guard);
                     } finally {
-                      done.set(true);
+                      guard.markDone();
                     }
                   }
                 });
-    return new ExplainTaskHandle(future, activeStmtRef, activeConnRef, done);
+    guard.bindFuture(future);
+    return new ExplainTaskHandle(future, guard);
   }
 
   private static ExplainOutcome awaitExplainTask(ExplainTaskHandle handle, long deadlineNanos) {
@@ -1482,41 +1544,17 @@ public final class McpWorkflowHelpers {
     }
   }
 
-  private static void cancelStatementQuietly(Statement stmt) {
-    if (stmt != null) {
-      try {
-        stmt.cancel();
-      } catch (Throwable ignored) {
-      }
-    }
-  }
-
   private static final class ExplainTaskHandle {
     final Future<ExplainOutcome> future;
-    final AtomicReference<Statement> activeStmtRef;
-    final AtomicReference<Connection> activeConnRef;
-    final AtomicBoolean done;
+    final JdbcExecutionGuard guard;
 
-    ExplainTaskHandle(
-        Future<ExplainOutcome> future,
-        AtomicReference<Statement> activeStmtRef,
-        AtomicReference<Connection> activeConnRef,
-        AtomicBoolean done) {
+    ExplainTaskHandle(Future<ExplainOutcome> future, JdbcExecutionGuard guard) {
       this.future = future;
-      this.activeStmtRef = activeStmtRef;
-      this.activeConnRef = activeConnRef;
-      this.done = done;
+      this.guard = guard;
     }
 
     void abort() {
-      if (!done.get()) {
-        future.cancel(true);
-        cancelStatementQuietly(activeStmtRef.get());
-        Connection con = activeConnRef.get();
-        if (con != null && !done.get()) {
-          JdbcConnectionManager.markPoisoned(con);
-        }
-      }
+      guard.abort();
     }
   }
 
@@ -1601,11 +1639,10 @@ public final class McpWorkflowHelpers {
       MyBatisSqlRenderer renderer,
       String sourceId,
       BoundSqlResult bound,
-      AtomicReference<Statement> activeStmtRef,
-      AtomicReference<Connection> activeConnRef) {
+      JdbcExecutionGuard guard) {
     long start = System.nanoTime();
     try {
-      if (Thread.currentThread().isInterrupted()) {
+      if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
         return new ExplainOutcome(null, "EXPLAIN 执行被中断");
       }
       renderer.checkRequired(bound);
@@ -1616,7 +1653,11 @@ public final class McpWorkflowHelpers {
       }
 
       try (Connection con = connManager.connect(sourceId)) {
-        activeConnRef.set(con);
+        guard.bindConnection(con);
+        if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+          JdbcConnectionManager.markPoisoned(con);
+          return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+        }
         try {
           DatabaseMetaData md = con.getMetaData();
           String prod =
@@ -1666,11 +1707,11 @@ public final class McpWorkflowHelpers {
               txEnabled = true;
               if (isPgGauss) {
                 try (Statement ro = con.createStatement()) {
-                  activeStmtRef.set(ro);
+                  guard.bindStatement(ro);
                   ro.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
                   ro.execute("SET TRANSACTION READ ONLY");
                 } finally {
-                  activeStmtRef.set(null);
+                  guard.clearStatement(null);
                 }
               }
             }
@@ -1679,39 +1720,48 @@ public final class McpWorkflowHelpers {
               try (PreparedStatement ps =
                   prepareExplainStatement(
                       con, explainSql, bound, false, EXPLAIN_QUERY_TIMEOUT_SEC)) {
-                activeStmtRef.set(ps);
+                guard.bindStatement(ps);
+                if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+                  return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+                }
                 ps.execute();
               } finally {
-                activeStmtRef.set(null);
+                guard.clearStatement(null);
               }
               try (PreparedStatement disp =
                   con.prepareStatement(
                       "SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, ?, 'TYPICAL'))")) {
-                activeStmtRef.set(disp);
+                guard.bindStatement(disp);
+                if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+                  return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+                }
                 disp.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
                 disp.setString(1, oracleStmtId);
                 try (ResultSet rs = disp.executeQuery()) {
                   collectPlanLines(rs, planLines, truncatedFlag);
                 }
               } finally {
-                activeStmtRef.set(null);
+                guard.clearStatement(null);
               }
             } else {
               try (PreparedStatement ps =
                   prepareExplainStatement(
                       con, explainSql, bound, isPgGauss, EXPLAIN_QUERY_TIMEOUT_SEC)) {
-                activeStmtRef.set(ps);
+                guard.bindStatement(ps);
+                if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+                  return new ExplainOutcome(null, "EXPLAIN 执行被中断");
+                }
                 try (ResultSet rs = ps.executeQuery()) {
                   collectPlanLines(rs, planLines, truncatedFlag);
                 }
               } finally {
-                activeStmtRef.set(null);
+                guard.clearStatement(null);
               }
             }
           } finally {
-            activeStmtRef.set(null);
+            guard.clearStatement(null);
             boolean poisoned = JdbcConnectionManager.isPoisoned(con);
-            if (isOracle && oracleStmtId != null && !poisoned) {
+            if (isOracle && oracleStmtId != null && !poisoned && !guard.isCancelled()) {
               try (PreparedStatement del =
                   con.prepareStatement("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = ?")) {
                 del.setQueryTimeout(5);
@@ -1720,19 +1770,10 @@ public final class McpWorkflowHelpers {
               } catch (Throwable ignored) {
               }
             }
-            if (txEnabled && !poisoned) {
-              try {
-                con.rollback();
-              } catch (Throwable ignored) {
-                JdbcConnectionManager.markPoisoned(con);
-              }
-              if (autoCommitChanged && !JdbcConnectionManager.isPoisoned(con)) {
-                try {
-                  con.setAutoCommit(true);
-                } catch (Throwable ignored) {
-                  JdbcConnectionManager.markPoisoned(con);
-                }
-              }
+            if (txEnabled) {
+              guard.safeEndReadOnlyTx(con, prevAutoCommit, autoCommitChanged);
+            } else if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+              JdbcConnectionManager.markPoisoned(con);
             }
           }
 
@@ -1750,7 +1791,7 @@ public final class McpWorkflowHelpers {
           }
           return new ExplainOutcome(payload, null);
         } finally {
-          activeConnRef.set(null);
+          guard.clearConnection();
         }
       }
     } catch (Exception e) {

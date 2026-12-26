@@ -1376,11 +1376,17 @@ class McpSanitizerAndProtocolTest {
     try {
       final Connection srcCon = mock(Connection.class);
       final Connection tgtCon = mock(Connection.class);
+      final CountDownLatch sourceConnected = new CountDownLatch(1);
       final CountDownLatch targetStarted = new CountDownLatch(1);
       final CountDownLatch releaseTarget = new CountDownLatch(1);
       final CountDownLatch targetClosed = new CountDownLatch(1);
 
-      when(fx.jdbcManager.connect("src-int")).thenReturn(srcCon);
+      when(fx.jdbcManager.connect("src-int"))
+          .thenAnswer(
+              inv -> {
+                sourceConnected.countDown();
+                return srcCon;
+              });
       when(fx.jdbcManager.connect("tgt-int"))
           .thenAnswer(
               inv -> {
@@ -1419,6 +1425,7 @@ class McpSanitizerAndProtocolTest {
                 }
               });
       caller.start();
+      assertTrue(sourceConnected.await(3, TimeUnit.SECONDS));
       assertTrue(targetStarted.await(3, TimeUnit.SECONDS));
       // Interrupt caller while waiting on targetFuture.get()
       caller.interrupt();

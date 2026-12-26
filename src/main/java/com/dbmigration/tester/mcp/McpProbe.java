@@ -6,6 +6,7 @@ import com.dbmigration.tester.config.MigrationProperties;
 import com.dbmigration.tester.engine.SqlClassifier;
 import com.dbmigration.tester.engine.SqlExecutionEngine;
 import com.dbmigration.tester.service.JdbcConnectionManager;
+import com.dbmigration.tester.service.JdbcExecutionGuard;
 import com.dbmigration.tester.util.JsonUtil;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -191,6 +192,27 @@ public final class McpProbe {
     return pool;
   }
 
+  static JsonObject getPoolMetrics() {
+    ThreadPoolExecutor pool = probeExecutor;
+    if (pool == null) {
+      return jo(
+          "name", "mcp-probe",
+          "active", 0,
+          "poolSize", 0,
+          "maxPoolSize", 16,
+          "queueSize", 0,
+          "queueCapacity", PROBE_QUEUE_CAPACITY);
+    }
+    int qSize = pool.getQueue() == null ? 0 : pool.getQueue().size();
+    return jo(
+        "name", "mcp-probe",
+        "active", pool.getActiveCount(),
+        "poolSize", pool.getPoolSize(),
+        "maxPoolSize", pool.getMaximumPoolSize(),
+        "queueSize", qSize,
+        "queueCapacity", PROBE_QUEUE_CAPACITY);
+  }
+
   public static JsonObject query(JdbcConnectionManager manager, JsonObject c, JsonObject q)
       throws Exception {
     return query(manager, (MigrationProperties) null, c, q);
@@ -261,8 +283,7 @@ public final class McpProbe {
     final int maxCellChars = resolveMaxCellChars(query);
     final int timeoutSeconds = resolveQueryTimeoutSeconds(migrationProperties);
 
-    final AtomicReference<PreparedStatement> activeStmtRef =
-        new AtomicReference<PreparedStatement>();
+    final JdbcExecutionGuard guard = new JdbcExecutionGuard();
     ThreadPoolExecutor executor = getExecutor();
     Future<JsonObject> future;
     try {
@@ -271,18 +292,23 @@ public final class McpProbe {
               new Callable<JsonObject>() {
                 @Override
                 public JsonObject call() throws Exception {
-                  return executeSingle(
-                      manager,
-                      finalSourceId,
-                      spec,
-                      limit,
-                      maxCellChars,
-                      timeoutSeconds,
-                      format,
-                      true,
-                      activeStmtRef);
+                  try {
+                    return executeSingle(
+                        manager,
+                        finalSourceId,
+                        spec,
+                        limit,
+                        maxCellChars,
+                        timeoutSeconds,
+                        format,
+                        true,
+                        guard);
+                  } finally {
+                    guard.markDone();
+                  }
                 }
               });
+      guard.bindFuture(future);
     } catch (RejectedExecutionException ree) {
       throw new IllegalStateException("探查查询并发繁忙（队列已满），请稍后重试", ree);
     }
@@ -291,14 +317,14 @@ public final class McpProbe {
     try {
       return future.get(Math.max(1L, waitBudgetMs), TimeUnit.MILLISECONDS);
     } catch (TimeoutException te) {
-      cancelSide(future, activeStmtRef);
+      guard.abort();
       throw new SQLException("查询超时，已取消活跃语句", te);
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
-      cancelSide(future, activeStmtRef);
+      guard.abort();
       throw ie;
     } catch (CancellationException ce) {
-      cancelSide(future, activeStmtRef);
+      guard.abort();
       throw new SQLException("查询已取消", ce);
     } catch (ExecutionException ee) {
       Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
@@ -310,7 +336,9 @@ public final class McpProbe {
       }
       throw new RuntimeException(cause);
     } finally {
-      cancelSide(future, activeStmtRef);
+      if (!future.isDone()) {
+        guard.abort();
+      }
     }
   }
 
@@ -365,10 +393,8 @@ public final class McpProbe {
     final String finalSrcId = sourceId;
     final String finalTgtId = targetId;
 
-    final AtomicReference<PreparedStatement> srcStmtRef =
-        new AtomicReference<PreparedStatement>();
-    final AtomicReference<PreparedStatement> tgtStmtRef =
-        new AtomicReference<PreparedStatement>();
+    final JdbcExecutionGuard srcGuard = new JdbcExecutionGuard();
+    final JdbcExecutionGuard tgtGuard = new JdbcExecutionGuard();
 
     ThreadPoolExecutor executor = getExecutor();
     Future<JsonObject> srcFuture = null;
@@ -379,36 +405,46 @@ public final class McpProbe {
               new Callable<JsonObject>() {
                 @Override
                 public JsonObject call() {
-                  return executeSideIsolated(
-                      manager,
-                      finalSrcId,
-                      srcSpec,
-                      limit,
-                      maxCellChars,
-                      timeoutSeconds,
-                      format,
-                      srcStmtRef);
+                  try {
+                    return executeSideIsolated(
+                        manager,
+                        finalSrcId,
+                        srcSpec,
+                        limit,
+                        maxCellChars,
+                        timeoutSeconds,
+                        format,
+                        srcGuard);
+                  } finally {
+                    srcGuard.markDone();
+                  }
                 }
               });
+      srcGuard.bindFuture(srcFuture);
       tgtFuture =
           executor.submit(
               new Callable<JsonObject>() {
                 @Override
                 public JsonObject call() {
-                  return executeSideIsolated(
-                      manager,
-                      finalTgtId,
-                      tgtSpec,
-                      limit,
-                      maxCellChars,
-                      timeoutSeconds,
-                      format,
-                      tgtStmtRef);
+                  try {
+                    return executeSideIsolated(
+                        manager,
+                        finalTgtId,
+                        tgtSpec,
+                        limit,
+                        maxCellChars,
+                        timeoutSeconds,
+                        format,
+                        tgtGuard);
+                  } finally {
+                    tgtGuard.markDone();
+                  }
                 }
               });
+      tgtGuard.bindFuture(tgtFuture);
     } catch (RejectedExecutionException ree) {
-      cancelSide(srcFuture, srcStmtRef);
-      cancelSide(tgtFuture, tgtStmtRef);
+      srcGuard.abort();
+      tgtGuard.abort();
       throw new IllegalStateException("探查查询并发繁忙（队列已满），请稍后重试", ree);
     }
 
@@ -418,17 +454,17 @@ public final class McpProbe {
     JsonObject srcRes;
     JsonObject tgtRes;
     try {
-      srcRes =
-          awaitSide(
-              srcFuture, srcStmtRef, tgtFuture, tgtStmtRef, finalSrcId, waitBudgetMs);
+      srcRes = awaitSide(srcFuture, srcGuard, tgtGuard, finalSrcId, waitBudgetMs);
       long remainingMs =
           Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-      tgtRes =
-          awaitSide(
-              tgtFuture, tgtStmtRef, srcFuture, srcStmtRef, finalTgtId, remainingMs);
+      tgtRes = awaitSide(tgtFuture, tgtGuard, srcGuard, finalTgtId, remainingMs);
     } finally {
-      cancelSide(srcFuture, srcStmtRef);
-      cancelSide(tgtFuture, tgtStmtRef);
+      if (srcFuture != null && !srcFuture.isDone()) {
+        srcGuard.abort();
+      }
+      if (tgtFuture != null && !tgtFuture.isDone()) {
+        tgtGuard.abort();
+      }
     }
 
     JsonObject out =
@@ -455,7 +491,7 @@ public final class McpProbe {
       int maxCellChars,
       int timeoutSeconds,
       String format,
-      AtomicReference<PreparedStatement> activeStmtRef) {
+      JdbcExecutionGuard guard) {
     long start = System.nanoTime();
     try {
       return executeSingle(
@@ -467,7 +503,7 @@ public final class McpProbe {
           timeoutSeconds,
           format,
           false,
-          activeStmtRef);
+          guard);
     } catch (Exception e) {
       long ms = (System.nanoTime() - start) / 1000000L;
       String raw = e.getMessage() != null ? e.getMessage() : e.toString();
@@ -485,21 +521,20 @@ public final class McpProbe {
 
   private static JsonObject awaitSide(
       Future<JsonObject> future,
-      AtomicReference<PreparedStatement> stmtRef,
-      Future<JsonObject> otherFuture,
-      AtomicReference<PreparedStatement> otherStmtRef,
+      JdbcExecutionGuard guard,
+      JdbcExecutionGuard otherGuard,
       String sourceId,
       long timeoutMs) {
     try {
       return future.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
     } catch (TimeoutException te) {
-      cancelSide(future, stmtRef);
-      cancelSide(otherFuture, otherStmtRef);
+      guard.abort();
+      otherGuard.abort();
       return jo("sourceId", sourceId, "error", "查询超时，已取消活跃语句");
     } catch (InterruptedException ie) {
       Thread.currentThread().interrupt();
-      cancelSide(future, stmtRef);
-      cancelSide(otherFuture, otherStmtRef);
+      guard.abort();
+      otherGuard.abort();
       return jo("sourceId", sourceId, "error", "查询被中断");
     } catch (CancellationException ce) {
       return jo("sourceId", sourceId, "error", "查询已取消");
@@ -507,22 +542,6 @@ public final class McpProbe {
       Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
       String raw = cause.getMessage() != null ? cause.getMessage() : cause.toString();
       return jo("sourceId", sourceId, "error", McpSanitizer.sanitizeError(raw));
-    }
-  }
-
-  private static void cancelSide(
-      Future<?> future, AtomicReference<PreparedStatement> stmtRef) {
-    if (future != null && !future.isDone()) {
-      if (stmtRef != null) {
-        PreparedStatement ps = stmtRef.get();
-        if (ps != null) {
-          try {
-            ps.cancel();
-          } catch (Throwable ignored) {
-          }
-        }
-      }
-      future.cancel(true);
     }
   }
 
@@ -535,7 +554,7 @@ public final class McpProbe {
       int timeoutSeconds,
       String format,
       boolean includeTopMeta,
-      AtomicReference<PreparedStatement> activeStmtRef)
+      JdbcExecutionGuard guard)
       throws Exception {
     long start = System.nanoTime();
     JsonArray columns = new JsonArray();
@@ -545,7 +564,18 @@ public final class McpProbe {
     AtomicBoolean cellTruncatedFlag = new AtomicBoolean(false);
     boolean objectFormat = "objects".equals(format);
 
+    if (guard != null && (guard.isCancelled() || Thread.currentThread().isInterrupted())) {
+      throw new SQLException("查询已取消");
+    }
+
     try (Connection con = manager.connect(sourceId)) {
+      if (guard != null) {
+        guard.bindConnection(con);
+        if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+          JdbcConnectionManager.markPoisoned(con);
+          throw new SQLException("查询已取消");
+        }
+      }
       Dialect dialect = detectDialect(con);
       String cleanSql = stripTrailingSemicolon(spec.sql);
       String execSql = wrapSqlWithRowLimit(spec.sql, limit, dialect);
@@ -554,6 +584,7 @@ public final class McpProbe {
       // H2 embedded test connections stay autoCommit=true to preserve zero-RTT behavior & test expectations.
       boolean readOnlyTxEnabled = false;
       boolean prevAutoCommit = true;
+      boolean autoCommitChanged = false;
       if (dialect == Dialect.ORACLE || dialect == Dialect.PG_OR_GAUSS) {
         try {
           prevAutoCommit = con.getAutoCommit();
@@ -563,9 +594,17 @@ public final class McpProbe {
         try {
           if (prevAutoCommit) {
             con.setAutoCommit(false);
+            autoCommitChanged = true;
           }
           readOnlyTxEnabled = true;
           try (Statement roStmt = con.createStatement()) {
+            if (guard != null) {
+              guard.bindStatement(roStmt);
+            }
+            try {
+              roStmt.setQueryTimeout(timeoutSeconds);
+            } catch (Throwable ignoredTimeout) {
+            }
             roStmt.execute("SET TRANSACTION READ ONLY");
           } catch (Throwable ignored) {
             // On PG/openGauss/GaussDB, a failed statement inside an open transaction marks the tx
@@ -574,10 +613,16 @@ public final class McpProbe {
               try {
                 con.rollback();
               } catch (Throwable ignoredRb) {
+                JdbcConnectionManager.markPoisoned(con);
               }
+            }
+          } finally {
+            if (guard != null) {
+              guard.clearStatement(null);
             }
           }
         } catch (Throwable ignored) {
+          JdbcConnectionManager.markPoisoned(con);
         }
       }
 
@@ -592,14 +637,42 @@ public final class McpProbe {
               maxCellChars,
               timeoutSeconds,
               objectFormat,
-              activeStmtRef,
+              guard,
               columns,
               rows,
               truncatedFlag,
               truncatedReasonRef,
               cellTruncatedFlag);
         } catch (SQLException sqle) {
-          if (dialect == Dialect.ORACLE && !execSql.equals(cleanSql) && isOra00918(sqle)) {
+          if (!execSql.equals(cleanSql) && isDuplicateColumnWrapperError(sqle, dialect)) {
+            if (dialect == Dialect.PG_OR_GAUSS && readOnlyTxEnabled) {
+              // PG/openGauss/GaussDB aborts the open tx on syntax/bind errors (25P02); roll back before retry
+              try {
+                con.rollback();
+              } catch (Throwable rbErr) {
+                JdbcConnectionManager.markPoisoned(con);
+                throw sqle;
+              }
+              try (Statement roRetry = con.createStatement()) {
+                if (guard != null) {
+                  guard.bindStatement(roRetry);
+                }
+                try {
+                  roRetry.setQueryTimeout(timeoutSeconds);
+                } catch (Throwable ignoredTimeout) {
+                }
+                roRetry.execute("SET TRANSACTION READ ONLY");
+              } catch (Throwable ignoredRo) {
+                try {
+                  con.rollback();
+                } catch (Throwable ignoredRb) {
+                }
+              } finally {
+                if (guard != null) {
+                  guard.clearStatement(null);
+                }
+              }
+            }
             columns = new JsonArray();
             rows = new JsonArray();
             truncatedFlag.set(false);
@@ -614,7 +687,7 @@ public final class McpProbe {
                 maxCellChars,
                 timeoutSeconds,
                 objectFormat,
-                activeStmtRef,
+                guard,
                 columns,
                 rows,
                 truncatedFlag,
@@ -625,20 +698,31 @@ public final class McpProbe {
           }
         }
       } finally {
-        if (activeStmtRef != null) {
-          activeStmtRef.set(null);
+        if (guard != null) {
+          guard.clearStatement(null);
         }
         if (readOnlyTxEnabled) {
-          try {
-            con.rollback();
-          } catch (Throwable ignored) {
-          }
-          if (prevAutoCommit) {
+          if (guard != null) {
+            guard.safeEndReadOnlyTx(con, prevAutoCommit, autoCommitChanged);
+          } else {
             try {
-              con.setAutoCommit(true);
+              con.rollback();
             } catch (Throwable ignored) {
+              JdbcConnectionManager.markPoisoned(con);
+            }
+            if (autoCommitChanged && prevAutoCommit && !JdbcConnectionManager.isPoisoned(con)) {
+              try {
+                con.setAutoCommit(true);
+              } catch (Throwable ignored) {
+                JdbcConnectionManager.markPoisoned(con);
+              }
             }
           }
+        } else if (guard != null && (guard.isCancelled() || Thread.currentThread().isInterrupted())) {
+          JdbcConnectionManager.markPoisoned(con);
+        }
+        if (guard != null) {
+          guard.clearConnection();
         }
       }
     }
@@ -685,7 +769,7 @@ public final class McpProbe {
       int maxCellChars,
       int timeoutSeconds,
       boolean objectFormat,
-      AtomicReference<PreparedStatement> activeStmtRef,
+      JdbcExecutionGuard guard,
       JsonArray columns,
       JsonArray rows,
       AtomicBoolean truncatedFlag,
@@ -693,8 +777,11 @@ public final class McpProbe {
       AtomicBoolean cellTruncatedFlag)
       throws SQLException {
     try (PreparedStatement ps = con.prepareStatement(sqlToRun)) {
-      if (activeStmtRef != null) {
-        activeStmtRef.set(ps);
+      if (guard != null) {
+        guard.bindStatement(ps);
+        if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+          throw new SQLException("查询已取消");
+        }
       }
       ps.setQueryTimeout(timeoutSeconds);
       ps.setMaxRows(limit + 1);
@@ -764,10 +851,34 @@ public final class McpProbe {
         }
       }
     } finally {
-      if (activeStmtRef != null) {
-        activeStmtRef.set(null);
+      if (guard != null) {
+        guard.clearStatement(null);
       }
     }
+  }
+
+  static boolean isDuplicateColumnWrapperError(SQLException sqle, Dialect dialect) {
+    if (sqle == null) {
+      return false;
+    }
+    if (dialect == Dialect.ORACLE) {
+      return isOra00918(sqle);
+    }
+    String state = sqle.getSQLState();
+    if ("42701".equals(state) || "42702".equals(state) || "42S21".equals(state)) {
+      return true;
+    }
+    String msg = sqle.getMessage();
+    if (msg == null) {
+      return false;
+    }
+    String lower = msg.toLowerCase(Locale.ROOT);
+    return lower.contains("specified more than once")
+        || lower.contains("duplicate column")
+        || lower.contains("column ambiguously defined")
+        || lower.contains("被多次指定")
+        || lower.contains("重复列")
+        || (lower.contains("column reference") && lower.contains("ambiguous"));
   }
 
   private static boolean isOra00918(SQLException sqle) {

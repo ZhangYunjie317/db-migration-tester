@@ -812,7 +812,7 @@ public final class McpBudgetGuard {
       return "已按预算裁剪，可传 view='clusters'、summaryOnly=true 或按 category/errorCode 过滤";
     }
     if ("scan_sql_changes".equals(tool)) {
-      return "已按预算裁剪，请调 get_scan_results 分页读取扫描结果";
+      return "已按预算裁剪，请调 manage_task(action='scan_results') 分页读取扫描结果";
     }
 
     // Shape-based inference when toolName is omitted
@@ -1046,7 +1046,10 @@ public final class McpBudgetGuard {
 
   private static JsonObject compactClusterForFallback(JsonObject cluster) {
     JsonObject out = new JsonObject();
-    String[] keys = new String[] {"category", "errorCode", "failedSide", "count", "fingerprint"};
+    String[] keys =
+        new String[] {
+          "clusterId", "category", "errorCode", "failedSide", "count", "template", "fingerprint"
+        };
     for (String k : keys) {
       if (cluster.has(k) && cluster.get(k).isJsonPrimitive()) {
         JsonPrimitive p = cluster.get(k).getAsJsonPrimitive();

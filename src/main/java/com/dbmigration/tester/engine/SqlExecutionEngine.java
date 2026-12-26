@@ -49,6 +49,7 @@ import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -99,7 +100,7 @@ public class SqlExecutionEngine {
         "variant"
       };
 
-  private final Object writeLock = new Object();
+  private final ReentrantLock writeLock = new ReentrantLock();
   private final ExecutorService queryExecutor = createQueryExecutor();
 
   private final MigrationProperties props;
@@ -870,8 +871,11 @@ public class SqlExecutionEngine {
 
   public <T> T runWithWriteLock(Callable<T> action) throws Exception {
     require(action != null, "缺少写操作任务");
-    synchronized (writeLock) {
+    writeLock.lockInterruptibly();
+    try {
       return action.call();
+    } finally {
+      writeLock.unlock();
     }
   }
 
@@ -1324,8 +1328,11 @@ public class SqlExecutionEngine {
     String typ = SqlClassifier.kind(oldBound.sql);
     JsonObject r;
     if (!"SELECT".equals(typ)) {
-      synchronized (writeLock) {
+      writeLock.lockInterruptibly();
+      try {
         r = doRun(c, oldBound, newBound);
+      } finally {
+        writeLock.unlock();
       }
     } else {
       r = doRun(c, oldBound, newBound);

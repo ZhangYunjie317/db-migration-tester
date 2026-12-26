@@ -475,30 +475,39 @@ final class McpScanTaskTools {
     }
     require(!uniqueTrimmed.isEmpty(), "请选择至少一条执行记录 ids");
 
-    // Avoid double getFullRunsByIds CLOB load: validate IDs against lightweight run summaries first,
-    // falling back to getFullRunsByIds only when listItems("runs") is empty (e.g. partial mocks).
+    // Avoid full-table scan and double detail_json CLOB load: prefer lightweight ID existence check.
     List<String> validIds = new ArrayList<String>();
-    List<JsonObject> runSummaries = stateService.listItems("runs");
-    if (runSummaries != null && !runSummaries.isEmpty()) {
-      Set<String> existingSet = new HashSet<String>(runSummaries.size() * 2);
-      for (JsonObject r : runSummaries) {
-        String rid = s(r, "id").trim();
-        if (!rid.isEmpty()) {
-          existingSet.add(rid);
-        }
-      }
+    Set<String> existingBySql = stateService.findExistingRunIds(uniqueTrimmed);
+    if (existingBySql != null && !existingBySql.isEmpty()) {
       for (String candidate : uniqueTrimmed) {
-        if (existingSet.contains(candidate)) {
+        if (existingBySql.contains(candidate)) {
           validIds.add(candidate);
         }
       }
     } else {
-      List<JsonObject> validRuns = stateService.getFullRunsByIds(new ArrayList<String>(uniqueTrimmed));
-      if (validRuns != null) {
-        for (JsonObject r : validRuns) {
+      List<JsonObject> runSummaries = stateService.listItems("runs");
+      if (runSummaries != null && !runSummaries.isEmpty()) {
+        Set<String> existingSet = new HashSet<String>(runSummaries.size() * 2);
+        for (JsonObject r : runSummaries) {
           String rid = s(r, "id").trim();
           if (!rid.isEmpty()) {
-            validIds.add(rid);
+            existingSet.add(rid);
+          }
+        }
+        for (String candidate : uniqueTrimmed) {
+          if (existingSet.contains(candidate)) {
+            validIds.add(candidate);
+          }
+        }
+      } else {
+        List<JsonObject> validRuns =
+            stateService.getFullRunsByIds(new ArrayList<String>(uniqueTrimmed));
+        if (validRuns != null) {
+          for (JsonObject r : validRuns) {
+            String rid = s(r, "id").trim();
+            if (!rid.isEmpty()) {
+              validIds.add(rid);
+            }
           }
         }
       }
@@ -581,7 +590,37 @@ final class McpScanTaskTools {
         || isTerminalTaskState(s(snap, "state"))) {
       return snap;
     }
-    JsonObject waited = taskService.waitForTask(taskId, waitSeconds * 1000L);
+    JsonObject waited = null;
+    if (McpProgressSink.isBound()) {
+      final McpProgressSink.Listener listener = McpProgressSink.current();
+      waited =
+          taskService.waitForTask(
+              taskId,
+              waitSeconds * 1000L,
+              new java.util.function.Consumer<JsonObject>() {
+                @Override
+                public void accept(JsonObject cur) {
+                  if (cur == null) {
+                    return;
+                  }
+                  int count = Math.max(0, n(cur, "count", 0));
+                  int total = Math.max(1, n(cur, "total", 1));
+                  String curName = s(cur, "current");
+                  String msg =
+                      "任务 "
+                          + taskId
+                          + " 进度 "
+                          + count
+                          + "/"
+                          + total
+                          + (curName.isEmpty() ? "" : " (" + curName + ")");
+                  McpProgressSink.reportTo(listener, (double) count, Double.valueOf((double) total), msg);
+                }
+              });
+    }
+    if (waited == null) {
+      waited = taskService.waitForTask(taskId, waitSeconds * 1000L);
+    }
     if (waited != null) {
       return waited;
     }

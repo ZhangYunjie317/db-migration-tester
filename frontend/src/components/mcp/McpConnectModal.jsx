@@ -131,6 +131,7 @@ const McpConnectModal = React.memo(function McpConnectModal({
     setProbing(true);
     const steps = [];
     const totalStart = performance.now();
+    let sessionId = '';
 
     const pushProgress = (partial) => {
       if (seq !== probeSeqRef.current) return;
@@ -190,7 +191,7 @@ const McpConnectModal = React.memo(function McpConnectModal({
 
       const initContentType = getHeaderSafe(initResp, 'content-type');
       const initProtoHeader = getHeaderSafe(initResp, 'mcp-protocol-version');
-      const sessionId = getHeaderSafe(initResp, 'mcp-session-id');
+      sessionId = getHeaderSafe(initResp, 'mcp-session-id');
 
       const parsedInit = await parseJsonResponseSafe(initResp, 'initialize');
       if (seq !== probeSeqRef.current) return;
@@ -651,6 +652,17 @@ const McpConnectModal = React.memo(function McpConnectModal({
         error: errMsg,
       });
     } finally {
+      // Best-effort DELETE /mcp cleanup so probe never leaks temporary sessions (including early failures)
+      if (sessionId) {
+        try {
+          await fetch(url, {
+            method: 'DELETE',
+            headers: { 'Mcp-Session-Id': sessionId },
+          });
+        } catch {
+          // ignore cleanup failures
+        }
+      }
       window.clearTimeout(timeoutId);
       if (seq === probeSeqRef.current) {
         probeAbortRef.current = null;

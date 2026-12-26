@@ -1334,6 +1334,12 @@ describe('McpPage Modal 1：IDEA 插件接入与标准 4 步 Streamable HTTP 探
           id: 3,
           result: {},
         }),
+      })
+      // Step 5: best-effort DELETE /mcp session cleanup
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 204,
+        headers: makeHeaders({}),
       });
     globalThis.fetch = fetchMock;
 
@@ -1381,8 +1387,8 @@ describe('McpPage Modal 1：IDEA 插件接入与标准 4 步 Streamable HTTP 探
       expect(within(dialog).getByText(/握手成功/)).toBeInTheDocument();
     });
 
-    // Verify all 4 fetch requests in sequence with propagated session & protocol headers
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    // Verify all 4 probe POSTs + best-effort DELETE session cleanup
+    expect(fetchMock).toHaveBeenCalledTimes(5);
     const req1 = JSON.parse(fetchMock.mock.calls[0][1].body);
     const req2 = JSON.parse(fetchMock.mock.calls[1][1].body);
     const req3 = JSON.parse(fetchMock.mock.calls[2][1].body);
@@ -1391,6 +1397,8 @@ describe('McpPage Modal 1：IDEA 插件接入与标准 4 步 Streamable HTTP 探
     expect(req2.method).toBe('notifications/initialized');
     expect(req3.method).toBe('tools/list');
     expect(req4.method).toBe('ping');
+    expect(fetchMock.mock.calls[4][1].method).toBe('DELETE');
+    expect(fetchMock.mock.calls[4][1].headers['Mcp-Session-Id']).toBe('sess-idea-12345678');
 
     expect(fetchMock.mock.calls[1][1].headers['MCP-Protocol-Version']).toBe('2025-03-26');
     expect(fetchMock.mock.calls[1][1].headers['Mcp-Session-Id']).toBe('sess-idea-12345678');
@@ -1963,6 +1971,12 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
         ok: false,
         status: 503,
         headers: makeHeaders({ 'Content-Type': 'application/json' }),
+      })
+      // Best-effort DELETE /mcp session cleanup for Probe 1
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 204,
+        headers: makeHeaders({}),
       })
       // Probe 2: Step 1 returns text/html non-JSON page
       .mockResolvedValueOnce({

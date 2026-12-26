@@ -198,15 +198,27 @@ public class TaskService {
    * 事件驱动等待任务进入终态或超时（无忙轮询），返回与 getTask(taskId) 一致的最新任务快照。
    */
   public JsonObject waitForTask(String taskId, long waitMs) {
+    return waitForTask(taskId, waitMs, null);
+  }
+
+  /**
+   * 事件驱动等待任务进入终态或超时，并在任务进度变化时回调 {@code onProgress}（用于 SSE 实时进度推送）。
+   */
+  public JsonObject waitForTask(
+      String taskId, long waitMs, java.util.function.Consumer<JsonObject> onProgress) {
     Job j = find(taskId);
     if (waitMs <= 0L || isJobTerminal(j)) {
       return j.snapshot();
     }
     long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
     Object lock = getTaskWaitLock(j.uid);
-    synchronized (lock) {
-      while (!isJobTerminal(j)) {
-        if (jobs.get(j.uid) != j) {
+    int lastCount = n(j.snapshot(), "count", 0);
+    String lastState = s(j.snapshot(), "state");
+
+    while (true) {
+      JsonObject progressSnap = null;
+      synchronized (lock) {
+        if (isJobTerminal(j) || jobs.get(j.uid) != j) {
           break;
         }
         long remainingNanos = deadlineNanos - System.nanoTime();
@@ -223,6 +235,22 @@ public class TaskService {
         } catch (InterruptedException ie) {
           Thread.currentThread().interrupt();
           break;
+        }
+        if (onProgress != null && !isJobTerminal(j)) {
+          JsonObject cur = j.snapshot();
+          int curCount = n(cur, "count", 0);
+          String curState = s(cur, "state");
+          if (curCount != lastCount || !curState.equals(lastState)) {
+            lastCount = curCount;
+            lastState = curState;
+            progressSnap = cur;
+          }
+        }
+      }
+      if (progressSnap != null) {
+        try {
+          onProgress.accept(progressSnap);
+        } catch (Throwable ignored) {
         }
       }
     }
@@ -869,6 +897,7 @@ public class TaskService {
       taskMapper.insertScanFile(fileEntity);
     }
     j.finish(outcome.key, s(rp, "name") + " / " + outcome.path, arr(outcome.found, "cases").size());
+    notifyTaskWaiters(j.uid);
     persistJobThrottled(j, persistedRequestJson);
   }
 
@@ -1078,6 +1107,7 @@ public class TaskService {
             j.tally("pending");
             j.log(caseName + " · " + s(runCase, "origin"));
             j.finish(key, caseName, 0);
+            notifyTaskWaiters(j.uid);
             persistJobThrottled(j, persistedRequestJson);
             return;
           }
@@ -1139,6 +1169,7 @@ public class TaskService {
       return;
     }
     j.finish(key, caseName, added);
+    notifyTaskWaiters(j.uid);
     persistJobThrottled(j, persistedRequestJson);
   }
 

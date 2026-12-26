@@ -119,41 +119,98 @@ final class McpExecutionTools {
 
   Connection[] connectPairParallel(final String sourceId, final String targetId) throws Exception {
     final AtomicBoolean abandoned = new AtomicBoolean(false);
+    final AtomicReference<Connection> sourceConnRef = new AtomicReference<Connection>();
     final AtomicReference<Connection> targetConnRef = new AtomicReference<Connection>();
-    Future<Connection> targetFuture =
-        mcpConnPool.submit(
-            new Callable<Connection>() {
-              @Override
-              public Connection call() throws Exception {
-                if (abandoned.get()) {
-                  return null;
-                }
-                Connection c = jdbcConnectionManager.connect(targetId);
-                targetConnRef.set(c);
-                if (abandoned.get()) {
-                  closeQuietly(targetConnRef.getAndSet(null));
-                  return null;
-                }
-                return c;
-              }
-            });
 
+    Future<Connection> sourceFuture = null;
+    Future<Connection> targetFuture = null;
+    try {
+      sourceFuture =
+          mcpConnPool.submit(
+              new Callable<Connection>() {
+                @Override
+                public Connection call() throws Exception {
+                  if (abandoned.get()) {
+                    return null;
+                  }
+                  Connection c = jdbcConnectionManager.connect(sourceId);
+                  sourceConnRef.set(c);
+                  if (abandoned.get()) {
+                    closeQuietly(sourceConnRef.getAndSet(null));
+                    return null;
+                  }
+                  return c;
+                }
+              });
+      targetFuture =
+          mcpConnPool.submit(
+              new Callable<Connection>() {
+                @Override
+                public Connection call() throws Exception {
+                  if (abandoned.get()) {
+                    return null;
+                  }
+                  Connection c = jdbcConnectionManager.connect(targetId);
+                  targetConnRef.set(c);
+                  if (abandoned.get()) {
+                    closeQuietly(targetConnRef.getAndSet(null));
+                    return null;
+                  }
+                  return c;
+                }
+              });
+    } catch (RejectedExecutionException ree) {
+      abandoned.set(true);
+      if (sourceFuture != null) {
+        sourceFuture.cancel(true);
+      }
+      if (targetFuture != null) {
+        targetFuture.cancel(true);
+      }
+      closeQuietly(sourceConnRef.getAndSet(null));
+      closeQuietly(targetConnRef.getAndSet(null));
+      throw ree;
+    }
+
+    long deadlineNanos =
+        System.nanoTime() + TimeUnit.SECONDS.toNanos(CONNECT_PAIR_TIMEOUT_SECONDS);
     Connection srcCon = null;
     Connection tgtCon = null;
     Throwable srcErr = null;
     Throwable tgtErr = null;
 
     try {
-      srcCon = jdbcConnectionManager.connect(sourceId);
-    } catch (Throwable t) {
-      srcErr = t;
+      srcCon = sourceFuture.get(CONNECT_PAIR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    } catch (TimeoutException te) {
+      abandoned.set(true);
+      sourceFuture.cancel(true);
+      targetFuture.cancel(true);
+      srcErr = new TimeoutException("连接源库超时 (" + CONNECT_PAIR_TIMEOUT_SECONDS + "s)");
+    } catch (ExecutionException ee) {
       abandoned.set(true);
       targetFuture.cancel(true);
+      srcErr = ee.getCause() != null ? ee.getCause() : ee;
+    } catch (InterruptedException ie) {
+      abandoned.set(true);
+      sourceFuture.cancel(true);
+      targetFuture.cancel(true);
+      Thread.currentThread().interrupt();
+      srcErr = ie;
+    } catch (CancellationException ce) {
+      abandoned.set(true);
+      targetFuture.cancel(true);
+      srcErr = ce;
+    } catch (Throwable t) {
+      abandoned.set(true);
+      targetFuture.cancel(true);
+      srcErr = t;
     }
 
     if (srcErr == null) {
+      long remainMs =
+          Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
       try {
-        tgtCon = targetFuture.get(CONNECT_PAIR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        tgtCon = targetFuture.get(remainMs, TimeUnit.MILLISECONDS);
       } catch (TimeoutException te) {
         abandoned.set(true);
         targetFuture.cancel(true);
@@ -179,9 +236,14 @@ final class McpExecutionTools {
 
     if (srcErr != null || tgtErr != null) {
       abandoned.set(true);
+      sourceFuture.cancel(true);
       targetFuture.cancel(true);
       closeQuietly(srcCon);
       closeQuietly(tgtCon);
+      Connection leakedSource = sourceConnRef.getAndSet(null);
+      if (leakedSource != null && leakedSource != srcCon) {
+        closeQuietly(leakedSource);
+      }
       Connection leakedTarget = targetConnRef.getAndSet(null);
       if (leakedTarget != null && leakedTarget != tgtCon) {
         closeQuietly(leakedTarget);
@@ -445,10 +507,12 @@ final class McpExecutionTools {
             : (baseCase != null ? s(baseCase, "keys").trim() : "");
 
     JsonObject params;
+    boolean paramsOverridden = false;
     JsonElement valEl = resolveValuesElement(q);
     if (valEl != null && !valEl.isJsonNull()) {
       require(valEl.isJsonObject(), "params/values 必须为 JSON 对象");
       params = valEl.getAsJsonObject().deepCopy();
+      paramsOverridden = true;
     } else if (baseCase != null) {
       params = obj(baseCase, "params").deepCopy();
     } else {
@@ -459,13 +523,27 @@ final class McpExecutionTools {
     require(!sourceId.equals(targetId), "sourceId 与 targetId 必须不同");
     require(!oldScript.trim().isEmpty() && !newScript.trim().isEmpty(), "oldScript 与 newScript 均不能为空");
 
-    if (recordRunOnPass && "none".equals(saveMode) && baseCase != null) {
-      boolean scriptModified =
-          !oldScript.equals(s(baseCase, "oldScript"))
-              || !newScript.equals(s(baseCase, "newScript"));
+    if (recordRunOnPass && baseCase != null) {
+      String baseSrc = s(baseCase, "source").trim();
+      String baseTgt = s(baseCase, "target").trim();
       require(
-          !scriptModified,
-          "脚本已修改且 saveMode=none 时禁止 recordRunOnPass=true，请传 saveMode='onPass' 以确保用例与运行记录一致");
+          (baseSrc.isEmpty() || baseSrc.equals(sourceId))
+              && (baseTgt.isEmpty() || baseTgt.equals(targetId)),
+          "临时覆盖了 sourceId/targetId 时禁止 recordRunOnPass=true（避免运行记录与原用例数据源不一致）");
+      boolean oldModified = !oldScript.equals(s(baseCase, "oldScript"));
+      boolean newModified = !newScript.equals(s(baseCase, "newScript"));
+      require(
+          !oldModified,
+          "oldScript 已临时修改时禁止 recordRunOnPass=true（saveMode 仅回写 newScript，避免运行记录与原用例不一致）");
+      if ("none".equals(saveMode)) {
+        require(
+            !newModified,
+            "脚本已修改且 saveMode=none 时禁止 recordRunOnPass=true，请传 saveMode='onPass' 以确保用例与运行记录一致");
+        if (paramsOverridden && !params.equals(obj(baseCase, "params"))) {
+          throw new IllegalArgumentException(
+              "params 已临时修改且 saveMode=none 时禁止 recordRunOnPass=true，请传 saveMode='onPass' 以同步保存参数");
+        }
+      }
     }
 
     // Security: disable <bind> OGNL evaluation and enforce read-only probe safety on rendered SQL
@@ -660,16 +738,27 @@ final class McpExecutionTools {
     boolean shouldSave =
         baseCase != null && ("force".equals(saveMode) || ("onPass".equals(saveMode) && passed));
     if (shouldSave) {
+      String savedUpdatedAt = "";
       synchronized (caseValidateLock) {
         JsonObject updated = baseCase.deepCopy();
         updated.addProperty("newScript", newScript);
+        if (paramsOverridden) {
+          updated.add("params", params.deepCopy());
+        }
         if (!keys.isEmpty()) {
           updated.addProperty("keys", keys);
         }
         stateService.updateCaseParams(baseCase, updated);
+        savedUpdatedAt = s(updated, "updatedAt");
       }
       out.addProperty("savedNewScript", true);
       out.addProperty("saveMode", saveMode);
+      if (paramsOverridden) {
+        out.addProperty("savedParams", true);
+      }
+      if (!savedUpdatedAt.isEmpty()) {
+        out.addProperty("updatedAt", savedUpdatedAt);
+      }
     } else if (wantSave) {
       out.addProperty("savedNewScript", false);
       out.addProperty("saveMode", saveMode);
@@ -698,14 +787,16 @@ final class McpExecutionTools {
       fullRecord.add("alignment", alignment);
       JsonObject summaryRecord = SqlExecutionEngine.summary(fullRecord);
       stateService.persistRun(fullRecord, summaryRecord);
-      JsonObject testedCase = baseCase.deepCopy();
-      testedCase.addProperty("id", cid);
-      testedCase.addProperty("source", sourceId);
-      testedCase.addProperty("target", targetId);
-      testedCase.addProperty("oldScript", oldScript);
-      testedCase.addProperty("newScript", newScript);
-      testedCase.add("params", params.deepCopy());
-      stateService.markValidated(testedCase);
+      if (x > 0 && y > 0) {
+        JsonObject testedCase = baseCase.deepCopy();
+        testedCase.addProperty("id", cid);
+        testedCase.addProperty("source", sourceId);
+        testedCase.addProperty("target", targetId);
+        testedCase.addProperty("oldScript", oldScript);
+        testedCase.addProperty("newScript", newScript);
+        testedCase.add("params", params.deepCopy());
+        stateService.markValidated(testedCase);
+      }
       out.addProperty("recordedRunId", runId);
       out.addProperty("sandbox", false);
     }
@@ -937,14 +1028,16 @@ final class McpExecutionTools {
     require(oldKind.equals(newKind), "两端 DML 操作类型不同");
     myBatisSqlRenderer.checkRequired(oldBound, newBound);
 
-    // Auto-infer primary keys from metadataInspector when keys are omitted
+    // Auto-infer primary keys from metadataInspector when keys are omitted (cross-schema aligned)
     String inferredKeys = "";
     if (s(c, "keys").trim().isEmpty()) {
-      List<String> tables = McpMetadataInspector.extractTables(oldBound.sql, newBound.sql);
-      if (!tables.isEmpty()) {
-        List<String> pks = metadataInspector.getPrimaryKeys(s(c, "source"), tables.get(0));
+      List<McpMetadataInspector.TablePair> aligned =
+          McpMetadataInspector.extractAlignedTables(oldBound.sql, newBound.sql);
+      if (!aligned.isEmpty()) {
+        McpMetadataInspector.TablePair primaryPair = aligned.get(0);
+        List<String> pks = metadataInspector.getPrimaryKeys(s(c, "source"), primaryPair.sourceSpec);
         if (pks.isEmpty()) {
-          pks = metadataInspector.getPrimaryKeys(s(c, "target"), tables.get(0));
+          pks = metadataInspector.getPrimaryKeys(s(c, "target"), primaryPair.targetSpec);
         }
         if (!pks.isEmpty()) {
           StringBuilder pkSb = new StringBuilder();
@@ -982,6 +1075,7 @@ final class McpExecutionTools {
 
     if (saveOnPass && hasOverride && "测试通过".equals(s(summary, "status"))) {
       JsonArray savedFields = new JsonArray();
+      String savedUpdatedAt = "";
       synchronized (caseValidateLock) {
         JsonObject updated = baseCase.deepCopy();
         if (valuesOverridden) {
@@ -1009,9 +1103,13 @@ final class McpExecutionTools {
           savedFields.add("keys");
         }
         stateService.updateCaseParams(baseCase, updated);
+        savedUpdatedAt = s(updated, "updatedAt");
       }
       summary.addProperty("savedOnPass", true);
       summary.add("savedFields", savedFields);
+      if (!savedUpdatedAt.isEmpty()) {
+        summary.addProperty("updatedAt", savedUpdatedAt);
+      }
       summary.addProperty(
           "nextHint", "双库回滚验证通过并已回写改写字段（0 提交未修改业务库）；如需正式落库请调 create_dml_task 转交网页人工审核");
     } else if (saveOnPass) {
@@ -1087,6 +1185,32 @@ final class McpExecutionTools {
     boolean summaryOnly = b(q, "summaryOnly");
     int limit = McpBudgetGuard.clamp(n(q, "limit", DEFAULT_PAGE_LIMIT), 1, MAX_PAGE_LIMIT);
     int offset = Math.max(0, n(q, "offset", 0));
+
+    // Fast path: pure SQL COUNT + LIMIT/OFFSET pagination when no client-side filters/summary are needed
+    if (service.isEmpty() && statusFilter.isEmpty() && !onlyFailed && !summaryOnly) {
+      JsonObject sqlPage = stateService.queryRuns(cid, batchId, "", offset, limit);
+      if (sqlPage != null && sqlPage.has("items")) {
+        JsonArray rawItems = arr(sqlPage, "items");
+        int total = n(sqlPage, "total", rawItems.size());
+        JsonArray compactItems = new JsonArray();
+        for (JsonElement el : rawItems) {
+          if (el != null && el.isJsonObject()) {
+            compactItems.add(McpSanitizer.compactWithFullRun(el.getAsJsonObject(), null, false));
+          }
+        }
+        JsonObject page =
+            jo(
+                "total", total,
+                "offset", n(sqlPage, "offset", offset),
+                "limit", limit,
+                "hasMore", b(sqlPage, "hasMore"),
+                "items", compactItems);
+        if (total == 0) {
+          page.addProperty("nextHint", "没有匹配记录。请检查筛选条件，查询草稿请用 draftId 执行并查看结果");
+        }
+        return page;
+      }
+    }
 
     List<JsonObject> runs = loadRunsNewestFirst(cid, batchId);
     List<JsonObject> matched = new ArrayList<JsonObject>();

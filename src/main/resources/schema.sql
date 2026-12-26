@@ -150,3 +150,4 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_tool ON mcp_audit_log(tool, status);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_created ON mcp_audit_log(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_created_status ON mcp_audit_log(created_at DESC, status, tool);

@@ -288,6 +288,17 @@ public class McpMetadataInspector {
     metaExecutor.shutdownNow();
   }
 
+  public JsonObject getPoolMetrics() {
+    int qSize = metaExecutor.getQueue() == null ? 0 : metaExecutor.getQueue().size();
+    return jo(
+        "name", "mcp-meta",
+        "active", metaExecutor.getActiveCount(),
+        "poolSize", metaExecutor.getPoolSize(),
+        "maxPoolSize", metaExecutor.getMaximumPoolSize(),
+        "queueSize", qSize,
+        "queueCapacity", POOL_QUEUE_CAPACITY);
+  }
+
   /**
    * 消费当前线程最近一次 handleGetTableMetadata 调用的缓存命中状态（true=全部命中，false=发生回源，null=未触发查询）。
    */
@@ -1002,12 +1013,12 @@ public class McpMetadataInspector {
       }
     } catch (RuntimeException submitEx) {
       if (srcFuture != null) {
-        srcFuture.cancel(true);
         srcCancelCtx.cancelAndPoison();
+        srcFuture.cancel(true);
       }
       if (tgtFuture != null) {
-        tgtFuture.cancel(true);
         tgtCancelCtx.cancelAndPoison();
+        tgtFuture.cancel(true);
       }
       throw submitEx;
     }
@@ -1033,12 +1044,12 @@ public class McpMetadataInspector {
           outcome = completedSides.poll(remainMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ie) {
           if (srcFuture != null && !srcDone) {
-            srcFuture.cancel(true);
             srcCancelCtx.cancelAndPoison();
+            srcFuture.cancel(true);
           }
           if (tgtFuture != null && !tgtDone) {
-            tgtFuture.cancel(true);
             tgtCancelCtx.cancelAndPoison();
+            tgtFuture.cancel(true);
           }
           Thread.currentThread().interrupt();
           if (!srcDone) {
@@ -1052,13 +1063,13 @@ public class McpMetadataInspector {
       }
       if (outcome == null) {
         if (srcFuture != null && !srcDone) {
-          srcFuture.cancel(true);
           srcCancelCtx.cancelAndPoison();
+          srcFuture.cancel(true);
           srcErr = new RuntimeException("源库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
         }
         if (tgtFuture != null && !tgtDone) {
-          tgtFuture.cancel(true);
           tgtCancelCtx.cancelAndPoison();
+          tgtFuture.cancel(true);
           tgtErr = new RuntimeException("目标库元数据查询超时（超过 " + FUTURE_GET_TIMEOUT_SEC + " 秒）");
         }
         break;
@@ -1494,6 +1505,10 @@ public class McpMetadataInspector {
                         includeComments);
                 batchSucceeded = true;
               } catch (Exception e) {
+                if ((cancelCtx != null && cancelCtx.isCancelled())
+                    || Thread.currentThread().isInterrupted()) {
+                  throw new InterruptedException("元数据查询已取消");
+                }
                 log.debug(
                     "Oracle batch dictionary query failed, falling back to JDBC metadata: {}",
                     e.getMessage());
@@ -1503,9 +1518,19 @@ public class McpMetadataInspector {
               try {
                 loaded =
                     batchLoadPostgresOrGauss(
-                        con, explicitSchema, schemaQuoted, defaultSchemaLower, group);
+                        con,
+                        explicitSchema,
+                        schemaQuoted,
+                        defaultSchemaLower,
+                        group,
+                        0,
+                        includeComments);
                 batchSucceeded = true;
               } catch (Exception e) {
+                if ((cancelCtx != null && cancelCtx.isCancelled())
+                    || Thread.currentThread().isInterrupted()) {
+                  throw new InterruptedException("元数据查询已取消");
+                }
                 log.debug(
                     "PostgreSQL/openGauss batch dictionary query failed, falling back to JDBC metadata: {}",
                     e.getMessage());
@@ -1514,6 +1539,10 @@ public class McpMetadataInspector {
             }
 
             for (TableRequest req : group) {
+              if ((cancelCtx != null && cancelCtx.isCancelled())
+                  || Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("元数据查询已取消");
+              }
               TableMeta meta = loaded == null ? null : loaded.get(req.lookupKey());
               if (!batchSucceeded && (meta == null || meta.columns.isEmpty())) {
                 meta = loadTableMeta(con, req.spec);
@@ -1537,7 +1566,7 @@ public class McpMetadataInspector {
                 long negTtl = Math.min(NEGATIVE_CACHE_TTL_MS, cacheTtlMs);
                 putCachedMeta(cacheKey, meta, negTtl, true);
               } else {
-                putCachedMeta(cacheKey, meta, cacheTtlMs, false);
+                putCachedMeta(cacheKey, meta, cacheTtlMs, false, refresh);
                 // Populate resolved schema alias ONLY for non-synonym search_path hits
                 // (synonym APP.EMP -> HR.EMPLOYEES_V2 must NEVER poison HR.EMP!)
                 if (req.explicitSchema == null
@@ -1549,7 +1578,7 @@ public class McpMetadataInspector {
                     String altKey =
                         buildCacheKeyWithEpoch(
                             sourceId, epochKey, resolvedLower, req.tableCachePart());
-                    putCachedMeta(altKey, meta, cacheTtlMs, false);
+                    putCachedMeta(altKey, meta, cacheTtlMs, false, refresh);
                   }
                 }
               }
@@ -1559,6 +1588,9 @@ public class McpMetadataInspector {
           }
         } finally {
           if (cancelCtx != null) {
+            if (cancelCtx.isCancelled() || Thread.currentThread().isInterrupted()) {
+              JdbcConnectionManager.markPoisoned(con);
+            }
             cancelCtx.clearConnection();
           }
         }
@@ -2147,7 +2179,8 @@ public class McpMetadataInspector {
       String defaultSchemaLower,
       List<TableRequest> group)
       throws Exception {
-    return batchLoadPostgresOrGauss(con, explicitSchema, schemaQuoted, defaultSchemaLower, group, 0);
+    return batchLoadPostgresOrGauss(
+        con, explicitSchema, schemaQuoted, defaultSchemaLower, group, 0, true);
   }
 
   private Map<String, TableMeta> batchLoadPostgresOrGauss(
@@ -2157,6 +2190,19 @@ public class McpMetadataInspector {
       String defaultSchemaLower,
       List<TableRequest> group,
       int synonymDepth)
+      throws Exception {
+    return batchLoadPostgresOrGauss(
+        con, explicitSchema, schemaQuoted, defaultSchemaLower, group, synonymDepth, true);
+  }
+
+  private Map<String, TableMeta> batchLoadPostgresOrGauss(
+      Connection con,
+      String explicitSchema,
+      boolean schemaQuoted,
+      String defaultSchemaLower,
+      List<TableRequest> group,
+      int synonymDepth,
+      boolean includeComments)
       throws Exception {
     Map<String, TableMeta> out = new LinkedHashMap<String, TableMeta>();
     if (group.isEmpty()) {
@@ -2187,41 +2233,75 @@ public class McpMetadataInspector {
     }
 
     // Query #1: Direct pg_catalog query (covers ordinary tables r, views v, MVs m, partitioned p, foreign f)
-    // Preserves legacy column positions 1..8 and SQL comment marker for existing unit-test mock compatibility.
-    String colSql =
-        "/* pg_catalog metadata (replaces information_schema.columns) */ "
-            + "SELECT c.relname AS table_name, "
-            + "a.attname AS column_name, "
-            + "t.typname AS udt_name, "
-            + "pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type, "
-            + "NULL::integer AS legacy_char_len, "
-            + "NULL::integer AS legacy_num_prec, "
-            + "NULL::integer AS legacy_num_scale, "
-            + "dc.description AS remarks, "
-            + "NOT a.attnotnull AS is_nullable, "
-            + "pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS col_default, "
-            + "c.relkind::text AS relkind, "
-            + "c.reltuples::bigint AS est_rows, "
-            + "n.nspname AS schema_name, "
-            + "dt.description AS table_comment, "
-            + "array_to_string(current_schemas(false), ',') AS search_path_schemas "
-            + "FROM pg_catalog.pg_class c "
-            + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
-            + "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
-            + "LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum "
-            + "LEFT JOIN pg_catalog.pg_description dc "
-            + "ON dc.classoid = 'pg_catalog.pg_class'::regclass AND dc.objoid = c.oid AND dc.objsubid = a.attnum "
-            + "LEFT JOIN pg_catalog.pg_description dt "
-            + "ON dt.classoid = 'pg_catalog.pg_class'::regclass AND dt.objoid = c.oid AND dt.objsubid = 0 "
-            + "WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') "
-            + "AND a.attnum > 0 AND NOT a.attisdropped "
-            + "AND "
-            + schemaPredicate
-            + " AND c.relname IN ("
-            + placeholders
-            + ") "
-            + "ORDER BY n.nspname, c.relname, a.attnum";
+    // Skip pg_description double-JOIN when includeComments=false to reduce catalog scan cost on large DBs.
+    String colSql;
+    if (includeComments) {
+      colSql =
+          "/* pg_catalog metadata (replaces information_schema.columns) */ "
+              + "SELECT c.relname AS table_name, "
+              + "a.attname AS column_name, "
+              + "t.typname AS udt_name, "
+              + "pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type, "
+              + "NULL::integer AS legacy_char_len, "
+              + "NULL::integer AS legacy_num_prec, "
+              + "NULL::integer AS legacy_num_scale, "
+              + "dc.description AS remarks, "
+              + "NOT a.attnotnull AS is_nullable, "
+              + "pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS col_default, "
+              + "c.relkind::text AS relkind, "
+              + "c.reltuples::bigint AS est_rows, "
+              + "n.nspname AS schema_name, "
+              + "dt.description AS table_comment, "
+              + "array_to_string(current_schemas(false), ',') AS search_path_schemas "
+              + "FROM pg_catalog.pg_class c "
+              + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+              + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+              + "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
+              + "LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum "
+              + "LEFT JOIN pg_catalog.pg_description dc "
+              + "ON dc.classoid = 'pg_catalog.pg_class'::regclass AND dc.objoid = c.oid AND dc.objsubid = a.attnum "
+              + "LEFT JOIN pg_catalog.pg_description dt "
+              + "ON dt.classoid = 'pg_catalog.pg_class'::regclass AND dt.objoid = c.oid AND dt.objsubid = 0 "
+              + "WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') "
+              + "AND a.attnum > 0 AND NOT a.attisdropped "
+              + "AND "
+              + schemaPredicate
+              + " AND c.relname IN ("
+              + placeholders
+              + ") "
+              + "ORDER BY n.nspname, c.relname, a.attnum";
+    } else {
+      colSql =
+          "/* pg_catalog metadata (replaces information_schema.columns) */ "
+              + "SELECT c.relname AS table_name, "
+              + "a.attname AS column_name, "
+              + "t.typname AS udt_name, "
+              + "pg_catalog.format_type(a.atttypid, a.atttypmod) AS formatted_type, "
+              + "NULL::integer AS legacy_char_len, "
+              + "NULL::integer AS legacy_num_prec, "
+              + "NULL::integer AS legacy_num_scale, "
+              + "NULL::text AS remarks, "
+              + "NOT a.attnotnull AS is_nullable, "
+              + "pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS col_default, "
+              + "c.relkind::text AS relkind, "
+              + "c.reltuples::bigint AS est_rows, "
+              + "n.nspname AS schema_name, "
+              + "NULL::text AS table_comment, "
+              + "array_to_string(current_schemas(false), ',') AS search_path_schemas "
+              + "FROM pg_catalog.pg_class c "
+              + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+              + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+              + "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
+              + "LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum "
+              + "WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') "
+              + "AND a.attnum > 0 AND NOT a.attisdropped "
+              + "AND "
+              + schemaPredicate
+              + " AND c.relname IN ("
+              + placeholders
+              + ") "
+              + "ORDER BY n.nspname, c.relname, a.attnum";
+    }
 
     // Keyed by schemaName -> (rawTableName -> TableMeta) to resolve search_path priority cleanly
     Map<String, Map<String, TableMeta>> bySchemaAndTable =
@@ -2292,6 +2372,7 @@ public class McpMetadataInspector {
             TableMeta meta = tablesInSchema.get(tbl);
             if (meta == null) {
               meta = new TableMeta();
+              meta.commentsLoaded = includeComments;
               meta.resolvedSchema = effectiveSchema;
               if (relkind != null) {
                 meta.tableType = mapPgRelkind(relkind);
@@ -2509,7 +2590,7 @@ public class McpMetadataInspector {
     }
     if (!missingReqs.isEmpty() && synonymDepth < MAX_SYNONYM_DEPTH) {
       resolveOpenGaussSynonyms(
-          con, hasExplicitSchema, schemaParam, missingReqs, out, synonymDepth);
+          con, hasExplicitSchema, schemaParam, missingReqs, out, synonymDepth, includeComments);
     }
 
     return out;
@@ -2521,7 +2602,8 @@ public class McpMetadataInspector {
       String schemaParam,
       List<TableRequest> missingReqs,
       Map<String, TableMeta> out,
-      int synonymDepth) {
+      int synonymDepth,
+      boolean includeComments) {
     String schemaPredicate =
         hasExplicitSchema ? "n.nspname = ?" : "n.nspname = ANY(current_schemas(false))";
     String placeholders = buildPlaceholders(missingReqs.size());
@@ -2659,7 +2741,8 @@ public class McpMetadataInspector {
                 true,
                 "",
                 targetReqs,
-                synonymDepth + 1);
+                synonymDepth + 1,
+                includeComments);
         for (PgSynonymTargetLink link : links) {
           TableMeta targetMeta = resolved.get(link.targetReq.lookupKey());
           if (targetMeta != null) {
@@ -2917,7 +3000,22 @@ public class McpMetadataInspector {
   }
 
   void putCachedMeta(String key, TableMeta meta, long ttlMs, boolean negative) {
+    putCachedMeta(key, meta, ttlMs, negative, true);
+  }
+
+  void putCachedMeta(
+      String key, TableMeta meta, long ttlMs, boolean negative, boolean forceOverwrite) {
     long now = System.currentTimeMillis();
+    if (!forceOverwrite && !negative && meta != null && !meta.commentsLoaded) {
+      CachedMeta existing = metaCache.get(key);
+      if (existing != null
+          && !existing.negative
+          && existing.meta != null
+          && existing.meta.commentsLoaded
+          && !isMetaExpired(existing, now)) {
+        return;
+      }
+    }
     if (metaCache.size() >= maxCacheEntries && !metaCache.containsKey(key)) {
       evictCacheIfNeeded(now);
     }

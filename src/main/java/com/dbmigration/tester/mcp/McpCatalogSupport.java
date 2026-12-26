@@ -426,7 +426,7 @@ public final class McpCatalogSupport {
               Collections.<String>emptyList(),
               false,
               false,
-              true));
+              false));
     }
 
     if (!disabled.contains("run_select_tests")) {

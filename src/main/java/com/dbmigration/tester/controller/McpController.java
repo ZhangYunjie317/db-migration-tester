@@ -31,6 +31,7 @@ public class McpController {
     private static final int MAX_MCP_BODY_BYTES = 2 * 1024 * 1024;
     private static final String JSON_CONTENT_TYPE = "application/json;charset=utf-8";
     private static final String ATTR_SSE_BODY = McpController.class.getName() + ".SSE_BODY";
+    private static final String ATTR_SSE_PARSED = McpController.class.getName() + ".SSE_PARSED";
 
     private final McpBridgeService mcpBridgeService;
     private final MigrationProperties migrationProperties;
@@ -65,14 +66,17 @@ public class McpController {
             if (read.errorResponse != null) {
                 return read.errorResponse;
             }
-            if (mcpBridgeService.isEnabled()
-                    && !mcpBridgeService.isNotificationRequest(read.body)
-                    && mcpBridgeService.isSseEligible(request, read.body)) {
+            JsonElement parsed = tryParseBody(read.body);
+            if (parsed != null
+                    && mcpBridgeService.isEnabled()
+                    && !mcpBridgeService.isNotificationElement(parsed)
+                    && mcpBridgeService.isSseEligibleElement(request, parsed)) {
                 request.setAttribute(ATTR_SSE_BODY, read.body);
+                request.setAttribute(ATTR_SSE_PARSED, parsed);
                 request.getRequestDispatcher("/mcp/__sse").forward(request, response);
                 return null;
             }
-            return executeSyncMcp(request, read.body);
+            return executeSyncMcp(request, read.body, parsed);
         }
         return handleMcp(request);
     }
@@ -97,7 +101,12 @@ public class McpController {
             return null;
         }
         String body = (String) attr;
-        ResponseEntity<SseEmitter> sseResp = mcpBridgeService.handleMcpSse(request, body);
+        Object parsedAttr = request.getAttribute(ATTR_SSE_PARSED);
+        JsonElement parsed = (parsedAttr instanceof JsonElement) ? (JsonElement) parsedAttr : null;
+        ResponseEntity<SseEmitter> sseResp =
+                parsed != null
+                        ? mcpBridgeService.handleMcpSseWithParsed(request, body, parsed)
+                        : mcpBridgeService.handleMcpSse(request, body);
         HttpHeaders merged = new HttpHeaders();
         merged.putAll(sseResp.getHeaders());
         applyCorsHeaders(merged, request);
@@ -132,12 +141,16 @@ public class McpController {
                 return originErr;
             }
         }
-        return executeSyncMcp(request, body);
+        return executeSyncMcp(request, body, null);
     }
 
-    private ResponseEntity<?> executeSyncMcp(HttpServletRequest request, String body) {
+    private ResponseEntity<?> executeSyncMcp(
+            HttpServletRequest request, String body, JsonElement preParsed) {
         try {
-            ResponseEntity<byte[]> resp = mcpBridgeService.handleMcp(request, body);
+            ResponseEntity<byte[]> resp =
+                    preParsed != null
+                            ? mcpBridgeService.handleMcpWithParsed(request, body, preParsed)
+                            : mcpBridgeService.handleMcp(request, body);
             return withCorsHeaders(resp, request);
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError) {
@@ -282,7 +295,7 @@ public class McpController {
             return originErr;
         }
         HttpHeaders headers = buildCorsHeaders(request);
-        headers.set("Access-Control-Max-Age", "600");
+        headers.set("Access-Control-Max-Age", "3600");
         headers.set(
                 HttpHeaders.VARY,
                 "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
@@ -325,6 +338,17 @@ public class McpController {
         headers.set("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Session-Id");
         if (!headers.containsKey(HttpHeaders.VARY)) {
             headers.set(HttpHeaders.VARY, "Origin");
+        }
+    }
+
+    private static JsonElement tryParseBody(String body) {
+        if (body == null || body.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            return JsonUtil.parseElement(body);
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

@@ -179,9 +179,9 @@
         SELECT
             tool,
             COUNT(*) AS calls,
-            COALESCE(SUM(CASE WHEN LOWER(status) = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
-            COALESCE(SUM(CASE WHEN LOWER(status) IN ('soft_fail', 'softfail', 'soft-fail', 'partial') THEN 1 ELSE 0 END), 0) AS soft_fail_count,
-            COALESCE(SUM(CASE WHEN LOWER(status) = 'error' OR (LOWER(status) NOT IN ('ok', 'soft_fail', 'softfail', 'soft-fail', 'partial') AND ok = FALSE) THEN 1 ELSE 0 END), 0) AS error_count,
+            COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+            COALESCE(SUM(CASE WHEN status IN ('soft_fail', 'softfail', 'soft-fail', 'partial') THEN 1 ELSE 0 END), 0) AS soft_fail_count,
+            COALESCE(SUM(CASE WHEN status = 'error' OR (status NOT IN ('ok', 'soft_fail', 'softfail', 'soft-fail', 'partial') AND ok = FALSE) THEN 1 ELSE 0 END), 0) AS error_count,
             COALESCE(SUM(CASE WHEN truncated = TRUE THEN 1 ELSE 0 END), 0) AS truncated_count,
             COALESCE(SUM(CASE WHEN fallback_used = TRUE THEN 1 ELSE 0 END), 0) AS fallback_count,
             COALESCE(SUM(CAST(response_chars AS BIGINT)), 0) AS total_response_chars,
@@ -209,9 +209,9 @@
     <select id="summaryStats" resultMap="auditSummaryMap">
         SELECT
             COUNT(*) AS total,
-            COALESCE(SUM(CASE WHEN LOWER(status) = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
-            COALESCE(SUM(CASE WHEN LOWER(status) IN ('soft_fail', 'softfail', 'soft-fail', 'partial') THEN 1 ELSE 0 END), 0) AS soft_fail_count,
-            COALESCE(SUM(CASE WHEN LOWER(status) = 'error' OR (LOWER(status) NOT IN ('ok', 'soft_fail', 'softfail', 'soft-fail', 'partial') AND ok = FALSE) THEN 1 ELSE 0 END), 0) AS error_count,
+            COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok_count,
+            COALESCE(SUM(CASE WHEN status IN ('soft_fail', 'softfail', 'soft-fail', 'partial') THEN 1 ELSE 0 END), 0) AS soft_fail_count,
+            COALESCE(SUM(CASE WHEN status = 'error' OR (status NOT IN ('ok', 'soft_fail', 'softfail', 'soft-fail', 'partial') AND ok = FALSE) THEN 1 ELSE 0 END), 0) AS error_count,
             COALESCE(SUM(CASE WHEN truncated = TRUE THEN 1 ELSE 0 END), 0) AS truncated_count,
             COALESCE(SUM(CASE WHEN fallback_used = TRUE THEN 1 ELSE 0 END), 0) AS fallback_count,
             COALESCE(SUM(CAST(response_chars AS BIGINT)), 0) AS total_response_chars,

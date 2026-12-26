@@ -442,7 +442,7 @@ final class McpCaseParamTools {
       JsonObject compactRun =
           fullRun != null
               ? McpSanitizer.compactWithFullRun(latestRun, fullRun, true)
-              : McpSanitizer.compact(latestRun, true, stateService);
+              : McpSanitizer.compactWithFullRun(latestRun, null, false);
       if (fullRun != null && !compactRun.has("renderedSql")) {
         McpSanitizer.attachRenderedSqlOnError(compactRun, fullRun);
       }

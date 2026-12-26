@@ -13,6 +13,7 @@ import com.dbmigration.tester.service.JdbcConnectionManager;
 import com.dbmigration.tester.service.StateService;
 import com.dbmigration.tester.service.TaskService;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.sql.Connection;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -265,16 +266,34 @@ public class McpBridgeService {
     return protocolHandler.isNotificationRequest(body);
   }
 
+  public boolean isNotificationElement(JsonElement parsed) {
+    return protocolHandler.isNotificationElement(parsed);
+  }
+
   public boolean isSseEligible(HttpServletRequest req, String body) {
     return protocolHandler.isSseEligible(req, body);
+  }
+
+  public boolean isSseEligibleElement(HttpServletRequest req, JsonElement parsed) {
+    return protocolHandler.isSseEligibleElement(req, parsed);
   }
 
   public ResponseEntity<SseEmitter> handleMcpSse(HttpServletRequest req, String body) {
     return protocolHandler.handleMcpSse(req, body);
   }
 
+  public ResponseEntity<SseEmitter> handleMcpSseWithParsed(
+      HttpServletRequest req, String body, JsonElement parsed) {
+    return protocolHandler.handleMcpSseWithParsed(req, body, parsed);
+  }
+
   public ResponseEntity<byte[]> handleMcp(HttpServletRequest req, String body) throws Exception {
     return protocolHandler.handleMcp(req, body);
+  }
+
+  public ResponseEntity<byte[]> handleMcpWithParsed(
+      HttpServletRequest req, String body, JsonElement parsed) throws Exception {
+    return protocolHandler.handleMcpWithParsed(req, body, parsed);
   }
 
   /**

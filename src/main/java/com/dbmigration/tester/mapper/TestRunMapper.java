@@ -17,6 +17,8 @@ public interface TestRunMapper {
 
   List<TestRunEntity> findByIds(@Param("ids") Collection<String> ids);
 
+  List<String> findExistingIds(@Param("ids") Collection<String> ids);
+
   List<String> findAllIdsOrderBySeqDesc();
 
   List<TestRunEntity> findAllIdAndCreatedOrderBySeqDesc();

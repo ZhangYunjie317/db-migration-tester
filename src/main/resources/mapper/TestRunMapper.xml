@@ -38,6 +38,22 @@
         ORDER BY seq ASC
     </select>
 
+    <select id="findExistingIds" resultType="java.lang.String">
+        SELECT id
+        FROM test_runs
+        <choose>
+            <when test="ids != null and ids.size() &gt; 0">
+                WHERE id IN
+                <foreach collection="ids" item="item" open="(" separator="," close=")">
+                    #{item}
+                </foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
+    </select>
+
     <select id="findAllIdsOrderBySeqDesc" resultType="java.lang.String">
         SELECT id
         FROM test_runs

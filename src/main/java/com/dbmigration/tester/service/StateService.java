@@ -1571,6 +1571,22 @@ public class StateService {
         || s(run, "difference").contains("差异");
   }
 
+  public Set<String> findExistingRunIds(Collection<String> ids) {
+    if (ids == null || ids.isEmpty()) {
+      return Collections.emptySet();
+    }
+    List<String> idList = new ArrayList<String>(ids);
+    Set<String> existing = new HashSet<String>(idList.size() * 2);
+    for (int i = 0; i < idList.size(); i += 200) {
+      List<String> chunk = idList.subList(i, Math.min(idList.size(), i + 200));
+      List<String> found = testRunMapper.findExistingIds(chunk);
+      if (found != null) {
+        existing.addAll(found);
+      }
+    }
+    return existing;
+  }
+
   public JsonObject queryRuns(
       String caseId, String batchId, String keyword, int offset, int limit) {
     String cleanCaseId = trimToNull(caseId);
