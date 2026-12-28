@@ -42,6 +42,21 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class GitScanAndReportTest {
+    @Test
+    void reportCountsEmptyMatchesOnceAndExcludesSkipped() throws Exception {
+        StateService state = mock(StateService.class);
+        ReportService service = new ReportService(new MigrationProperties(), state);
+        JsonObject skip = jo("id", "s", "status", "跳过");
+        when(state.getFullRunsByIds(anyCollection())).thenReturn(
+                Arrays.asList(skip, jo("id", "m", "status", "空结果一致"),
+                        jo("id", "r", "status", "数据差异"), jo("id", "f", "status", "执行失败")),
+                Arrays.asList(skip));
+        String html = new String(service.generateReport("html", jo()), StandardCharsets.UTF_8);
+        assertTrue(html.contains("通过率 33.3%（含空结果一致 1 条"));
+        assertTrue(html.contains("badge-pass\">空结果一致"));
+        assertTrue(new String(service.generateReport("html", jo()), StandardCharsets.UTF_8)
+                .contains("通过率 —"));
+    }
 
     @TempDir
     Path tempDir;

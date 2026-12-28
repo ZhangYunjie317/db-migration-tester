@@ -92,6 +92,7 @@ import {
 export { estimateTokens, getNextBudgetStep } from '../components/mcp/mcpUtils';
 
 function McpPage({
+  active = true,
   mcp,
   busyKey,
   runAction,
@@ -359,9 +360,9 @@ function McpPage({
 
   // Trigger server audit fetch when Tab 3 is active or query params change
   useEffect(() => {
-    if (activeTab !== 'audit' || !auditFetcher) return;
+    if (!active || activeTab !== 'audit' || !auditFetcher) return;
     loadServerAudit();
-  }, [activeTab, auditFetcher, loadServerAudit]);
+  }, [active, activeTab, auditFetcher, loadServerAudit]);
 
   // React to global topbar "刷新数据" trigger so Tab 3 serverAudit refreshes cleanly
   const prevAuditRefreshTokenRef = useRef(auditRefreshToken);
@@ -375,7 +376,7 @@ function McpPage({
 
   // Auto-refresh audit every 5s when enabled and Audit tab is active; pause on document.hidden or active MCP mutation
   useEffect(() => {
-    if (!autoRefreshAudit || activeTab !== 'audit') return undefined;
+    if (!active || !autoRefreshAudit || activeTab !== 'audit') return undefined;
     if (!onRefreshMcp && !auditFetcher) return undefined;
     let running = false;
     let cancelled = false;
@@ -440,7 +441,7 @@ function McpPage({
       stopTimer();
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [autoRefreshAudit, activeTab, onRefreshMcp, auditFetcher, loadServerAudit]);
+  }, [active, autoRefreshAudit, activeTab, onRefreshMcp, auditFetcher, loadServerAudit]);
 
   const url = `${window.location.origin}/mcp`;
   const isLocalhostHost = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(

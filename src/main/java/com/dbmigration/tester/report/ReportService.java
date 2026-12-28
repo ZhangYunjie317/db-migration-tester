@@ -163,7 +163,12 @@ public class ReportService {
       Integer prev = counts.get(status);
       counts.put(status, prev == null ? 1 : prev + 1);
     }
-    return "共 " + picked.size() + " 条记录 · " + counts;
+    int[] totals = tallyCounts(picked);
+    int compared = totals[1] + totals[2] + totals[3];
+    String rate = compared == 0 ? "—"
+        : String.format(java.util.Locale.ROOT, "%.1f%%", 100.0 * totals[1] / compared);
+    return "共 " + picked.size() + " 条记录 · 本次导出通过率 " + rate
+        + "（含空结果一致 " + counts.getOrDefault("空结果一致", 0) + " 条，不含跳过） · " + counts;
   }
 
   private String sql(JsonObject r, String side) {
@@ -303,7 +308,8 @@ public class ReportService {
     int failed = 0;
     for (JsonObject r : picked) {
       String st = s(r, "status");
-      if ("执行通过".equals(st) || "测试通过".equals(st) || "响应一致".equals(st)) {
+      if ("跳过".equals(st)) continue;
+      if (isPassed(st)) {
         passed++;
       } else if (st.contains("失败")) {
         failed++;
@@ -314,8 +320,14 @@ public class ReportService {
     return new int[] {picked.size(), passed, review, failed};
   }
 
+  private static boolean isPassed(String status) {
+    return "执行通过".equals(status) || "测试通过".equals(status)
+        || "响应一致".equals(status) || "空结果一致".equals(status);
+  }
+
   private static String statusBadgeClass(String status) {
-    if ("执行通过".equals(status) || "测试通过".equals(status) || "响应一致".equals(status)) {
+    if ("跳过".equals(status)) return "badge-skip";
+    if (isPassed(status)) {
       return "badge-pass";
     }
     if (status != null && status.contains("失败")) {

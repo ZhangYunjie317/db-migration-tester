@@ -10,7 +10,6 @@ import {
   HardDrive,
   LayoutDashboard,
   ListChecks,
-  RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
 import { api, fetchMcpAudit } from './api/client';
@@ -19,7 +18,7 @@ import { mergeLightweightMcp as mergeLightweightMcpData } from './components/mcp
 import { enqueueNotice, inferNoticeMeta } from './utils/noticeClassifier';
 import { buildLatestRunMap, isActiveTask, sortJobsDesc } from './utils/sqlHelpers';
 import useTaskPolling from './hooks/useTaskPolling';
-import EngineStatusCard from './components/EngineStatusCard';
+import Workspace, { PageSlot, useWorkspace } from './components/Workspace';
 import ModalDialog from './components/ModalDialog';
 import NoticeToastStack from './components/NoticeToastStack';
 import { Button, Collapsible, ConfirmProvider, useConfirm } from './components/ui';
@@ -160,7 +159,7 @@ function normalizeMeta(raw) {
 
 function AppContent() {
   const confirm = useConfirm();
-  const [page, setPage] = useState('home');
+  const { page, setPage, tabs, remove } = useWorkspace();
   const [state, setState] = useState(EMPTY_META);
   const [tasks, setTasks] = useState([]);
   const [mcp, setMcp] = useState(null);
@@ -639,23 +638,6 @@ function AppContent() {
 
   const navigate = useCallback(
     async (nextPage) => {
-      if (
-        pageRef.current === 'mcp' &&
-        nextPage !== 'mcp' &&
-        mcpDirtyRef.current
-      ) {
-        const ok = await confirm({
-          title: '离开 MCP 配置页？',
-          description:
-            '当前 MCP 运行策略、工具开关或指引文案有未保存的更改，切换页面后未保存草稿将会丢失。',
-          confirmText: '放弃并离开',
-          cancelText: '留在当前页',
-          variant: 'warning',
-        });
-        if (!ok) return;
-        mcpDirtyRef.current = false;
-        setMcpDirty(false);
-      }
       pageRef.current = nextPage;
       setPage(nextPage);
       setNotice('', false);
@@ -671,10 +653,26 @@ function AppContent() {
       } else if (['cases', 'runs', 'home'].includes(nextPage)) {
         runAction(`nav-refresh:${nextPage}`, refresh);
       }
-      window.scrollTo(0, 0);
     },
-    [confirm, setNotice, runAction, loadMcp, poll, refresh],
+    [setPage, setNotice, runAction, loadMcp, poll, refresh],
   );
+
+  const closeTab = async (key) => {
+    if (key === 'home') return;
+    if (key === 'mcp' && mcpDirtyRef.current) {
+      const discard = await confirm({
+        title: '关闭 MCP 配置页？',
+        description: '当前配置有未保存的更改，关闭标签将丢弃这些更改。',
+        confirmText: '放弃并关闭',
+        cancelText: '保留标签',
+        variant: 'warning',
+      });
+      if (!discard) return;
+      setMcpDirty(false);
+    }
+    if (pageRef.current === key) navigate(tabs[tabs.indexOf(key) - 1] || 'home');
+    remove(key);
+  };
 
   const saveItem = useCallback(
     async (type, item) => {
@@ -843,7 +841,7 @@ function AppContent() {
   );
 
   const openRunDetail = useCallback(
-    async (runOrId) => {
+    async (runOrId, siblings = []) => {
       const showRun = (runObj) => {
         openModal(
           <RunDetailModal
@@ -853,9 +851,10 @@ function AppContent() {
             onOpenCase={(cid) => openCaseRef.current?.(cid)}
             onError={setModalError}
             onToast={pushToast}
-            onOpenRun={(nextId) => openRunDetail(nextId)}
+            onOpenRun={(nextId) => openRunDetail(nextId, siblings)}
+            siblings={siblings}
           />,
-          { customChrome: true },
+          { customChrome: true, drawer: siblings.length > 0 },
         );
       };
       if (typeof runOrId === 'string') {
@@ -1580,7 +1579,6 @@ function AppContent() {
 
   openCaseRef.current = handleOpenCase;
 
-  const pageTitle = PAGES.find(([k]) => k === page)?.[1] || '工作台';
   const activeTaskCount = useMemo(
     () => (tasks || []).filter(isActiveTask).length,
     [tasks],
@@ -1593,101 +1591,18 @@ function AppContent() {
     <>
       <NoticeToastStack notices={notices} onDismiss={dismissNotice} />
 
-      <aside>
-        <div className="brand">
-          <span className="logo">↔</span>
-          <div>
-            迁移测试平台
-            <small>v0.10.0 · 迁移回归</small>
-          </div>
-        </div>
-        <nav id="nav">
-          {PAGES.map(([key, label, Icon]) => {
-            const badgeNum =
-              key === 'jobs'
-                ? activeTaskCount
-                : key === 'cases'
-                  ? pendingCaseCount
-                  : 0;
-            const badgeCls =
-              key === 'cases'
-                ? 'bg-amber-500/20 text-amber-300'
-                : 'bg-[#0d9488]/30 text-[#5eead4]';
-            return (
-              <button
-                key={key}
-                type="button"
-                className={key === page ? 'active' : ''}
-                onClick={() => navigate(key)}
-              >
-                <Icon className="h-4 w-4 shrink-0 opacity-85" />
-                <span className="truncate flex-1">{label}</span>
-                {key === 'mcp' && mcpDirty ? (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-full leading-none shrink-0 bg-amber-500/20 text-amber-300">
-                    未保存
-                  </span>
-                ) : badgeNum > 0 ? (
-                  <span
-                    className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-full leading-none shrink-0 ${badgeCls}`}
-                  >
-                    {badgeNum}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </nav>
-        <div className="sider-footer">
-          <EngineStatusCard />
-        </div>
-      </aside>
-
-      <main>
-        <header>
-          <div>
-            <div className="eyebrow inline-flex items-center gap-1.5">
-              <span className="px-1.5 py-0.5 rounded bg-amber-100/80 text-amber-800 font-mono text-[11px] font-semibold">
-                Oracle
-              </span>
-              <span>→</span>
-              <span className="px-1.5 py-0.5 rounded bg-teal-100/80 text-teal-800 font-mono text-[11px] font-semibold">
-                GaussDB
-              </span>
-            </div>
-            <h1 id="title">{pageTitle}</h1>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              className="mobile-monitor-btn"
-              onClick={() =>
-                window.dispatchEvent(new CustomEvent('dmt:open-monitor'))
-              }
-            >
-              <span className="w-2 h-2 rounded-full bg-[#22c55e] kpi-pulse-green" />
-              <span>监控</span>
-            </Button>
-            <Button
-              id="refresh"
-              variant="outline"
-              size="sm"
-              loading={busyKey === 'manual-refresh'}
-              onClick={() =>
-                runAction('manual-refresh', async () => {
-                  await refresh();
-                  pushToast('数据已刷新', 'success');
-                })
-              }
-            >
-              {busyKey !== 'manual-refresh' ? <RefreshCw className="h-3.5 w-3.5" /> : null}
-              <span>刷新数据</span>
-            </Button>
-          </div>
-        </header>
-
-        <section id="content">
-          {page === 'home' ? (
+      <Workspace
+        pages={PAGES} page={page} tabs={tabs} navigate={navigate} close={closeTab}
+        counts={{ jobs: activeTaskCount, cases: pendingCaseCount, mcp: mcpDirty ? '未保存' : '' }}
+        refreshing={busyKey === 'manual-refresh'}
+        refresh={() => runAction('manual-refresh', async () => {
+          await refresh();
+          pushToast('数据已刷新', 'success');
+        })}
+      >
+        {tabs.map(tabKey => (
+          <PageSlot key={tabKey} active={page === tabKey}>
+          {tabKey === 'home' ? (
             <HomePage
               state={state}
               tasks={tasks}
@@ -1696,6 +1611,7 @@ function AppContent() {
               onNavigate={handleHomeNavigate}
               onOpenPendingCases={handleOpenPendingCases}
               onOpenRun={openRunDetail}
+              onOpenRecent={openRunDetail}
               onOpenCase={handleOpenCase}
               onJobLogs={handleJobLogs}
               onJobStop={handleJobStop}
@@ -1707,12 +1623,12 @@ function AppContent() {
             />
           ) : (
             <PageErrorBoundary
-              resetKey={page}
+              resetKey={tabKey}
               onGoHome={() => navigate('home')}
             >
               <Suspense fallback={<PageLoadingFallback />}>
-              {page === 'drivers' ? (
-                <DriversPage
+              {tabKey === 'drivers' ? (
+                <DriversPage active={page === tabKey}
                   drivers={state.drivers}
                   sources={state.sources}
                   busyKey={busyKey}
@@ -1723,7 +1639,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'sources' ? (
+              {tabKey === 'sources' ? (
                 <SourcesPage
                   sources={state.sources}
                   drivers={state.drivers}
@@ -1736,7 +1652,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'repos' ? (
+              {tabKey === 'repos' ? (
                 <ReposPage
                   repos={state.repos}
                   sources={state.sources}
@@ -1755,7 +1671,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'scan' ? (
+              {tabKey === 'scan' ? (
                 <ScanPage
                   repos={state.repos}
                   sources={state.sources}
@@ -1791,7 +1707,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'jobs' ? (
+              {tabKey === 'jobs' ? (
                 <JobsPage
                   tasks={tasks}
                   busyKey={busyKey}
@@ -1810,7 +1726,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'cases' ? (
+              {tabKey === 'cases' ? (
                 <CasesPage
                   casesPageData={casesPageData}
                   casesLoading={casesLoading}
@@ -1854,7 +1770,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'preset' ? (
+              {tabKey === 'preset' ? (
                 <PresetsPage
                   repos={state.repos}
                   presets={state.presets}
@@ -1866,7 +1782,7 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'apis' ? (
+              {tabKey === 'apis' ? (
                 <ApisPage
                   apis={state.apis}
                   caseOptions={state.caseOptions}
@@ -1880,8 +1796,8 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'runs' ? (
-                <RunsPage
+              {tabKey === 'runs' ? (
+                <RunsPage tasks={tasks}
                   runsPageData={runsPageData}
                   runsLoading={runsLoading}
                   batches={state.batches}
@@ -1908,8 +1824,8 @@ function AppContent() {
                 />
               ) : null}
 
-              {page === 'mcp' ? (
-                <McpPage
+              {tabKey === 'mcp' ? (
+                <McpPage active={page === tabKey}
                   mcp={mcp}
                   busyKey={busyKey}
                   runAction={runAction}
@@ -1924,8 +1840,9 @@ function AppContent() {
               </Suspense>
             </PageErrorBoundary>
           )}
-        </section>
-      </main>
+          </PageSlot>
+        ))}
+      </Workspace>
 
       <ModalDialog
         open={modal.open}
@@ -1941,6 +1858,7 @@ function AppContent() {
         fullscreenable={modal.options?.fullscreenable ?? true}
         closable={modal.options?.closable ?? true}
         bodyClassName={modal.options?.bodyClassName}
+        drawer={modal.options?.drawer}
         className={modal.options?.className}
       >
         <Suspense fallback={<PageLoadingFallback compact />}>

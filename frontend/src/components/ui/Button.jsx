@@ -4,7 +4,7 @@ import { cn } from '../../lib/utils';
 
 const VARIANT_CLASSES = {
   primary:
-    'bg-[#006e68] text-white border border-[#006e68] shadow-[0_1px_2px_rgba(0,110,104,0.22)] hover:bg-[#005c57] hover:border-[#005c57]',
+    'bg-[#2563eb] text-white border border-[#2563eb] shadow-[0_1px_2px_rgba(37,99,235,0.22)] hover:bg-[#1d4ed8] hover:border-[#1d4ed8]',
   outline:
     'bg-white text-[#1c3a50] border border-[#bfd0dd] shadow-ui-xs hover:bg-[#f2f7fa] hover:border-[#93aec3] hover:text-[#10283b]',
   quiet:
@@ -45,7 +45,7 @@ export const Button = React.forwardRef(function Button(
       type={type}
       disabled={disabled || loading}
       className={cn(
-        'ui-btn inline-flex items-center justify-center font-medium leading-none whitespace-nowrap select-none cursor-pointer transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/30 focus-visible:ring-offset-1 disabled:opacity-55 disabled:cursor-not-allowed',
+        'ui-btn inline-flex items-center justify-center font-medium leading-none whitespace-nowrap select-none cursor-pointer transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563eb]/30 focus-visible:ring-offset-1 disabled:opacity-55 disabled:cursor-not-allowed',
         isBusy && 'disabled:cursor-wait',
         VARIANT_CLASSES[variant] || VARIANT_CLASSES.outline,
         SIZE_CLASSES[size] || SIZE_CLASSES.md,

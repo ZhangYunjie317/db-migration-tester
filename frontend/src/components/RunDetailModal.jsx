@@ -721,6 +721,7 @@ function HttpRunSection({ run }) {
 export default function RunDetailModal({
   run,
   onOpenRun,
+  siblings = [],
   onOpenCase,
   canOpenCase = false,
   onError,
@@ -855,6 +856,7 @@ export default function RunDetailModal({
     [showRawJson, run],
   );
 
+  const position = siblings.indexOf(run?.id);
   const handleAlign = useCallback(
     async (overrideKeys) => {
       if (!run?.id) return;
@@ -1577,7 +1579,7 @@ export default function RunDetailModal({
       className="flex flex-col h-full min-h-0"
     >
       {/* Sticky Modal Header */}
-      <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-3 bg-[#f7fafc] border-b border-[#dde7ef]">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 py-3 bg-[#f7fafc] border-b border-[#dde7ef]">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
           {run.type ? (
             <span
@@ -1603,7 +1605,13 @@ export default function RunDetailModal({
           ) : null}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {position >= 0 && siblings.length > 1 && (
+            <>
+              <Button size="xs" disabled={switchingRun || !position} onClick={() => handleSwitchRun(siblings[position - 1])}>上一条</Button>
+              <Button size="xs" disabled={switchingRun || position === siblings.length - 1} onClick={() => handleSwitchRun(siblings[position + 1])}>下一条</Button>
+            </>
+          )}
           {hasRetrySwitch && onOpenRun ? (
             <div className="inline-flex rounded-[6px] bg-[#e8f0f6] p-0.5 text-xs mr-1">
               <button

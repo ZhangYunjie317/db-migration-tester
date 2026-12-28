@@ -79,6 +79,7 @@ function renderRoleBadge(role) {
 }
 
 export default function DriversPage({
+  active = true,
   drivers,
   sources = [],
   busyKey,
@@ -232,6 +233,7 @@ export default function DriversPage({
 
   // 全页拖拽 .jar 支持
   useEffect(() => {
+    if (!active) return;
     const hasFiles = (e) => {
       const types = e.dataTransfer?.types;
       if (!types) return false;
@@ -299,7 +301,7 @@ export default function DriversPage({
       window.removeEventListener('dragend', resetDragState);
       window.removeEventListener('blur', resetDragState);
     };
-  }, [uploadOpen, detailDriverId, blockedDriverId]);
+  }, [active, uploadOpen, detailDriverId, blockedDriverId]);
 
   // 新增行高亮自动消退
   useEffect(() => {

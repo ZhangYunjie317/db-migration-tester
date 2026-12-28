@@ -92,14 +92,14 @@ export function Segmented({
               moveRadioFocus(e, options, idx, disabled, btnRefs, onChange)
             }
             className={cn(
-              'ui-btn border-0 rounded-[5px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 focus-visible:ring-offset-1 disabled:cursor-not-allowed',
+              'ui-btn border-0 rounded-[5px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563eb]/35 focus-visible:ring-offset-1 disabled:cursor-not-allowed',
               size === 'sm' ? 'h-6 px-2.5 text-xs' : 'h-7 px-3 text-xs',
               fullWidth && 'flex-1 justify-center',
               opt.mono && 'font-mono',
               active
                 ? opt.danger
                   ? 'bg-white text-[#dc2626] shadow-ui-xs'
-                  : 'bg-white text-[#005e59] shadow-ui-xs'
+                  : 'bg-white text-[#205ad2] shadow-ui-xs'
                 : opt.danger
                   ? 'bg-transparent text-[#b91c1c]/80 hover:text-[#dc2626]'
                   : 'bg-transparent text-[#4b6478] hover:text-[#132a3e]',
@@ -168,11 +168,11 @@ export function RadioCards({
               moveRadioFocus(e, options, idx, disabled, btnRefs, onChange)
             }
             className={cn(
-              'ui-btn flex flex-col items-start text-left p-3 rounded-[8px] border transition-all duration-150 cursor-pointer whitespace-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#006e68]/35 focus-visible:ring-offset-1 disabled:opacity-55 disabled:cursor-not-allowed',
+              'ui-btn flex flex-col items-start text-left p-3 rounded-[8px] border transition-all duration-150 cursor-pointer whitespace-normal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563eb]/35 focus-visible:ring-offset-1 disabled:opacity-55 disabled:cursor-not-allowed',
               active
                 ? isDanger
                   ? 'border-[#dc2626] bg-[#fef2f2] ring-1 ring-[#dc2626]'
-                  : 'border-[#006e68] bg-[#e6f5f3] ring-1 ring-[#006e68]'
+                  : 'border-[#2563eb] bg-[#e6f5f3] ring-1 ring-[#2563eb]'
                 : 'border-[#cfdce6] bg-[#f4f7fa] hover:border-[#9bb4c8] hover:bg-[#edf2f7]',
             )}
           >

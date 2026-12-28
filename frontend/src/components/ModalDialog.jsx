@@ -29,6 +29,7 @@ export default function ModalDialog({
   headerExtra = null,
   footer = null,
   customChrome = false,
+  drawer = false,
   fullscreenable = true,
   closable = true,
   className = '',
@@ -106,8 +107,8 @@ export default function ModalDialog({
                 )
               : cn(
                   'left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 max-h-[90vh] rounded-[12px]',
-                  widthClass,
-                  customChrome && 'h-[min(88vh,860px)]',
+                  drawer ? 'inset-y-0 left-auto right-0 translate-x-0 translate-y-0 max-h-none rounded-none w-[min(960px,92vw)]' : widthClass,
+                  customChrome && !drawer && 'h-[min(88vh,860px)]',
                   className,
                 ),
           )}

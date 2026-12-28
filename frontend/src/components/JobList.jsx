@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertCircle,
+  ChevronDown,
   ArrowRight,
   Copy,
   FileText,
@@ -19,6 +20,7 @@ import { copyTextSafe } from '../utils/clipboard';
 import { isActiveTask } from '../utils/sqlHelpers';
 import { cn } from '../lib/utils';
 import Badge from './Badge';
+import TaskRate, { taskRate } from './TaskRate';
 import { Button } from './ui';
 import { ElapsedTimer, formatElapsed } from './ui/ElapsedTimer';
 
@@ -187,7 +189,7 @@ export function TaskStatPills({ task, compact = false }) {
 
   if (task.type === '执行') {
     const pills = [
-      { label: '通过', val: task.passed || 0, cls: 'bg-[#e6f7f2] text-[#0b6b5c]' },
+      { label: '常规通过', val: task.passed || 0, cls: 'bg-[#e6f7f2] text-[#0b6b5c]' },
       { label: compact ? '空一致' : '空结果一致', val: task.empty || 0, cls: 'bg-[#eef4f7] text-[#4b6478]' },
       { label: '失败', val: task.failed || 0, cls: 'bg-[#fef1f0] text-[#b91c1c] font-semibold' },
       { label: '待核查', val: task.review || 0, cls: 'bg-[#fff7e0] text-[#9a5b00] font-semibold' },
@@ -196,11 +198,12 @@ export function TaskStatPills({ task, compact = false }) {
     ].filter((item) => item.val > 0);
 
     if (!pills.length) {
-      return <span className="text-xs text-[#647b8f]">等待统计结果…</span>;
+      return <TaskRate task={task} />;
     }
 
     return (
       <span className="flex items-center gap-1.5 flex-wrap font-mono tabular-nums">
+        <TaskRate task={task} />
         {pills.map((item) => (
           <span
             key={item.label}
@@ -274,6 +277,35 @@ export function TaskStatPills({ task, compact = false }) {
         </span>
       ))}
     </span>
+  );
+}
+
+function RecentTask({ task, children }) {
+  const [open, setOpen] = React.useState(false);
+  const rate = taskRate(task);
+  const { pct, isIndeterminate } = resolveProgressMeta(task, isActiveTask(task));
+  return (
+    <div className="wb-task">
+      <button className="ui-btn wb-task-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span><b>{task.name}</b><small>{task.state} · {task.type}　{task.updated}</small></span>
+        <span className="wb-progress">进度　{task.count ?? 0} / {task.total || '—'}
+          <progress aria-label="任务进度" max={100} value={isIndeterminate ? undefined : pct} />
+        </span>
+        {rate ? <TaskRate task={task} /> : <span className="text-right text-xs">
+          {task.type === '扫描' ? `识别 ${task.found || 0} 项` : `待补充 ${task.pending || 0} 条`}
+        </span>}
+        <ChevronDown size={16} className={open ? 'rotate-180' : ''} />
+      </button>
+      {open && <div className="wb-breakdown">
+        {rate && <div>通过合计 {rate.passed}（常规通过 {task.passed || 0} + 空结果一致 {rate.empty}）
+         　待复核 {task.review || 0}　失败 {task.failed || 0}　跳过 {task.skipped || 0}
+          {rate.total > 0 && <div>通过率 {rate.passed} ÷ {rate.total} = {rate.percent}，不含跳过和未处理。</div>}
+        </div>}
+        {task.current && <div>最近进度：{task.current}</div>}
+        {task.services?.length > 0 && Array.isArray(task.services) && <div>{task.services.join('、')}</div>}
+      </div>}
+      {children}
+    </div>
   );
 }
 
@@ -473,83 +505,9 @@ function JobList({
     const isCurrentScan = Boolean(activeScanTaskId && x.id === activeScanTaskId);
     const isRetained = Boolean(retainedIds && retainedIds.has(x.id));
 
-    return (
-      <div
-        key={x.id}
-        className={cn(
-          nested
-            ? 'rounded-[9px] border border-l-[4px] p-3.5 transition-colors'
-            : 'card border-l-[4px] transition-colors',
-          getTaskCardAccent(x),
-        )}
-      >
-        {/* Row 1: Identity + Status Badges + Time */}
-        <div className="flex items-start justify-between gap-3 flex-wrap mb-2">
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <TaskTypeBadge type={x.type} />
-            <h3 className="m-0 text-[14.5px] font-semibold text-[#132a3e] break-words">
-              {x.name}
-            </h3>
-            <Badge text={x.state} />
-            {isRetained ? (
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#eefaf8] text-[#005c57] border border-[#b7e4dd]">
-                刚刚结束 · 留驻展示
-              </span>
-            ) : null}
-            {x.deep ? (
-              <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#eff6ff] text-[#1d4ed8] border border-[#bfdbfe]">
-                深度接口分析
-              </span>
-            ) : null}
-            {isCurrentScan ? (
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#006e68] text-white">
-                当前结果批次
-              </span>
-            ) : null}
-          </div>
-
-          <div className="text-xs text-[#52687c] font-mono tabular-nums shrink-0 flex items-center gap-1.5">
-            <span>
-              {running ? '最近进度' : '结束于'} {x.updated || '—'}
-            </span>
-            {running && (x.startedEpoch || x.epoch) ? (
-              <>
-                <span>·</span>
-                <ElapsedTimer
-                  epoch={x.startedEpoch || x.epoch}
-                  active={running}
-                  prefix="已用 "
-                  className="font-bold text-[#0369a1]"
-                />
-              </>
-            ) : null}
-            {isRetained && onArchiveRetained ? (
-              <button
-                type="button"
-                onClick={() => onArchiveRetained(x.id)}
-                className="ui-btn ml-1 text-xs font-sans text-[#647b8f] hover:text-[#132a3e] underline bg-transparent border-0 p-0 cursor-pointer"
-                title="收起至历史记录页签"
-              >
-                归档
-              </button>
-            ) : null}
-          </div>
-        </div>
-
-        {/* Row 2: Quantitative Progress + Type-Specific Stat Pills / Services */}
-        <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-[#3b556a]">
-          <span className="font-mono tabular-nums">
-            {x.count ?? 0} / {x.total || '—'}{' '}
-            {x.type === '扫描' ? '个文件' : '条用例'} ·{' '}
-            {x.type === '扫描' ? '识别' : '处理'} {x.found ?? 0} 项
-          </span>
-          <TaskStatPills task={x} />
-        </div>
-
-        {/* Row 3: Progress Bar */}
-        <TaskProgressBar task={x} />
-
-        {/* Row 4: Separated Error Box & Current Step */}
+    const actions = (
+      <>
+        {/* Error and task actions */}
         {x.error ? (
           <div className="mb-2.5 px-3 py-2 rounded-[7px] bg-[#fef2f2] border border-[#fecaca] text-xs leading-relaxed text-[#b91c1c] flex items-start justify-between gap-2">
             <div className="flex items-start gap-2 min-w-0">
@@ -567,7 +525,7 @@ function JobList({
           </div>
         ) : null}
 
-        {x.current ? (
+        {!short && x.current ? (
           <div
             className="mb-2.5 px-2.5 py-1.5 rounded-[6px] bg-[#f4f8fb] border border-[#e2ebf1] text-xs font-mono text-[#3b556a] truncate"
             title={x.current}
@@ -577,7 +535,7 @@ function JobList({
             </span>
             {x.current}
           </div>
-        ) : !x.error ? (
+        ) : !short && !x.error ? (
           <div className="mb-2" />
         ) : null}
 
@@ -656,6 +614,85 @@ function JobList({
             />
           </div>
         </div>
+      </>
+    );
+    if (short) return <RecentTask key={x.id} task={x}>{actions}</RecentTask>;
+    return (
+      <div
+        key={x.id}
+        className={cn(
+          nested
+            ? 'rounded-[9px] border border-l-[4px] p-3.5 transition-colors'
+            : 'card border-l-[4px] transition-colors',
+          getTaskCardAccent(x),
+        )}
+      >
+        {/* Row 1: Identity + Status Badges + Time */}
+        <div className="flex items-start justify-between gap-3 flex-wrap mb-2">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <TaskTypeBadge type={x.type} />
+            <h3 className="m-0 text-[14.5px] font-semibold text-[#132a3e] break-words">
+              {x.name}
+            </h3>
+            <Badge text={x.state} />
+            {isRetained ? (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#eefaf8] text-[#005c57] border border-[#b7e4dd]">
+                刚刚结束 · 留驻展示
+              </span>
+            ) : null}
+            {x.deep ? (
+              <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-[#eff6ff] text-[#1d4ed8] border border-[#bfdbfe]">
+                深度接口分析
+              </span>
+            ) : null}
+            {isCurrentScan ? (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#006e68] text-white">
+                当前结果批次
+              </span>
+            ) : null}
+          </div>
+
+          <div className="text-xs text-[#52687c] font-mono tabular-nums shrink-0 flex items-center gap-1.5">
+            <span>
+              {running ? '最近进度' : '结束于'} {x.updated || '—'}
+            </span>
+            {running && (x.startedEpoch || x.epoch) ? (
+              <>
+                <span>·</span>
+                <ElapsedTimer
+                  epoch={x.startedEpoch || x.epoch}
+                  active={running}
+                  prefix="已用 "
+                  className="font-bold text-[#0369a1]"
+                />
+              </>
+            ) : null}
+            {isRetained && onArchiveRetained ? (
+              <button
+                type="button"
+                onClick={() => onArchiveRetained(x.id)}
+                className="ui-btn ml-1 text-xs font-sans text-[#647b8f] hover:text-[#132a3e] underline bg-transparent border-0 p-0 cursor-pointer"
+                title="收起至历史记录页签"
+              >
+                归档
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Row 2: Quantitative Progress + Type-Specific Stat Pills / Services */}
+        <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-[#3b556a]">
+          <span className="font-mono tabular-nums">
+            {x.count ?? 0} / {x.total || '—'}{' '}
+            {x.type === '扫描' ? '个文件' : '条用例'} ·{' '}
+            {x.type === '扫描' ? '识别' : '处理'} {x.found ?? 0} 项
+          </span>
+          <TaskStatPills task={x} />
+        </div>
+
+        {/* Row 3: Progress Bar */}
+        <TaskProgressBar task={x} />
+        {actions}
       </div>
     );
   };
@@ -663,8 +700,8 @@ function JobList({
   if (sectionTitle) {
     const allCount = totalCount ?? (tasks || []).length;
     return (
-      <div id="job-panel" className="card">
-        <div className="flex items-center justify-between gap-2 flex-wrap mb-3.5">
+      <div id={short ? 'home-jobs' : 'job-panel'} className="card">
+        <div className={short ? 'wb-heading justify-between' : 'flex items-center justify-between gap-2 flex-wrap mb-3.5'}>
           <div className="flex items-center gap-2">
             <h2 className="m-0">{sectionTitle}</h2>
             <span className="px-2 py-0.5 rounded-full bg-[#eef4f7] text-[#4b6478] text-xs font-mono tabular-nums">
@@ -677,13 +714,13 @@ function JobList({
             <button
               type="button"
               onClick={onViewAll}
-              className="ui-btn text-xs font-medium text-[#006e68] hover:underline bg-transparent border-0 p-0 cursor-pointer"
+              className="ui-btn text-xs font-medium text-[#205ad2] hover:underline bg-transparent border-0 p-0 cursor-pointer"
             >
               查看全部任务 →
             </button>
           ) : null}
         </div>
-        <div className="space-y-3">
+        <div className={short ? "wb-jobs" : "space-y-3"}>
           {filtered.map((x) => renderTaskCard(x, true))}
         </div>
       </div>

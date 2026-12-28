@@ -164,6 +164,7 @@ const RUNS_PAGE_SIZE = 25;
 const MAX_SELECT_ALL_RUNS = 200;
 
 function RunsPage({
+  tasks = [],
   latest, setLatest, runsPageData,
   runsLoading,
   batches,
@@ -456,6 +457,7 @@ function RunsPage({
       </div>
 
       <p className="muted">
+        {runFilter && <TaskRate task={tasks.find(t => t.id === runFilter)} />}
         {activeBatch?.note ||
           '导出时可选择范围和格式。明细可能包含业务数据，请按行内要求保管。'}
       </p>
@@ -691,3 +693,4 @@ function RunsPage({
 }
 
 export default React.memo(RunsPage);
+import TaskRate from '../components/TaskRate';
