@@ -71,7 +71,14 @@ public class ReportService {
     String fmt = normalizeFormat(format);
 
     List<String> ids = new ArrayList<String>();
-    if (req != null && req.has("ids")) {
+    boolean custom = req != null && req.has("reportScope");
+    if (custom && !"selected".equals(s(req, "reportScope"))) {
+      require(java.util.Arrays.asList("all", "filtered", "batch").contains(s(req,"reportScope")), "导出范围无效");
+      if ("batch".equals(s(req, "reportScope"))) require(!s(req,"batchId").isEmpty(), "请选择批次");
+      for (JsonElement row : arr(stateService.reportPage(req, 0, Integer.MAX_VALUE), "items")) {
+        ids.add(s(row.getAsJsonObject(), "id"));
+      }
+    } else if (req != null && req.has("ids")) {
       for (JsonElement el : arr(req, "ids")) {
         if (el != null && !el.isJsonNull()) {
           require(el.isJsonPrimitive(), "字段类型无效: ids");
@@ -89,6 +96,29 @@ public class ReportService {
     List<JsonObject> picked = stateService.getFullRunsByIds(ids);
     require(picked != null && !picked.isEmpty(), "请选择测试记录");
 
+    if (custom) {
+      java.util.Map<String,JsonObject> cache = new java.util.HashMap<>();
+      for (int i=0;i<picked.size();i++) {
+        JsonObject row = picked.get(i);
+        boolean raw = b(req,"includeRaw") && ("html".equals(fmt) || "json".equals(fmt));
+        if (!raw) {
+          JsonObject source = row.deepCopy();
+          source.remove("stored");
+          JsonObject summary = SqlExecutionEngine.summary(source);
+          summary.addProperty("stored",true);
+          for (String field : new String[]{"old","new"}) {
+            JsonObject safe = new JsonObject();
+            if (b(req,"includeSql")) safe.addProperty("sql", s(obj(row,field),"sql"));
+            if (b(req,"includeParams")) safe.add("values", arr(obj(row,field),"values"));
+            summary.add(field,safe);
+          }
+          if (!b(req,"includeDiff")) summary.remove("difference");
+          picked.set(i,summary);
+          row = summary;
+        }
+        if (b(req,"includeDecision")) stateService.attachDecision(row,cache);
+      }
+    }
     BatchLabelResolver batchLabels = new BatchLabelResolver(stateService);
 
     if ("pdf".equals(fmt)) {
@@ -102,6 +132,14 @@ public class ReportService {
     }
     boolean includeRaw = req == null || !req.has("includeRaw") || b(req, "includeRaw");
     return html(picked, includeRaw, batchLabels);
+  }
+
+  private static String argsText(JsonObject r, String side) {
+    return obj(r,side).has("values") ? G.toJson(obj(r,side).get("values")) : "";
+  }
+
+  private static String reviewText(JsonObject r) {
+    return String.join(" ", s(r,"acceptance"), s(r,"reviewNote"), argsText(r,"old"), argsText(r,"new")).trim();
   }
 
   public String contentType(String format) {
@@ -216,7 +254,7 @@ public class ReportService {
           "用例分支",
           "执行方式",
           "Oracle 已提交",
-          "GaussDB 已提交"
+          "GaussDB 已提交", "当前验收", "备注", "源端参数", "目标端参数"
         });
     for (JsonObject r : picked) {
       JsonObject t = SqlExecutionEngine.summary(r);
@@ -239,7 +277,8 @@ public class ReportService {
             s(r, "variant"),
             s(r, "mode"),
             s(r, "oracleCommitted"),
-            s(r, "gaussCommitted")
+            s(r, "gaussCommitted"), s(r,"acceptance"), s(r,"reviewNote"),
+            argsText(r,"old"), argsText(r,"new")
           });
     }
     rows.add(new String[] {overview(picked)});
@@ -338,12 +377,15 @@ public class ReportService {
           .append("\">")
           .append(esc(st))
           .append("</span></h3><p>")
-          .append(esc(batchLabels.resolve(r) + " · " + s(r, "time") + " " + s(r, "difference")))
+          .append(esc(batchLabels.resolve(r) + " · " + s(r, "time") + " " + s(r, "difference") + " " + reviewText(r)))
           .append("</p><b>")
           .append(esc(SqlExecutionEngine.brief(r)))
           .append("</b><pre>")
           .append(esc(delta(r)))
           .append("</pre>");
+      if (!sql(r,"old").isEmpty() || !sql(r,"new").isEmpty()) {
+        out.append("<pre>").append(esc(sql(r,"old"))).append("<br>").append(esc(sql(r,"new"))).append("</pre>");
+      }
       if (includeRaw) {
         out.append("<details><summary>完整记录</summary><pre>")
             .append(esc(G.toJson(r)))
@@ -513,6 +555,9 @@ public class ReportService {
                 + " | "
                 + s(r, "status"));
         lines.add(s(r, "difference") + " " + SqlExecutionEngine.brief(r));
+        if (!sql(r,"old").isEmpty()) lines.add(sql(r,"old"));
+        if (!sql(r,"new").isEmpty()) lines.add(sql(r,"new"));
+        if (!reviewText(r).isEmpty()) lines.add(reviewText(r));
         lines.add(delta(r));
         if (idx < picked.size() - 1) {
           lines.add(PDF_SECTION_SEP);

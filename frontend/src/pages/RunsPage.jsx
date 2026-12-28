@@ -190,7 +190,16 @@ function RunsPage({
 }) {
   const [review,setReview]=useState(null);
   const [searchInput, setSearchInput] = useState(runSearch);
-  const [includeRaw, setIncludeRaw] = useState(true);
+  const [includeRaw, setIncludeRaw] = useState(false);
+  const [exportOpen,setExportOpen]=useState(false);
+  const [scope,setScope]=useState('selected');
+  const [format,setFormat]=useState(()=>{
+    try { return localStorage.getItem('dbmt-report-format') || 'xlsx'; } catch { return 'xlsx'; }
+  });
+  const [includeSql,setIncludeSql]=useState(false);
+  const [includeParams,setIncludeParams]=useState(false);
+  const [includeDecision,setIncludeDecision]=useState(true);
+  const [includeDiff,setIncludeDiff]=useState(true);
 
   useEffect(() => {
     setSearchInput(runSearch);
@@ -364,16 +373,20 @@ function RunsPage({
   const handleExport = (fmt) =>
     runAction(`export:${fmt}`, async () => {
       const ids = Array.from(runIds);
-      if (!ids.length) {
+      if (scope==='selected' && !ids.length) {
         throw new Error('请先勾选要导出的记录');
       }
-      const payload = fmt === 'html' ? { ids, includeRaw } : { ids };
+      const payload = {ids, includeRaw, includeSql, includeParams, includeDecision, includeDiff,
+        reportScope:scope, latest:scope==='all'?false:latest, batchId:scope==='all'?'':runFilter,
+        keyword:scope==='filtered'?runSearch:''};
       const blob = await api(`report/${fmt}`, payload, true);
       const a = document.createElement('a');
       const url = URL.createObjectURL(blob);
       a.href = url;
       a.download = `migration-report.${fmt}`;
       a.click();
+      setExportOpen(false);
+      try { localStorage.setItem('dbmt-report-format',fmt); } catch {}
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
 
@@ -444,7 +457,7 @@ function RunsPage({
 
       <p className="muted">
         {activeBatch?.note ||
-          '导出仅包含勾选记录。明细可能包含业务数据，请按行内要求保管。'}
+          '导出时可选择范围和格式。明细可能包含业务数据，请按行内要求保管。'}
       </p>
 
       <div className="toolbar">
@@ -484,39 +497,29 @@ function RunsPage({
         <span id="runCount" className="px-1 font-medium">
           已选 {selectedCount} 条
         </span>
-        {['xlsx', 'html', 'pdf', 'json'].map((fmt) => {
-          const isExporting = busyKey === `export:${fmt}`;
-          return (
-            <Button
-              key={fmt}
-              variant="outline"
-              size="sm"
-              loading={isExporting}
-              onClick={() => handleExport(fmt)}
-            >
-              {!isExporting ? <Download className="h-3.5 w-3.5" /> : null}
-              <span>{fmt.toUpperCase()}</span>
-            </Button>
-          );
-        })}
+        <Button variant="outline" disabled={!pageRows.some(x=>runIds.has(x.id)&&caseIds.has(x.caseId))}
+          onClick={()=>setReview({ids:[...new Set(pageRows.filter(x=>runIds.has(x.id)&&caseIds.has(x.caseId)).map(x=>x.caseId))],decision:'待人工复核',note:''})}>
+          修改本页勾选状态</Button>
+        <Button variant="primary" onClick={()=>{setScope(selectedCount?'selected':'filtered');setExportOpen(true);}}>
+          <Download className="h-4 w-4"/>导出报告</Button>
       </div>
-
-      <div className="flex items-center gap-2.5 mt-1 mb-3">
-        <Switch
-          id="htmlIncludeRaw"
-          size="sm"
-          checked={includeRaw}
-          onCheckedChange={setIncludeRaw}
-          aria-label="HTML 导出包含完整技术 JSON"
-        />
-        <label
-          htmlFor="htmlIncludeRaw"
-          className="m-0 text-xs text-[#3b556a] cursor-pointer select-none"
-        >
-          HTML 导出包含完整技术 JSON（大批量导出可关闭以减小文件体积）
-        </label>
-      </div>
-
+      {exportOpen && <ModalDialog open title="导出报告" onClose={()=>setExportOpen(false)}
+        footer={<Button variant="primary" loading={!!busyKey} onClick={()=>handleExport(format)}>确认导出</Button>}>
+        <div className="space-y-4">
+          <FormField label="导出范围"><Select value={scope} onChange={setScope} options={[
+            {value:'selected',label:'勾选记录（'+selectedCount+'）'},
+            {value:'filtered',label:'当前筛选（'+total+'）'},
+            ...(runFilter?[{value:'batch',label:'当前批次 · 当前视图'}]:[]),
+            {value:'all',label:'全部历史（含其他批次）'}]}/></FormField>
+          <FormField label="文件格式"><Select value={format} onChange={setFormat} options={
+            ['xlsx','html','pdf','json'].map((value,i)=>({value,label:['Excel · 统计','HTML · 浏览','PDF · 汇报','JSON · 数据'][i]}))}/></FormField>
+          {[[includeDecision,setIncludeDecision,'当前验收结论与备注'],[includeDiff,setIncludeDiff,'差异摘要'],
+            [includeSql,setIncludeSql,'SQL 原文'],[includeParams,setIncludeParams,'绑定参数'],
+            ...(format==='html'||format==='json'?[[includeRaw,setIncludeRaw,'完整技术记录（包含原文、参数及结果数据）']]:[])
+          ].map(([v,set,label])=><label className="flex gap-2 items-center" key={label}><Switch checked={v} onCheckedChange={set}/>{label}</label>)}
+          <p className="muted">含业务数据的文件请按行内要求保管。</p>
+        </div>
+      </ModalDialog>}
       <div className="table-wrap">
         <table className="table-fixed w-full min-w-[900px]">
           <colgroup>
