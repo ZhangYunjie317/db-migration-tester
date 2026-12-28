@@ -267,3 +267,14 @@ test('buildClientAlignment 按规范化数值与 emptyStringAsNull 对比 DML �
   assert.deepEqual(oracleEmptyAsNull.pairs[0].fields, []);
   assert.deepEqual(oracleEmptyAsNull.pairs[1].fields, [2]);
 });
+
+import { draftsFor, address } from '../src/utils/apiDrafts.js';
+
+test('双环境地址保留前缀，扫描同一接口不重复生成', () => {
+  const row={id:'q',endpoints:[{method:'GET',path:'/balance',params:{org:'001'}}]};
+  const items=draftsFor([row,row],'https://a.example/','https://b.example','/account/',[]);
+  assert.equal(items.length,1);
+  assert.equal(address(items[0].oracleBase,items[0].path),'https://a.example/account/balance?org=001');
+  assert.equal(items[0].caseId,'q');
+  assert.equal(draftsFor([row],'https://a.example','https://b.example','account',items).length,0);
+});
