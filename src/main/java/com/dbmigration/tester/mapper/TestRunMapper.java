@@ -14,7 +14,7 @@ public interface TestRunMapper {
 
   List<TestRunEntity> reportPage(@Param("batchId") String batchId, @Param("keyword") String keyword,
       @Param("latest") boolean latest, @Param("offset") int offset, @Param("limit") int limit);
-  int reportCount(@Param("batchId") String batchId, @Param("keyword") String keyword,
+  List<TestRunEntity> reportCounts(@Param("batchId") String batchId, @Param("keyword") String keyword,
       @Param("latest") boolean latest);
 
   List<TestRunEntity> findAllFull();

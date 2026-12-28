@@ -467,6 +467,7 @@ function AppContent() {
       const normalized = {
         total,
         offset: res?.offset ?? Math.max(0, q.page) * RUNS_PAGE_SIZE,
+        counts: res?.counts,
         limit: res?.limit ?? RUNS_PAGE_SIZE,
         hasMore: Boolean(res?.hasMore),
         items,

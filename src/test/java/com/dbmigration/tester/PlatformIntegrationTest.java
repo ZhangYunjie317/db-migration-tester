@@ -551,6 +551,22 @@ class PlatformIntegrationTest {
         assertTrue(n(runsPage, "total", 0) >= 1);
         assertTrue(arr(runsPage, "items").size() >= 1);
 
+        JsonObject latestPage = postApi("runs/query", jo("latest", true, "limit", 200));
+        assertTrue(n(latestPage,"total",0) >= 2);
+        assertTrue(n(obj(latestPage,"counts"),"执行通过",0) >= 1);
+        assertTrue(n(obj(latestPage,"counts"),"存在差异",0) >= 1);
+        JsonArray reviewIds = new JsonArray();
+        reviewIds.add(s(diffCase,"id"));
+        postApi("cases/review", jo("ids", reviewIds, "decision", "确认不通过"));
+        String exportedSummary = new String(reportService.generateReport("json",
+                jo("ids", java.util.Arrays.asList(s(diffRun,"id")), "reportScope","selected",
+                        "includeDecision",true)), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(exportedSummary.contains("确认不通过"));
+        assertTrue(exportedSummary.contains("数据差异"));
+        assertFalse(exportedSummary.contains("\"values\""));
+        assertFalse(exportedSummary.contains("\"sql\""));
+        postApi("cases/review", jo("ids",reviewIds,"decision","恢复"));
+
         // 6. Batch execution tally: passCase -> passed=1, diffCase -> review=1
         JsonArray ids = new JsonArray();
         ids.add(s(passCase, "id"));

@@ -315,8 +315,8 @@
           <if test="keyword != null">AND LOCATE(LOWER(#{keyword}), LOWER(r.summary_json)) &gt; 0</if>
         </where>
     </sql>
-    <select id="reportCount" resultType="int">
-        SELECT COUNT(*) <include refid="reportFrom"/>
+    <select id="reportCounts" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT r.status, COUNT(*) AS seq <include refid="reportFrom"/> GROUP BY r.status
     </select>
     <select id="reportPage" resultType="com.dbmigration.tester.model.TestRunEntity">
         SELECT r.id, r.summary_json <include refid="reportFrom"/>

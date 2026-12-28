@@ -397,12 +397,12 @@ function RunsPage({
         {[true,false].map(v=><Button key={String(v)} variant={latest===v?'primary':'outline'}
           onClick={()=>{setLatest(v);setRunIds(new Set());setRunPage(0);onLoadRunsPage({latest:v,page:0});}}>
           {v?'最新结果':'全部历史'}</Button>)}
-        <small>共 {total} 条 · 以下统计仅限本页，人工结论取当前用例</small>
+        <small>共 {total} 条 · 按全部筛选结果统计，人工结论单列显示</small>
       </div>
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
-        {['自动通过','已确认通过','空结果一致','其他结果'].map((label,i)=>
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
+        {['执行通过','存在差异','执行失败','空结果一致','其他'].map(label=>
           <div key={label} className="bg-slate-50 rounded-xl p-4 border border-slate-200">{label}
-            <strong className="block text-xl">{pageRows.filter(x=>i===3?!['自动通过','已确认通过','空结果一致'].includes(x.acceptance):x.acceptance===label).length}</strong>
+            <strong className="block text-xl">{runsPageData?.counts?.[label] || 0}</strong>
           </div>)}
       </div>
       {review && <ModalDialog open title="修改用例状态" onClose={()=>setReview(null)}

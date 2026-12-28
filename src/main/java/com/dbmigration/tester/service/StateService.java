@@ -1894,7 +1894,16 @@ public class StateService {
     String batch = trimToNull(s(q, "batchId"));
     String keyword = trimToNull(s(q, "keyword"));
     boolean latest = b(q, "latest");
-    int total = testRunMapper.reportCount(batch, keyword, latest);
+    int total = 0;
+    Map<String,Integer> counts = new java.util.HashMap<>();
+    for (TestRunEntity stat : testRunMapper.reportCounts(batch,keyword,latest)) {
+      String status = stat.getStatus() == null ? "" : stat.getStatus();
+      int count = stat.getSeq().intValue();
+      String group = "空结果一致".equals(status) ? status : isPassRunStatus(status) ? "执行通过"
+          : status.contains("差异") ? "存在差异" : status.contains("失败") ? "执行失败" : "其他";
+      counts.put(group, counts.getOrDefault(group,0) + count);
+      total += count;
+    }
     JsonArray items = new JsonArray();
     Map<String, JsonObject> cache = new java.util.HashMap<String, JsonObject>();
     for (TestRunEntity row : testRunMapper.reportPage(batch, keyword, latest, offset, limit)) {
@@ -1902,7 +1911,9 @@ public class StateService {
       attachDecision(item, cache);
       items.add(item);
     }
-    return buildPage(total, offset, limit, items);
+    JsonObject result = buildPage(total,offset,limit,items);
+    result.add("counts",G_COMPACT.toJsonTree(counts));
+    return result;
   }
 
   public void attachDecision(JsonObject item, Map<String, JsonObject> cache) {
