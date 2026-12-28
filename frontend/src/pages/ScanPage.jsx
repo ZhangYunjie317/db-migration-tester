@@ -26,6 +26,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { address, draftsFor } from '../utils/apiDrafts';
 import { api } from '../api/client';
 import { copyTextSafe } from '../utils/clipboard';
 import { prettyJson } from '../utils/jsonExact';
@@ -699,7 +700,7 @@ function ScanPage({
   runAction,
   setNotice,
   onLaunch,
-  onImportCases,
+  onImportCases, existingApis, afterGenerate,
   onJobLogs,
   onJobStop,
   onJobResume,
@@ -707,6 +708,7 @@ function ScanPage({
   onJobResults,
   onNavigate,
 }) {
+  const [generateOpen,setGenerateOpen] = useState(false);
   const [localBranches, setLocalBranches] = useState(EMPTY_OBJ);
   const [localTab, setLocalTab] = useState('config');
   const [expandedRepos, setExpandedRepos] = useState(() => new Set());
@@ -2165,6 +2167,9 @@ function ScanPage({
                   variant="primary"
                   size="xs"
                   disabled={!selectedResults.length}
+                  onClick={() => setGenerateOpen(true)}
+                >生成接口用例</Button>
+                <Button variant="outline" size="xs" disabled={!selectedResults.length}
                   onClick={() => setImportOpen(true)}
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -3624,6 +3629,8 @@ function ScanPage({
       {/* ============================================================
           MODAL ①: 批量配置版本 / 跨分支对比弹窗
       ============================================================ */}
+      {generateOpen && <GenerateApis rows={selectedResults} existing={existingApis}
+        close={()=>setGenerateOpen(false)} afterGenerate={afterGenerate} onImport={onImportCases}/>}
       {batchOpen ? (
         <ModalDialog
           open={batchOpen}
@@ -4132,3 +4139,43 @@ function ScanPage({
 }
 
 export default React.memo(ScanPage);
+
+function GenerateApis({rows,existing,close,afterGenerate,onImport}) {
+  const [env,setEnv]=useState(['','','']);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [saved,setSaved]=useState([]);
+  const [omit,setOmit]=useState([]);
+  const drafts=draftsFor(rows,...env,[...(existing || []),...saved]);
+  const chosen=drafts.filter(x=>!omit.includes(x.name+x.path+x.body));
+  async function generate(){
+    setBusy(true);
+    try {
+      for(const base of env.slice(0,2)){
+        const url=new URL(base);
+        if(!['https:','http:'].includes(url.protocol)||url.username||url.password||url.search||url.hash) throw Error('请填写不带账号、查询串的 HTTP 服务地址');
+      }
+      if (new Set(rows.map(x=>x.service)).size>1) throw Error('请按微服务分开生成，避免地址误用');
+      await onImport(rows.filter(x=>chosen.some(c=>c.caseId===x.id)),{stayOnPage:true});
+      for(const item of chosen){
+        await api('save',{type:'apis',item,compact:true});
+        setSaved(prev=>[...prev,item]);
+      }
+      await afterGenerate();
+      close();
+    } catch(e){setError(e.message);} finally{setBusy(false);}
+  }
+  return <ModalDialog open title="生成双环境接口用例" size="lg" error={error} closable={!busy} onClose={close}
+    footer={<Button variant="primary" disabled={!chosen.length || !env[0] || !env[1]} loading={busy} onClick={generate}>导入关联 SQL 并保存 {chosen.length} 条</Button>}>
+    <p>仅保存草稿，不发送请求。重复接口保留首条 SQL 关联，路径占位符和业务参数请在测试前补全。</p>
+    <div className="grid md:grid-cols-3 gap-3 my-4">{['原系统地址','迁移后地址','服务前缀（可选）'].map((label,i)=>
+      <label key={label}>{label}<input className="w-full rounded-lg border p-2" disabled={busy} value={env[i]} onChange={e=>setEnv(env.map((v,k)=>k===i?e.target.value:v))}/></label>)}</div>
+    {!drafts.length && <p>无新增接口，请确认已开启深度扫描或接口已存在。</p>}
+    {drafts.map((x,i)=><div className="border-t py-3 break-all" key={i}>
+      <label><input type="checkbox" disabled={busy} checked={chosen.includes(x)} onChange={e=>{
+        const k=x.name+x.path+x.body;setOmit(e.target.checked?omit.filter(y=>y!==k):[...omit,k]);
+      }}/> {x.name}</label>
+      <div className="grid md:grid-cols-2 gap-3 font-mono text-xs"><div>{address(env[0],x.path)}</div><div>{address(env[1],x.path)}</div></div>
+    </div>)}
+  </ModalDialog>;
+}

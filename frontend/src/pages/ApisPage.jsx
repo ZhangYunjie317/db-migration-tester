@@ -1,3 +1,4 @@
+import { address } from '../utils/apiDrafts';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link2, Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
@@ -209,15 +210,7 @@ function ApisPage({
       </Collapsible>
 
       <div className="table-wrap">
-        <table className="table-fixed w-full min-w-[900px]">
-          <colgroup>
-            <col style={{ width: '4%' }} />
-            <col style={{ width: '19%' }} />
-            <col style={{ width: '7%' }} />
-            <col style={{ width: '21%' }} />
-            <col style={{ width: '20%' }} />
-            <col style={{ width: '29%' }} />
-          </colgroup>
+        <table className="w-full min-w-[960px]">
           <thead>
             <tr>
               <th>
@@ -236,7 +229,7 @@ function ApisPage({
               </th>
               <th>名称</th>
               <th>方法</th>
-              <th>路径</th>
+              <th>原系统 URL</th><th>迁移后 URL</th>
               <th>关联 SQL</th>
               <th>操作</th>
             </tr>
@@ -272,7 +265,7 @@ function ApisPage({
                       className="mon-mono break-all text-xs"
                       title={x.path || undefined}
                     >
-                      {x.path || '—'}
+                      {address(oracleBase || x.oracleBase,x.path)}</td><td className="break-all text-xs text-teal-800">{address(gaussBase || x.gaussBase,x.path)}
                     </td>
                     <td
                       className="break-words text-xs"
@@ -327,7 +320,7 @@ function ApisPage({
               })
             ) : (
               <tr>
-                <td colSpan={6} className="muted">
+                <td colSpan={7} className="muted">
                   暂无记录
                 </td>
               </tr>

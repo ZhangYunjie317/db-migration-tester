@@ -1778,7 +1778,7 @@ function AppContent() {
                   runAction={runAction}
                   setNotice={setNotice}
                   onLaunch={handleLaunchTask}
-                  onImportCases={handleImportCases}
+                  onImportCases={handleImportCases} existingApis={state.apis} afterGenerate={refresh}
                   onJobLogs={handleJobLogs}
                   onJobStop={handleJobStop}
                   onJobResume={handleJobResume}

@@ -1,3 +1,4 @@
+import { address } from '../utils/apiDrafts';
 import React, { useMemo, useState } from 'react';
 import { Play, Save } from 'lucide-react';
 import { api } from '../api/client';
@@ -221,6 +222,10 @@ export function ApiEditorForm({
         </FormField>
       </div>
 
+      <div className="grid md:grid-cols-2 gap-3 text-xs break-all">
+        <div className="bg-blue-50 rounded-lg p-3">原系统 · {method}<div>{address(oracleBase,path)}</div></div>
+        <div className="bg-teal-50 rounded-lg p-3">迁移后 · {method}<div>{address(gaussBase,path)}</div></div>
+      </div>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
         <CodeTextarea
           id="ahead"
