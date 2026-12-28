@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased（128k MCP 深度优化）
+## 0.10.0
+
+- SQL 批量清单展示最近执行及复核结论，参数表格支持与 JSON 双向编辑。
+- 增加微服务双环境配置、从扫描结果生成接口草稿及双端 URL 预览。
+- 报告增加最新结果、历史视图、跨页统计和复核入口，统一导出弹窗与内容选项。
+
+### 128k MCP 深度优化
 
 - **Streamable HTTP 协议合规与 JetBrains IDEA 插件原生适配**：
   - 完善 MCP 版本协商（`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）、`OPTIONS` CORS 预检、浏览器 `Origin` 简单请求 `Content-Type` CSRF 拦截（不伤 IDEA/CLI）、`Mcp-Session-Id` 会话追踪、`notifications/cancelled` / `DELETE /mcp` 实时取消在途任务、长耗时工具按需 SSE 心跳保活，以及 `GlobalExceptionHandler` `/mcp` 标准 JSON-RPC 2.0 错误兜底；

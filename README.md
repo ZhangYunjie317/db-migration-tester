@@ -7,7 +7,7 @@
 
 ---
 
-## 核心特性与功能模块（V0.9.0）
+## 核心特性与功能模块（V0.10.0）
 
 平台内置 React 18 单页应用，涵盖 **11 个完整业务模块**：
 
@@ -80,7 +80,7 @@ mvn clean package
 ```
 
 打包完成后，`target/` 目录会自动产出完整部署包：
-- `target/db-migration-tester-0.9.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
+- `target/db-migration-tester-0.10.0.jar` — 单可执行 Fat JAR（含前端静态资源 + 内置驱动 + 内置中文字体）
 - `target/start.bat` / `target/stop.bat` — Windows 一键双击启停脚本
 - `target/start.sh` / `target/stop.sh` — Linux / macOS 一键启停脚本
 
@@ -92,7 +92,7 @@ mvn clean package
 
 ### 方式一：一键脚本启停（推荐）
 
-将 `target/` 目录下的 `db-migration-tester-0.9.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
+将 `target/` 目录下的 `db-migration-tester-0.10.0.jar` 与对应平台的启停脚本放在同一目录即可使用：
 
 - **Windows 本地使用**：
   - 双击 `start.bat`：后台启动服务、等待端口就绪并自动打开浏览器访问 `http://127.0.0.1:8080`；
@@ -116,10 +116,10 @@ mvn clean package
 
 ```bash
 # 直接启动（默认 0.0.0.0:8080）
-java -jar target/db-migration-tester-0.9.0.jar --port=8080 --data=/data/migration-data
+java -jar target/db-migration-tester-0.10.0.jar --port=8080 --data=/data/migration-data
 
 # 仅限本机访问（可选）
-java -jar target/db-migration-tester-0.9.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
+java -jar target/db-migration-tester-0.10.0.jar --port=8080 --bind=127.0.0.1 --data=/data/migration-data
 ```
 
 ### 常用启动参数与配置项
@@ -136,6 +136,15 @@ java -jar target/db-migration-tester-0.9.0.jar --port=8080 --bind=127.0.0.1 --da
 | `--migration.pdf-font=<字体路径>` | 内置 `NotoSansSC-Regular.ttf` | 自定义 PDF 报告字体文件路径 |
 
 ---
+
+## V0.10.0 测试与验收
+
+- SQL 测试清单分别展示参数状态、最近一次主执行和人工结论。点击结果查看技术记录，点击详情打开下方编辑区。修改状态可单条操作或跨页勾选后批量处理。修改 SQL、参数或数据源后应重新执行，既有执行记录保留。
+- 参数配置左侧表格与右侧 JSON 同步。前导零值选文本，数组及对象选 JSON。表格出现错误时先修正再保存。
+- 在项目与微服务的编辑弹窗展开「接口测试地址与服务前缀」，配置两个 HTTP 地址及可选路径。深度扫描后按微服务勾选 SQL，点「生成接口用例」预览并选择接口，确认后导入相关 SQL 并保存草稿，重复接口保留首条关联。不会自动发送请求。请核对推断的方法、路径占位符、请求头和业务参数后再在测试库环境执行。
+- 结果与报告默认按用例取最新主执行（选定批次后在批次内取最新），复测记录可到全部历史查看。统计覆盖当前筛选的全部记录，按实际执行状态分类。人工验收按当前用例展示，不改变历史执行事实。报告页批量修改限本页勾选的 SQL 用例。
+- 「导出报告」可选勾选记录、当前筛选、选定批次或全部历史，以及 Excel、HTML、PDF、JSON。默认不附 SQL 与绑定值，开启完整记录会包含业务数据，请仅在获授权的环境内保管。
+- 首次启动自动给 H2 的 repos 增加可空 api_env 列。升级前请停止旧版并备份数据目录。
 
 ## V0.9.0 用例处理流程
 
@@ -349,8 +358,8 @@ cd frontend && npm run dev
 
 ## 仓库结构
 
-- `pom.xml`、`src/` — V0.9.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
-- `frontend/` — V0.9.0 React 18 + Vite 5 前端源码（11 个业务模块，支持按需懒加载分包）
+- `pom.xml`、`src/` — V0.10.0 Spring Boot + MyBatis 后端源码、H2 Schema、MyBatis XML、内置字体与 JUnit 5 测试
+- `frontend/` — V0.10.0 React 18 + Vite 5 前端源码（11 个业务模块，支持按需懒加载分包）
 - `scripts/` — Windows (`start.bat`/`stop.bat`) 与 Linux (`start.sh`/`stop.sh`) 启停脚本
 - `AI_DEV_GUIDE.md` — **AI 与团队开发交付规范**（拉取后可直接提供给 AI 上手开发）
 - `CHANGELOG.md` — 版本变更记录

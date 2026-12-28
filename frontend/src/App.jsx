@@ -133,7 +133,7 @@ const CASES_PAGE_SIZE = 50;
 const RUNS_PAGE_SIZE = 25;
 
 const EMPTY_META = {
-  version: '0.9.0',
+  version: '0.10.0',
   drivers: [],
   sources: [],
   repos: [],
@@ -1598,7 +1598,7 @@ function AppContent() {
           <span className="logo">↔</span>
           <div>
             迁移测试平台
-            <small>v0.9.0 · 迁移回归</small>
+            <small>v0.10.0 · 迁移回归</small>
           </div>
         </div>
         <nav id="nav">
