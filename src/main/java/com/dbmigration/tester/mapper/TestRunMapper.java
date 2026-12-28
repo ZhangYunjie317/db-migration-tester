@@ -12,6 +12,11 @@ public interface TestRunMapper {
 
   List<TestRunEntity> findAllSummaries();
 
+  List<TestRunEntity> reportPage(@Param("batchId") String batchId, @Param("keyword") String keyword,
+      @Param("latest") boolean latest, @Param("offset") int offset, @Param("limit") int limit);
+  int reportCount(@Param("batchId") String batchId, @Param("keyword") String keyword,
+      @Param("latest") boolean latest);
+
   List<TestRunEntity> findAllFull();
 
   TestRunEntity findById(@Param("id") String id);

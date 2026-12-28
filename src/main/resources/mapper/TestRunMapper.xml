@@ -298,4 +298,28 @@
         </foreach>
     </delete>
 
+    <sql id="reportFrom">
+        FROM test_runs r
+        <if test="latest">
+          INNER JOIN (
+            SELECT MAX(seq) AS last_seq FROM test_runs
+            WHERE (summary_json NOT LIKE '%"retryOf"%' OR summary_json LIKE '%"retryOf":null%'
+              OR summary_json LIKE '%"retryOf":""%' OR summary_json LIKE '%"retryOf": ""%'
+              OR summary_json LIKE '%"retryOf": null%')
+            <if test="batchId != null">AND batch_id = #{batchId}</if>
+            GROUP BY COALESCE(NULLIF(case_id, ''), id)
+          ) m ON r.seq = m.last_seq
+        </if>
+        <where>
+          <if test="batchId != null">AND r.batch_id = #{batchId}</if>
+          <if test="keyword != null">AND LOCATE(LOWER(#{keyword}), LOWER(r.summary_json)) &gt; 0</if>
+        </where>
+    </sql>
+    <select id="reportCount" resultType="int">
+        SELECT COUNT(*) <include refid="reportFrom"/>
+    </select>
+    <select id="reportPage" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT r.id, r.summary_json <include refid="reportFrom"/>
+        ORDER BY r.seq DESC LIMIT #{limit} OFFSET #{offset}
+    </select>
 </mapper>

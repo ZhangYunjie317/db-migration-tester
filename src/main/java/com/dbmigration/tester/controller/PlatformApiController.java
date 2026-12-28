@@ -287,6 +287,7 @@ public class PlatformApiController {
         JsonObject q = parseBody(request);
         int offset = Math.max(0, n(q, "offset", 0));
         int limit = Math.max(1, Math.min(200, n(q, "limit", 25)));
+        if (q.has("latest")) return json(stateService.reportPage(q, offset, limit));
         return json(
                 stateService.queryRuns(
                         s(q, "caseId"), s(q, "batchId"), s(q, "keyword"), offset, limit));

@@ -217,6 +217,7 @@ function AppContent() {
   });
   const [runsLoading, setRunsLoading] = useState(false);
   const [runFilter, setRunFilter] = useState('');
+  const [latest,setLatest] = useState(true);
   const [runSearch, setRunSearch] = useState('');
   const [runPage, setRunPage] = useState(0);
   const [runIds, setRunIds] = useState(() => new Set());
@@ -261,7 +262,7 @@ function AppContent() {
     page: casePage,
   };
   runQueryRef.current = {
-    batchId: runFilter,
+    latest, batchId: runFilter,
     keyword: runSearch,
     page: runPage,
   };
@@ -454,6 +455,7 @@ function AppContent() {
     setRunsLoading(true);
     try {
       const res = await api('runs/query', {
+        latest: opts.latest ?? runQueryRef.current.latest ?? true,
         batchId: q.batchId || '',
         keyword: q.keyword || '',
         offset: Math.max(0, q.page) * RUNS_PAGE_SIZE,
@@ -1883,6 +1885,7 @@ function AppContent() {
                   runsLoading={runsLoading}
                   batches={state.batches}
                   caseOptions={state.caseOptions}
+                  latest={latest} setLatest={setLatest}
                   runFilter={runFilter}
                   setRunFilter={setRunFilter}
                   runSearch={runSearch}

@@ -12,6 +12,7 @@ import {
 import { api } from '../api/client';
 import { formatCell } from '../utils/jsonExact';
 import { joinMetaParts } from '../utils/uiHelpers';
+import ModalDialog from '../components/ModalDialog';
 import Badge from '../components/Badge';
 import {
   Button,
@@ -163,7 +164,7 @@ const RUNS_PAGE_SIZE = 25;
 const MAX_SELECT_ALL_RUNS = 200;
 
 function RunsPage({
-  runsPageData,
+  latest, setLatest, runsPageData,
   runsLoading,
   batches,
   caseOptions,
@@ -187,6 +188,7 @@ function RunsPage({
   openModal,
   closeModal,
 }) {
+  const [review,setReview]=useState(null);
   const [searchInput, setSearchInput] = useState(runSearch);
   const [includeRaw, setIncludeRaw] = useState(true);
 
@@ -245,6 +247,7 @@ function RunsPage({
         return;
       }
       const res = await api('runs/query', {
+        latest,
         batchId: runFilter || '',
         keyword: runSearch || '',
         offset: 0,
@@ -376,7 +379,30 @@ function RunsPage({
 
   return (
     <div className="card">
-      <h2>执行记录</h2>
+      <div className="flex flex-wrap gap-3 items-center mb-4">
+        <h2>验收总览</h2>
+        {[true,false].map(v=><Button key={String(v)} variant={latest===v?'primary':'outline'}
+          onClick={()=>{setLatest(v);setRunIds(new Set());setRunPage(0);onLoadRunsPage({latest:v,page:0});}}>
+          {v?'最新结果':'全部历史'}</Button>)}
+        <small>共 {total} 条 · 以下统计仅限本页，人工结论取当前用例</small>
+      </div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+        {['自动通过','已确认通过','空结果一致','其他结果'].map((label,i)=>
+          <div key={label} className="bg-slate-50 rounded-xl p-4 border border-slate-200">{label}
+            <strong className="block text-xl">{pageRows.filter(x=>i===3?!['自动通过','已确认通过','空结果一致'].includes(x.acceptance):x.acceptance===label).length}</strong>
+          </div>)}
+      </div>
+      {review && <ModalDialog open title="修改用例状态" onClose={()=>setReview(null)}
+        footer={<Button loading={busyKey==='review'} onClick={()=>runAction('review', async()=>{
+          await api('cases/review',review); setReview(null); await onRefresh();
+        })}>保存结论</Button>}>
+        <p>更新 {review.ids.length} 条用例的当前结论，保留原始执行结果。</p>
+        <select className="p-2 border rounded my-3" aria-label="人工结论" value={review.decision}
+          onChange={e=>setReview({...review,decision:e.target.value})}>
+          {['已确认通过','确认不通过','待人工复核','待 DevAgent 检查','业务未使用','原 SQL 异常','已忽略','恢复'].map(x=><option key={x}>{x}</option>)}
+        </select>
+        <Textarea placeholder="处理备注" value={review.note} onChange={e=>setReview({...review,note:e.target.value})}/>
+      </ModalDialog>}
       <div className="toolbar">
         <Select
           id="runBatch"
@@ -533,7 +559,7 @@ function RunsPage({
               <th>时间 / 用例</th>
               <th>源库</th>
               <th>目标库</th>
-              <th>执行结果</th>
+              <th>执行结果 / 当前验收</th>
               <th>数据对比 / 错误摘要</th>
               <th>操作</th>
             </tr>
@@ -573,13 +599,14 @@ function RunsPage({
                   </td>
                   <td>
                     <Badge text={x.status} />
+                    <div className="text-xs mt-1" title={x.reviewNote}>{x.acceptance}</div>
                     {x.retryId ? <small>另有复测</small> : null}
                   </td>
                   <td className="break-words text-xs">
                     {x.brief || x.difference || '—'}
                   </td>
                   <td className="cell-actions">
-                    <div className="flex items-center flex-nowrap gap-1">
+                    <div className="flex items-center flex-wrap gap-1">
                       <Button
                         size="xs"
                         variant="outline"
@@ -588,6 +615,8 @@ function RunsPage({
                       >
                         详情
                       </Button>
+                      {caseIds.has(x.caseId) && x.type!=='HTTP' && <Button size="xs"
+                        onClick={()=>setReview({ids:[x.caseId],decision:x.review || '待人工复核',note:x.reviewNote || ''})}>修改状态</Button>}
                       {caseIds.has(x.caseId) ? (
                         <Button
                           size="xs"

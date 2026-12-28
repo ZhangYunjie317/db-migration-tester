@@ -1873,6 +1873,43 @@ public class StateService {
     return existing;
   }
 
+  public JsonObject reportPage(JsonObject q, int offset, int limit) {
+    String batch = trimToNull(s(q, "batchId"));
+    String keyword = trimToNull(s(q, "keyword"));
+    boolean latest = b(q, "latest");
+    int total = testRunMapper.reportCount(batch, keyword, latest);
+    JsonArray items = new JsonArray();
+    Map<String, JsonObject> cache = new java.util.HashMap<String, JsonObject>();
+    for (TestRunEntity row : testRunMapper.reportPage(batch, keyword, latest, offset, limit)) {
+      JsonObject item = parse(row.getSummaryJson());
+      attachDecision(item, cache);
+      items.add(item);
+    }
+    return buildPage(total, offset, limit, items);
+  }
+
+  public void attachDecision(JsonObject item, Map<String, JsonObject> cache) {
+    String cid = s(item, "caseId");
+    String review = "";
+    if (!cid.isEmpty() && !"HTTP".equals(s(item, "type"))) {
+      if (!cache.containsKey(cid)) {
+        TestCaseEntity current = testCaseMapper.findById(cid);
+        cache.put(cid, current == null ? jo() : parse(current.getPayloadJson()));
+      }
+      JsonObject c = cache.get(cid);
+      review = s(c, "review");
+      item.addProperty("review", review);
+      item.addProperty("reviewNote", s(c, "reviewNote"));
+      if (s(c, "contentChangedAt").compareTo(s(item, "time")) > 0) {
+        item.addProperty("acceptance", "待重测");
+        return;
+      }
+    }
+    String st = s(item, "status");
+    item.addProperty("acceptance", !review.isEmpty() ? review :
+        "空结果一致".equals(st) ? "空结果一致" : isPassRunStatus(st) ? "自动通过" : "待处理");
+  }
+
   public JsonObject queryRuns(
       String caseId, String batchId, String keyword, int offset, int limit) {
     String cleanCaseId = trimToNull(caseId);
