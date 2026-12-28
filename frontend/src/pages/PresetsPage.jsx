@@ -13,6 +13,7 @@ export default function PresetsPage({
   onDelete,
 }) {
   const [scope, setScope] = useState('');
+  const [rowError, setRowError] = useState("");
   const [defaultsText, setDefaultsText] = useState('{}');
   const prevPresetsRef = useRef(presets || []);
 
@@ -70,11 +71,13 @@ export default function PresetsPage({
   const handleScopeChange = (nextScope) => {
     setScope(nextScope);
     const existing = (presets || []).find((x) => x.scope === nextScope);
+    setRowError("");
     setDefaultsText(prettyJson(existing?.params || {}));
   };
 
   const handleEditPreset = (preset) => {
     setScope(preset.scope);
+    setRowError("");
     setDefaultsText(prettyJson(preset.params || {}));
   };
 
@@ -83,6 +86,7 @@ export default function PresetsPage({
       if (!scope) {
         throw new Error('选择范围');
       }
+      if (rowError) throw new Error(rowError);
       let params;
       try {
         params = parseExact(defaultsText);
@@ -122,6 +126,8 @@ export default function PresetsPage({
             />
           </FormField>
 
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <ParamGrid key={scope} text={defaultsText} change={setDefaultsText} error={rowError} setError={setRowError}/>
           <CodeTextarea
             id="defaults"
             label="参数 JSON"
@@ -132,6 +138,7 @@ export default function PresetsPage({
             placeholder='{"tenantId": "1001", "status": 1}'
           />
 
+          </div>
           <div>
             <Button
               variant="primary"
@@ -209,4 +216,56 @@ export default function PresetsPage({
       </div>
     </>
   );
+}
+
+function ParamGrid({text, change, error, setError}) {
+  const [local,setLocal] = useState(null);
+  const rows = useMemo(() => {
+    if(local?.text === text) return local.rows;
+    try {
+      const obj = parseExact(text);
+      if (!isPlainJsonObject(obj)) return null;
+      return Object.entries(obj).map(([key,v]) => ({
+        key, type: typeof v === 'string' ? '文本' : 'JSON',
+        value: typeof v === 'string' ? v : prettyJson(v),
+      }));
+    } catch { return null; }
+  },[text,local]);
+  useEffect(() => { if (text !== local?.text) setError(''); },[text,local,setError]);
+  if (!rows) return <p role="alert">请先修正右侧 JSON，顶层必须为对象。</p>;
+  function update(next) {
+    try {
+      const entries = next.map(({key,type,value}) => {
+        if(!key.trim()) throw Error('请填写参数名');
+        if(next.filter(x=>x.key===key).length>1) throw Error('参数名重复');
+        if(type==='日期' && !value) throw Error('请选择日期');
+        if(type==='数值' && !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?$/.test(value)) throw Error('请填写有效数值');
+        return [key, ['文本','日期'].includes(type) ? value : parseExact(value)];
+      });
+      const result=prettyJson(Object.fromEntries(entries));
+      setLocal({rows:next,text:result});
+      change(result);
+      setError('');
+    } catch(e) {
+      setLocal({rows:next,text});
+      setError(e instanceof SyntaxError ? '请填写合法 JSON 值' : e.message);
+    }
+  }
+  return <div className="space-y-3 min-w-0">
+    <div className="flex justify-between items-center"><strong>参数表格</strong>
+      <Button size="sm" onClick={()=>update([...rows,{key:'',type:'文本',value:''}])}>＋ 添加参数</Button></div>
+    {rows.map((row,i)=>{
+      const patch = value => update(rows.map((x,k)=>k===i?{...x,...value}:x));
+      return <div key={i} className="flex gap-2 flex-wrap items-center">
+        <input className="border rounded-lg p-2 min-w-0 flex-1" aria-label="参数名" placeholder="参数名" value={row.key} onChange={e=>patch({key:e.target.value})}/>
+        <select className="border rounded-lg p-2" aria-label="类型" value={row.type} onChange={e=>patch({type:e.target.value})}>
+          {['文本','数值','日期','JSON'].map(t=><option key={t}>{t}</option>)}
+        </select>
+        <input aria-label="参数值" className="border rounded-lg p-2 min-w-0 flex-1" type={row.type==='日期'?'date':'text'} value={row.value} onChange={e=>patch({value:e.target.value})}/>
+        <Button size="xs" onClick={()=>update(rows.filter((_,k)=>i!==k))}>删除</Button>
+      </div>;
+    })}
+    {error && <p className="text-red-700" role="alert">{error}，修正后同步 JSON。</p>}
+    <small>机构代码等前导零值选文本，数组和对象选 JSON。日期按字符串保存。</small>
+  </div>;
 }
