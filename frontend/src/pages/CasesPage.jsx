@@ -32,7 +32,8 @@ const CASE_FILTER_OPTIONS = [
   { value: 'fail', label: '失败或待确认', dotColor: '#dc2626' },
   { value: 'pending', label: '参数待验证', dotColor: '#2563eb' },
   { value: 'ai', label: '待 DevAgent 处理', dotColor: '#7c3aed' },
-  ...['已确认通过', '已忽略', '原 SQL 异常', '业务未使用'].map((v) => ({
+  ...['执行通过','测试通过','数据差异','空结果一致','未执行','原 SQL 执行失败','迁移后 SQL 执行失败','结构待确认'].map(v => ({value:'run-'+v,label:v,group:'最近执行'})),
+  ...['待人工复核','确认不通过','已确认通过', '已忽略', '原 SQL 异常', '业务未使用'].map((v) => ({
     value: `review-${v}`,
     label: v,
     group: '人工处理状态',
@@ -43,7 +44,7 @@ const CASE_FILTER_OPTIONS = [
 
 const REVIEW_ACTION_OPTIONS = [
   '待 DevAgent 检查',
-  '已确认通过',
+  '已确认通过', '确认不通过', '待人工复核',
   '已忽略',
   '原 SQL 异常',
   '业务未使用',
@@ -535,7 +536,7 @@ function CasesPage({
               aria-label="处理用例"
               value=""
               disabled={Boolean(busyKey) || (!selectedCount && !selectedId)}
-              placeholder={selectedCount ? '处理勾选项' : '处理当前用例'}
+              placeholder={selectedCount ? '批量修改状态' : '修改当前状态'}
               className="w-[140px]"
               options={REVIEW_ACTION_OPTIONS}
               onChange={(decision) => {
@@ -630,113 +631,40 @@ function CasesPage({
         </div>
       </div>
 
-      <div className="workbench">
-        <section className="card collection">
-          {pageGroups.length ? (
-            pageGroups.map((g, gIdx) => (
-              <details
-                className="group"
-                open
-                key={`${g[0].group || g[0].id}-${g[0].after || ''}-${gIdx}`}
-              >
-                <summary className="list-none [&::-webkit-details-marker]:hidden select-none">
-                  <div className="flex items-start gap-1.5 min-w-0">
-                    <ChevronRight className="h-3.5 w-3.5 mt-0.5 shrink-0 text-[#52687c] transition-transform duration-150 group-open:rotate-90" />
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className="font-mono text-[12.5px] font-semibold text-[#1d4663] leading-snug truncate"
-                        title={g[0].name}
-                      >
-                        {g[0].name}
-                      </div>
-                      <small className="mt-0.5">
-                        {g[0].service || '手动'} · {g.length} 条
-                        {g[0].after ? ` · ${g[0].after.slice(0, 7)}` : ''}
-                      </small>
-                    </div>
-                  </div>
-                </summary>
-                {g.map((x, idx) => {
-                  const lr = x.lastRun || latestRunMap?.get(x.id) || null;
-                  const isActive = x.id === selectedId;
-                  const hasUnsaved = Boolean(drafts?.has(x.id));
-                  const hasMetaRow = Boolean(
-                    casesPageData.changed?.includes(x.id) || x.review || lr,
-                  );
-                  return (
-                    <div
-                      key={x.id}
-                      className={`leaf flex flex-col gap-1${isActive ? ' active' : ''}`}
-                    >
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <Checkbox
-                          aria-label="选择记录"
-                          checked={selectedIds.has(x.id)}
-                          onCheckedChange={(on) => {
-                            setSelectedIds((prev) => {
-                              const next = new Set(prev);
-                              if (on) next.add(x.id);
-                              else next.delete(x.id);
-                              return next;
-                            });
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className={`ui-btn shrink-0 whitespace-nowrap text-left px-1.5 py-0.5 rounded-[5px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors ${
-                            isActive
-                              ? 'font-semibold text-[#0c5e58]'
-                              : 'font-medium text-[#1e3a4f] hover:text-[#0f766e]'
-                          }`}
-                          onClick={() => setSelectedId(x.id)}
-                        >
-                          用例 {idx + 1}
-                          {hasUnsaved ? (
-                            <span
-                              className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-[#d97706] align-middle"
-                              title="有未保存修改"
-                            />
-                          ) : null}
-                        </button>
-                        <div className="ml-auto flex items-center gap-1 shrink-0">
-                          <Badge text={x.status || '待确认'} />
-                        </div>
-                      </div>
-                      {hasMetaRow ? (
-                        <div className="flex flex-wrap items-center gap-1 pl-6 min-w-0">
-                          {casesPageData.changed?.includes(x.id) ? (
-                            <mark className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff4d8] text-[#9a5b00]">
-                              已更新{drafts.has(x.id) ? ' · 保留本地编辑' : ''}
-                            </mark>
-                          ) : null}
-                          {x.review ? (
-                            <span title={x.reviewNote}>
-                              <Badge text={x.review} />
-                            </span>
-                          ) : null}
-                          {lr ? (
-                            <small className="m-0 text-[11px] text-[#52687c] whitespace-nowrap">
-                              最近执行 · {lr.status}
-                            </small>
-                          ) : null}
-                          {lr?.retryId ? (
-                            <small className="m-0 text-[11px] text-[#52687c] whitespace-nowrap">
-                              另有复测
-                            </small>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </details>
-            ))
-          ) : (
-            <div className="py-8 text-center text-xs text-[#647b8f]">
-              {casesLoading ? '加载中…' : '暂无匹配的用例'}
-            </div>
-          )}
-
+      <div className="space-y-4">
+        <section className="card">
+          <div className="table-wrap">
+            <table className="min-w-[880px]">
+              <thead><tr>{['选择','用例 / 服务','参数','最近执行','人工结论','操作'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+              <tbody>{pageCases.map(x => {
+                const lr = x.lastRun || latestRunMap?.get(x.id);
+                const open = () => {
+                  setSelectedId(x.id);
+                  requestAnimationFrame(() => document.getElementById('editor')?.scrollIntoView({block:'start'}));
+                };
+                return <tr key={x.id} className={x.id === selectedId ? 'bg-blue-50' : ''}>
+                  <td><Checkbox aria-label={'选择 '+x.name} checked={selectedIds.has(x.id)}
+                    onCheckedChange={v => setSelectedIds(prev => {
+                      const next = new Set(prev);
+                      if(v) next.add(x.id); else next.delete(x.id);
+                      return next;
+                    })}/></td>
+                  <td className="max-w-[320px] break-all"><button className="text-left font-medium text-blue-800" onClick={open}>{x.name}</button>
+                    <div className="text-xs text-slate-500">{x.service} · 分支 {x.variant || 1}
+                    {drafts.has(x.id) && ' · 未保存'} {casesPageData.changed?.includes(x.id) && ' · 已更新'}</div></td>
+                  <td><Badge text={x.status || '待确认'}/></td>
+                  <td>{lr ? <button className="text-left" onClick={()=>onOpenRun(lr.id)}><Badge text={lr.status}/>
+                    <div className="text-xs text-slate-500">{lr.time}</div>
+                    {lr.retryId && <small>另有复测</small>}
+                    {x.contentChangedAt > lr.time && <small>用例已修改，待重测</small>}</button> : '未执行'}</td>
+                  <td title={x.reviewNote}>{x.review || '—'}</td>
+                  <td><Button size="xs" onClick={open}>详情</Button>
+                    <Button size="xs" disabled={!!busyKey} onClick={()=>review([x.id],x.review || '待人工复核')}>修改状态</Button></td>
+                </tr>;
+              })}</tbody>
+            </table>
+            {!pageCases.length && <p>{casesLoading ? '加载中…' : '暂无匹配用例'}</p>}
+          </div>
           <div className="row pager pt-2.5 mt-3 border-t border-[#e8eff4]">
             <Button
               variant="outline"
@@ -863,7 +791,8 @@ function CasesPage({
           <div className="space-y-3.5">
             <div className="flex items-center gap-2 text-xs text-[#4b6478]">
               <span>目标处理状态：</span>
-              <Badge text={reviewModal.decision} />
+              <Select value={reviewModal.decision} options={REVIEW_ACTION_OPTIONS}
+                onChange={decision => setReviewModal(prev => ({...prev, decision}))} />
             </div>
             <FormField label="处理备注（可选）" htmlFor="reviewNoteInput">
               <Textarea

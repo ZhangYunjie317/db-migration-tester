@@ -477,6 +477,7 @@ public class StateService {
               "用例已被其他操作修改，请刷新后重试");
         }
         String ts = now();
+        trackContent(getItem("cases", existingId), o, ts);
         o.addProperty("id", existingId);
         o.addProperty("updatedAt", ts);
         TestCaseEntity entity =
@@ -1324,7 +1325,7 @@ public class StateService {
   public JsonObject reviewCases(JsonArray ids, String decision, String note, boolean ai) {
     require(ids.size() > 0 && ids.size() <= 1000, "请选择 1 至 1000 条用例");
     require(java.util.Arrays.asList("待 DevAgent 检查", "已忽略", "原 SQL 异常", "业务未使用", "恢复").contains(decision)
-        || (!ai && "已确认通过".equals(decision)), "不支持此处理状态");
+        || (!ai && java.util.Arrays.asList("已确认通过", "确认不通过", "待人工复核").contains(decision)), "不支持此处理状态");
     require(note.length() <= 500, "备注最多 500 字");
     for (JsonElement id : ids) {
       JsonObject previous = getItem("cases", id.getAsString());
@@ -1349,6 +1350,17 @@ public class StateService {
     return java.util.Arrays.asList("已忽略", "原 SQL 异常", "业务未使用", "已确认通过").contains(s(c, "review"));
   }
 
+  private static void trackContent(JsonObject previous, JsonObject next, String ts) {
+    for (String field : new String[]{"params", "oldScript", "newScript", "source", "target"}) {
+      if (!java.util.Objects.equals(previous.get(field), next.get(field))) {
+        next.addProperty("contentChangedAt", ts);
+        next.remove("review");
+        next.remove("reviewNote");
+        return;
+      }
+    }
+  }
+
   @Transactional
   public void updateCaseParams(JsonObject previous, JsonObject updated) {
     String cid = s(previous, "id");
@@ -1356,6 +1368,7 @@ public class StateService {
     String ts = now();
     JsonObject next = updated == null ? null : updated.deepCopy();
     if (next != null) {
+      trackContent(previous, next, ts);
       next.addProperty("updatedAt", ts);
     }
     require(
@@ -1501,7 +1514,7 @@ public class StateService {
       return buildPage(total, safeOffset, safeLimit, items);
     }
 
-    if ("fail".equals(cleanFilter) || "delta".equals(cleanFilter)) {
+    if ("fail".equals(cleanFilter) || "delta".equals(cleanFilter) || (cleanFilter != null && cleanFilter.startsWith("run-"))) {
       List<TestCaseEntity> candidates =
           testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, pending);
       if (candidates.isEmpty()) {
@@ -1516,8 +1529,8 @@ public class StateService {
       boolean onlyDelta = "delta".equals(cleanFilter);
       for (TestCaseEntity row : candidates) {
         JsonObject lastRun = latestRuns.get(row.getId());
-        boolean hit =
-            onlyDelta
+        boolean hit = cleanFilter.startsWith("run-")
+            ? cleanFilter.substring(4).equals(lastRun == null ? "未执行" : s(lastRun, "status")) : onlyDelta
                 ? (lastRun != null && s(lastRun, "difference").contains("差异"))
                 : isFailOrPendingRun(lastRun);
         if (hit) {
