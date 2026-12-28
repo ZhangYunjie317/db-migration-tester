@@ -9,6 +9,9 @@ public class RepoEntity {
   private String sourceId;
   private String targetId;
   private String createdAt;
+  private String apiEnv;
+  public String getApiEnv() { return apiEnv; }
+  public void setApiEnv(String apiEnv) { this.apiEnv = apiEnv; }
 
   public RepoEntity() {}
 

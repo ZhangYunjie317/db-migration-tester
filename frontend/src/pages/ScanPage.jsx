@@ -3629,7 +3629,7 @@ function ScanPage({
       {/* ============================================================
           MODAL ①: 批量配置版本 / 跨分支对比弹窗
       ============================================================ */}
-      {generateOpen && <GenerateApis rows={selectedResults} existing={existingApis}
+      {generateOpen && <GenerateApis repos={repos} rows={selectedResults} existing={existingApis}
         close={()=>setGenerateOpen(false)} afterGenerate={afterGenerate} onImport={onImportCases}/>}
       {batchOpen ? (
         <ModalDialog
@@ -4140,8 +4140,11 @@ function ScanPage({
 
 export default React.memo(ScanPage);
 
-function GenerateApis({rows,existing,close,afterGenerate,onImport}) {
-  const [env,setEnv]=useState(['','','']);
+function GenerateApis({repos,rows,existing,close,afterGenerate,onImport}) {
+  const [env,setEnv]=useState(()=>{
+    const config = repos.find(r=>r.path===rows[0]?.repo && r.name===rows[0]?.service)?.apiEnv;
+    return [config?.oracleBase || '',config?.gaussBase || '',config?.prefix || ''];
+  });
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const [saved,setSaved]=useState([]);
@@ -4155,7 +4158,7 @@ function GenerateApis({rows,existing,close,afterGenerate,onImport}) {
         const url=new URL(base);
         if(!['https:','http:'].includes(url.protocol)||url.username||url.password||url.search||url.hash) throw Error('请填写不带账号、查询串的 HTTP 服务地址');
       }
-      if (new Set(rows.map(x=>x.service)).size>1) throw Error('请按微服务分开生成，避免地址误用');
+      if (new Set(rows.map(x=>x.repo || x.service)).size>1) throw Error('请按微服务分开生成，避免地址误用');
       await onImport(rows.filter(x=>chosen.some(c=>c.caseId===x.id)),{stayOnPage:true});
       for(const item of chosen){
         await api('save',{type:'apis',item,compact:true});

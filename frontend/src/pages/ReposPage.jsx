@@ -343,6 +343,7 @@ function ReposPage({
   const [fName, setFName] = useState('');
   const [fProject, setFProject] = useState('');
   const [fSource, setFSource] = useState('');
+  const [apiEnv,setApiEnv]=useState({});
   const [fTarget, setFTarget] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [editorTopError, setEditorTopError] = useState('');
@@ -1034,6 +1035,7 @@ function ReposPage({
     setFName(repo?.name || '');
     setFProject(repo?.project || '');
     setFSource(repo?.source || '');
+    setApiEnv(repo?.apiEnv || {});
     setFTarget(repo?.target || '');
     setFieldErrors({});
     setEditorTopError('');
@@ -1181,7 +1183,7 @@ function ReposPage({
         project: trimmedProject,
         path: cleanedPath,
         source: fSource || '',
-        target: fTarget || '',
+        target: fTarget || '', apiEnv,
       });
       if (editingRepoId) {
         if (
@@ -2745,6 +2747,15 @@ function ReposPage({
               </div>
             </div>
 
+            <details className="mt-4">
+              <summary>接口测试地址与服务前缀（可选）</summary>
+              {['oracleBase','gaussBase','prefix'].map((key,i)=><label key={key} className="block my-2">
+                {['原系统地址','迁移后地址','服务前缀'][i]}
+                <input className="border p-2 rounded-lg w-full" value={apiEnv[key] || ''}
+                  placeholder={i===2?'/account':'https://test.example.com'}
+                  onChange={e=>setApiEnv({...apiEnv,[key]:e.target.value})}/>
+              </label>)}
+            </details>
             {editorDbConflict || fieldErrors.db ? (
               <div
                 role="alert"

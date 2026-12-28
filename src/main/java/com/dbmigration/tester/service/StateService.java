@@ -430,6 +430,23 @@ public class StateService {
               source,
               target,
               now());
+      if (o.has("apiEnv")) {
+        JsonObject env = obj(o, "apiEnv");
+        JsonObject clean = jo();
+        for (String key : new String[]{"oracleBase", "gaussBase"}) {
+          String base = s(env,key).trim();
+          if (!base.isEmpty()) {
+            java.net.URI uri = java.net.URI.create(base);
+            require(("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+                && uri.getHost()!=null && uri.getUserInfo()==null && uri.getQuery()==null && uri.getFragment()==null,
+                "请填写不含凭据、参数或锚点的 HTTP 服务地址");
+          }
+          clean.addProperty(key,base);
+        }
+        require(!s(env,"prefix").matches(".*[?#@].*"), "前缀只能包含路径");
+        clean.addProperty("prefix",s(env,"prefix").trim());
+        entity.setApiEnv(G_COMPACT.toJson(clean));
+      }
       if (repoMapper.update(entity) == 0) {
         repoMapper.insert(entity);
       }
@@ -2105,7 +2122,7 @@ public class StateService {
   }
 
   private JsonObject toRepoJson(RepoEntity e) {
-    return jo(
+    return jo("apiEnv", e.getApiEnv()==null ? jo() : parse(e.getApiEnv()),
         "id",
         e.getId(),
         "name",
