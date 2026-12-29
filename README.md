@@ -24,7 +24,7 @@
 | 模块 | 核心能力 |
 |---|---|
 | **工作台** | 汇总驱动、数据源、微服务、用例与测试批次状态，快捷查看运行中任务与近期测试结果；左侧边栏左下角内嵌**实时资源与连接池监控卡片**（JVM 内存、活跃/空闲连接与一键释放抽屉） |
-| **驱动管理** | Fat JAR **内置 Oracle (`ojdbc8 19.24.0.0` + `orai18n 19.24.0.0`，原生兼容 `ZHS16GBK`) 与 openGauss/GaussDB (`opengauss-jdbc 5.1.0-og`) 驱动**，启动自动注册；同时支持上传其他自定义 JDBC 驱动 |
+| **驱动管理** | Fat JAR **内置 Oracle (`ojdbc8 19.24.0.0` + `orai18n 19.24.0.0`，原生兼容 `ZHS16GBK`) 与 openGauss/GaussDB (`opengauss-jdbc 5.1.0-og`) 驱动**，启动自动注册；同时支持上传其他自定义 JDBC 驱动。点击驱动名称可同时展开多条详情，查看文件、安装时间及关联数据源。仅未被引用的自定义驱动可从列表确认删除。 |
 | **数据源管理** | 管理源库（Oracle）与目标库（GaussDB/openGauss）连接与默认 Schema，纯内网自用明文存储（自动兼容读取历史旧密文）；内置按数据源隔离的轻量 JDBC 连接池（支持 30 秒宽限期零 RTT 复用、Schema 缓存、单源 16 连接与空闲回收），自动兼容 `jdbc:postgresql:` 转发至 openGauss 驱动 |
 | **项目与微服务** | 自动扫描发现本地 Git 仓库与微服务目录，支持为每个微服务绑定默认源库/目标库 |
 | **Git 变更分析** | 支持**分支 / Tag 选择器**定位 Commit 区间，基于 **JGit `TreeFilter.ANY_DIFF` 差异优先扫描 + JavaParser** 对比 MyBatis XML / Mapper SQL 变更；内置 **Blob SHA-1 XML 与 AST 双缓存**显著提速，支持公共 SQL 片段展开、可视化 Diff 与一键导入用例 |

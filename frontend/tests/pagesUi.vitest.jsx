@@ -99,7 +99,7 @@ describe('全量页面交互与组件升级测试', () => {
     );
 
     // 内置驱动展示只读标识而非删除按钮
-    expect(screen.getByText('不可删')).toBeInTheDocument();
+    expect(screen.getByText('内置保护')).toBeInTheDocument();
 
     // 分段筛选与关键词搜索
     await user.click(screen.getByRole('radio', { name: /自定义/ }));
@@ -113,18 +113,25 @@ describe('全量页面交互与组件升级测试', () => {
     await user.click(screen.getByRole('button', { name: '清空输入' }));
     await user.click(screen.getByRole('radio', { name: /全部/ }));
 
-    // 关联数据源详情弹窗
+    // 关联数据源直接在行下方展开，允许同时对照多个驱动
     await user.click(screen.getByRole('button', { name: /1 个数据源/ }));
-    expect(screen.getByText('驱动详情与引用关系')).toBeInTheDocument();
     expect(screen.getByText('Oracle-SIT-账务主库')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByText('custom-free.jar'));
+    expect(screen.getAllByRole('button', { name: '收起' })).toHaveLength(2);
+    expect(screen.getByText('drv-free.jar')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '全部收起' }));
+    expect(screen.queryByText('Oracle-SIT-账务主库')).not.toBeInTheDocument();
+    expect(screen.queryByText('drv-free.jar')).not.toBeInTheDocument();
+    await user.type(document.getElementById('driverSearch'), 'drv-used.jar');
+    expect(screen.queryByText('custom-free.jar')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '清空输入' }));
 
-    // 删除被引用驱动 -> 弹出依赖拦截弹窗，不触发 onDelete
+    // 被引用驱动只提供查看引用
     const usedRow = screen.getByText('custom-used.jar').closest('tr');
-    await user.click(within(usedRow).getByRole('button', { name: /删除/ }));
-    expect(screen.getByText('无法删除：该驱动仍被数据源引用')).toBeInTheDocument();
+    expect(within(usedRow).queryByRole('button', { name: /删除/ })).toBeNull();
+    await user.click(within(usedRow).getByRole('button', { name: '查看引用' }));
+    expect(screen.getByText('Oracle-SIT-账务主库')).toBeInTheDocument();
     expect(onDelete).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: '我知道了' }));
 
     // 删除未引用驱动 -> 传递专属确认配置给 onDelete
     const freeRow = screen.getByText('custom-free.jar').closest('tr');

@@ -5,10 +5,8 @@ import {
   Check,
   ChevronRight,
   Copy,
-  Eye,
+  ChevronDown,
   Lock,
-  Package,
-  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -114,11 +112,15 @@ export default function DriversPage({
   const [dropzoneKey, setDropzoneKey] = useState(0);
   const classInputRef = useRef(null);
 
-  // 弹窗 2：驱动详情与引用关系
-  const [detailDriverId, setDetailDriverId] = useState('');
-
-  // 弹窗 3：删除依赖拦截弹窗
-  const [blockedDriverId, setBlockedDriverId] = useState('');
+  const [expanded, setExpanded] = useState(() => new Set());
+  const expandDriver = (id, toggle = false) => {
+    setExpanded(previous => {
+      const next = new Set(previous);
+      if (toggle && next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   // 每个驱动被哪些数据源引用
   const sourcesByDriver = useMemo(() => {
@@ -152,33 +154,20 @@ export default function DriversPage({
       if (kw) {
         const nameMatch = String(d.name || '').toLowerCase().includes(kw);
         const classMatch = String(d.class || '').toLowerCase().includes(kw);
-        if (!nameMatch && !classMatch) return false;
+        const fileMatch = !builtin && String(d.file || '').toLowerCase().includes(kw);
+        if (!nameMatch && !classMatch && !fileMatch) return false;
       }
       return true;
     });
   }, [driverList, filterType, searchKeyword]);
 
-  const detailDriver = useMemo(
-    () => driverList.find((d) => d.id === detailDriverId) || null,
-    [driverList, detailDriverId],
-  );
-
-  const blockedDriver = useMemo(
-    () => driverList.find((d) => d.id === blockedDriverId) || null,
-    [driverList, blockedDriverId],
-  );
-
-  const blockedDriverRefs = useMemo(
-    () => (blockedDriver ? sourcesByDriver.get(blockedDriver.id) || [] : []),
-    [blockedDriver, sourcesByDriver],
-  );
-
-  // 若后台刷新后依赖已解除，自动关闭拦截弹窗
   useEffect(() => {
-    if (blockedDriverId && (!blockedDriver || blockedDriverRefs.length === 0)) {
-      setBlockedDriverId('');
-    }
-  }, [blockedDriverId, blockedDriver, blockedDriverRefs.length]);
+    const ids = new Set(driverList.map(driver => driver.id));
+    setExpanded(previous => {
+      const next = new Set([...previous].filter(id => ids.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [driverList]);
 
   const duplicateWarning = useMemo(() => {
     if (!selectedFile) return '';
@@ -242,8 +231,6 @@ export default function DriversPage({
 
     const isDragBlocked = () =>
       uploadOpen ||
-      Boolean(detailDriverId) ||
-      Boolean(blockedDriverId) ||
       Boolean(document.querySelector('[role="alertdialog"]'));
 
     const resetDragState = () => {
@@ -301,7 +288,7 @@ export default function DriversPage({
       window.removeEventListener('dragend', resetDragState);
       window.removeEventListener('blur', resetDragState);
     };
-  }, [active, uploadOpen, detailDriverId, blockedDriverId]);
+  }, [active, uploadOpen]);
 
   // 新增行高亮自动消退
   useEffect(() => {
@@ -362,7 +349,9 @@ export default function DriversPage({
       if (filterType === 'builtin') {
         setFilterType('all');
       }
+      setSearchKeyword('');
       if (uploaded?.id) {
+        expandDriver(uploaded.id);
         setJustAddedId(uploaded.id);
       }
 
@@ -417,7 +406,7 @@ export default function DriversPage({
     if (!driver || isBuiltinDriver(driver)) return;
     const refs = sourcesByDriver.get(driver.id) || [];
     if (refs.length > 0) {
-      setBlockedDriverId(driver.id);
+      expandDriver(driver.id);
       return;
     }
     const sizeText = formatDriverSize(driver, false);
@@ -435,8 +424,6 @@ export default function DriversPage({
   };
 
   const navigateToSources = () => {
-    setDetailDriverId('');
-    setBlockedDriverId('');
     if (onNavigate) onNavigate('sources');
   };
 
@@ -449,7 +436,7 @@ export default function DriversPage({
           className="fixed inset-0 z-[120] bg-[#0a1c34]/50 backdrop-blur-[2px] flex items-center justify-center p-6 pointer-events-none"
         >
           <div className="w-full max-w-lg rounded-2xl border-2 border-dashed border-[#38d6bd] bg-white/95 px-8 py-10 text-center shadow-2xl">
-            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#e6f7f5] text-[#006e68]">
+            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
               <Upload className="h-7 w-7" />
             </div>
             <div className="text-base font-semibold text-[#132a3e]">
@@ -461,36 +448,15 @@ export default function DriversPage({
           </div>
         </div>
       ) : null}
-
-      {/* 主视图卡片：已安装驱动 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <span className="text-xs text-slate-600">可将 JDBC 驱动 JAR 文件拖入页面，单个文件最大 80 MB。</span>
+        <Button variant="primary" size="sm" onClick={() => openUploadModal()}>
+          <Upload className="h-3.5 w-3.5" />
+          上传 JDBC 驱动
+        </Button>
+      </div>
       <div className="card">
-        <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#edf2f6]">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="m-0">已安装 JDBC 驱动</h2>
-              <span className="inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f4f8fb] px-2.5 py-0.5 text-xs text-[#4b6478]">
-                共 {counts.all} 个 · 内置 {counts.builtin} · 自定义 {counts.custom}
-              </span>
-            </div>
-            <p className="mt-1.5 mb-0 text-xs text-[#5d7487]">
-              平台已预置 Oracle 与 openGauss 内置驱动；如需其他版本，可点击右侧上传或直接将{' '}
-              <code className="rounded bg-[#f1f5f9] px-1 py-0.5 text-[#1e3a4f]">.jar</code>{' '}
-              文件拖入页面任意位置。
-            </p>
-          </div>
-
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => openUploadModal()}
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span>上传 JDBC 驱动</span>
-          </Button>
-        </div>
-
-        {/* 筛选与搜索栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3.5">
+        <div className="flex flex-wrap items-center gap-3 pb-3">
           <Segmented
             size="sm"
             aria-label="按驱动来源筛选"
@@ -503,27 +469,29 @@ export default function DriversPage({
             ]}
           />
 
-          <div className="w-full sm:w-72">
+          <div className="w-full sm:w-64 sm:ml-auto">
             <SearchInput
               id="driverSearch"
               size="sm"
               value={searchKeyword}
               onChange={(e) => setSearchKeyword(e.target.value)}
-              placeholder="搜索文件名或驱动类名…"
+              placeholder="搜索名称、文件或驱动类名…"
             />
           </div>
+          <Button size="sm" variant="ghost" disabled={!expanded.size} onClick={() => setExpanded(new Set())}>
+            全部收起
+          </Button>
         </div>
 
         {/* 驱动列表表格 */}
         <div className="table-wrap">
-          <table className="w-full min-w-[820px]">
+          <table className="w-full min-w-[690px] table-fixed">
             <thead>
               <tr>
-                <th className="min-w-[210px]">驱动文件 / 来源</th>
-                <th className="min-w-[230px]">驱动类名</th>
-                <th className="whitespace-nowrap">关联数据源</th>
-                <th className="whitespace-nowrap">体积 / 安装时间</th>
-                <th className="whitespace-nowrap text-right">操作</th>
+                <th className="w-[30%]">驱动文件 / 来源</th>
+                <th>驱动类名</th>
+                <th className="w-[110px]">关联数据源</th>
+                <th className="w-[175px] text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -534,152 +502,111 @@ export default function DriversPage({
                   const deleting = busyKey === `delete:drivers:${x.id}`;
                   const isCopied = copiedId === x.id;
                   const isNew = justAddedId === x.id;
-
+                  const shown = expanded.has(x.id);
+                  const toggle = () => expandDriver(x.id, true);
                   return (
-                    <tr
-                      key={x.id}
-                      className={`group${isNew ? ' row-just-added' : ''}`}
-                    >
-                      <td>
-                        <div className="flex items-center gap-2.5 min-w-[200px]">
-                          <span
-                            className={
-                              builtin
-                                ? 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#e6f7f5] text-[#0f766e]'
-                                : 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#edf3f8] text-[#355a75]'
-                            }
-                          >
-                            {builtin ? (
-                              <ShieldCheck className="h-4 w-4" />
-                            ) : (
-                              <Package className="h-4 w-4" />
-                            )}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-medium text-[#132a3e] break-words">
-                                {x.name}
-                              </span>
-                              <span
-                                className={
-                                  builtin
-                                    ? 'inline-flex items-center rounded-full border border-[#bce8e2] bg-[#e6f7f5] px-2 py-0.5 text-[11px] font-medium text-[#0b6b5c] leading-none shrink-0'
-                                    : 'inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f0f5f9] px-2 py-0.5 text-[11px] font-medium text-[#365773] leading-none shrink-0'
-                                }
-                              >
-                                {builtin ? '内置' : '自定义'}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-
-                      <td className="min-w-[230px]">
-                        <div className="inline-flex items-center gap-1.5 max-w-full">
-                          <code
-                            className="mon-mono text-[12.5px] text-[#1e3a4f] whitespace-nowrap"
-                            title={x.class || ''}
-                          >
-                            {x.class}
-                          </code>
-                          {x.class ? (
-                            <button
-                              type="button"
-                              aria-label={`复制驱动类名 ${x.class}`}
-                              title="复制驱动类名"
-                              onClick={() => handleCopyClass(x)}
-                              className={`ui-btn inline-flex items-center gap-1 rounded border-0 bg-transparent px-1.5 py-0.5 text-[11px] transition-all cursor-pointer shrink-0 ${
-                                isCopied
-                                  ? 'bg-[#e6f7f2] text-[#0b6b5c] opacity-100'
-                                  : 'text-[#647b8f] opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[#e8eff4] hover:text-[#132a3e]'
-                              }`}
-                            >
-                              {isCopied ? (
-                                <>
-                                  <Check className="h-3 w-3" />
-                                  <span>已复制</span>
-                                </>
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          ) : null}
-                        </div>
-                      </td>
-
-                      <td className="whitespace-nowrap">
-                        {refs.length > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => setDetailDriverId(x.id)}
-                            className="ui-btn inline-flex items-center gap-1 rounded-full border border-[#bce3dd] bg-[#eefaf8] px-2.5 py-0.5 text-xs font-medium text-[#0b6b5c] hover:bg-[#ddf4f0] transition-colors cursor-pointer"
-                          >
-                            <span>{refs.length} 个数据源</span>
-                            <ChevronRight className="h-3 w-3" />
+                    <React.Fragment key={x.id}>
+                      <tr className={`group ${isNew ? 'row-just-added' : ''} ${shown ? 'bg-blue-50' : ''}`}>
+                        <td>
+                          <button type="button" onClick={toggle} aria-expanded={shown}
+                            className="flex max-w-full items-center gap-2 text-left [overflow-wrap:anywhere] bg-transparent border-0 p-0 cursor-pointer text-slate-800 hover:text-blue-700">
+                            {shown ? <ChevronDown size={16} className="shrink-0" /> : <ChevronRight size={16} className="shrink-0" />}
+                            <span>{x.name}<small className="block text-slate-500">{builtin ? '内置' : '自定义'}</small></span>
                           </button>
-                        ) : (
-                          <span className="text-xs text-[#8095a6]">未被引用</span>
-                        )}
-                      </td>
-
-                      <td className="whitespace-nowrap">
-                        <div className="mon-mono text-xs text-[#2b485e]">
-                          {formatDriverSize(x, builtin)}
-                        </div>
-                        <div className="text-[11px] text-[#738a9c] mt-0.5">
-                          {formatCreatedAt(x.createdAt, builtin)}
-                        </div>
-                      </td>
-
-                      <td className="cell-actions text-right">
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setDetailDriverId(x.id)}
-                          >
-                            <Eye className="h-3.5 w-3.5" />
-                            <span>详情</span>
-                          </Button>
-
-                          {builtin ? (
-                            <span
-                              className="inline-flex items-center gap-1 pl-1 text-xs text-[#8095a6] select-none"
-                              title="平台内置驱动随应用打包，不可删除"
+                        </td>
+                        <td>
+                          <div className="inline-flex items-center gap-1.5 max-w-full">
+                            <code
+                              className="mon-mono text-[12.5px] text-[#1e3a4f] break-all"
+                              title={x.class || ''}
                             >
-                              <Lock className="h-3.5 w-3.5" />
-                              <span>不可删</span>
-                            </span>
-                          ) : refs.length > 0 ? (
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              title={`正被 ${refs.length} 个数据源引用，点击查看详情`}
-                              className="border-[#e7c5a1] bg-[#fffaf2] text-[#9a5b00] hover:bg-[#fff2dc] hover:border-[#d9a46b] hover:text-[#7c4700]"
-                              onClick={() => handleDeleteClick(x)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>删除</span>
+                              {x.class}
+                            </code>
+                            {x.class ? (
+                              <button
+                                type="button"
+                                aria-label={`复制驱动类名 ${x.class}`}
+                                title="复制驱动类名"
+                                onClick={() => handleCopyClass(x)}
+                                className={`ui-btn inline-flex items-center gap-1 rounded border-0 bg-transparent px-1.5 py-0.5 text-[11px] transition-all cursor-pointer shrink-0 ${
+                                  isCopied
+                                    ? 'bg-[#e6f7f2] text-[#0b6b5c] opacity-100'
+                                    : 'text-[#647b8f] opacity-70 group-hover:opacity-100 focus:opacity-100 hover:bg-[#e8eff4] hover:text-[#132a3e]'
+                                }`}
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    <span>已复制</span>
+                                  </>
+                                ) : (
+                                  <Copy className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td>
+                          {refs.length ? (
+                            <button type="button" className="bg-transparent border-0 text-blue-700 cursor-pointer hover:underline"
+                              onClick={() => expandDriver(x.id)}>{refs.length} 个数据源</button>
+                          ) : <span className="text-xs text-slate-500">未引用</span>}
+                        </td>
+                        <td>
+                          <div className="flex items-center justify-end gap-2">
+                            <Button variant="ghost" size="xs" aria-expanded={shown} onClick={toggle}>
+                              {shown ? '收起' : '展开'}
                             </Button>
-                          ) : (
-                            <Button
-                              variant="danger-outline"
-                              size="xs"
-                              loading={deleting}
-                              onClick={() => handleDeleteClick(x)}
-                            >
-                              {!deleting ? <Trash2 className="h-3.5 w-3.5" /> : null}
-                              <span>删除</span>
-                            </Button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
+                            {builtin ? (
+                              <span className="inline-flex items-center gap-1 text-xs text-slate-500"><Lock size={13} />内置保护</span>
+                            ) : refs.length ? (
+                              shown ? <span className="text-xs text-slate-500">使用中</span> :
+                                <Button variant="ghost" size="xs" onClick={() => expandDriver(x.id)}>查看引用</Button>
+                            ) : (
+                              <Button
+                                variant="danger-outline"
+                                size="xs"
+                                loading={deleting}
+                                onClick={() => handleDeleteClick(x)}
+                              >
+                                {!deleting ? <Trash2 className="h-3.5 w-3.5" /> : null}
+                                <span>删除</span>
+                              </Button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {shown && (
+                        <tr>
+                          <td colSpan={4} className="bg-blue-50/50">
+                            <div className="grid gap-4 sm:grid-cols-2 text-xs text-slate-600">
+                              <div className="break-all">
+                                <div className="mb-1">驱动文件 · {formatDriverSize(x, builtin)}</div>
+                                <div className="text-slate-800">{builtin ? x.name : x.file || x.name}</div>
+                                <div className="mt-1">安装时间　{formatCreatedAt(x.createdAt, builtin)}</div>
+                              </div>
+                              <div>
+                                <div>关联数据源（{refs.length}）</div>
+                                {refs.map(s => (
+                                  <div key={s.id} className="my-1 break-all">
+                                    {renderRoleBadge(s.role)} <span className="text-blue-800">{s.name}</span>
+                                    {s.url && <div className="font-mono">{s.url}</div>}
+                                  </div>
+                                ))}
+                                {builtin ? '内置驱动无法删除。' : refs.length
+                                  ? '删除前，请先在数据源管理中更换上述驱动引用。'
+                                  : '暂无引用，可从列表删除。'}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })
               ) : (
                 <tr>
-                  <td colSpan={5} className="py-10 text-center">
+                  <td colSpan={4} className="py-10 text-center">
                     <div className="text-[13px] font-medium text-[#3b556a]">
                       {driverList.length
                         ? '未找到匹配的 JDBC 驱动'
@@ -699,12 +626,12 @@ export default function DriversPage({
 
         {/* 底部跨页引导 */}
         {onNavigate ? (
-          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#647b8f]">
-            <span>提示：安装新驱动后，可在「数据源管理」中绑定并执行连接测试。</span>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>共 {filteredDrivers.length} 项 · 已展开 {filteredDrivers.filter(x => expanded.has(x.id)).length} 项</span>
             <button
               type="button"
               onClick={navigateToSources}
-              className="ui-btn inline-flex items-center gap-1 border-0 bg-transparent p-0 font-medium text-[#006e68] hover:text-[#00524d] hover:underline cursor-pointer"
+              className="ui-btn inline-flex items-center gap-1 border-0 bg-transparent p-0 font-medium text-[#2563eb] hover:text-[#1d4ed8] hover:underline cursor-pointer"
             >
               <span>前往数据源管理</span>
               <ArrowRight className="h-3.5 w-3.5" />
@@ -719,7 +646,7 @@ export default function DriversPage({
         onClose={closeUploadModal}
         title="上传 JDBC 驱动"
         titleIcon={
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#e6f7f5] text-[#006e68]">
+          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#eff6ff] text-[#2563eb]">
             <Upload className="h-3.5 w-3.5" />
           </span>
         }
@@ -799,7 +726,7 @@ export default function DriversPage({
                 <span>手动指定驱动类名（可选，默认自动识别 SPI）</span>
               </span>
               {driverClass.trim() ? (
-                <span className="rounded-full bg-[#e6f7f5] px-2 py-0.5 text-[11px] font-medium text-[#0f766e]">
+                <span className="rounded-full bg-[#eff6ff] px-2 py-0.5 text-[11px] font-medium text-[#1d4ed8]">
                   已填写
                 </span>
               ) : null}
@@ -839,7 +766,7 @@ export default function DriversPage({
                           setUploadError('');
                           classInputRef.current?.focus();
                         }}
-                        className="ui-btn rounded-full border border-[#d6e2ec] bg-[#f4f8fb] px-2.5 py-0.5 text-[11px] font-medium text-[#284860] hover:border-[#006e68] hover:bg-[#e6f7f5] hover:text-[#006e68] transition-colors cursor-pointer disabled:opacity-50"
+                        className="ui-btn rounded-full border border-[#d6e2ec] bg-[#f4f8fb] px-2.5 py-0.5 text-[11px] font-medium text-[#284860] hover:border-[#2563eb] hover:bg-[#eff6ff] hover:text-[#2563eb] transition-colors cursor-pointer disabled:opacity-50"
                       >
                         {item.label}
                       </button>
@@ -858,11 +785,11 @@ export default function DriversPage({
                     ? '正在上传 JAR 文件…'
                     : '正在校验 JAR 并识别 SPI 驱动类…'}
                 </span>
-                <span className="mon-mono text-[#006e68]">{uploadProgress}%</span>
+                <span className="mon-mono text-[#2563eb]">{uploadProgress}%</span>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#d8ece9]">
                 <div
-                  className="h-full rounded-full bg-[#006e68] transition-all duration-150"
+                  className="h-full rounded-full bg-[#2563eb] transition-all duration-150"
                   style={{ width: `${Math.max(8, uploadProgress)}%` }}
                 />
               </div>
@@ -871,214 +798,6 @@ export default function DriversPage({
         </div>
       </ModalDialog>
 
-      {/* 弹窗 2：驱动详情与引用关系（560px 信息弹窗） */}
-      <ModalDialog
-        open={Boolean(detailDriver)}
-        onClose={() => setDetailDriverId('')}
-        title="驱动详情与引用关系"
-        size="md"
-        fullscreenable={false}
-        headerExtra={
-          detailDriver ? (
-            <span
-              className={
-                isBuiltinDriver(detailDriver)
-                  ? 'mr-1 inline-flex items-center rounded-full border border-[#bce8e2] bg-[#e6f7f5] px-2 py-0.5 text-[11px] font-medium text-[#0b6b5c]'
-                  : 'mr-1 inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f0f5f9] px-2 py-0.5 text-[11px] font-medium text-[#365773]'
-              }
-            >
-              {isBuiltinDriver(detailDriver) ? '内置驱动' : '自定义驱动'}
-            </span>
-          ) : null
-        }
-        footer={
-          <div className="flex w-full items-center justify-between gap-2">
-            {onNavigate ? (
-              <button
-                type="button"
-                onClick={navigateToSources}
-                className="ui-btn inline-flex items-center gap-1 border-0 bg-transparent p-0 text-xs font-medium text-[#006e68] hover:underline cursor-pointer"
-              >
-                <span>前往数据源管理</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <span />
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setDetailDriverId('')}
-            >
-              关闭
-            </Button>
-          </div>
-        }
-      >
-        {detailDriver ? (() => {
-          const builtin = isBuiltinDriver(detailDriver);
-          const refs = sourcesByDriver.get(detailDriver.id) || [];
-          const isCopied = copiedId === detailDriver.id;
-          return (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-[8px] border border-[#e2ebf1] bg-[#fafcfd] p-3.5 text-xs">
-                <div className="sm:col-span-2">
-                  <div className="text-[#647b8f]">驱动名称 / 文件</div>
-                  <div className="mt-0.5 font-medium text-[#132a3e] text-[13px] break-all">
-                    {detailDriver.name}
-                  </div>
-                </div>
-                <div className="sm:col-span-2">
-                  <div className="text-[#647b8f]">驱动类名</div>
-                  <div className="mt-0.5 flex items-center gap-2">
-                    <code className="mon-mono text-[#132a3e] break-all">
-                      {detailDriver.class}
-                    </code>
-                    {detailDriver.class ? (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        className="h-6 px-2 text-[11px]"
-                        onClick={() => handleCopyClass(detailDriver)}
-                      >
-                        {isCopied ? (
-                          <>
-                            <Check className="h-3 w-3 text-[#0b6b5c]" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            <span>复制</span>
-                          </>
-                        )}
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#647b8f]">文件体积</div>
-                  <div className="mt-0.5 mon-mono text-[#132a3e]">
-                    {formatDriverSize(detailDriver, builtin)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#647b8f]">安装时间</div>
-                  <div className="mt-0.5 text-[#132a3e]">
-                    {formatCreatedAt(detailDriver.createdAt, builtin)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-[#3b556a]">
-                  关联数据源（{refs.length}）
-                </div>
-                {refs.length > 0 ? (
-                  <div className="space-y-2">
-                    {refs.map((s) => (
-                      <div
-                        key={s.id}
-                        className="rounded-[7px] border border-[#dce6ee] bg-[#f8fbfd] px-3 py-2"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-[#132a3e] text-[13px] truncate">
-                            {s.name}
-                          </span>
-                          {renderRoleBadge(s.role)}
-                        </div>
-                        {s.url ? (
-                          <div className="mt-1 mon-mono text-xs text-[#5d7487] break-all">
-                            {s.url}
-                          </div>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="rounded-[7px] border border-dashed border-[#cfdce6] bg-[#f8fbfd] px-4 py-5 text-center text-xs text-[#647b8f]">
-                    暂无数据源引用该驱动，可在「数据源管理」中新建或编辑数据源时选用。
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })() : null}
-      </ModalDialog>
-
-      {/* 弹窗 3：删除依赖拦截引导弹窗（480px 警告态） */}
-      <ModalDialog
-        open={Boolean(blockedDriver && blockedDriverRefs.length > 0)}
-        onClose={() => setBlockedDriverId('')}
-        title="无法删除：该驱动仍被数据源引用"
-        titleIcon={
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#fff4d8] text-[#b45309]">
-            <AlertTriangle className="h-3.5 w-3.5" />
-          </span>
-        }
-        size="sm"
-        fullscreenable={false}
-        footer={
-          <>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setBlockedDriverId('')}
-            >
-              我知道了
-            </Button>
-            {onNavigate ? (
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={navigateToSources}
-              >
-                <span>前往数据源管理</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Button>
-            ) : null}
-          </>
-        }
-      >
-        {blockedDriver ? (() => {
-          const refs = sourcesByDriver.get(blockedDriver.id) || [];
-          return (
-            <div className="space-y-3">
-              <div className="rounded-[6px] border border-[#dce6ee] bg-[#f4f8fa] px-2.5 py-2 text-xs text-[#1c3a50] break-all">
-                <div className="font-medium text-[#132a3e]">{blockedDriver.name}</div>
-                <div className="mon-mono text-[11px] text-[#52687c] mt-0.5">
-                  {blockedDriver.class}
-                </div>
-              </div>
-
-              <p className="m-0 text-[13px] text-[#4f667a] leading-relaxed">
-                以下 {refs.length} 个数据源正在使用此驱动，请先切换它们的驱动或删除对应数据源后再尝试删除：
-              </p>
-
-              <div className="max-h-48 overflow-y-auto space-y-1.5">
-                {refs.map((s) => (
-                  <div
-                    key={s.id}
-                    className="rounded-[6px] border border-[#e6edf3] bg-[#fafcfd] px-2.5 py-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#132a3e] truncate">
-                        {s.name}
-                      </span>
-                      {renderRoleBadge(s.role)}
-                    </div>
-                    {s.url ? (
-                      <div className="mt-0.5 mon-mono text-[11px] text-[#647b8f] truncate">
-                        {s.url}
-                      </div>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            </div>
-          );
-        })() : null}
-      </ModalDialog>
     </>
   );
 }
