@@ -127,6 +127,54 @@ function parseJdbcToBuilder(url) {
   return null;
 }
 
+const ENTRY_PREF = 'dbmt.source.addressMode';
+
+function preferredBuilder() {
+  try { return localStorage.getItem(ENTRY_PREF) === 'fields'; }
+  catch { return false; }
+}
+
+function buildJdbc({ bHost, bPort, bDb, bOracleMode, builderDialect, bSuffix, bSuffixDialect }) {
+  const host = bHost.trim();
+  const portStr = bPort.trim();
+  const db = bDb.trim();
+  const hostValid =
+    Boolean(host) &&
+    (IPV6_HOST_PATTERN.test(host) || SIMPLE_HOST_PATTERN.test(host));
+  if (!hostValid) {
+    return { error: '主机地址格式无效：请填写域名、IPv4 或 [IPv6]（不可含空格或 : / ? ; @ 等符号）' };
+  }
+  const portNum = PORT_DIGITS_PATTERN.test(portStr) ? Number(portStr) : NaN;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return { error: '端口须为 1–65535 之间的纯数字' };
+  }
+  if (!db || !DB_NAME_PATTERN.test(db)) {
+    return { error: '服务名 / 数据库名不可为空，且不能包含空格或 / ? ; & 等保留字符' };
+  }
+
+  const preservedSuffix =
+    bSuffix && bSuffixDialect === builderDialect ? bSuffix : '';
+
+  let built = '';
+  if (builderDialect === 'oracle') {
+    built =
+      'jdbc:oracle:thin:@' +
+      (bOracleMode === 'sid'
+        ? `${host}:${portNum}:${db}`
+        : `//${host}:${portNum}/${db}`) +
+      preservedSuffix;
+  } else if (builderDialect === 'opengauss') {
+    built = `jdbc:opengauss://${host}:${portNum}/${db}${preservedSuffix}`;
+  } else if (builderDialect === 'postgresql') {
+    built = `jdbc:postgresql://${host}:${portNum}/${db}${preservedSuffix}`;
+  } else {
+    built = `jdbc:mysql://${host}:${portNum}/${db}${
+      preservedSuffix || '?useUnicode=true&characterEncoding=utf8'
+    }`;
+  }
+  return { url: built };
+}
+
 function getCaseRefCount(src) {
   const n = Number(src?.caseRefCount || 0);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
@@ -274,7 +322,7 @@ export default function SourcesPage({
   const [fName, setFName] = useState('');
   const [fRole, setFRole] = useState('');
   const [fDriver, setFDriver] = useState('');
-  const [fUrl, setFUrl] = useState('');
+  const [rawAddress, setRawAddress] = useState('');
   const [fUser, setFUser] = useState('');
   const [fPassword, setFPassword] = useState('');
   const [fSchema, setFSchema] = useState('');
@@ -301,12 +349,17 @@ export default function SourcesPage({
   const [builderUnparsedNote, setBuilderUnparsedNote] = useState('');
   const [builderErr, setBuilderErr] = useState('');
   const [builderApplied, setBuilderApplied] = useState(false);
+  const [fieldsChanged, setFieldsChanged] = useState(false);
+  const generated = builderOpen && fieldsChanged
+    ? buildJdbc({ bHost, bPort, bDb, bOracleMode, builderDialect, bSuffix, bSuffixDialect })
+    : null;
+  const fUrl = generated ? generated.url || '' : rawAddress;
   const nameInputRef = useRef(null);
 
   // 弹窗 2：详情与引用关系
   const [detailSourceId, setDetailSourceId] = useState('');
 
-  // 弹窗 3：连接失败诊断
+  // 当前行内诊断
   const [diagSourceId, setDiagSourceId] = useState('');
 
   // 弹窗 4：删除依赖拦截
@@ -484,10 +537,6 @@ export default function SourcesPage({
     [sourceList, detailSourceId],
   );
 
-  const diagSource = useMemo(
-    () => sourceList.find((s) => s.id === diagSourceId) || null,
-    [sourceList, diagSourceId],
-  );
 
   const blockedSource = useMemo(
     () => sourceList.find((s) => s.id === blockedSourceId) || null,
@@ -563,7 +612,7 @@ export default function SourcesPage({
     setFName(src ? (clone ? `${src.name} - 副本` : src.name) : '');
     setFRole(src?.role || '');
     setFDriver(src?.driver || '');
-    setFUrl(src?.url || '');
+    setRawAddress(src?.url || '');
     setFUser(src?.user || '');
     setFPassword('');
     setFSchema(src?.schema || '');
@@ -598,11 +647,12 @@ export default function SourcesPage({
       setBSuffixDialect('');
       setBuilderUnparsedNote(
         rawUrl
-          ? '当前连接串为自定义或复合格式（如多主机、TNS 描述符或省略端口），暂无法反向解析；点击「生成并填入」将覆盖上方连接串。'
+          ? '当前连接串为自定义或复合格式（如多主机、TNS 描述符或省略端口），暂无法反向解析；修改分项将替换原地址。要保留原格式，请切回完整地址。'
           : '',
       );
     }
-    setBuilderOpen(false);
+    setFieldsChanged(false);
+    setBuilderOpen(preferredBuilder() && (!rawUrl || Boolean(parsed)));
     setBuilderErr('');
     setBuilderApplied(false);
     setEditorOpen(true);
@@ -657,9 +707,17 @@ export default function SourcesPage({
     }
   };
 
+  const markFieldsChanged = () => {
+    setFieldsChanged(true);
+    setBuilderApplied(false);
+    setBuilderErr('');
+    setFieldErrors(prev => ({ ...prev, url: '' }));
+    invalidateDraftTest();
+  };
+
   const handleToggleBuilder = () => {
     const nextOpen = !builderOpen;
-    if (nextOpen) {
+    if (nextOpen && !fieldsChanged) {
       const rawUrl = fUrl.trim();
       const parsed = parseJdbcToBuilder(rawUrl);
       if (parsed) {
@@ -673,9 +731,11 @@ export default function SourcesPage({
         setBuilderUnparsedNote('');
       } else if (rawUrl) {
         setBSuffix('');
+        setBHost('');
+        setBDb('');
         setBSuffixDialect('');
         setBuilderUnparsedNote(
-          '当前连接串为自定义或复合格式（如多主机、TNS 描述符或省略端口），暂无法反向解析；点击「生成并填入」将覆盖上方连接串。',
+          '当前连接串为自定义或复合格式（如多主机、TNS 描述符或省略端口），暂无法反向解析；修改分项将替换原地址。要保留原格式，请切回完整地址。',
         );
       } else {
         setBSuffix('');
@@ -684,10 +744,17 @@ export default function SourcesPage({
       }
       setBuilderErr('');
     }
+    if (!nextOpen && generated?.url) {
+      setRawAddress(generated.url);
+      setFieldsChanged(false);
+    }
+    if (fieldsChanged && !generated?.url) invalidateDraftTest();
+    try { localStorage.setItem(ENTRY_PREF, nextOpen ? 'fields' : 'url'); } catch { /* 仍可在当前窗口切换 */ }
     setBuilderOpen(nextOpen);
   };
 
   const handleDialectPick = (dialect) => {
+    markFieldsChanged();
     setBuilderDialect(dialect);
     setBPort(DIALECT_META[dialect]?.defaultPort || '1521');
     setBuilderErr('');
@@ -695,53 +762,17 @@ export default function SourcesPage({
   };
 
   const handleApplyBuilderUrl = () => {
-    const host = bHost.trim();
-    const portStr = bPort.trim();
-    const db = bDb.trim();
-    const hostValid =
-      Boolean(host) &&
-      (IPV6_HOST_PATTERN.test(host) || SIMPLE_HOST_PATTERN.test(host));
-    if (!hostValid) {
-      setBuilderErr(
-        '主机地址格式无效：请填写域名、IPv4 或 [IPv6]（不可含空格或 : / ? ; @ 等符号）',
-      );
+    const result = buildJdbc({ bHost, bPort, bDb, bOracleMode, builderDialect, bSuffix, bSuffixDialect });
+    if (result.error) {
+      setBuilderErr(result.error);
       return;
     }
-    const portNum = PORT_DIGITS_PATTERN.test(portStr) ? Number(portStr) : NaN;
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      setBuilderErr('端口须为 1–65535 之间的纯数字');
-      return;
-    }
-    if (!db || !DB_NAME_PATTERN.test(db)) {
-      setBuilderErr('服务名 / 数据库名不可为空，且不能包含空格或 / ? ; & 等保留字符');
-      return;
-    }
-
-    const preservedSuffix =
-      bSuffix && bSuffixDialect === builderDialect ? bSuffix : '';
-
-    let built = '';
-    if (builderDialect === 'oracle') {
-      built =
-        'jdbc:oracle:thin:@' +
-        (bOracleMode === 'sid'
-          ? `${host}:${portNum}:${db}`
-          : `//${host}:${portNum}/${db}`) +
-        preservedSuffix;
-    } else if (builderDialect === 'opengauss') {
-      built = `jdbc:opengauss://${host}:${portNum}/${db}${preservedSuffix}`;
-    } else if (builderDialect === 'postgresql') {
-      built = `jdbc:postgresql://${host}:${portNum}/${db}${preservedSuffix}`;
-    } else {
-      built = `jdbc:mysql://${host}:${portNum}/${db}${
-        preservedSuffix || '?useUnicode=true&characterEncoding=utf8'
-      }`;
-    }
-    setFUrl(built);
+    setRawAddress(result.url);
+    setFieldsChanged(false);
     setBuilderErr('');
     setBuilderUnparsedNote('');
     setFieldErrors((prev) => ({ ...prev, url: '' }));
-    invalidateDraftTest();
+    if (result.url !== fUrl.trim()) invalidateDraftTest();
     setUrlFlashed(false);
     window.setTimeout(() => setUrlFlashed(true), 10);
     setBuilderApplied(true);
@@ -759,7 +790,10 @@ export default function SourcesPage({
       errs.driver = '所选驱动不存在或已被删除，请重新选择有效的 JDBC 驱动';
     }
     const trimmedUrl = fUrl.trim();
-    if (!trimmedUrl) {
+    if (generated?.error) {
+      setBuilderErr(generated.error);
+      errs.url = generated.error;
+    } else if (!trimmedUrl) {
       errs.url = '请填写 JDBC URL';
     } else if (!trimmedUrl.startsWith('jdbc:')) {
       errs.url = 'JDBC URL 必须以 jdbc: 开头';
@@ -793,13 +827,15 @@ export default function SourcesPage({
       });
       if (draftTestSeqRef.current !== seq) return;
       const latencyMs = res?.latencyMs ?? Math.max(1, Date.now() - startedAt);
-      setDraftTestResult({
+      const result = {
         state: 'ok',
         product: res?.product || 'Database',
         version: res?.version || '',
         latencyMs,
         at: formatClockTime(),
-      });
+      };
+      setDraftTestResult(result);
+      return result;
     } catch (e) {
       if (draftTestSeqRef.current !== seq) return;
       const latencyMs = Math.max(1, Date.now() - startedAt);
@@ -822,6 +858,10 @@ export default function SourcesPage({
     setEditorTopError('');
     if (!validateEditorFields({ requireName: true })) return;
 
+    // 测试结果只在当前弹窗内有效，连接字段变动时立即清空。
+    const result = draftTestResult || await handleDraftTest();
+    if (!result || result.state === 'testing') return;
+    // 自动测试失败时 handleDraftTest 不返回结果，用户再次点击“仍然保存”才提交。
     setEditorSubmitting(true);
     const prevIds = new Set(sourceList.map((s) => s.id));
     const payload = {
@@ -850,26 +890,7 @@ export default function SourcesPage({
       if (savedId) {
         bumpSourceTestSeq(savedId);
         setJustAddedId(savedId);
-        // 如果弹窗内刚测试通过，同步为当前行的最新连通态；否则重置旧测试态
-        if (draftTestResult?.state === 'ok') {
-          setTestStatuses((prev) => ({
-            ...prev,
-            [savedId]: {
-              state: 'ok',
-              product: draftTestResult.product,
-              version: draftTestResult.version,
-              latencyMs: draftTestResult.latencyMs,
-              at: draftTestResult.at,
-            },
-          }));
-        } else if (editorMode === 'edit') {
-          setTestStatuses((prev) => {
-            if (!prev[savedId]) return prev;
-            const next = { ...prev };
-            delete next[savedId];
-            return next;
-          });
-        }
+        setTestStatuses(prev => ({ ...prev, [savedId]: result }));
       }
       if (roleFilter !== 'all') {
         if (
@@ -943,7 +964,7 @@ export default function SourcesPage({
       }));
       if (!silentToast && setNotice) {
         setNotice(
-          `连接失败：${src.name}（可点击红色诊断胶囊查看完整报错与建议）`,
+          `连接失败：${src.name}（点击失败状态可查看报错与建议）`,
           'error',
         );
       }
@@ -954,13 +975,13 @@ export default function SourcesPage({
     }
   };
 
-  // 批量测试全部数据源
+  // 点击时固定范围，后续筛选变更不会扩大本次测试。
   const handleTestAll = async () => {
-    if (testingAll || !sourceList.length) return;
+    if (testingAll || !filteredSources.length || testingIdsRef.current.size) return;
     setTestingAll(true);
     try {
       const outcomes = await Promise.all(
-        sourceList.map((src) =>
+        filteredSources.map((src) =>
           handleRowTest(src, { silentToast: true, skipPoolEvent: true }),
         ),
       );
@@ -969,10 +990,10 @@ export default function SourcesPage({
       const failCount = valid.length - okCount;
       if (setNotice && valid.length > 0) {
         if (failCount === 0) {
-          setNotice(`全部 ${okCount} 个数据源连接测试通过。`, 'success');
+          setNotice(`本次 ${okCount} 个数据源连接测试通过。`, 'success');
         } else {
           setNotice(
-            `巡检完成：${okCount} 个连通，${failCount} 个失败（点击红色诊断胶囊可查看详情）。`,
+            `巡检完成：${okCount} 个连通，${failCount} 个失败（点击失败状态可查看详情）。`,
             'warn',
           );
         }
@@ -1060,33 +1081,20 @@ export default function SourcesPage({
 
   return (
     <>
-      <div className="card">
-        {/* 卡片头部：标题 + 统计徽标 + 主操作 */}
-        <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#edf2f6]">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="m-0">已配置数据源</h2>
-              <span className="inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f4f8fb] px-2.5 py-0.5 text-xs text-[#4b6478]">
-                共 {counts.all} 个 · Oracle 源 {counts.source} · GaussDB 目标{' '}
-                {counts.target}
-                {counts.none > 0 ? ` · 未指定 ${counts.none}` : ''}
-              </span>
-            </div>
-            <p className="mt-1.5 mb-0 text-xs text-[#5d7487]">
-              维护迁移对拍所需的 Oracle 源库与 GaussDB 目标库连接配置；支持保存前实时连通测试、快速复制与微服务引用防误删。
-            </p>
-          </div>
-
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <span className="text-xs text-slate-600">
+          共 {counts.all} 个数据源 · 当前显示 {filteredSources.length} 个
+        </span>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <Button
               variant="outline"
               size="sm"
               loading={testingAll}
-              disabled={!sourceList.length || testingAll}
+              disabled={!filteredSources.length || testingAll || testingIds.size > 0}
               onClick={handleTestAll}
             >
-              {!testingAll ? <PlugZap className="h-3.5 w-3.5 text-[#006e68]" /> : null}
-              <span>{testingAll ? '正在巡检…' : '测试全部'}</span>
+              {!testingAll ? <PlugZap className="h-3.5 w-3.5 text-blue-600" /> : null}
+              <span>{testingAll ? '正在测试…' : `${roleFilter !== 'all' || searchKeyword.trim() ? '测试筛选结果' : '测试全部'} (${filteredSources.length})`}</span>
             </Button>
             <Button
               variant="primary"
@@ -1099,8 +1107,8 @@ export default function SourcesPage({
           </div>
         </div>
 
-        {/* 筛选与搜索栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3.5">
+      <div className="card">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
           <Segmented
             size="sm"
             aria-label="按迁移角色筛选"
@@ -1127,15 +1135,15 @@ export default function SourcesPage({
 
         {/* 数据源列表表格 */}
         <div className="table-wrap">
-          <table className="table-fixed w-full min-w-[940px]">
+          <table className="table-fixed w-full min-w-[890px]">
             <thead>
               <tr>
                 <th className="w-[19%] px-2">数据源 / 角色</th>
-                <th className="w-[19%] px-2">JDBC 连接串</th>
+                <th className="w-[23%] px-2">JDBC 连接串</th>
                 <th className="w-[10.5%] px-2">用户 / Schema</th>
                 <th className="w-[12%] px-2">连通状态</th>
                 <th className="w-[12%] px-2">关联引用</th>
-                <th className="w-[27.5%] px-2 text-right">操作</th>
+                <th className="w-[23.5%] px-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1161,11 +1169,11 @@ export default function SourcesPage({
                   const blockedTitleParts = [];
                   if (refs.length > 0) blockedTitleParts.push(`${refs.length} 个微服务`);
                   if (caseRefs > 0) blockedTitleParts.push(`${caseRefs} 条 SQL 用例`);
-
+                  const diagnosing = status?.state === 'error' && diagSourceId === x.id;
                   return (
+                    <React.Fragment key={x.id}>
                     <tr
-                      key={x.id}
-                      className={`group${isNew ? ' row-just-added' : ''}`}
+                      className={`group${isNew ? ' row-just-added' : ''}${status?.state === 'error' ? ' bg-red-50/50' : ''}`}
                     >
                       <td className="px-2">
                         <div className="flex items-center gap-2 min-w-0">
@@ -1264,24 +1272,25 @@ export default function SourcesPage({
                           <button
                             type="button"
                             onClick={() => setDetailSourceId(x.id)}
-                            title={`${status.product} ${status.version} · 测试于 ${status.at}`}
+                            title={`${status.product} ${status.version} · ${status.latencyMs} ms · 测试于 ${status.at}`}
                             className="ui-btn inline-flex items-center gap-1 rounded-full border border-[#b7e6da] bg-[#e6f7f2] px-2 py-0.5 text-xs font-medium text-[#0b6b5c] hover:bg-[#d4f2e9] transition-colors cursor-pointer max-w-full truncate"
                           >
                             <span className="h-1.5 w-1.5 rounded-full bg-[#10b981] shrink-0" />
                             <span className="truncate">
-                              {status.product} · {status.latencyMs}ms
+                              {status.latencyMs} ms
                             </span>
                           </button>
                         ) : status?.state === 'error' ? (
                           <button
                             type="button"
-                            onClick={() => setDiagSourceId(x.id)}
+                            aria-expanded={diagnosing}
+                            onClick={() => setDiagSourceId(diagnosing ? '' : x.id)}
                             title="点击查看完整报错与排查建议"
                             className="ui-btn inline-flex items-center gap-0.5 rounded-full border border-[#f5c6c4] bg-[#fef1f0] px-2 py-0.5 text-xs font-medium text-[#b91c1c] hover:bg-[#fde2e0] transition-colors cursor-pointer max-w-full truncate"
                           >
                             <span className="h-1.5 w-1.5 rounded-full bg-[#dc2626] shrink-0" />
                             <span className="truncate">失败 · 诊断</span>
-                            <ChevronRight className="h-3 w-3 shrink-0" />
+                            <ChevronRight className={`h-3 w-3 shrink-0 ${diagnosing ? 'rotate-90' : ''}`} />
                           </button>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 text-xs text-[#8095a6]">
@@ -1332,77 +1341,47 @@ export default function SourcesPage({
 
                       <td className="px-2 whitespace-nowrap text-right">
                         <div className="inline-flex items-center justify-end gap-1">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            className="px-1.5"
-                            loading={testing}
-                            onClick={() => handleRowTest(x)}
-                          >
-                            {!testing ? (
-                              <PlugZap className="h-3.5 w-3.5 text-[#006e68]" />
-                            ) : null}
-                            <span>测试</span>
-                          </Button>
-
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            className="px-1.5"
-                            title="详情与引用关系"
-                            aria-label={`查看数据源 ${x.name} 详情`}
-                            onClick={() => setDetailSourceId(x.id)}
-                          >
-                            <Eye className="h-3.5 w-3.5" />
-                          </Button>
-
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            className="px-1.5"
-                            title="复制为新数据源"
-                            aria-label={`复制数据源 ${x.name}`}
-                            onClick={() => openEditorModal(x, { clone: true })}
-                          >
+                          <Button variant="ghost" size="xs" className="px-1.5 text-blue-700" loading={testing}
+                            disabled={testingAll} onClick={() => handleRowTest(x)}>测试</Button>
+                          <Button variant="ghost" size="xs" className="px-1.5 text-blue-700"
+                            onClick={() => openEditorModal(x)}>编辑</Button>
+                          <Button variant="ghost" size="xs" className="px-1.5 text-blue-700"
+                            aria-label={`查看数据源 ${x.name} 详情`} onClick={() => setDetailSourceId(x.id)}>详情</Button>
+                          <Button variant="ghost" size="xs" className="px-1.5 text-blue-700"
+                            title="复制为新数据源" aria-label={`复制数据源 ${x.name}`}
+                            onClick={() => openEditorModal(x, { clone: true })}>
                             <Copy className="h-3.5 w-3.5" />
                           </Button>
-
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            className="px-1.5"
-                            onClick={() => openEditorModal(x)}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                            <span>编辑</span>
+                          <Button variant="ghost" size="xs" className={hasRefs ? 'px-1.5 text-amber-700' : 'px-1.5 text-red-600'}
+                            title={hasRefs ? `正被 ${blockedTitleParts.join('、')} 引用，点击查看详情` : '删除数据源'}
+                            aria-label={`删除数据源 ${x.name}`} loading={deleting} onClick={() => handleDeleteClick(x)}>
+                            {!deleting && <Trash2 className="h-3.5 w-3.5" />}
                           </Button>
-
-                          {hasRefs ? (
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              title={`正被 ${blockedTitleParts.join('、')} 引用，点击查看详情`}
-                              className="px-1.5 border-[#e7c5a1] bg-[#fffaf2] text-[#9a5b00] hover:bg-[#fff2dc] hover:border-[#d9a46b] hover:text-[#7c4700]"
-                              onClick={() => handleDeleteClick(x)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              <span>删除</span>
-                            </Button>
-                          ) : (
-                            <Button
-                              variant="danger-outline"
-                              size="xs"
-                              className="px-1.5"
-                              loading={deleting}
-                              onClick={() => handleDeleteClick(x)}
-                            >
-                              {!deleting ? <Trash2 className="h-3.5 w-3.5" /> : null}
-                              <span>删除</span>
-                            </Button>
-                          )}
                         </div>
                       </td>
                     </tr>
+                    {diagnosing && (
+                      <tr>
+                        <td colSpan={6} className="bg-blue-50/50 whitespace-normal">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <strong className="text-red-700">连接失败诊断</strong>
+                            <span>{status.at} · {status.latencyMs} ms</span>
+                            <Button variant="ghost" size="xs" onClick={async () => {
+                              const copied = await copyTextSafe(status.error);
+                              setNotice?.(copied ? '已复制完整错误信息' : '复制失败，请手动选中复制', copied ? 'info' : 'warn');
+                            }}>复制错误信息</Button>
+                            <Button variant="outline" size="xs" loading={testing} disabled={testingAll}
+                              onClick={() => handleRowTest(x)}>重新测试</Button>
+                            <Button variant="ghost" size="xs" onClick={() => setDiagSourceId('')}>关闭</Button>
+                          </div>
+                          <pre className="my-2 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-red-50 p-2 text-xs text-red-800">{status.error}</pre>
+                          <ul className="m-0 list-disc pl-4 text-xs text-slate-600">
+                            {buildTroubleshootingHints(status.error).map(hint => <li key={hint}>{hint}</li>)}
+                          </ul>
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
                   );
                 })
               ) : (
@@ -1471,7 +1450,7 @@ export default function SourcesPage({
             <button
               type="button"
               onClick={() => goToPage('repos')}
-              className="ui-btn inline-flex items-center gap-1 border-0 bg-transparent p-0 font-medium text-[#006e68] hover:text-[#00524d] hover:underline cursor-pointer"
+              className="ui-btn inline-flex items-center gap-1 border-0 bg-transparent p-0 font-medium text-[#2563eb] hover:text-[#1d4ed8] hover:underline cursor-pointer"
             >
               <span>前往项目与微服务</span>
               <ArrowRight className="h-3.5 w-3.5" />
@@ -1486,7 +1465,7 @@ export default function SourcesPage({
         onClose={closeEditorModal}
         title={editorTitle}
         titleIcon={
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#e6f7f5] text-[#006e68]">
+          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#eff6ff] text-[#2563eb]">
             <Database className="h-3.5 w-3.5" />
           </span>
         }
@@ -1502,7 +1481,7 @@ export default function SourcesPage({
               size="sm"
               loading={draftTesting}
               disabled={editorSubmitting || draftTesting}
-              className="border-[#b7ddd8] bg-[#eefaf8] text-[#005e59] hover:bg-[#ddf4f0] hover:border-[#8cc8bf] hover:text-[#004f4b]"
+              className="border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100"
               onClick={handleDraftTest}
             >
               {!draftTesting ? <PlugZap className="h-3.5 w-3.5" /> : null}
@@ -1529,9 +1508,11 @@ export default function SourcesPage({
                 <span>
                   {editorSubmitting
                     ? '保存中…'
-                    : editorMode === 'edit'
-                      ? '保存修改'
-                      : '保存数据源'}
+                    : draftTestResult?.state === 'error'
+                      ? '仍然保存'
+                      : draftTestResult?.state === 'ok'
+                        ? editorMode === 'edit' ? '保存修改' : '保存数据源'
+                        : '测试并保存'}
                 </span>
               </Button>
             </div>
@@ -1601,7 +1582,7 @@ export default function SourcesPage({
                       type="button"
                       disabled={editorSubmitting || draftTesting}
                       onClick={() => goToPage('drivers')}
-                      className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#006e68] hover:underline cursor-pointer disabled:opacity-50"
+                      className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#2563eb] hover:underline cursor-pointer disabled:opacity-50"
                     >
                       驱动未列出？去上传 →
                     </button>
@@ -1645,13 +1626,15 @@ export default function SourcesPage({
                 <Input
                   id="surl"
                   mono
-                  allowClear
+                  readOnly={builderOpen}
+                  allowClear={!builderOpen}
                   value={fUrl}
                   error={Boolean(fieldErrors.url)}
                   disabled={editorSubmitting || draftTesting}
                   className={urlFlashed ? 'url-field-flash' : undefined}
                   onChange={(e) => {
-                    setFUrl(e.target.value);
+                    setRawAddress(e.target.value);
+                    setFieldsChanged(false);
                     invalidateDraftTest();
                     if (fieldErrors.url) {
                       setFieldErrors((prev) => ({ ...prev, url: '' }));
@@ -1683,7 +1666,7 @@ export default function SourcesPage({
                   </span>
                 </span>
                 <span className="text-[11px] font-normal text-[#647b8f] shrink-0">
-                  支持双向解析
+                  {builderOpen ? '切换为完整地址' : '分项填写'}
                 </span>
               </button>
 
@@ -1709,7 +1692,7 @@ export default function SourcesPage({
                           onClick={() => handleDialectPick(key)}
                           className={`ui-btn rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
                             active
-                              ? 'border-[#006e68] bg-[#e6f7f5] text-[#005e59]'
+                              ? 'border-[#2563eb] bg-[#eff6ff] text-[#1d4ed8]'
                               : 'border-[#d6e2ec] bg-[#f4f8fb] text-[#455e72] hover:border-[#9fb4c7]'
                           }`}
                         >
@@ -1730,7 +1713,7 @@ export default function SourcesPage({
                         value={bHost}
                         onChange={(e) => {
                           setBHost(e.target.value);
-                          if (builderErr) setBuilderErr('');
+                          markFieldsChanged();
                         }}
                         placeholder="例如 10.20.1.18 或 [::1]"
                       />
@@ -1745,7 +1728,7 @@ export default function SourcesPage({
                         value={bPort}
                         onChange={(e) => {
                           setBPort(e.target.value);
-                          if (builderErr) setBuilderErr('');
+                          markFieldsChanged();
                         }}
                         placeholder={
                           DIALECT_META[builderDialect]?.defaultPort || '1521'
@@ -1768,7 +1751,7 @@ export default function SourcesPage({
                         value={bDb}
                         onChange={(e) => {
                           setBDb(e.target.value);
-                          if (builderErr) setBuilderErr('');
+                          markFieldsChanged();
                         }}
                         placeholder={
                           builderDialect === 'oracle'
@@ -1786,7 +1769,7 @@ export default function SourcesPage({
                             aria-label="Oracle 连接方式"
                             disabled={editorSubmitting || draftTesting}
                             value={bOracleMode}
-                            onChange={setBOracleMode}
+                        onChange={mode => { setBOracleMode(mode); markFieldsChanged(); }}
                             fullWidth
                             options={ORACLE_MODE_OPTIONS}
                           />
@@ -1813,7 +1796,7 @@ export default function SourcesPage({
                       variant="outline"
                       size="xs"
                       disabled={editorSubmitting || draftTesting}
-                      className="border-[#b7ddd8] bg-[#eefaf8] text-[#005e59] hover:bg-[#ddf4f0]"
+                      className="border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100"
                       onClick={handleApplyBuilderUrl}
                     >
                       <Wand2 className="h-3.5 w-3.5" />
@@ -1949,6 +1932,7 @@ export default function SourcesPage({
                   </div>
                   <div className="mt-1 pl-5 text-[#7f1d1d]">
                     建议：{buildTroubleshootingHints(draftTestResult.error)[0]}
+                    <div>可修改配置后重新测试，或点击「仍然保存」保留当前配置。</div>
                   </div>
                 </div>
               )}
@@ -1963,7 +1947,7 @@ export default function SourcesPage({
         onClose={() => setDetailSourceId('')}
         title="数据源详情与引用关系"
         titleIcon={
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#e6f7f5] text-[#006e68]">
+          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#eff6ff] text-[#2563eb]">
             <Eye className="h-3.5 w-3.5" />
           </span>
         }
@@ -2042,7 +2026,7 @@ export default function SourcesPage({
                     <button
                       type="button"
                       onClick={() => handleCopyUrl(detailSource)}
-                      className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#006e68] hover:underline cursor-pointer"
+                      className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#2563eb] hover:underline cursor-pointer"
                     >
                       {copiedId === detailSource.id ? '✓ 已复制' : '复制 URL'}
                     </button>
@@ -2151,7 +2135,7 @@ export default function SourcesPage({
                       <button
                         type="button"
                         onClick={() => goToPage('repos')}
-                        className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#006e68] hover:underline cursor-pointer"
+                        className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#2563eb] hover:underline cursor-pointer"
                       >
                         前往管理 →
                       </button>
@@ -2195,7 +2179,7 @@ export default function SourcesPage({
                           <button
                             type="button"
                             onClick={() => goToPage('cases')}
-                            className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#006e68] hover:underline cursor-pointer"
+                            className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#2563eb] hover:underline cursor-pointer"
                           >
                             前往 SQL 用例 →
                           </button>
@@ -2209,140 +2193,6 @@ export default function SourcesPage({
                     </div>
                   );
                 })()}
-              </div>
-            );
-          })()
-        ) : null}
-      </ModalDialog>
-
-      {/* 弹窗 3：连接失败诊断弹窗（540px） */}
-      <ModalDialog
-        open={Boolean(diagSource)}
-        onClose={() => setDiagSourceId('')}
-        title="连接失败诊断"
-        titleIcon={
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[#feeceb] text-[#dc2626]">
-            <AlertCircle className="h-3.5 w-3.5" />
-          </span>
-        }
-        size="md"
-        className="w-[min(540px,94vw)]"
-        fullscreenable={false}
-        footer={
-          diagSource ? (
-            <div className="flex w-full flex-wrap items-center justify-between gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                loading={testingIds.has(diagSource.id)}
-                className="border-[#b7ddd8] bg-[#eefaf8] text-[#005e59] hover:bg-[#ddf4f0]"
-                onClick={() => handleRowTest(diagSource)}
-              >
-                {!testingIds.has(diagSource.id) ? (
-                  <PlugZap className="h-3.5 w-3.5" />
-                ) : null}
-                <span>重新测试</span>
-              </Button>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setDiagSourceId('')}
-                >
-                  关闭
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    const target = diagSource;
-                    setDiagSourceId('');
-                    openEditorModal(target);
-                  }}
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                  <span>去编辑配置</span>
-                </Button>
-              </div>
-            </div>
-          ) : null
-        }
-      >
-        {diagSource ? (
-          (() => {
-            const st = testStatuses[diagSource.id];
-            const errText = st?.error || '未知连接错误';
-            const hints = buildTroubleshootingHints(errText);
-
-            return (
-              <div className="space-y-4">
-                <div className="rounded-[8px] border border-[#e5edf3] bg-[#f8fbfd] p-3 text-xs space-y-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <strong className="text-sm text-[#132a3e]">
-                      {diagSource.name}
-                    </strong>
-                    {st ? (
-                      <span className="text-[#647b8f]">
-                        测试于 {st.at} · 耗时 {st.latencyMs}ms
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="mon-mono break-all text-[#4b6478]">
-                    {diagSource.url}
-                  </div>
-                </div>
-
-                {st?.state === 'ok' ? (
-                  <div className="rounded-[8px] border border-[#b7e6da] bg-[#ecfdf8] p-3.5 text-xs text-[#0b6b5c]">
-                    <div className="font-semibold">
-                      ✓ 重试连接已恢复正常！
-                    </div>
-                    <div className="mt-1">
-                      {st.product} {st.version} · 响应耗时 {st.latencyMs}ms
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-[#991b1b]">
-                          数据库返回异常
-                        </span>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const ok = await copyTextSafe(errText);
-                            if (setNotice) {
-                              setNotice(
-                                ok
-                                  ? '已复制完整错误信息'
-                                  : '复制失败，请手动选中复制',
-                                ok ? 'info' : 'warn',
-                              );
-                            }
-                          }}
-                          className="ui-btn border-0 bg-transparent p-0 text-xs font-medium text-[#006e68] hover:underline cursor-pointer"
-                        >
-                          复制错误信息
-                        </button>
-                      </div>
-                      <pre className="mon-mono m-0 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-[8px] border border-[#f5c6c4] bg-[#fef2f2] p-3 text-xs text-[#991b1b]">
-                        {errText}
-                      </pre>
-                    </div>
-
-                    <div className="rounded-[8px] border border-[#e2ebf1] bg-[#fafcfd] p-3.5 text-xs space-y-1.5">
-                      <div className="font-semibold text-[#132a3e]">
-                        常见排查建议
-                      </div>
-                      <ul className="m-0 list-disc pl-4 space-y-1 text-[#455e72] leading-relaxed">
-                        {hints.map((h, i) => (
-                          <li key={i}>{h}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  </>
-                )}
               </div>
             );
           })()

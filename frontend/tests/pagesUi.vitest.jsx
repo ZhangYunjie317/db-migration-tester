@@ -35,6 +35,7 @@ function renderWithConfirm(ui) {
 }
 
 beforeEach(() => {
+  localStorage.removeItem('dbmt.source.addressMode');
   mockApi.mockReset();
   mockUploadDriver.mockReset();
 });
@@ -284,12 +285,20 @@ describe('全量页面交互与组件升级测试', () => {
     await user.click(screen.getByRole('radio', { name: /GaussDB 目标/ }));
     expect(screen.queryByText('Oracle-SIT-账务主库')).not.toBeInTheDocument();
     expect(screen.getByText('GaussDB-UAT-支付目标库')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /测试筛选结果.*1/ }));
+    const rowTests = () => mockApi.mock.calls.filter(([name, p]) => name === 'testConnection' && !p.url);
+    expect(rowTests()).toEqual([['testConnection', { id: 'src-gauss' }]]);
 
     await user.click(screen.getByRole('radio', { name: /全部/ }));
     await user.type(document.getElementById('sourceSearch'), 'ORCLPDB1');
     expect(screen.getByText('Oracle-SIT-账务主库')).toBeInTheDocument();
     expect(screen.queryByText('GaussDB-UAT-支付目标库')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /测试筛选结果.*1/ }));
+    expect(rowTests()[1][1].id).toBe('src-ora');
+    fireEvent.change(document.getElementById('sourceSearch'), { target: { value: 'no-such-source' } });
+    expect(screen.getByRole('button', { name: /测试筛选结果.*0/ })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: '清空输入' }));
+    expect(screen.getByRole('button', { name: /测试全部.*2/ })).toBeEnabled();
 
     // 详情与引用关系弹窗
     await user.click(screen.getByRole('button', { name: /1 个微服务/ }));
@@ -316,11 +325,13 @@ describe('全量页面交互与组件升级测试', () => {
       }),
     );
 
-    // 连接失败 -> 红色诊断胶囊 -> 打开连接失败诊断弹窗
+    // 行内诊断保留列表上下文
     await user.click(within(gaussRow).getByRole('button', { name: /测试/ }));
     const diagBtn = await screen.findByRole('button', { name: /失败 · 诊断/ });
     await user.click(diagBtn);
     expect(screen.getByText('连接失败诊断')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(gaussRow.nextElementSibling).toHaveTextContent('连接失败诊断');
     expect(screen.getByText(/ORA-12514/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '关闭' }));
 
@@ -350,12 +361,14 @@ describe('全量页面交互与组件升级测试', () => {
       expect(screen.getByText(/连接测试通过 · Oracle 19.24/)).toBeInTheDocument();
     });
 
+    await user.type(document.getElementById('sname'), '-2');
     await user.click(screen.getByRole('button', { name: /保存数据源/ }));
+    expect(mockApi.mock.calls.filter(([name, p]) => name === 'testConnection' && p.url)).toHaveLength(1);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith(
         'sources',
         expect.objectContaining({
-          name: 'Oracle-SIT-New',
+          name: 'Oracle-SIT-New-2',
           driver: 'builtin-oracle-ojdbc8',
           role: 'source',
           url: 'jdbc:oracle:thin:@//10.0.0.8:1521/ORCL',
@@ -363,6 +376,44 @@ describe('全量页面交互与组件升级测试', () => {
         }),
       );
     });
+  });
+
+  it('保存前自动测试，失败可显式继续，修改连接后重新测试并保留录入偏好', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue({});
+    const test = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue({ product: 'Oracle' });
+    mockApi.mockImplementation((name, payload) => name === 'testConnection' ? test(payload) : Promise.resolve({}));
+    renderWithConfirm(
+      <SourcesPage
+        drivers={[{ id: 'builtin-oracle', name: 'Oracle', class: 'oracle.jdbc.OracleDriver' }]}
+        sources={[{ id: 'one', name: 'demo', role: 'source', driver: 'builtin-oracle',
+          url: 'jdbc:oracle:thin:@//db.example:1521/orders?x=1' }]}
+        onSave={onSave}
+      />,
+    );
+    const click = name => user.click(screen.getByRole('button', { name }));
+    await click('编辑');
+    expect(document.getElementById('odbport')).toBeNull();
+    await click(/分项填写/);
+    await click('测试并保存');
+    expect(onSave).not.toHaveBeenCalled();
+    await click('仍然保存');
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(test).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('失败 · 诊断')).toBeInTheDocument();
+
+    await click('编辑');
+    expect(document.getElementById('odbport')).toHaveValue('1521');
+    await click('测试连接');
+    fireEvent.change(document.getElementById('odbport'), { target: { value: '1522' } });
+    const url = 'jdbc:oracle:thin:@//db.example:1522/orders?x=1';
+    expect(document.getElementById('surl')).toHaveValue(url);
+    await click(/切换为完整地址/);
+    await click('测试并保存');
+    expect(test).toHaveBeenCalledTimes(3);
+    expect(test).toHaveBeenLastCalledWith(expect.objectContaining({ url }));
+    expect(onSave).toHaveBeenLastCalledWith('sources', expect.objectContaining({ url }));
+    expect(screen.queryByText('失败 · 诊断')).toBeNull();
   });
 
   it('SourcesPage 支持复制数据源预填与编辑态密码提示', async () => {
