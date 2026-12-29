@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   ChevronRight,
   Copy,
-  Eye,
   FolderGit2,
   FolderPlus,
   FolderSearch,
@@ -315,6 +314,11 @@ function ReposPage({
   // Git 路径探测结果缓存（按 repo.id 存储）
   const [gitProbeMap, setGitProbeMap] = useState(() => ({}));
   const [probingRowIds, setProbingRowIds] = useState(() => new Set());
+  const [checkingAll, setCheckingAll] = useState(false);
+  const activeProbes = useRef(new Set());
+  const paths = useMemo(() => new Map(repoList.map(r => [r.id, r.path])), [repoList]);
+  const livePaths = useRef(paths);
+  useEffect(() => { livePaths.current = paths; }, [paths]);
 
   // 弹窗 1：扫描目录批量导入
   const [discoverOpen, setDiscoverOpen] = useState(false);
@@ -325,7 +329,7 @@ function ReposPage({
   );
   const [discoverEmptyHint, setDiscoverEmptyHint] = useState('');
   const [discoverFilter, setDiscoverFilter] = useState('');
-  const [hideExistingDiscovered, setHideExistingDiscovered] = useState(false);
+  const [hideExistingDiscovered, setHideExistingDiscovered] = useState(true);
   const [discoverSelectedPaths, setDiscoverSelectedPaths] = useState(() => new Set());
   const [discoverPresetProject, setDiscoverPresetProject] = useState('');
   const [discoverPresetSource, setDiscoverPresetSource] = useState('');
@@ -587,9 +591,9 @@ function ReposPage({
     });
   }, [repoList, statusFilter, projectFilter, searchKeyword, isRepoReady, sourceMap]);
 
-  // 当列表删除元素时自动清理 selectedIds 和 detailRepoId
+  // 只保留筛选范围内的勾选。清除筛选后不恢复之前排除的行。
   useEffect(() => {
-    const liveIds = new Set(repoList.map((r) => r.id));
+    const liveIds = new Set(filteredRepos.map(r => r.id));
     setSelectedIds((prev) => {
       if (prev.size === 0) return prev;
       let changed = false;
@@ -600,10 +604,8 @@ function ReposPage({
       }
       return changed ? next : prev;
     });
-    if (detailRepoId && !liveIds.has(detailRepoId)) {
-      setDetailRepoId('');
-    }
-  }, [repoList, detailRepoId]);
+    if (detailRepoId && !paths.has(detailRepoId)) setDetailRepoId('');
+  }, [filteredRepos, paths, detailRepoId]);
 
   // 新增/更新行高亮自动消退
   useEffect(() => {
@@ -720,18 +722,27 @@ function ReposPage({
     });
   }, [decoratedDiscovered, hideExistingDiscovered, discoverFilter]);
 
+  const visibleNewItems = useMemo(() => visibleDiscovered.filter(item => !item.exists), [visibleDiscovered]);
+  useEffect(() => {
+    const visiblePaths = new Set(visibleNewItems.map(item => item.path));
+    setDiscoverSelectedPaths(prev => {
+      const next = new Set([...prev].filter(path => visiblePaths.has(path)));
+      return prev.size === next.size ? prev : next;
+    });
+  }, [visibleNewItems]);
+
   const discoverSelectedNewCount = useMemo(
     () =>
-      discoverNewItems.reduce(
+      visibleNewItems.reduce(
         (acc, item) => acc + (discoverSelectedPaths.has(item.path) ? 1 : 0),
         0,
       ),
-    [discoverNewItems, discoverSelectedPaths],
+    [visibleNewItems, discoverSelectedPaths],
   );
 
   const discoverSelectAllState =
-    discoverNewItems.length > 0 &&
-    discoverSelectedNewCount === discoverNewItems.length
+    visibleNewItems.length > 0 &&
+    discoverSelectedNewCount === visibleNewItems.length
       ? true
       : discoverSelectedNewCount > 0
         ? 'indeterminate'
@@ -743,18 +754,18 @@ function ReposPage({
       discoverPresetSource === discoverPresetTarget,
   );
 
-  // 主表当前页可见行全选态
+  // 主表筛选结果全选态
   const visibleSelectedCount = useMemo(
     () =>
-      pagedRepos.reduce(
+      filteredRepos.reduce(
         (acc, r) => acc + (selectedIds.has(r.id) ? 1 : 0),
         0,
       ),
-    [pagedRepos, selectedIds],
+    [filteredRepos, selectedIds],
   );
 
   const tableSelectAllState =
-    pagedRepos.length > 0 && visibleSelectedCount === pagedRepos.length
+    filteredRepos.length > 0 && visibleSelectedCount === filteredRepos.length
       ? true
       : visibleSelectedCount > 0
         ? 'indeterminate'
@@ -795,7 +806,9 @@ function ReposPage({
   // 单行 / 详情页即时探测 Git 仓库状态
   const probeRepoStatus = useCallback(
     async (repo, { silent = false } = {}) => {
-      if (!repo?.id || !repo?.path) return;
+      if (!repo?.id || !repo.path || activeProbes.current.has(repo.id) ||
+          livePaths.current.get(repo.id) !== repo.path) return;
+      activeProbes.current.add(repo.id);
       setProbingRowIds((prev) => {
         const next = new Set(prev);
         next.add(repo.id);
@@ -803,8 +816,8 @@ function ReposPage({
       });
       try {
         const res = await api('branches', { path: repo.path });
-        if (!mountedRef.current) return;
-        const summary = normalizeBranchProbe(res);
+        if (!mountedRef.current || livePaths.current.get(repo.id) !== repo.path) return;
+        const summary = { ...normalizeBranchProbe(res), path: repo.path };
         setGitProbeMap((prev) => ({ ...prev, [repo.id]: summary }));
         if (!silent && setNotice) {
           setNotice(
@@ -812,17 +825,20 @@ function ReposPage({
             'success',
           );
         }
+        return true;
       } catch (e) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || livePaths.current.get(repo.id) !== repo.path) return;
         const msg = e?.message || String(e);
         setGitProbeMap((prev) => ({
           ...prev,
-          [repo.id]: { ok: false, error: msg },
+          [repo.id]: { ok: false, error: msg, path: repo.path },
         }));
         if (!silent && setNotice) {
           setNotice(`「${repo.name}」Git 路径检测失败：${msg}`, 'warn');
         }
+        return false;
       } finally {
+        activeProbes.current.delete(repo.id);
         if (mountedRef.current) {
           setProbingRowIds((prev) => {
             const next = new Set(prev);
@@ -835,12 +851,31 @@ function ReposPage({
     [setNotice],
   );
 
-  // 打开详情弹窗时自动静默探测一次（如尚未探测过）
-  useEffect(() => {
-    if (detailRepo && !gitProbeMap[detailRepo.id] && !probingRowIds.has(detailRepo.id)) {
-      probeRepoStatus(detailRepo, { silent: true });
+  // 全部检测仅由按钮触发。限制同时读取的本地仓库数量。
+  const checkAll = async () => {
+    if (checkingAll || activeProbes.current.size || !repoList.length) return;
+    setCheckingAll(true);
+    let cursor = 0;
+    let passed = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (mountedRef.current && cursor < repoList.length) {
+        const result = await probeRepoStatus(repoList[cursor++], { silent: true });
+        if (result === true) passed++;
+        if (result === false) failed++;
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, repoList.length) }, worker));
+      const skipped = repoList.length - passed - failed;
+      if (mountedRef.current) setNotice?.(
+        `Git 检测完成，正常 ${passed} 个，异常 ${failed} 个${skipped ? `，跳过 ${skipped} 个` : ''}`,
+        failed || skipped ? 'warn' : 'success',
+      );
+    } finally {
+      if (mountedRef.current) setCheckingAll(false);
     }
-  }, [detailRepo, gitProbeMap, probingRowIds, probeRepoStatus]);
+  };
 
   // ========================
   // 弹窗 1：扫描目录批量导入
@@ -850,7 +885,7 @@ function ReposPage({
     setDiscoverTopError('');
     setDiscoverEmptyHint('');
     setDiscoverFilter('');
-    setHideExistingDiscovered(false);
+    setHideExistingDiscovered(true);
     setDiscoverOpen(true);
     if (discoverFocusTimerRef.current) {
       window.clearTimeout(discoverFocusTimerRef.current);
@@ -889,6 +924,7 @@ function ReposPage({
       }
       setDiscoverScanned(true);
       setDiscoverFilter('');
+      setHideExistingDiscovered(true);
 
       if (!normalizedList.length) {
         if (lastScannedRootRef.current !== cleaned) {
@@ -929,7 +965,7 @@ function ReposPage({
 
   const toggleDiscoverAll = (checked) => {
     if (checked) {
-      setDiscoverSelectedPaths(new Set(discoverNewItems.map((d) => d.path)));
+      setDiscoverSelectedPaths(new Set(visibleNewItems.map((d) => d.path)));
     } else {
       setDiscoverSelectedPaths(new Set());
     }
@@ -938,7 +974,7 @@ function ReposPage({
   const handleImportDiscovered = async () => {
     if (importingRepos || discovering) return;
     if (discoverPresetConflict) return;
-    const chosen = discoverNewItems.filter((d) =>
+    const chosen = visibleNewItems.filter((d) =>
       discoverSelectedPaths.has(d.path),
     );
     if (!chosen.length) {
@@ -1126,8 +1162,8 @@ function ReposPage({
         ...summary,
         autoFilledName,
       });
-      if (editingRepoId) {
-        setGitProbeMap((prev) => ({ ...prev, [editingRepoId]: summary }));
+      if (editingRepoId && livePaths.current.get(editingRepoId) === cleaned) {
+        setGitProbeMap(prev => ({ ...prev, [editingRepoId]: { ...summary, path: cleaned } }));
       }
     } catch (e) {
       if (editorProbeSeqRef.current !== seq) return;
@@ -1136,9 +1172,9 @@ function ReposPage({
         state: 'error',
         error: msg,
       });
-      if (editingRepoId) {
+      if (editingRepoId && livePaths.current.get(editingRepoId) === cleaned) {
         setGitProbeMap((prev) => ({
-          ...prev,
+          [editingRepoId]: { ok: false, error: msg, path: cleaned },
           [editingRepoId]: { ok: false, error: msg },
         }));
       }
@@ -1222,9 +1258,37 @@ function ReposPage({
   // 弹窗 4：批量设置项目 / 数据源
   // ========================
   const selectedRepos = useMemo(
-    () => repoList.filter((r) => selectedIds.has(r.id)),
-    [repoList, selectedIds],
+    () => filteredRepos.filter(r => selectedIds.has(r.id)),
+    [filteredRepos, selectedIds],
   );
+
+  const batchPlan = useMemo(() => {
+    if (!batchOpen) return [];
+    const edits = [
+      ['project', '所属项目', batchProjectMode, batchProjectVal.trim()],
+      ['source', '源库', batchSourceMode, batchSourceVal],
+      ['target', '目标库', batchTargetMode, batchTargetVal],
+    ];
+    const display = (field, value) => field === 'project'
+      ? value || '默认项目'
+      : value ? sourceMap.get(value)?.name || '已失效' : '未绑定';
+    return selectedRepos.map(repo => {
+      const { id, name, path, apiEnv } = repo;
+      const item = { id, name, path, apiEnv };
+      const changes = [];
+      for (const [field, label, mode, value] of edits) {
+        const before = repo[field] || '';
+        const after = mode === 'clear' ? '' : mode === 'set' && value ? value : before;
+        item[field] = after;
+        if (before !== after) {
+          changes.push({ label, from: display(field, before), to: display(field, after) });
+        }
+      }
+      return { item, changes };
+    });
+  }, [batchOpen, selectedRepos, sourceMap, batchProjectMode, batchProjectVal,
+    batchSourceMode, batchSourceVal, batchTargetMode, batchTargetVal]);
+  const changedRepos = batchPlan.filter(row => row.changes.length);
 
   const openBatchConfigModal = () => {
     if (selectedRepos.length === 0) return;
@@ -1277,42 +1341,15 @@ function ReposPage({
       return;
     }
 
-    // 预计算每个选中微服务的最终状态，提前拦截隐式同库冲突
-    const planned = [];
-    for (const r of selectedRepos) {
-      const nextProject =
-        batchProjectMode === 'set'
-          ? batchProjectVal.trim()
-          : batchProjectMode === 'clear'
-            ? ''
-            : r.project || '';
-      const nextSource =
-        batchSourceMode === 'set'
-          ? batchSourceVal
-          : batchSourceMode === 'clear'
-            ? ''
-            : r.source || '';
-      const nextTarget =
-        batchTargetMode === 'set'
-          ? batchTargetVal
-          : batchTargetMode === 'clear'
-            ? ''
-            : r.target || '';
-
-      if (nextSource && nextTarget && nextSource === nextTarget) {
-        setBatchError(
-          `微服务「${r.name}」修改后源库与目标库将变为同一个数据源，请调整配置或取消勾选该服务。`,
-        );
-        return;
-      }
-      planned.push({
-        id: r.id,
-        name: r.name,
-        project: nextProject,
-        path: r.path,
-        source: nextSource,
-        target: nextTarget,
-      });
+    const planned = changedRepos.map(row => row.item);
+    if (!planned.length) {
+      setBatchError('所选微服务的配置没有变化。');
+      return;
+    }
+    const conflict = planned.find(item => item.source && item.source === item.target);
+    if (conflict) {
+      setBatchError(`微服务「${conflict.name}」修改后源库与目标库将变为同一个数据源，请调整配置或取消勾选该服务。`);
+      return;
     }
 
     setBatchError('');
@@ -1425,7 +1462,7 @@ function ReposPage({
   const toggleTableSelectAll = (checked) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      for (const r of pagedRepos) {
+      for (const r of filteredRepos) {
         if (checked) next.add(r.id);
         else next.delete(r.id);
       }
@@ -1447,69 +1484,16 @@ function ReposPage({
     if (onNavigate) onNavigate(nextPage);
   };
 
-  const renderCompactBindingRow = (repo, role) => {
-    const isSource = role === 'source';
-    const dsId = isSource ? repo.source : repo.target;
-    const ds = dsId ? sourceMap.get(dsId) : null;
-    const roleTag = isSource ? '源' : '标';
-    const roleTagCls = isSource
-      ? 'inline-flex h-[18px] items-center justify-center rounded border border-[#f5d78c] bg-[#fff4d8] px-1 text-[10px] font-semibold text-[#a16207] leading-none shrink-0'
-      : 'inline-flex h-[18px] items-center justify-center rounded border border-[#b7e4dd] bg-[#e6f7f5] px-1 text-[10px] font-semibold text-[#0f766e] leading-none shrink-0';
-
-    if (ds) {
-      const endpoint = parseEndpointSummary(ds.url);
-      const tooltip = [
-        `${isSource ? 'Oracle 源库' : 'GaussDB 目标库'}：${ds.name}`,
-        endpoint || ds.url,
-        ds.schema ? `Schema: ${ds.schema}` : '',
-      ]
-        .filter(Boolean)
-        .join(' · ');
-
-      return (
-        <div
-          className="flex items-center gap-1.5 min-w-0"
-          title={tooltip}
-        >
-          <span className={roleTagCls}>{roleTag}</span>
-          <span className="text-xs font-medium text-[#1e3a4f] truncate min-w-0">
-            {ds.name}
-          </span>
-        </div>
-      );
-    }
-
-    if (dsId) {
-      return (
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className={roleTagCls}>{roleTag}</span>
-          <button
-            type="button"
-            onClick={() => openEditorModal(repo, role)}
-            className="ui-btn inline-flex items-center gap-1 rounded border border-[#f5c6c4] bg-[#fef1f0] hover:bg-[#fde2e0] px-1.5 py-0.5 text-[11px] font-medium text-[#b91c1c] cursor-pointer transition-colors truncate"
-          >
-            <AlertCircle className="h-3 w-3 shrink-0" />
-            <span className="truncate">数据源已失效 · 重选</span>
-          </button>
-        </div>
-      );
-    }
-
+  const renderBinding = (id, source) => {
+    const ds = sourceMap.get(id);
+    if (!ds) return <span className="text-xs text-red-700">{id ? '已失效' : '待绑定'}</span>;
     return (
-      <div className="flex items-center gap-1.5 min-w-0">
-        <span className={roleTagCls}>{roleTag}</span>
-        <button
-          type="button"
-          onClick={() => openEditorModal(repo, role)}
-          className={`ui-btn inline-flex items-center rounded border border-dashed border-[#cbd7e2] bg-[#fafcfd] px-1.5 py-0.5 text-[11px] text-[#52687c] cursor-pointer transition-colors truncate ${
-            isSource
-              ? 'hover:border-[#d97706] hover:bg-[#fff9eb] hover:text-[#92400e]'
-              : 'hover:border-[#006e68] hover:bg-[#eefaf8] hover:text-[#006e68]'
-          }`}
-        >
-          未绑定 · 配置
-        </button>
-      </div>
+      <span
+        title={[source ? 'Oracle 源库' : 'GaussDB 目标库', ds.name, parseEndpointSummary(ds.url) || ds.url, ds.schema].filter(Boolean).join(' · ')}
+        className={`max-w-full truncate rounded border px-1.5 py-0.5 text-xs ${source
+          ? 'border-[#f6dc9c] bg-[#fff6e0] text-[#a16207]'
+          : 'border-[#bce8e2] bg-[#e6f7f5] text-[#0f766e]'}`}
+      >{ds.name}</span>
     );
   };
 
@@ -1593,23 +1577,15 @@ function ReposPage({
 
   return (
     <>
-      {/* 主视图单卡片：已配置微服务仓库 */}
-      <div className="card">
-        <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[#edf2f6]">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="m-0">已配置微服务仓库</h2>
-              <span className="inline-flex items-center rounded-full border border-[#d5e2ec] bg-[#f4f8fb] px-2.5 py-0.5 text-xs text-[#4b6478]">
-                共 {summaryCounts.total} 个微服务 · {summaryCounts.projectCount} 个项目 · 双库齐备{' '}
-                {summaryCounts.ready} · 待绑定 {summaryCounts.pending}
-              </span>
-            </div>
-            <p className="mt-1.5 mb-0 text-xs text-[#5d7487]">
-              登记本地 Git 仓库并完成 Oracle 源库与 GaussDB 目标库映射；支持扫描父目录批量发现并统一预设项目与数据源。
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <span className="text-xs text-slate-600">
+          {summaryCounts.projectCount} 个项目 · 显示 {filteredRepos.length} / {repoList.length} 个微服务
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={checkAll} loading={checkingAll}
+            disabled={checkingAll || probingRowIds.size > 0 || !repoList.length}>
+            {checkingAll ? '检测中…' : `检测全部 (${repoList.length})`}
+          </Button>
             <Button
               variant="outline"
               size="sm"
@@ -1629,8 +1605,8 @@ function ReposPage({
           </div>
         </div>
 
-        {/* 筛选与搜索栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3.5">
+      <div className="card">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <Segmented
               size="sm"
@@ -1670,9 +1646,9 @@ function ReposPage({
 
         {/* 多选批量操作条 */}
         {selectedIds.size > 0 ? (
-          <div className="mb-3 rounded-[8px] border border-[#b7e2dc] bg-[#eefaf8] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-medium text-[#0b5c55]">
-              <Layers className="h-4 w-4 text-[#006e68] shrink-0" />
+          <div className="mb-3 rounded-lg bg-blue-50 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-blue-800">
+              <Layers className="h-4 w-4 text-blue-600 shrink-0" />
               <span>已选择 {selectedIds.size} 个微服务</span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1713,9 +1689,9 @@ function ReposPage({
             <colgroup>
               <col className="w-[34px]" />
               <col className="w-[20%]" />
-              <col className="w-[22%]" />
+              <col className="w-[26%]" />
               <col />
-              <col className="w-[202px]" />
+              <col className="w-[160px]" />
             </colgroup>
             <thead>
               <tr>
@@ -1723,9 +1699,9 @@ function ReposPage({
                   <div className="flex items-center justify-center">
                     <Checkbox
                       id="repos-select-all"
-                      aria-label="全选当前列表"
+                      aria-label="全选当前筛选结果（含所有分页）"
                       checked={tableSelectAllState}
-                      disabled={pagedRepos.length === 0}
+                      disabled={filteredRepos.length === 0}
                       onCheckedChange={toggleTableSelectAll}
                     />
                   </div>
@@ -1748,7 +1724,7 @@ function ReposPage({
                   const isCopied = copiedId === x.id;
                   const deleting = busyKey === `delete:repos:${x.id}`;
                   const probing = probingRowIds.has(x.id);
-                  const probe = gitProbeMap[x.id] || null;
+                  const probe = gitProbeMap[x.id]?.path === x.path ? gitProbeMap[x.id] : null;
                   const caseCount = caseCountByService.get(x.name) || 0;
                   const repoPresets = presetsByRepoId.get(x.id) || [];
                   const displayPath = formatMiddlePath(x.path, 34);
@@ -1756,7 +1732,7 @@ function ReposPage({
                   return (
                     <tr
                       key={x.id}
-                      className={`group${isNew ? ' row-just-added' : ''}`}
+                      className={`group${isNew ? ' row-just-added' : ''}${selectedIds.has(x.id) ? ' bg-blue-50' : ''}`}
                     >
                       <td className="!px-1.5 text-center">
                         <div className="flex items-center justify-center">
@@ -1862,21 +1838,21 @@ function ReposPage({
                               <span>检测中…</span>
                             </span>
                           ) : probe?.ok ? (
-                            <span
-                              className="inline-flex items-center gap-1 rounded-full border border-[#bce8e2] bg-[#eefaf8] px-2 py-0.5 text-[11px] font-mono text-[#0b6b5c] max-w-full"
+                            <button type="button" disabled={checkingAll} onClick={() => probeRepoStatus(x)}
+                              aria-label={`刷新 ${x.name} 的 Git 状态`}
+                              className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-xs text-blue-700 max-w-full cursor-pointer"
                               title={`${probe.hasCurrent ? `当前分支 ${probe.current}` : 'Detached HEAD'}，共 ${probe.branchCount} 个分支 / ${probe.tagCount} 个标签`}
                             >
                               <GitBranch className="h-3 w-3 shrink-0" />
                               <span className="truncate">
                                 {probe.hasCurrent ? probe.current : 'Detached HEAD'}
                               </span>
-                              <span className="text-[#006e68] shrink-0">
-                                · {probe.branchCount} 分支
-                              </span>
-                            </span>
+                              <RefreshCw size={12} className="shrink-0" />
+                            </button>
                           ) : probe && !probe.ok ? (
                             <button
                               type="button"
+                              disabled={checkingAll}
                               onClick={() => probeRepoStatus(x)}
                               title={`${probe.error || '路径不可达'}（点击重试）`}
                               className="ui-btn inline-flex items-center gap-1 rounded-full border border-[#f5c6c4] bg-[#fef1f0] hover:bg-[#fde2e0] px-2 py-0.5 text-[11px] text-[#b91c1c] cursor-pointer transition-colors"
@@ -1887,6 +1863,7 @@ function ReposPage({
                           ) : (
                             <button
                               type="button"
+                              disabled={checkingAll}
                               onClick={() => probeRepoStatus(x)}
                               className="ui-btn inline-flex items-center gap-1 rounded-full border border-[#d8e3ec] bg-[#f7fafc] hover:bg-[#edf3f8] px-2 py-0.5 text-[11px] text-[#52687c] cursor-pointer transition-colors"
                             >
@@ -1898,9 +1875,10 @@ function ReposPage({
                       </td>
 
                       <td className="!px-2">
-                        <div className="space-y-1.5 min-w-0">
-                          {renderCompactBindingRow(x, 'source')}
-                          {renderCompactBindingRow(x, 'target')}
+                        <div className="flex flex-wrap gap-1 items-center text-slate-500">
+                          {renderBinding(x.source, true)}
+                          <span>→</span>
+                          {renderBinding(x.target, false)}
                         </div>
                       </td>
 
@@ -1910,34 +1888,12 @@ function ReposPage({
                         }`}
                       >
                         <div className="inline-flex items-center justify-end gap-1">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            className="px-1.5 gap-1"
-                            onClick={() => setDetailRepoId(x.id)}
-                          >
-                            <Eye className="h-3 w-3" />
-                            <span>详情</span>
-                          </Button>
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            className="px-1.5 gap-1"
-                            onClick={() => openEditorModal(x)}
-                          >
-                            <Pencil className="h-3 w-3" />
-                            <span>编辑</span>
-                          </Button>
-                          <Button
-                            variant="danger-outline"
-                            size="xs"
-                            className="px-1.5 gap-1"
-                            loading={deleting}
-                            onClick={() => requestDeleteRepos([x])}
-                          >
-                            {!deleting ? <Trash2 className="h-3 w-3" /> : null}
-                            <span>删除</span>
-                          </Button>
+                          <Button variant="ghost" size="xs" className="px-1.5 text-blue-700"
+                            onClick={() => setDetailRepoId(x.id)}>详情</Button>
+                          <Button variant="ghost" size="xs" className="px-1.5 text-blue-700"
+                            onClick={() => openEditorModal(x)}>编辑</Button>
+                          <Button variant="ghost" size="xs" className="px-1.5 text-red-700"
+                            loading={deleting} onClick={() => requestDeleteRepos([x])}>移除</Button>
                         </div>
                       </td>
                     </tr>
@@ -2197,7 +2153,7 @@ function ReposPage({
               </p>
             ) : (
               <p className="m-0 text-[11px] text-[#647b8f]">
-                自动扫描指定目录下包含 <code>.git</code> 的仓库（单次最多返回 100 个），已导入仓库会自动灰显防重。
+              最多递归 5 层，每次最多返回 100 个 Git 仓库。默认只显示未导入的仓库。
               </p>
             )}
           </div>
@@ -2220,7 +2176,7 @@ function ReposPage({
                     <Checkbox
                       id="discover-select-all"
                       checked={discoverSelectAllState}
-                      disabled={discoverNewItems.length === 0 || importingRepos}
+                      disabled={visibleNewItems.length === 0 || importingRepos}
                       onCheckedChange={toggleDiscoverAll}
                       label={
                         <span className="text-xs">
@@ -2243,7 +2199,7 @@ function ReposPage({
                         id="discover-hide-existing"
                         checked={hideExistingDiscovered}
                         onCheckedChange={setHideExistingDiscovered}
-                        label={<span className="text-xs font-normal text-[#4b6478]">隐藏已导入</span>}
+                        label={<span className="text-xs font-normal text-[#4b6478]">只看未导入</span>}
                       />
                     ) : null}
                     <div className="w-44">
@@ -2311,7 +2267,7 @@ function ReposPage({
                     })
                   ) : (
                     <div className="py-6 text-center text-xs text-[#647b8f]">
-                      没有符合当前过滤条件的仓库
+                      {hideExistingDiscovered && !discoverNewItems.length ? '全部仓库已导入，可取消「只看未导入」查看。' : '没有符合当前过滤条件的仓库'}
                     </div>
                   )}
                 </div>
@@ -2747,15 +2703,17 @@ function ReposPage({
               </div>
             </div>
 
-            <details className="mt-4">
-              <summary>接口测试地址与服务前缀（可选）</summary>
-              {['oracleBase','gaussBase','prefix'].map((key,i)=><label key={key} className="block my-2">
-                {['原系统地址','迁移后地址','服务前缀'][i]}
-                <input className="border p-2 rounded-lg w-full" value={apiEnv[key] || ''}
-                  placeholder={i===2?'/account':'https://test.example.com'}
-                  onChange={e=>setApiEnv({...apiEnv,[key]:e.target.value})}/>
-              </label>)}
-            </details>
+              <details className="mt-3 rounded-lg border border-slate-200 p-3">
+                <summary className="cursor-pointer text-sm text-blue-700">接口测试地址与服务前缀（可选）</summary>
+                {['oracleBase', 'gaussBase', 'prefix'].map((key, i) => (
+                  <label key={key} className="mt-2 block text-xs text-slate-600">
+                    {['原系统地址', '迁移后地址', '服务前缀'][i]}
+                    <Input value={apiEnv[key] || ''} disabled={editorSubmitting || probingEditorPath}
+                      placeholder={i === 2 ? '/account' : 'https://test.example.com'}
+                      onChange={e => setApiEnv({ ...apiEnv, [key]: e.target.value })} />
+                  </label>
+                ))}
+              </details>
             {editorDbConflict || fieldErrors.db ? (
               <div
                 role="alert"
@@ -2892,7 +2850,7 @@ function ReposPage({
         {detailRepo
           ? (() => {
               const ready = isRepoReady(detailRepo);
-              const probe = gitProbeMap[detailRepo.id] || null;
+            const probe = gitProbeMap[detailRepo.id]?.path === detailRepo.path ? gitProbeMap[detailRepo.id] : null;
               const probing = probingRowIds.has(detailRepo.id);
               const caseCount = caseCountByService.get(detailRepo.name) || 0;
               const matchedPresets = presetsByRepoId.get(detailRepo.id) || [];
@@ -2977,6 +2935,7 @@ function ReposPage({
                           </span>
                           <button
                             type="button"
+                      disabled={checkingAll}
                             onClick={() => probeRepoStatus(detailRepo)}
                             className="ui-btn inline-flex items-center gap-1 rounded border-0 bg-transparent px-1.5 py-0.5 text-[11px] text-[#52687c] hover:bg-[#e8eff4] hover:text-[#132a3e] cursor-pointer"
                             title="重新检测"
@@ -3010,8 +2969,8 @@ function ReposPage({
                       ) : null}
                     </div>
                   ) : (
-                    <div className="rounded-[8px] border border-[#f5c6c4] bg-[#fef2f2] p-3.5 flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-xs text-[#991b1b] min-w-0 flex-1">
+                  <div className={`rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2 ${probe ? 'border-red-200 bg-red-50 text-red-700' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+                    <div className="text-xs min-w-0 flex-1">
                         <div className="font-semibold">
                           {probe ? '路径校验异常' : '尚未检测 Git 分支状态'}
                         </div>
@@ -3022,6 +2981,7 @@ function ReposPage({
                       <Button
                         variant="outline"
                         size="xs"
+                      disabled={checkingAll}
                         onClick={() => probeRepoStatus(detailRepo)}
                       >
                         <RefreshCw className="h-3 w-3" />
@@ -3139,7 +3099,7 @@ function ReposPage({
                   </span>
                 </span>
               ) : (
-                <span>未勾选修改的字段将保持原值不变</span>
+                <span>将修改 {changedRepos.length} 项，{batchPlan.length - changedRepos.length} 项不变</span>
               )}
             </div>
             <div className="flex items-center gap-2">
@@ -3162,7 +3122,7 @@ function ReposPage({
                 <span>
                   {batchSubmitting
                     ? '应用中…'
-                    : `应用到 ${selectedRepos.length} 个微服务`}
+                  : `应用到 ${changedRepos.length || selectedRepos.length} 个微服务`}
                 </span>
               </Button>
             </div>
@@ -3171,28 +3131,6 @@ function ReposPage({
       >
         {batchOpen ? (
           <div className="space-y-4">
-          {/* 选中对象概览 */}
-          <div className="rounded-[8px] border border-[#dce6ee] bg-[#f6f9fb] px-3.5 py-2.5">
-            <div className="text-xs text-[#52687c] mb-1.5">
-              本次将批量更新以下微服务：
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {selectedRepos.slice(0, 10).map((r) => (
-                <span
-                  key={r.id}
-                  className="inline-flex items-center rounded border border-[#d5e2ec] bg-white px-2 py-0.5 text-xs font-medium text-[#132a3e]"
-                >
-                  {r.name}
-                </span>
-              ))}
-              {selectedRepos.length > 10 ? (
-                <span className="inline-flex items-center rounded border border-[#d5e2ec] bg-[#edf3f8] px-2 py-0.5 text-xs text-[#52687c]">
-                  +{selectedRepos.length - 10} 个
-                </span>
-              ) : null}
-            </div>
-          </div>
-
           {/* 字段 1：所属项目 */}
           <div className="rounded-[8px] border border-[#e2ebf1] p-3.5 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3314,6 +3252,20 @@ function ReposPage({
               />
             ) : null}
           </div>
+              <details className="rounded-lg border border-blue-100 bg-blue-50/50 px-3 py-2 text-xs">
+                <summary className="cursor-pointer text-blue-700">变更预览 · 已选 {batchPlan.length} 个微服务</summary>
+                <div className="mt-2 max-h-56 overflow-auto">
+                  {batchPlan.map(({ item, changes }) => (
+                    <div key={item.id} className="border-t border-blue-100 py-2 break-all">
+                      <strong>{item.name}</strong>
+                      {!changes.length && <span className="ml-2 text-slate-500">保持不变</span>}
+                      {changes.map(change => (
+                        <div key={change.label}>{change.label}　{change.from} → <span className="text-blue-700">{change.to}</span></div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </details>
         </div>
         ) : null}
       </ModalDialog>

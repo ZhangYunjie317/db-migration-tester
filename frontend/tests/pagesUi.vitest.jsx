@@ -564,6 +564,8 @@ describe('全量页面交互与组件升级测试', () => {
     // 详情弹窗：展示 Git 分支、关联资产并可跳转用例
     await user.click(screen.getByRole('button', { name: /1 用例 · 1 预设/ }));
     expect(screen.getByText('微服务详情与关联关系')).toBeInTheDocument();
+    expect(mockApi).not.toHaveBeenCalledWith('branches', expect.anything());
+    await user.click(screen.getByRole('button', { name: '立即检测' }));
     await waitFor(() => {
       expect(screen.getByText(/路径有效 · 2 分支 \/ 1 标签/)).toBeInTheDocument();
     });
@@ -576,6 +578,9 @@ describe('全量页面交互与组件升级测试', () => {
     await waitFor(() => {
       expect(screen.getByText('pay-settle')).toBeInTheDocument();
     });
+    expect(document.getElementById('discover-hide-existing')).toHaveAttribute('data-state', 'checked');
+    expect(document.getElementById('discover-repo-1')).toBeNull();
+    await user.click(document.getElementById('discover-hide-existing'));
     const existCheckbox = document.getElementById('discover-repo-0');
     const newCheckbox = document.getElementById('discover-repo-1');
     expect(existCheckbox).toBeDisabled();
@@ -622,7 +627,7 @@ describe('全量页面交互与组件升级测试', () => {
 
     // 删除传递安全说明与影响统计
     const acctRow = screen.getByText('acct-core').closest('tr');
-    await user.click(within(acctRow).getByRole('button', { name: /删除/ }));
+    await user.click(within(acctRow).getByRole('button', { name: /移除/ }));
     expect(onDelete).toHaveBeenCalledWith(
       'repos',
       'r-1',
@@ -1352,6 +1357,40 @@ describe('全量页面交互与组件升级测试', () => {
     expect(screen.queryByRole('button', { name: /立即执行/ })).not.toBeInTheDocument();
   });
 
+  it('ReposPage 仅保留匹配勾选，手动检测全部仓库并支持失败重试', async () => {
+    const user = userEvent.setup();
+    const repos = ['api', 'job', 'core', 'sync'].map(name => ({ id: name, name, path: '/repos/' + name }));
+    let active = 0;
+    let peak = 0;
+    let broken = true;
+    mockApi.mockImplementation(async (_, { path }) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      active--;
+      if (broken && path === '/repos/api') throw new Error('missing');
+      return [{ name: 'main', type: 'branch', current: true }];
+    });
+    renderWithConfirm(<ReposPage repos={repos} />);
+    expect(mockApi).not.toHaveBeenCalled();
+    await user.click(document.getElementById('repos-select-all'));
+    const search = document.getElementById('repoSearch');
+    fireEvent.change(search, { target: { value: 'api' } });
+    expect(screen.getByText('已选择 1 个微服务')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /检测全部/ }));
+    await waitFor(() => expect(mockApi).toHaveBeenCalledTimes(4));
+    expect(peak).toBeLessThanOrEqual(3);
+    const retry = await screen.findByRole('button', { name: /路径不可达/ });
+    await waitFor(() => expect(retry).toBeEnabled());
+    broken = false;
+    await user.click(retry);
+    const refresh = await screen.findByRole('button', { name: '刷新 api 的 Git 状态' });
+    expect(refresh).toHaveAttribute('title', expect.stringContaining('个分支'));
+    expect(refresh).not.toHaveTextContent('title=');
+    fireEvent.change(search, { target: { value: '' } });
+    expect(screen.getByText('已选择 1 个微服务')).toBeInTheDocument();
+    expect(document.getElementById('repo-select-core')).toHaveAttribute('data-state', 'unchecked');
+  });
+
   it('ReposPage 外部更新 discovered 全部重复时禁用导入按钮，且支持多选批量配置三态与同库冲突拦截', async () => {
     const user = userEvent.setup();
     const setNotice = vi.fn();
@@ -1365,6 +1404,7 @@ describe('全量页面交互与组件升级测试', () => {
           name: 'acct-core',
           path: '/opt/repos/acct-core',
           project: 'bank',
+          apiEnv: { prefix: '/account' },
           source: 'src-ora',
           target: '',
         },
@@ -1407,6 +1447,8 @@ describe('全量页面交互与组件升级测试', () => {
 
     // 打开扫描弹窗：全部重复时已存在仓库禁用勾选，导入按钮禁用并提示均已导入
     await user.click(screen.getByRole('button', { name: /扫描目录导入/ }));
+    expect(document.getElementById('discover-repo-0')).toBeNull();
+    await user.click(document.getElementById('discover-hide-existing'));
     expect(document.getElementById('discover-repo-0')).toBeDisabled();
     expect(screen.getByRole('button', { name: /导入所选 \(0\)/ })).toBeDisabled();
     expect(screen.getByText(/发现的仓库均已导入/)).toBeInTheDocument();
@@ -1426,6 +1468,11 @@ describe('全量页面交互与组件升级测试', () => {
     await user.click(document.getElementById('batch-target-select'));
     await user.click(screen.getByRole('option', { name: /GaussDB-UAT/ }));
 
+    const preview = screen.getByText(/变更预览/).closest('details');
+    expect(preview.open).toBe(false);
+    await user.click(within(preview).getByText(/变更预览/));
+    expect(preview.textContent).toContain('bank → 统一账务平台');
+    expect(preview.textContent).toContain('未绑定 → GaussDB-UAT');
     await user.click(screen.getByRole('button', { name: /应用到 2 个微服务/ }));
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledTimes(2);
@@ -1433,6 +1480,7 @@ describe('全量页面交互与组件升级测试', () => {
         'repos',
         expect.objectContaining({
           id: 'r-exist',
+        apiEnv: { prefix: '/account' },
           project: '统一账务平台',
           source: 'src-ora',
           target: 'src-gs',
