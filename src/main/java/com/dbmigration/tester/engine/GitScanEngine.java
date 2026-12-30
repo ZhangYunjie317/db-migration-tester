@@ -531,6 +531,8 @@ public class GitScanEngine {
                 c.getName(),
                 "message",
                 c.getShortMessage(),
+                "author",
+                c.getAuthorIdent() == null ? "" : c.getAuthorIdent().getName(),
                 "time",
                 Instant.ofEpochSecond(c.getCommitTime()).toString(),
                 "parent",

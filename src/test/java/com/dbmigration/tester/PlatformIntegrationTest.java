@@ -209,11 +209,17 @@ class PlatformIntegrationTest {
         String auto = id(), noArgs = id();
         String lookup = "SELECT id FROM sample_row WHERE id=#{id} AND label='A AND B'";
         String empty = "SELECT id FROM sample_row WHERE label='NONE'";
-        taskService.importScanCases(jo("items", Arrays.asList(
+        JsonArray imported = taskService.importScanCases(jo("items", Arrays.asList(
                 jo("id", auto, "name", "auto", "oldScript", lookup, "newScript", lookup,
                         "source", s(left, "id"), "target", s(right, "id"), "params", jo()),
                 jo("id", noArgs, "name", "empty", "oldScript", empty, "newScript", empty,
                         "source", s(left, "id"), "target", s(right, "id"), "params", jo()))));
+        assertEquals(2, imported.size());
+        assertEquals(0, taskService.importScanCases(jo("items", Arrays.asList(jo("id", auto)))).size());
+        JsonObject narrow = postApi("cases/query", jo("filter", "imported", "importedIds", Arrays.asList(auto)));
+        assertEquals(1, n(narrow, "total", -1));
+        assertEquals(auto, s(arr(narrow, "items").get(0).getAsJsonObject(), "id"));
+        assertEquals(0, n(postApi("cases/query", jo("filter", "imported")), "total", -1));
         assertEquals("待 DevAgent 补充", s(stateService.getItem("cases", auto), "status"));
         assertFalse(b(stateService.getItem("cases", noArgs), "pending"));
         JsonObject autoTask = postApi("start", jo("type", "执行", "autoSample", true,

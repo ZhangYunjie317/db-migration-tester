@@ -1237,9 +1237,10 @@ public class StateService {
     return out;
   }
 
-  public void addScannedCases(final JsonArray casesList) {
+  public JsonArray addScannedCases(final JsonArray casesList) {
+    final JsonArray inserted = new JsonArray();
     if (casesList == null || casesList.size() == 0) {
-      return;
+      return inserted;
     }
     synchronized (scanImportLock) {
       if (transactionTemplate != null) {
@@ -1247,16 +1248,17 @@ public class StateService {
             new TransactionCallbackWithoutResult() {
               @Override
               protected void doInTransactionWithoutResult(TransactionStatus status) {
-                doAddScannedCases(casesList);
+                doAddScannedCases(casesList, inserted);
               }
             });
       } else {
-        doAddScannedCases(casesList);
+        doAddScannedCases(casesList, inserted);
       }
     }
+    return inserted;
   }
 
-  private void doAddScannedCases(JsonArray casesList) {
+  private void doAddScannedCases(JsonArray casesList, JsonArray inserted) {
     Set<String> seenIds = new HashSet<String>();
     Map<String, List<JsonObject>> groupHistoryCache = new HashMap<String, List<JsonObject>>();
     for (JsonElement element : casesList) {
@@ -1327,6 +1329,7 @@ public class StateService {
           c.addProperty("status", "历史参数待验证");
         }
         putCaseDirect(c);
+        inserted.add(cid);
         seenIds.add(cid);
         if (!group.isEmpty()) {
           JsonObject newParams = obj(c, "params");
@@ -1488,6 +1491,17 @@ public class StateService {
       String filter,
       int offset,
       int limit) {
+    return queryCases(service, status, keyword, pending, filter, offset, limit, null);
+  }
+
+  public JsonObject queryCases(String service, String status, String keyword, Boolean pending,
+      String filter, int offset, int limit, JsonArray importedIds) {
+    Set<String> scope = new HashSet<String>();
+    if ("imported".equalsIgnoreCase(filter) && importedIds != null) {
+      for (JsonElement id : importedIds) {
+        if (id.isJsonPrimitive()) scope.add(id.getAsString());
+      }
+    }
     String cleanService = trimToNull(service);
     String cleanStatus = trimToNull(status);
     String cleanKeyword = trimToNull(keyword);
@@ -1498,14 +1512,17 @@ public class StateService {
     int safeOffset = Math.max(0, offset);
     int safeLimit = limit <= 0 ? 50 : Math.min(limit, 1000);
 
-    if ("read".equals(cleanFilter) || "ai".equals(cleanFilter) || (cleanFilter != null && cleanFilter.startsWith("review-"))) {
+    boolean imported = "imported".equals(cleanFilter);
+    if (imported && scope.isEmpty()) return buildPage(0, safeOffset, safeLimit, new JsonArray());
+    if (imported || "read".equals(cleanFilter) || "ai".equals(cleanFilter) || (cleanFilter != null && cleanFilter.startsWith("review-"))) {
       List<TestCaseEntity> candidates =
           testCaseMapper.queryCasesAll(cleanService, cleanStatus, cleanKeyword, pending);
       List<String> matchedIds = new ArrayList<String>();
       List<JsonObject> matchedPayloads = new ArrayList<JsonObject>();
       for (TestCaseEntity row : candidates) {
+        if (imported && !scope.contains(row.getId())) continue;
         JsonObject parsed = parse(row.getPayloadJson());
-        if ("read".equals(cleanFilter) ? isSelectSql(s(parsed, "oldScript"))
+        if (imported ? true : "read".equals(cleanFilter) ? isSelectSql(s(parsed, "oldScript"))
             : "ai".equals(cleanFilter) ? !excluded(parsed) && (s(parsed, "status").startsWith("待 DevAgent")
                 || s(parsed, "review").startsWith("待 DevAgent"))
             : cleanFilter.substring(7).equals(s(parsed, "review").toLowerCase(Locale.ROOT))) {

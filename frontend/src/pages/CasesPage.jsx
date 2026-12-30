@@ -182,6 +182,7 @@ function CasesPage({
   caseService,
   setCaseService,
   caseFilter,
+  importedIds = [],
   setCaseFilter,
   casePage,
   setCasePage,
@@ -305,6 +306,7 @@ function CasesPage({
         service: caseService || '',
         keyword: caseSearch || '',
         filter: caseFilter || '',
+        importedIds: caseFilter === 'imported' ? importedIds : undefined,
         offset: 0,
         limit: MAX_SELECT_ALL_CASES,
       });
@@ -425,6 +427,10 @@ function CasesPage({
   return (
     <>
       <div className="card space-y-3">
+        {caseFilter === 'imported' && <div className="flex items-center gap-3 text-blue-700 text-sm">
+          本次导入 · {total} 条
+          <Button size="xs" onClick={() => applyFilter('', '', '')}>查看全部用例</Button>
+        </div>}
         <div className="flex flex-wrap items-center gap-2.5">
           <SearchInput
             id="caseSearch"
@@ -450,7 +456,7 @@ function CasesPage({
             onChange={(v) => applyFilter(searchInput, caseService, v)}
             aria-label="按状态筛选"
             className="w-[180px]"
-            options={CASE_FILTER_OPTIONS}
+            options={importedIds.length ? [...CASE_FILTER_OPTIONS, { value: 'imported', label: '本次导入' }] : CASE_FILTER_OPTIONS}
           />
           <Button
             variant="outline"

@@ -312,6 +312,28 @@ function buildAlignedRows(rawLeft, rawRight, ignoreWs) {
   return { rows, hunks, largeFallback, skippedInline };
 }
 
+function highlight(text) {
+  if (!text || text.length > 8000) return text || ' ';
+  return text.split(/(\b(?:SELECT|FROM|WHERE|GROUP BY|ORDER BY|INSERT|UPDATE|DELETE|JOIN|ON|AND|OR|AS|IN|NULL|VALUES|SET|LIMIT)\b|[#$]\{[^}]*\}|<\/?[a-z][^>]*>)/gi)
+    .map((part,i)=>i%2 ? <span key={i} className={/^[<#$]/.test(part)?'text-purple-700':'text-blue-700'}>{part}</span> : part);
+}
+
+function foldRows(rows) {
+  const output = [];
+  for (let start=0; start<rows.length;) {
+    if(rows[start].changed) { output.push(rows[start++]); continue; }
+    let end = start;
+    while(end<rows.length && !rows[end].changed) end++;
+    const left = start ? start+5 : start;
+    const right = end<rows.length ? end-5 : end;
+    if(right-left>1) {
+      output.push(...rows.slice(start,left), {key:'fold-'+start, hidden:right-left}, ...rows.slice(right,end));
+    } else output.push(...rows.slice(start,end));
+    start=end;
+  }
+  return output;
+}
+
 const DiffBox = React.memo(function DiffBox({
   left = '',
   right = '',
@@ -322,11 +344,24 @@ const DiffBox = React.memo(function DiffBox({
   fillHeight = false,
   defaultWrap = false,
   toolbarPrefix = null,
+  scanMode,
 }) {
   const wsId = useId();
   const diffOnlyId = useId();
   const wrapId = useId();
-  const [stacked, setStacked] = useState(false);
+  const [stacked, setStacked] = useState(()=>{
+    if(!scanMode) return false;
+    try { return (localStorage.getItem('scan.layout.'+scanMode) || scanMode)==='inline'; }
+    catch { return scanMode==='inline'; }
+  });
+  useEffect(()=>{
+    if(scanMode) {
+      try { localStorage.setItem('scan.layout.'+scanMode, stacked?'inline':'side'); } catch { /* 临时会话 */ }
+    }
+  }, [stacked,scanMode]);
+  const [expanded,setExpanded] = useState(false);
+  const [font,setFont] = useState(13);
+  useEffect(()=>setExpanded(false),[left,right]);
   const [ignoreWs, setIgnoreWs] = useState(false);
   const [diffOnly, setDiffOnly] = useState(false);
   const [wrapLines, setWrapLines] = useState(Boolean(defaultWrap));
@@ -357,10 +392,11 @@ const DiffBox = React.memo(function DiffBox({
     [rawLeft, rawRight, ignoreWs],
   );
 
-  const visibleRows = useMemo(
-    () => (diffOnly ? rows.filter((r) => r.changed) : rows),
-    [rows, diffOnly],
-  );
+  const canFold = scanMode && rows.length>40 && hunks.length>0 && !largeFallback;
+  const visibleRows = useMemo(()=>{
+    if(diffOnly) return rows.filter(r=>r.changed);
+    return canFold && !expanded ? foldRows(rows) : rows;
+  },[rows, diffOnly, canFold, expanded]);
 
   useEffect(() => {
     setJumpPos(-1);
@@ -448,7 +484,7 @@ const DiffBox = React.memo(function DiffBox({
       return <span className="text-[#9cb0c0] italic select-none"> </span>;
     }
     if (!row.inlineTokens) {
-      return text || ' ';
+      return scanMode ? highlight(text) : text || ' ';
     }
     return row.inlineTokens.map((tok, idx) => {
       if (sideIdx === 0 && tok.added) return null;
@@ -467,66 +503,14 @@ const DiffBox = React.memo(function DiffBox({
           </mark>
         );
       }
-      return <React.Fragment key={idx}>{tok.value}</React.Fragment>;
+      return <React.Fragment key={idx}>{scanMode ? highlight(tok.value) : tok.value}</React.Fragment>;
     });
   };
 
-  const renderPane = (sideIdx) => {
-    const isLeft = sideIdx === 0;
-    const title = isLeft ? leftTitle : rightTitle;
-    const meta = isLeft ? leftMeta : rightMeta;
-    const paneRef = isLeft ? leftPaneRef : rightPaneRef;
-    const isEmptySide = isLeft ? !rawLeft : !rawRight;
-
-    return (
-      <section className="flex flex-col min-w-0 min-h-0 flex-1 border border-[#dce6ee] rounded-[8px] overflow-hidden bg-white">
-        <div
-          className={cn(
-            'shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[#e5edf3]',
-            isLeft ? 'bg-[#fffbeb]' : 'bg-[#ecfdf5]',
-          )}
-        >
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <span
-              className={cn(
-                'text-xs font-semibold',
-                isLeft ? 'text-[#92400e]' : 'text-[#065f46]',
-              )}
-            >
-              {title}
-            </span>
-            {meta ? (
-              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-white/85 text-[#3b556a] border border-black/5">
-                {meta}
-              </span>
-            ) : null}
-          </div>
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={isEmptySide}
-            onClick={() => handleCopy(sideIdx)}
-          >
-            {copiedSide === sideIdx ? (
-              <Check className="h-3.5 w-3.5 text-[#0f766e]" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
-            )}
-            <span>{copiedSide === sideIdx ? '已复制' : '复制'}</span>
-          </Button>
-        </div>
-
-        <div
-          ref={paneRef}
-          onScroll={() => handleSyncScroll(sideIdx)}
-          className={cn(
-            'relative overflow-auto font-mono text-[12.5px] leading-[1.68] bg-[#fcfdfe]',
-            fillHeight ? 'flex-1 min-h-0' : 'max-h-[420px] min-h-[96px]',
-          )}
-        >
-          {renderedRows.length ? (
-            <div className={wrapLines ? 'w-full' : 'min-w-full w-max'}>
-              {renderedRows.map((row) => {
+  const renderCodeRow = (row, sideIdx) => {
+    const isLeft = sideIdx===0;
+    if(row.hidden) return <button key={row.key} type="button" onClick={()=>setExpanded(true)}
+      className="ui-btn block w-full py-1 bg-blue-50 text-xs text-blue-700">展开全文 · 此处折叠 {row.hidden} 行</button>;
                 const lineNo = isLeft ? row.leftNo : row.rightNo;
                 const rowType = isLeft ? row.leftType : row.rightType;
                 const isActiveHunk = activeRowKey === row.key;
@@ -534,7 +518,7 @@ const DiffBox = React.memo(function DiffBox({
                   rowType === 'del' ? '-' : rowType === 'add' ? '+' : ' ';
                 return (
                   <div
-                    key={row.key}
+                    key={row.key+'-'+sideIdx}
                     data-row-key={row.key}
                     className={cn(
                       'flex min-w-full',
@@ -576,6 +560,76 @@ const DiffBox = React.memo(function DiffBox({
                     </span>
                   </div>
                 );
+  };
+
+  const merged = scanMode && stacked;
+  const renderPane = (sideIdx) => {
+    const isLeft = sideIdx === 0;
+    const title = isLeft ? leftTitle : rightTitle;
+    const meta = isLeft ? leftMeta : rightMeta;
+    const paneRef = isLeft ? leftPaneRef : rightPaneRef;
+    const isEmptySide = isLeft ? !rawLeft : !rawRight;
+
+    return (
+      <section className="flex flex-col min-w-0 min-h-0 flex-1 border border-[#dce6ee] rounded-[8px] overflow-hidden bg-white">
+        {merged ? <div className="flex flex-wrap gap-2 p-2 bg-blue-50">
+          {[rawLeft,rawRight].map((txt,i)=><Button key={i} size="xs" disabled={!txt} onClick={()=>handleCopy(i)}>
+            {copiedSide===i?'已复制':i?'复制目标':'复制基准'}
+          </Button>)}
+        </div> : (
+        <div
+          className={cn(
+            'shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[#e5edf3]',
+            isLeft ? 'bg-[#fffbeb]' : 'bg-[#ecfdf5]',
+          )}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <span
+              className={cn(
+                'text-xs font-semibold',
+                isLeft ? 'text-[#92400e]' : 'text-[#065f46]',
+              )}
+            >
+              {title}
+            </span>
+            {meta ? (
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-white/85 text-[#3b556a] border border-black/5">
+                {meta}
+              </span>
+            ) : null}
+          </div>
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={isEmptySide}
+            onClick={() => handleCopy(sideIdx)}
+          >
+            {copiedSide === sideIdx ? (
+              <Check className="h-3.5 w-3.5 text-[#0f766e]" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            <span>{copiedSide === sideIdx ? '已复制' : '复制'}</span>
+          </Button>
+        </div>)}
+
+        <div
+          ref={paneRef}
+          style={scanMode?{fontSize:font}:undefined}
+          onScroll={() => handleSyncScroll(sideIdx)}
+          className={cn(
+            'relative overflow-auto font-mono text-[12.5px] leading-[1.68] bg-[#fcfdfe]',
+            fillHeight ? 'flex-1 min-h-0' : 'max-h-[420px] min-h-[96px]',
+          )}
+        >
+          {renderedRows.length ? (
+            <div className={wrapLines ? 'w-full' : 'min-w-full w-max'}>
+              {renderedRows.map(row=>{
+                if(!merged || !row.changed) return renderCodeRow(row,sideIdx);
+                return <React.Fragment key={row.key}>
+                  {row.leftType!=='pad' && renderCodeRow(row,0)}
+                  {row.rightType!=='pad' && renderCodeRow(row,1)}
+                </React.Fragment>;
               })}
             </div>
           ) : (
@@ -626,7 +680,7 @@ const DiffBox = React.memo(function DiffBox({
             onClick={() => setStacked(true)}
           >
             <Rows2 className="h-3.5 w-3.5" />
-            <span>上下对比</span>
+            <span>{scanMode?'上下合并':'上下对比'}</span>
           </Button>
           <Checkbox
             id={wrapId}
@@ -648,6 +702,10 @@ const DiffBox = React.memo(function DiffBox({
             checked={diffOnly}
             onCheckedChange={setDiffOnly}
           />
+          {scanMode && <select style={{width:"auto",minWidth:"4rem"}} className="text-xs border rounded px-1 py-1" aria-label="代码字号" value={font} onChange={e=>setFont(Number(e.target.value))}>
+            {[12,13,14,16,18].map(n=><option key={n} value={n}>{n}px</option>)}
+          </select>}
+          {canFold && !diffOnly && <Button size="xs" onClick={()=>setExpanded(!expanded)}>{expanded?'折叠未改动行':'展开全文'}</Button>}
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -699,7 +757,7 @@ const DiffBox = React.memo(function DiffBox({
       <div
         className={cn(
           'grid gap-2.5',
-          stacked
+          merged ? 'grid-cols-1 flex-1 min-h-0' : stacked
             ? fillHeight
               ? 'grid-cols-1 grid-rows-2 flex-1 min-h-0'
               : 'grid-cols-1'
@@ -709,7 +767,7 @@ const DiffBox = React.memo(function DiffBox({
         )}
       >
         {renderPane(0)}
-        {renderPane(1)}
+        {!merged && renderPane(1)}
       </div>
 
       {hiddenRowCount > 0 ? (

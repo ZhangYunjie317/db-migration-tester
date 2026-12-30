@@ -2134,6 +2134,45 @@ describe('全量页面交互与组件升级测试', () => {
     }
   });
 
+  it('扫描结果行内对比、删除只读、跨筛选勾选及精确导入回执', async () => {
+    const user = userEvent.setup();
+    const onImportCases = vi.fn().mockResolvedValue(['a']);
+    const show = vi.fn();
+    const rows = [
+      { id:'a', name:'findOrders', oldScript:'SELECT 1', newScript:'SELECT 2', status:'待确认' },
+      { id:'b', name:'countOrders', newScript:'SELECT 3', status:'待确认' },
+      { id:'c', name:'legacy', oldRaw:'SELECT 4', status:'待确认' },
+    ];
+    renderWithConfirm(<ScanPage scanResult={rows} onImportCases={onImportCases} onShowImported={show}/>);
+    await user.click(screen.getByRole('tab',{name:/变更结果与导入/}));
+    expect(screen.getByRole('checkbox',{name:'选择 legacy'})).toBeDisabled();
+    await user.click(screen.getAllByText('查看差异')[0]);
+    expect(screen.getByText('复制目标')).toBeInTheDocument();
+    await user.click(screen.getByRole('radio',{name:'新增'}));
+    expect(screen.getByText(/筛选外 1/)).toBeInTheDocument();
+    await user.click(screen.getByText(/加入测试用例/));
+    await user.click(within(screen.getByRole('dialog')).getByText(/确认导入 \(/));
+    await user.click(await screen.findByText('查看本次用例'));
+    expect(show).toHaveBeenCalledWith(['a']);
+    expect(onImportCases).toHaveBeenCalledWith(rows.slice(0,2),{stayOnPage:true});
+  });
+
+  it('生成接口草稿默认全选去重的新接口并显示半选状态', async () => {
+    const user = userEvent.setup();
+    const endpoints = ['/a','/a','/b'].map(path=>({path,method:'GET'}));
+    renderWithConfirm(<ScanPage scanResult={[{id:'s',name:'orders',endpoints}]} />);
+    await user.click(screen.getByRole('tab',{name:/变更结果与导入/}));
+    await user.click(screen.getByText('生成接口草稿'));
+    const modal = within(screen.getByRole('dialog'));
+    const all = modal.getByRole('checkbox',{name:'全选新接口'});
+    expect(all).toBeChecked();
+    expect(modal.getAllByRole('checkbox')).toHaveLength(3);
+    await user.click(modal.getByRole('checkbox',{name:'GET /b'}));
+    expect(all).toHaveAttribute('aria-checked','mixed');
+    await user.click(all);
+    expect(all).toBeChecked();
+  });
+
   it('ScanPage 回归：缺省 props 不循环、三页签切换、真实 <include> 识别、切换单服务批次自动重置 resService、单分支单提交预检取消不污染配置', async () => {
     const user = userEvent.setup();
     const setScanLists = vi.fn();

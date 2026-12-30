@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePreference, CommitRange, RefPicker, ServiceProgress, Cleanup, InlineDiff, EndpointList, GroupTitle, changeKind, groupKey } from './ScanPanels';
 import {
   AlertCircle,
   AlertTriangle,
@@ -163,6 +164,8 @@ function normalizeBranches(res) {
   return out;
 }
 
+const selectionStyle = 'data-[state=checked]:!bg-blue-600 data-[state=checked]:!border-blue-600 data-[state=indeterminate]:!bg-blue-600 data-[state=indeterminate]:!border-blue-600';
+
 function formatCommitTime(raw) {
   if (!raw) return '';
   const d = new Date(raw);
@@ -223,6 +226,7 @@ const FILE_STATUS_BADGE = {
 };
 
 function validateRepoConfig(cfg) {
+  if (cfg?.issue) return { ok:false, text:cfg.issue, cls:'bg-red-50 border-red-200 text-red-700' };
   const before = String(cfg?.before || '').trim();
   const after = String(cfg?.after || '').trim();
   if (!before && !after) {
@@ -400,7 +404,7 @@ function ScanDiffReviewBody({
       ? [
           {
             value: 'expanded',
-            label: hasRealInclude ? '展开 <include> 片段后' : '可执行 SQL 脚本',
+            label: hasRealInclude ? '展开 <include> 片段后' : 'SQL 模板',
           },
         ]
       : []),
@@ -585,6 +589,7 @@ function ScanDiffReviewBody({
         ) : (
           <DiffBox
             fillHeight
+                scanMode="full"
             left={leftSql}
             right={rightSql}
             leftTitle="改造前（Oracle）"
@@ -635,6 +640,7 @@ function ScanDiffReviewBody({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {changeKind(item) !== '删除' && <>
           <div
             className={cn(
               'px-3 py-1.5 rounded-[7px] border transition-colors',
@@ -664,6 +670,7 @@ function ScanDiffReviewBody({
             ) : null}
             <span>{alreadyImportedSameId ? '已导入用例库' : '单独导入此条'}</span>
           </Button>
+          </>}
           {chrome?.onClose ? (
             <Button variant="outline" size="sm" onClick={chrome.onClose}>
               关闭
@@ -701,6 +708,7 @@ function ScanPage({
   setNotice,
   onLaunch,
   onImportCases, existingApis, afterGenerate,
+  onShowImported, onBatchDelete,
   onJobLogs,
   onJobStop,
   onJobResume,
@@ -708,7 +716,21 @@ function ScanPage({
   onJobResults,
   onNavigate,
 }) {
-  const [generateOpen,setGenerateOpen] = useState(false);
+  const [generateRows, setGenerateRows] = useState(null);
+  const [inlineId, setInlineId] = useState('');
+  const [groupMode, setGroupMode] = usePreference('scan.group', 'mapper');
+  const [changeFilter, setChangeFilter] = useState('全部');
+  const [folded, setFolded] = useState(new Set());
+  const [lastImport, setLastImport] = useState([]);
+  const [confirmPartial, setConfirmPartial] = useState(false);
+  const toggleGroup = key => setFolded(prev => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  const requests = useRef(new Map());
+  const restoreOnce = useRef(false);
+  const storageKey = 'scan.settings.v1';
   const [localBranches, setLocalBranches] = useState(EMPTY_OBJ);
   const [localTab, setLocalTab] = useState('config');
   const [expandedRepos, setExpandedRepos] = useState(() => new Set());
@@ -735,7 +757,7 @@ function ScanPage({
 
   // Modal states (Batch Config, Import Confirm, Diff Review, Files Fullscreen)
   const [batchOpen, setBatchOpen] = useState(false);
-  const [batchStrategy, setBatchStrategy] = useState('cross');
+  const [batchStrategy, setBatchStrategy] = useState('single');
   const [batchScope, setBatchScope] = useState('all');
   const [batchBaseBranch, setBatchBaseBranch] = useState('main');
   const [batchTargetBranch, setBatchTargetBranch] = useState('');
@@ -857,7 +879,7 @@ function ScanPage({
     setScanChanges,
   ]);
 
-  // Detect active scan task transitioning to '完成' -> auto-load only when not reviewing another batch/modal
+  // 完成时仅提示，由用户主动切换批次。
   useEffect(() => {
     const prevMap = prevTaskStatesRef.current;
     let newlyCompleted = null;
@@ -877,59 +899,13 @@ function ScanPage({
 
     if (!newlyCompleted) return;
 
-    const busyReviewing =
-      uiLockRef.current.importOpen ||
-      uiLockRef.current.diffOpen ||
-      (Boolean(uiLockRef.current.activeScanTaskId) &&
-        uiLockRef.current.activeScanTaskId !== newlyCompleted.id);
-
-    if (busyReviewing) {
-      setJustFinishedTaskId(newlyCompleted.id);
-      if (setNotice) {
-        setNotice(
-          `扫描完成（识别 ${newlyCompleted.found ?? 0} 项），可点击横幅切换查看最新结果`,
-          'success',
-        );
-      }
-      return;
-    }
-
-    const seq = ++completionSeqRef.current;
-    api('results', { id: newlyCompleted.id })
-      .then((res) => {
-        if (!mountedRef.current || completionSeqRef.current !== seq) return;
-        const stillBusy =
-          uiLockRef.current.importOpen ||
-          uiLockRef.current.diffOpen ||
-          (Boolean(uiLockRef.current.activeScanTaskId) &&
-            uiLockRef.current.activeScanTaskId !== newlyCompleted.id);
-        setJustFinishedTaskId(newlyCompleted.id);
-        if (stillBusy) {
-          if (setNotice) {
-            setNotice(
-              `扫描完成（识别 ${(res.cases || []).length} 项），可点击横幅切换查看最新结果`,
-              'success',
-            );
-          }
-          return;
-        }
-        autoLoadedInitialRef.current = true;
-        if (setActiveScanTaskId) setActiveScanTaskId(newlyCompleted.id);
-        setScanResult(res.cases || []);
-        setScanChanges(res.changes || []);
-        if (setNotice) {
-          setNotice(
-            `扫描完成（识别 ${(res.cases || []).length} 项），已自动载入最新变更结果`,
-            'success',
-          );
-        }
-      })
-      .catch(() => {});
-  }, [scanTasks, setActiveScanTaskId, setScanResult, setScanChanges, setNotice]);
+    setJustFinishedTaskId(newlyCompleted.id);
+    setNotice?.('扫描已完成，点击查看扫描结果', 'success');
+  }, [scanTasks, setNotice]);
 
   // Reset checked result IDs when scanResult changes (bail out when membership is identical)
   useEffect(() => {
-    const list = scanResult || EMPTY_ARRAY;
+    const list = scanResult.filter(x => changeKind(x) !== '删除');
     const confirmed = list.filter((x) => x.status === '待确认');
     const defaults = confirmed.length ? confirmed : list;
     const nextIds = defaults.map((x) => x.id);
@@ -999,6 +975,10 @@ function ScanPage({
 
   const updateSetting = useCallback(
     (id, patch) => {
+      if ('before' in patch || 'after' in patch || 'mode' in patch) {
+        requests.current.delete(id);
+        patch = {issue:'', ...patch};
+      }
       setScanSettings((prev) => ({
         ...prev,
         [id]: {
@@ -1020,6 +1000,10 @@ function ScanPage({
   );
 
   const toggleExpandRepo = (id) => {
+    if (!expandedRepos.has(id) && !scanLists[id] && !requests.current.has(id)) {
+      const repo = repos.find(r => r.id === id);
+      if (repo) runAction('loadCommits:'+id, () => fetchRepoGitData(repo,false));
+    }
     setExpandedRepos((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -1030,84 +1014,117 @@ function ScanPage({
 
   const fetchRepoGitData = useCallback(
     async (repo, autoCheck = true) => {
-      const curBeforeFetch = scanSettingsRef.current[repo.id] || EMPTY_OBJ;
-      const modeBefore = curBeforeFetch.mode || 'branch';
-      const commitPayload =
-        modeBefore === 'branch' && curBeforeFetch.ref
-          ? { path: repo.path, ref: curBeforeFetch.ref }
-          : { path: repo.path };
-      const [list, branchesRes] = await Promise.all([
-        api('commits', commitPayload).catch((err) => {
-          if (commitPayload.ref) {
-            return api('commits', { path: repo.path });
+      const ticket = {};
+      requests.current.set(repo.id, ticket);
+      try {
+        const curBeforeFetch = scanSettingsRef.current[repo.id] || EMPTY_OBJ;
+        const modeBefore = curBeforeFetch.mode || 'branch';
+        const commitPayload =
+          modeBefore === 'branch' && curBeforeFetch.ref
+            ? { path: repo.path, ref: curBeforeFetch.ref }
+            : { path: repo.path };
+        const [history, branchesRes] = await Promise.all([
+          api('commits', commitPayload).then(list => ({list}), error => ({error})),
+          api('branches', {path:repo.path}),
+        ]);
+        if (!mountedRef.current || requests.current.get(repo.id)!==ticket) return { list:[], branchItems:[] };
+        const branchItems = normalizeBranches(branchesRes);
+        const currentRef =
+          (branchesRes && !Array.isArray(branchesRes) && branchesRes.current) ||
+          branchItems.find((b) => b.current)?.ref ||
+          branchItems[0]?.ref ||
+          '';
+        updateBranchesMap((prev) => ({ ...prev, [repo.id]: branchItems }));
+        if (history.error) throw history.error;
+        const list = history.list;
+        setScanLists((prev) => ({ ...prev, [repo.id]: list }));
+        setScanSettings((prev) => {
+          const cur = prev[repo.id] || EMPTY_OBJ;
+          const curMode = cur.mode || 'branch';
+          if (curMode === 'manual') {
+            return {
+              ...prev,
+              [repo.id]: {
+                ...cur,
+                mode: 'manual',
+                checked: autoCheck ? true : Boolean(cur.checked),
+              },
+            };
           }
-          throw err;
-        }),
-        api('branches', { path: repo.path }).catch(() => null),
-      ]);
-      const branchItems = normalizeBranches(branchesRes);
-      const currentRef =
-        (branchesRes && !Array.isArray(branchesRes) && branchesRes.current) ||
-        branchItems.find((b) => b.current)?.ref ||
-        branchItems[0]?.ref ||
-        '';
-      updateBranchesMap((prev) => ({ ...prev, [repo.id]: branchItems }));
-      setScanLists((prev) => ({ ...prev, [repo.id]: list }));
-      setScanSettings((prev) => {
-        const cur = prev[repo.id] || EMPTY_OBJ;
-        const curMode = cur.mode || 'branch';
-        if (curMode === 'manual') {
+          if (curMode === 'cross') {
+            const baseB =
+              branchItems.find(
+                (b) => b.ref === cur.baseRef || b.fullRef === cur.baseRef,
+              ) || null;
+            const targetB =
+              branchItems.find(
+                (b) => b.ref === cur.targetRef || b.fullRef === cur.targetRef,
+              ) || null;
+            return {
+              ...prev,
+              [repo.id]: {
+                ...cur,
+                mode: 'cross',
+                issue: baseB && targetB ? '' : '分支或标签已失效',
+                before: baseB ? baseB.commitId || baseB.ref : '',
+                after: targetB ? targetB.commitId || targetB.ref : '',
+                checked: autoCheck ? true : Boolean(cur.checked),
+              },
+            };
+          }
+          const resolvedRef = cur.ref || currentRef;
+          const missing = cur.ref && !branchItems.some(b=>b.ref===cur.ref || b.fullRef===cur.ref);
           return {
             ...prev,
             [repo.id]: {
               ...cur,
-              mode: 'manual',
+              mode: 'branch',
+              ref: resolvedRef,
+              issue: missing ? '分支或标签已失效' : '',
+              before: cur.pinned || cur.beforeLocked ? cur.before : list[0]?.parent || '',
+              after: cur.pinned ? cur.after : list[0]?.id || '',
+              beforeLocked: Boolean(cur.beforeLocked),
               checked: autoCheck ? true : Boolean(cur.checked),
             },
           };
+        });
+        return { list, branchItems, currentRef };
+      } catch (err) {
+        if (mountedRef.current && requests.current.get(repo.id)===ticket) {
+          updateSetting(repo.id, {issue:'读取失败，请刷新'});
         }
-        if (curMode === 'cross') {
-          const baseB =
-            branchItems.find(
-              (b) => b.ref === cur.baseRef || b.fullRef === cur.baseRef,
-            ) || null;
-          const targetB =
-            branchItems.find(
-              (b) => b.ref === cur.targetRef || b.fullRef === cur.targetRef,
-            ) || null;
-          return {
-            ...prev,
-            [repo.id]: {
-              ...cur,
-              mode: 'cross',
-              before: baseB ? baseB.commitId || baseB.ref : cur.before || '',
-              after: targetB ? targetB.commitId || targetB.ref : cur.after || '',
-              checked: autoCheck ? true : Boolean(cur.checked),
-            },
-          };
-        }
-        const resolvedRef =
-          cur.ref &&
-          branchItems.some((b) => b.ref === cur.ref || b.fullRef === cur.ref)
-            ? cur.ref
-            : currentRef;
-        return {
-          ...prev,
-          [repo.id]: {
-            ...cur,
-            mode: 'branch',
-            ref: resolvedRef,
-            before: list[0]?.parent || '',
-            after: list[0]?.id || '',
-            beforeLocked: false,
-            checked: autoCheck ? true : Boolean(cur.checked),
-          },
-        };
-      });
-      return { list, branchItems, currentRef };
+        throw err;
+      } finally {
+        if (requests.current.get(repo.id)===ticket) requests.current.delete(repo.id);
+      }
     },
-    [updateBranchesMap, setScanLists, setScanSettings],
+    [updateBranchesMap, setScanLists, setScanSettings, updateSetting],
   );
+  useEffect(()=>{
+    if (restoreOnce.current || !repos.length || !setScanSettings || Object.keys(scanSettings).length) return;
+    let snapshot;
+    try { snapshot = JSON.parse(localStorage.getItem(storageKey)); } catch { return; }
+    if (!Array.isArray(snapshot?.items)) return;
+    const restored = {};
+    for(const r of repos){
+      const cfg = snapshot.items.find(x=>x.id===r.id);
+      if(cfg) restored[r.id] = {...cfg, checked:true, issue:cfg.mode==='manual'?'':'正在校验'};
+    }
+    if(!Object.keys(restored).length) return;
+    restoreOnce.current = true;
+    setScanDeep?.(!!snapshot.deep);
+    setScanSettings(restored);
+  }, [repos, scanSettings, setScanSettings, setScanDeep]);
+
+  useEffect(()=>{
+    for(const r of repos){
+      if (requests.current.size >= 3) break;
+      if(scanSettings[r.id]?.issue==='正在校验' && !requests.current.has(r.id)){
+        fetchRepoGitData(r,false).catch(()=>{ /* 行内提供重试 */ });
+      }
+    }
+  }, [repos, scanSettings, fetchRepoGitData]);
+
 
   const handleLoadCommits = (repo) =>
     runAction(`loadCommits:${repo.id}`, async () => {
@@ -1152,16 +1169,23 @@ function ScanPage({
 
   const handleChangeRef = (repo, ref) =>
     runAction(`loadCommits:${repo.id}`, async () => {
-      const payload = ref ? { path: repo.path, ref } : { path: repo.path };
-      const list = await api('commits', payload);
-      setScanLists((prev) => ({ ...prev, [repo.id]: list }));
-      updateSetting(repo.id, {
-        ref,
-        before: list[0]?.parent || '',
-        after: list[0]?.id || '',
-        beforeLocked: false,
-        checked: true,
-      });
+      const ticket = {};
+      requests.current.set(repo.id,ticket);
+      try {
+        const payload = ref ? { path: repo.path, ref } : { path: repo.path };
+        const list = await api('commits', payload);
+        if (!mountedRef.current || requests.current.get(repo.id)!==ticket) return;
+        setScanLists((prev) => ({ ...prev, [repo.id]: list }));
+        updateSetting(repo.id, {
+          ref, pinned:false,
+          before: list[0]?.parent || '',
+          after: list[0]?.id || '',
+          beforeLocked: false,
+          checked: true,
+        });
+      } finally {
+        if(requests.current.get(repo.id)===ticket) requests.current.delete(repo.id);
+      }
     });
 
   const handleSwitchMode = (repo, nextMode) => {
@@ -1206,7 +1230,11 @@ function ScanPage({
       });
       return;
     }
-    updateSetting(repo.id, { mode: nextMode });
+    if(nextMode==='branch'){
+      setScanLists(prev=>({...prev,[repo.id]:[]}));
+      updateSetting(repo.id,{mode:'branch',before:'',after:'',beforeLocked:false,pinned:false});
+      handleChangeRef(repo,cur.ref || '');
+    } else updateSetting(repo.id, {mode:nextMode});
   };
 
   const handleSwapCommits = (repoId) => {
@@ -1222,7 +1250,7 @@ function ScanPage({
       updateSetting(repoId, {
         before: cfg.after || '',
         after: cfg.before || '',
-        beforeLocked: true,
+        beforeLocked: true, pinned:true,
       });
     }
   };
@@ -1230,11 +1258,11 @@ function ScanPage({
   const handleScan = () =>
     runAction('scan', async () => {
       const chosen = (repos || [])
-        .filter((r) => getSetting(r.id).checked)
+        .filter(r => getSetting(r.id).checked && validateRepoConfig(getSetting(r.id)).ok)
         .map((r) => {
           const cfg = getSetting(r.id);
           return {
-            ...r,
+            id:r.id, name:r.name,
             before: (cfg.before || '').trim(),
             after: (cfg.after || '').trim(),
           };
@@ -1252,6 +1280,12 @@ function ScanPage({
         { type: '扫描', repos: chosen, deep: scanDeep },
         { stayOnScan: true },
       );
+      const items = chosen.map(({id})=>{
+        const {mode,ref,baseRef,targetRef,before,after,beforeLocked,pinned} = getSetting(id);
+        return {id,mode,ref,baseRef,targetRef,before,after,beforeLocked,pinned};
+      });
+      try { localStorage.setItem(storageKey, JSON.stringify({items,deep:scanDeep})); } catch { /* 隐私模式 */ }
+      setTaskFilter('all');
     });
 
   // Filtered repos for Tab 1
@@ -1328,7 +1362,7 @@ function ScanPage({
         if (taskFilter === 'done') return t.state === '完成';
         if (taskFilter === 'stopped') return !isActiveTask(t) && t.state !== '完成';
         return true;
-      }),
+      }).sort((a,b)=>Number(isActiveTask(b))-Number(isActiveTask(a))),
     [scanTasks, taskFilter],
   );
 
@@ -1366,6 +1400,12 @@ function ScanPage({
 
   // Reset Tab 3 filters & pagination when switching active scan batch
   useEffect(() => {
+    setFolded(new Set());
+    setInlineId('');
+    setChangeFilter('全部');
+    setImportOpen(false);
+    setGenerateRows(null);
+    setLastImport([]);
     setResService('');
     setResSearch('');
     setResStatus('all');
@@ -1380,6 +1420,7 @@ function ScanPage({
   const filteredResults = useMemo(() => {
     const kw = resSearch.trim().toLowerCase();
     return (scanResult || EMPTY_ARRAY).filter((x) => {
+      if(changeFilter!=='全部' && changeKind(x)!==changeFilter) return false;
       if (resService && x.service !== resService) return false;
       if (resStatus !== 'all' && x.status !== resStatus) return false;
       if (kw) {
@@ -1387,12 +1428,12 @@ function ScanPage({
         if (!hay.includes(kw)) return false;
       }
       return true;
-    });
-  }, [scanResult, resService, resStatus, resSearch]);
+    }).sort((a,b)=>groupMode==='mapper'?groupKey(a).localeCompare(groupKey(b)):0);
+  }, [scanResult, resService, resStatus, resSearch, changeFilter, groupMode]);
 
   useEffect(() => {
     setResPage(0);
-  }, [resSearch, resService, resStatus, resPageSize]);
+  }, [resSearch, resService, resStatus, resPageSize, changeFilter, groupMode]);
 
   const resTotalPages = Math.max(
     1,
@@ -1411,22 +1452,19 @@ function ScanPage({
   }, [filteredResults, resPage, resPageSize]);
 
   const selectedResults = useMemo(
-    () => (scanResult || EMPTY_ARRAY).filter((x) => checkedIds.has(x.id)),
+    () => (scanResult || EMPTY_ARRAY).filter((x) => checkedIds.has(x.id) && changeKind(x)!=='删除'),
     [scanResult, checkedIds],
   );
 
-  const allFilteredChecked =
-    filteredResults.length > 0 &&
-    filteredResults.every((x) => checkedIds.has(x.id));
-  const someFilteredChecked =
-    filteredResults.length > 0 &&
-    !allFilteredChecked &&
-    filteredResults.some((x) => checkedIds.has(x.id));
+  const selectable = filteredResults.filter(x=>changeKind(x)!=='删除');
+  const allFilteredChecked = selectable.length>0 && selectable.every(x=>checkedIds.has(x.id));
+  const someFilteredChecked = !allFilteredChecked && selectable.some(x=>checkedIds.has(x.id));
+  const hiddenCount = selectedResults.length - selectable.filter(x=>checkedIds.has(x.id)).length;
 
   const toggleSelectFilteredResults = (on) => {
     setCheckedIds((prev) => {
       const next = new Set(prev);
-      for (const x of filteredResults) {
+      for (const x of selectable) {
         if (on) next.add(x.id);
         else next.delete(x.id);
       }
@@ -1444,7 +1482,7 @@ function ScanPage({
   }, []);
 
   const handleSelectOnlyConfirmed = () => {
-    const confirmed = (scanResult || EMPTY_ARRAY).filter((x) => x.status === '待确认');
+    const confirmed = (scanResult || EMPTY_ARRAY).filter((x) => changeKind(x)!=='删除' && x.status === '待确认');
     setCheckedIds(new Set(confirmed.map((x) => x.id)));
     if (setNotice) {
       setNotice(`已仅勾选 ${confirmed.length} 条「待确认」变更`, 'info');
@@ -1475,7 +1513,7 @@ function ScanPage({
         return false;
       }
       return true;
-    });
+    }).sort((a,b)=>String(a.service||'').localeCompare(String(b.service||'')));
   }, [scanChanges, filesStatus, filesSearch]);
 
   useEffect(() => {
@@ -1539,6 +1577,7 @@ function ScanPage({
   }, [batchOpen, repos, batchScope, getSetting]);
 
   const openBatchConfigModal = () => {
+    setBatchScope(checkedRepos.length?'checked':'all');
     setBatchError('');
     setBatchCommitsMap(EMPTY_OBJ);
     const allBranchNames = [];
@@ -1589,6 +1628,7 @@ function ScanPage({
                 nextCommits[r.id] = cRes;
               }
             } catch {
+            nextBranches[r.id] = [];
               failed.push(r.name);
             }
           }),
@@ -1600,9 +1640,7 @@ function ScanPage({
         updateBranchesMap((prev) => ({ ...prev, ...nextBranches }));
       }
       // Keep fetched preview commits in modal-local state until user clicks "应用"
-      if (Object.keys(nextCommits).length) {
-        setBatchCommitsMap((prev) => ({ ...prev, ...nextCommits }));
-      }
+      setBatchCommitsMap(nextCommits);
       if (failed.length) {
         setBatchError(`以下微服务读取分支失败：${failed.join('、')}`);
       }
@@ -1724,12 +1762,18 @@ function ScanPage({
     if (Object.keys(commitsToPromote).length) {
       setScanLists((prev) => ({ ...prev, ...commitsToPromote }));
     }
+    for(const row of batchPreviewRows) requests.current.delete(row.repo.id);
     setScanSettings((prev) => {
       const next = { ...prev };
-      for (const row of batchOkRows) {
+      for(const row of batchPreviewRows) {
+        if(!row.ok){
+          next[row.repo.id] = {...prev[row.repo.id],checked:true,issue:row.reason};
+          continue;
+        }
         const cur = next[row.repo.id] || EMPTY_OBJ;
         next[row.repo.id] = {
           ...cur,
+          issue:'', pinned:false,
           mode: row.mode,
           ref: row.ref || cur.ref || '',
           baseRef: row.baseRef || cur.baseRef || '',
@@ -1800,8 +1844,12 @@ function ScanPage({
     if (!selectedResults.length || importSubmitting) return;
     setImportAction(stayOnPage ? 'stay' : 'go');
     try {
-      await onImportCases(selectedResults, { stayOnPage });
-      if (mountedRef.current) setImportOpen(false);
+      const ids = await onImportCases(selectedResults,{stayOnPage});
+      if(mountedRef.current){
+        setLastImport(ids || []);
+        setCheckedIds(new Set());
+        setImportOpen(false);
+      }
     } catch (e) {
       if (setNotice) setNotice(e?.message || '导入失败', 'error');
     } finally {
@@ -1813,7 +1861,8 @@ function ScanPage({
     if (!item || importingSingle || (item.id && existingCaseIds.has(item.id))) return;
     setImportingSingle(true);
     try {
-      await onImportCases([item], { stayOnPage: true });
+      const ids = await onImportCases([item], {stayOnPage:true});
+      if(mountedRef.current) setLastImport(ids||[]);
     } catch (e) {
       if (setNotice) setNotice(e?.message || '导入失败', 'error');
     } finally {
@@ -2027,7 +2076,13 @@ function ScanPage({
   );
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 scan-workspace">
+      {confirmPartial && <ModalDialog open title="确认扫描范围" onClose={()=>setConfirmPartial(false)}
+        footer={<><Button onClick={()=>setConfirmPartial(false)}>返回配置</Button>
+          <Button variant="primary" disabled={!readyRepos.length} onClick={()=>{setConfirmPartial(false);handleScan();}}>仅扫描就绪的 {readyRepos.length} 个服务</Button></>}>
+        以下微服务保留勾选，本次跳过
+        {issueRepos.map(r=><p key={r.id} className="text-red-700">{r.name} · {validateRepoConfig(getSetting(r.id)).text}</p>)}
+      </ModalDialog>}
       {/* Main 3-Step Tabbed Workspace Shell */}
       <div className="bg-white border border-[#d8e3ec] rounded-[11px] shadow-[0_1px_3px_rgba(15,34,52,0.045)] overflow-hidden">
         {/* Top Tab Navigation Bar + Contextual Actions */}
@@ -2069,7 +2124,7 @@ function ScanPage({
                   className={cn(
                     'ui-btn relative inline-flex items-center gap-2 px-3.5 py-3 border-0 bg-transparent text-[13.5px] whitespace-nowrap cursor-pointer transition-colors',
                     isAct
-                      ? 'text-[#006e68] font-semibold'
+                      ? 'text-[#2563eb] font-semibold'
                       : 'text-[#52687c] font-medium hover:text-[#132a3e]',
                   )}
                 >
@@ -2077,7 +2132,7 @@ function ScanPage({
                     className={cn(
                       'w-5 h-5 rounded-full text-[11px] font-bold inline-flex items-center justify-center',
                       isAct
-                        ? 'bg-[#006e68] text-white'
+                        ? 'bg-[#2563eb] text-white'
                         : 'bg-[#e2ebf1] text-[#4b6478]',
                     )}
                   >
@@ -2100,7 +2155,7 @@ function ScanPage({
                     {tab.badge}
                   </span>
                   {isAct ? (
-                    <span className="absolute left-3 right-3 bottom-0 h-[3px] rounded-t bg-[#006e68]" />
+                    <span className="absolute left-3 right-3 bottom-0 h-[3px] rounded-t bg-[#2563eb]" />
                   ) : null}
                 </button>
               );
@@ -2167,8 +2222,8 @@ function ScanPage({
                   variant="primary"
                   size="xs"
                   disabled={!selectedResults.length}
-                  onClick={() => setGenerateOpen(true)}
-                >生成接口用例</Button>
+                  onClick={() => setGenerateRows(selectedResults)}
+                >生成接口草稿</Button>
                 <Button variant="outline" size="xs" disabled={!selectedResults.length}
                   onClick={() => setImportOpen(true)}
                 >
@@ -2228,6 +2283,14 @@ function ScanPage({
                     />
                   </div>
                   <div className="flex items-center gap-1.5">
+                    <Button size="xs" disabled={!!busyKey} onClick={()=>{
+                      requests.current.clear();
+                      setScanSettings({});
+                      setScanLists({});
+                      updateBranchesMap({});
+                      setExpandedRepos(new Set());
+                      try { localStorage.removeItem(storageKey); } catch { /* 临时会话 */ }
+                    }}>清空版本配置</Button>
                     <Button
                       variant="outline"
                       size="xs"
@@ -2262,10 +2325,6 @@ function ScanPage({
                       // Performance: build Select options and format commit dates ONLY for expanded cards
                       let branchOptions = EMPTY_ARRAY;
                       let crossBranchOptions = EMPTY_ARRAY;
-                      let afterCommitOptions = EMPTY_ARRAY;
-                      let beforeCommitOptions = EMPTY_ARRAY;
-                      let matchedAfterCommit = null;
-                      let showResetParent = false;
 
                       if (isExpanded) {
                         branchOptions = [
@@ -2296,59 +2355,6 @@ function ScanPage({
                           searchText: `${b.ref} ${b.fullRef || ''} ${b.commitId || ''}`,
                         }));
 
-                        const baseCommitOptions = list
-                          ? list.map((c) => {
-                              const tStr = formatCommitTime(c.time);
-                              return {
-                                value: c.id,
-                                label: `${c.id.slice(0, 8)} ${c.message || ''}`.trim(),
-                                description: tStr || undefined,
-                                mono: true,
-                                badge: c.parents > 1 ? '合并' : undefined,
-                                badgeTone: c.parents > 1 ? 'amber' : undefined,
-                                searchText: `${c.id} ${c.message || ''} ${tStr}`,
-                              };
-                            })
-                          : EMPTY_ARRAY;
-
-                        afterCommitOptions =
-                          list &&
-                          cfg.after &&
-                          !baseCommitOptions.some((c) => c.value === cfg.after)
-                            ? [
-                                ...baseCommitOptions,
-                                {
-                                  value: cfg.after,
-                                  label: `${shortRef(cfg.after)} · 当前选定/自定义`,
-                                  mono: true,
-                                  searchText: `${cfg.after} 自定义`,
-                                },
-                              ]
-                            : baseCommitOptions;
-
-                        beforeCommitOptions =
-                          list &&
-                          cfg.before &&
-                          !baseCommitOptions.some((c) => c.value === cfg.before)
-                            ? [
-                                ...baseCommitOptions,
-                                {
-                                  value: cfg.before,
-                                  label: `${shortRef(cfg.before)} · 父提交/自定义`,
-                                  mono: true,
-                                  searchText: `${cfg.before} 父提交`,
-                                },
-                              ]
-                            : baseCommitOptions;
-
-                        matchedAfterCommit = list
-                          ? list.find((c) => c.id === cfg.after) || null
-                          : null;
-                        showResetParent = Boolean(
-                          mode === 'branch' &&
-                            matchedAfterCommit?.parent &&
-                            cfg.before !== matchedAfterCommit.parent,
-                        );
                       }
 
                       return (
@@ -2368,13 +2374,13 @@ function ScanPage({
                             <div className="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
                               <Checkbox
                                 id={`scan-check-${x.id}`}
-                                className="scan-check"
+                                className={'scan-check ' + selectionStyle}
                                 aria-label={`选择微服务 ${x.name}`}
                                 checked={Boolean(cfg.checked)}
                                 onCheckedChange={(checked) => {
                                   updateSetting(x.id, { checked: Boolean(checked) });
                                   if (checked) {
-                                    setExpandedRepos((prev) => new Set(prev).add(x.id));
+                                if (!isExpanded) toggleExpandRepo(x.id);
                                   }
                                 }}
                               />
@@ -2408,10 +2414,10 @@ function ScanPage({
                               ) : null}
                               {!isExpanded ? (
                                 cfg.before || cfg.after ? (
-                                  <span className="font-mono text-[11.5px] px-2 py-0.5 rounded bg-[#f1f5f9] text-[#1e3a4f] border border-[#dce6ee]">
-                                    {shortRef(cfg.before) || '—'} →{' '}
-                                    {shortRef(cfg.after) || '—'}
-                                  </span>
+                              <span className="basis-full pl-8 text-xs text-slate-500 break-all">
+                                {mode==='cross'?cfg.baseRef+' → '+cfg.targetRef:mode==='branch'?cfg.ref || 'HEAD':'手动版本'}　
+                                <code>{shortRef(cfg.before)||'—'} → {shortRef(cfg.after)||'—'}</code>
+                              </span>
                                 ) : (
                                   <span className="text-xs text-[#8ba0b2]">
                                     未配置版本
@@ -2484,13 +2490,12 @@ function ScanPage({
                               {mode === 'branch' ? (
                                 list ? (
                                   <>
-                                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-end">
-                                      <div className="lg:col-span-3">
+                              <div className="max-w-md">
                                         <FormField
                                           label="分支 / 标签"
                                           htmlFor={`branch-${x.id}`}
                                         >
-                                          <Select
+                                          <RefPicker
                                             id={`branch-${x.id}`}
                                             value={cfg.ref || ''}
                                             disabled={loadingCommits}
@@ -2504,91 +2509,8 @@ function ScanPage({
                                           />
                                         </FormField>
                                       </div>
-
-                                      <div className="lg:col-span-4">
-                                        <div className="flex items-center justify-between mb-1">
-                                          <label
-                                            htmlFor={`before-${x.id}`}
-                                            className="m-0 text-xs font-medium text-[#3b556a]"
-                                          >
-                                            改造前 Commit（基准）
-                                          </label>
-                                          {showResetParent ? (
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                updateSetting(x.id, {
-                                                  before:
-                                                    matchedAfterCommit.parent,
-                                                  beforeLocked: false,
-                                                })
-                                              }
-                                              className="ui-btn text-[11px] text-[#006e68] hover:underline bg-transparent border-0 p-0 cursor-pointer"
-                                            >
-                                              设为第一父提交
-                                            </button>
-                                          ) : null}
-                                        </div>
-                                        <Select
-                                          id={`before-${x.id}`}
-                                          value={cfg.before}
-                                          options={beforeCommitOptions}
-                                          searchable
-                                          searchPlaceholder="搜索 SHA、时间或提交摘要…"
-                                          placeholder="请选择改造前 Commit"
-                                          onChange={(val) =>
-                                            updateSetting(x.id, {
-                                              before: val,
-                                              beforeLocked: true,
-                                            })
-                                          }
-                                        />
-                                      </div>
-
-                                      <div className="lg:col-span-1 flex justify-center">
-                                        <Button
-                                          variant="outline"
-                                          size="icon"
-                                          className="h-9 w-9"
-                                          title="交换改造前与改造后版本"
-                                          aria-label="交换前后版本"
-                                          onClick={() => handleSwapCommits(x.id)}
-                                        >
-                                          <ArrowLeftRight className="h-3.5 w-3.5" />
-                                        </Button>
-                                      </div>
-
-                                      <div className="lg:col-span-4">
-                                        <FormField
-                                          label="改造后 Commit（目标）"
-                                          htmlFor={`after-${x.id}`}
-                                        >
-                                          <Select
-                                            id={`after-${x.id}`}
-                                            value={cfg.after}
-                                            options={afterCommitOptions}
-                                            searchable
-                                            searchPlaceholder="搜索 SHA、时间或提交摘要…"
-                                            placeholder="请选择改造后 Commit"
-                                            onChange={(nextAfter) => {
-                                              const matched = list.find(
-                                                (c) => c.id === nextAfter,
-                                              );
-                                              // Smart baseline protection: preserve manually chosen before commit
-                                              const keepBefore =
-                                                cfg.beforeLocked &&
-                                                Boolean(cfg.before);
-                                              updateSetting(x.id, {
-                                                after: nextAfter,
-                                                before: keepBefore
-                                                  ? cfg.before
-                                                  : matched?.parent || '',
-                                              });
-                                            }}
-                                          />
-                                        </FormField>
-                                      </div>
-                                    </div>
+                              <CommitRange formatTime={formatCommitTime} list={list} cfg={cfg} swap={()=>handleSwapCommits(x.id)}
+                                update={patch=>updateSetting(x.id,patch)} />
                                     {cfg.beforeLocked ? (
                                       <div className="text-[11.5px] text-[#006e68]">
                                         已锁定你手动选择的改造前基线，切换「改造后 Commit」时不会静默覆盖。
@@ -2619,7 +2541,7 @@ function ScanPage({
                                           label="改造前分支 / 标签（Oracle 基准）"
                                           htmlFor={`cross-base-${x.id}`}
                                         >
-                                          <Select
+                                          <RefPicker
                                             id={`cross-base-${x.id}`}
                                             value={cfg.baseRef || ''}
                                             options={crossBranchOptions}
@@ -2655,7 +2577,7 @@ function ScanPage({
                                           label="改造后分支 / 标签（GaussDB 目标）"
                                           htmlFor={`cross-target-${x.id}`}
                                         >
-                                          <Select
+                                          <RefPicker
                                             id={`cross-target-${x.id}`}
                                             value={cfg.targetRef || ''}
                                             options={crossBranchOptions}
@@ -2824,8 +2746,8 @@ function ScanPage({
                       variant="primary"
                       size="md"
                       loading={busyKey === 'scan'}
-                      disabled={!checkedRepos.length || issueRepos.length > 0}
-                      onClick={handleScan}
+                    disabled={!readyRepos.length || batchLoading || Boolean(busyKey)}
+                    onClick={()=>issueRepos.length?setConfirmPartial(true):handleScan()}
                     >
                       {busyKey !== 'scan' ? (
                         <ScanSearch className="h-4 w-4" />
@@ -2892,14 +2814,12 @@ function ScanPage({
                   },
                 ]}
               />
-              <span className="text-xs text-[#647b8f]">
-                点击任意扫描任务的「查看扫描结果」将直接切至「③ 变更结果与导入」
-              </span>
+              {onBatchDelete && <Cleanup tasks={scanTasks} remove={onBatchDelete}/>}
             </div>
 
             {filteredTasks.length ? (
               <div className="space-y-2.5">
-                {filteredTasks.map((t) => {
+                {filteredTasks.map((t, index) => {
                   const running = isActiveTask(t);
                   const isCurrent = t.id === activeScanTaskId;
                   const isIndeterminate = running && !t.total;
@@ -2928,8 +2848,10 @@ function ScanPage({
                     : [];
 
                   return (
-                    <div
-                      key={t.id}
+                  <React.Fragment key={t.id}>
+                  {(!index || isActiveTask(filteredTasks[index-1])!==running) &&
+                    <h3 className="bg-blue-50 rounded px-3 py-2 text-sm text-blue-800">{running?'正在扫描':'历史记录'}</h3>}
+                  <div
                       className={cn(
                         'rounded-[9px] border p-3.5 transition-colors',
                         isCurrent
@@ -2976,7 +2898,11 @@ function ScanPage({
                           ) : null}
                         </span>
                       </div>
-
+                    <ServiceProgress task={t} busy={!!busyKey} retry={items=>runAction('retryScan',async()=>{
+                      if(items.some(i=>!repos.some(repo=>repo.id===i.id))) throw new Error('微服务已移除，请重新选择仓库');
+                      await onLaunch({type:'扫描',repos:items.map(({id,before,after})=>({id,before,after})),deep:t.deep},{stayOnScan:true});
+                      setTaskFilter('all');
+                    })}/>
                       <div className="flex items-center gap-3 my-2">
                         <div className="flex-1 h-2 rounded-full bg-[#e4edf3] overflow-hidden">
                           <div
@@ -3082,6 +3008,7 @@ function ScanPage({
                         </div>
                       </div>
                     </div>
+                  </React.Fragment>
                   );
                 })}
               </div>
@@ -3111,7 +3038,11 @@ function ScanPage({
         ============================================================ */}
         {activeTab === 'results' ? (
           <div className="p-4 sm:p-5 space-y-3.5">
-            {/* Top Source Batch Switcher */}
+            {lastImport.length>0 && <div role="status" className="flex items-center gap-3 bg-teal-50 text-teal-800 rounded-lg px-4 py-2 text-sm">
+              已成功导入 {lastImport.length} 条用例
+              <Button size="xs" onClick={()=>onShowImported(lastImport)}>查看本次用例</Button>
+              <Button size="xs" variant="ghost" onClick={()=>setLastImport([])}>关闭</Button>
+            </div>}
             <div className="px-3.5 py-2.5 rounded-[8px] border border-[#dce6ee] bg-[#f7fafc] flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2.5 flex-wrap flex-1 min-w-[260px]">
                 <span className="text-xs font-semibold text-[#3b556a] shrink-0">
@@ -3178,16 +3109,23 @@ function ScanPage({
                 options={[
                   { value: 'sql', label: `SQL 变更项 (${scanResult.length})` },
                   { value: 'files', label: `全部变更文件 (${scanChanges.length})` },
+                  { value: 'api', label: '关联接口' },
                 ]}
               />
               <span className="text-xs font-mono text-[#52687c] tabular-nums">
                 {resultsSubView === 'sql'
-                  ? `待确认 ${resultStatusCounts.confirmed} · 待人工 ${resultStatusCounts.nonConfirmed} · 已勾选 ${selectedResults.length}`
+                  ? `待确认 ${resultStatusCounts.confirmed} · 待人工 ${resultStatusCounts.nonConfirmed} · 已勾选 ${selectedResults.length} · 筛选外 ${hiddenCount}`
+                : resultsSubView === 'api' ? '按微服务、请求方式及路径汇总'
                   : `共 ${fileCounts.all} 个文件 · 修改 ${fileCounts.mod} · 新增 ${fileCounts.add} · 删除 ${fileCounts.del}${fileCounts.error ? ` · 异常 ${fileCounts.error}` : ''}`}
               </span>
             </div>
 
-            {resultsSubView === 'sql' ? (
+            {resultsSubView === 'api' ? <EndpointList rows={scanResult} deep={activeTask?.deep}
+              locate={x=>{
+                setResultsSubView('sql');setResSearch(x.name);setResService(x.service||'');
+                setResStatus('all');setChangeFilter('全部');setResPage(0);setFolded(new Set());setInlineId(x.id);
+              }} generate={items=>setGenerateRows(items.filter(x=>changeKind(x)!=='删除'))}/>
+            : resultsSubView === 'sql' ? (
               <>
                 {/* SQL Filter Toolbar */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3236,14 +3174,19 @@ function ScanPage({
                   </span>
                 </div>
 
-                {/* SQL Results Table */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Segmented value={groupMode} size="sm" onChange={setGroupMode} options={[{value:'mapper',label:'按 Mapper 分组'},{value:'flat',label:'平铺列表'}]}/>
+                  <Segmented value={changeFilter} size="sm" onChange={setChangeFilter}
+                    options={['全部','新增','修改','删除'].map(value=>({label:value,value}))}/>
+                  <Button size="xs" onClick={()=>setCheckedIds(new Set())}>清空选择</Button>
+                </div>
                 <div className="table-wrap">
                   <table>
                     <thead>
                       <tr>
                         <th className="w-10">
                           <Checkbox
-                            aria-label="全选当前筛选变更"
+                            className={selectionStyle} aria-label="全选当前筛选变更"
                             checked={
                               allFilteredChecked
                                 ? true
@@ -3251,7 +3194,7 @@ function ScanPage({
                                   ? 'indeterminate'
                                   : false
                             }
-                            disabled={!filteredResults.length}
+                        disabled={!selectable.length}
                             onCheckedChange={(on) =>
                               toggleSelectFilteredResults(Boolean(on))
                             }
@@ -3283,15 +3226,21 @@ function ScanPage({
                               `${x.service || ''}::${x.name || ''}`,
                             );
 
-                          return (
+                        const key = groupKey(x);
+                        const grouped = groupMode==='mapper';
+                        return <React.Fragment key={x.id || globalIdx}>
+                          {grouped && (!idx || groupKey(pagedResults[idx-1])!==key) &&
+                            <GroupTitle title={ (x.service||'')+' · '+(x.path||'未标注文件') } folded={folded.has(key)} toggle={()=>toggleGroup(key)}/>}
+                          {(!grouped || !folded.has(key)) && <>
                             <tr
                               key={x.id || globalIdx}
                               className={isChecked ? 'bg-[#f4fbfa]/70' : ''}
                             >
                               <td className="align-top pt-3">
                                 <Checkbox
-                                  className="case-check"
+                                  className={'case-check ' + selectionStyle}
                                   aria-label={`选择 ${x.name || globalIdx + 1}`}
+                              disabled={changeKind(x)==='删除'}
                                   checked={isChecked}
                                   onCheckedChange={(on) =>
                                     toggleSingleResult(x.id, Boolean(on))
@@ -3300,6 +3249,7 @@ function ScanPage({
                               </td>
                               <td className="align-top max-w-none">
                                 <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className={changeKind(x)==='删除'?'text-red-700':changeKind(x)==='新增'?'text-teal-700':'text-blue-700'}>{changeKind(x)}</span>
                                   <span className="font-semibold text-[#132a3e] break-all">
                                     {x.name}
                                   </span>
@@ -3318,7 +3268,7 @@ function ScanPage({
                                     </span>
                                   ) : null}
                                 </div>
-                                <div className="mt-1 flex items-center gap-1.5 flex-wrap text-xs text-[#647b8f]">
+                                {!grouped && <div className="mt-1 flex items-center gap-1.5 flex-wrap text-xs text-[#647b8f]">
                                   {x.service ? (
                                     <span className="px-1.5 py-0.5 rounded bg-[#f1f5f9] text-[#1e3a4f] font-medium">
                                       {x.service}
@@ -3329,7 +3279,7 @@ function ScanPage({
                                       {x.path}
                                     </span>
                                   ) : null}
-                                </div>
+                                </div>}
                                 {warningText ? (
                                   <div className="mt-1.5 inline-flex items-start gap-1.5 px-2 py-1 rounded-[6px] border border-[#fde68a] bg-[#fffbeb] text-[11.5px] text-[#92400e]">
                                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#d97706]" />
@@ -3375,10 +3325,10 @@ function ScanPage({
                                     variant="outline"
                                     size="xs"
                                     className="border-[#006e68]/40 bg-[#eefaf8] text-[#005c57] hover:bg-[#ddf4f0]"
-                                    onClick={() => openDiffModalAt(globalIdx, 'raw')}
+                                  onClick={()=>setInlineId(inlineId===x.id?null:x.id)}
                                   >
                                     <Eye className="h-3.5 w-3.5" />
-                                    <span>查看差异</span>
+                                  <span>{inlineId===x.id?'收起差异':'查看差异'}</span>
                                   </Button>
                                   <Button
                                     variant="outline"
@@ -3393,7 +3343,11 @@ function ScanPage({
                                 </div>
                               </td>
                             </tr>
-                          );
+                          {inlineId===x.id && <tr><td colSpan={5}>
+                            <InlineDiff item={x} enlarge={tab=>openDiffModalAt(globalIdx,tab)}/>
+                          </td></tr>}
+                          </>}
+                        </React.Fragment>;
                         })
                       ) : (
                         <tr>
@@ -3530,7 +3484,11 @@ function ScanPage({
                             pagedFiles.map((ch, idx) => {
                               const globalIdx = filesPage * filesPageSize + idx;
                               const kind = classifyFileStatus(ch.status);
-                              return (
+                        const key = 'service:'+ch.service;
+                        return <React.Fragment key={globalIdx}>
+                          {(!idx || pagedFiles[idx-1].service!==ch.service) &&
+                            <GroupTitle title={ch.service||'未命名服务'} folded={folded.has(key)} toggle={()=>toggleGroup(key)}/>}
+                          {!folded.has(key) &&
                                 <tr key={`${ch.service || ''}-${ch.path || globalIdx}-${globalIdx}`}>
                                   <td className="font-mono text-xs text-[#647b8f] tabular-nums">
                                     {globalIdx + 1}
@@ -3562,7 +3520,7 @@ function ScanPage({
                                     </Button>
                                   </td>
                                 </tr>
-                              );
+                          }</React.Fragment>;
                             })
                           ) : (
                             <tr>
@@ -3629,8 +3587,8 @@ function ScanPage({
       {/* ============================================================
           MODAL ①: 批量配置版本 / 跨分支对比弹窗
       ============================================================ */}
-      {generateOpen && <GenerateApis repos={repos} rows={selectedResults} existing={existingApis}
-        close={()=>setGenerateOpen(false)} afterGenerate={afterGenerate} onImport={onImportCases}/>}
+      {generateRows && <GenerateApis repos={repos} rows={generateRows} existing={existingApis}
+        close={()=>setGenerateRows(null)} afterGenerate={afterGenerate} onImport={onImportCases}/>}
       {batchOpen ? (
         <ModalDialog
           open={batchOpen}
@@ -3673,24 +3631,6 @@ function ScanPage({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <button
                 type="button"
-                onClick={() => setBatchStrategy('cross')}
-                className={cn(
-                  'ui-btn text-left p-3.5 rounded-[8px] border cursor-pointer transition-all',
-                  batchStrategy === 'cross'
-                    ? 'border-[#006e68] bg-[#eefaf8] ring-2 ring-[#006e68]/15'
-                    : 'border-[#d8e3ec] bg-white hover:border-[#9cb4c7]',
-                )}
-              >
-                <div className="text-[13px] font-semibold text-[#132a3e]">
-                  跨分支对比模式（推荐 · 迁移验收）
-                </div>
-                <div className="text-xs text-[#52687c] mt-1">
-                  统一对比「Oracle 基线分支」→「GaussDB 改造分支」
-                </div>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setBatchStrategy('single')}
                 className={cn(
                   'ui-btn text-left p-3.5 rounded-[8px] border cursor-pointer transition-all',
@@ -3704,6 +3644,23 @@ function ScanPage({
                 </div>
                 <div className="text-xs text-[#52687c] mt-1">
                   统一切换指定分支，自动对比最新提交与其第一父提交
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchStrategy('cross')}
+                className={cn(
+                  'ui-btn text-left p-3.5 rounded-[8px] border cursor-pointer transition-all',
+                  batchStrategy === 'cross'
+                    ? 'border-[#006e68] bg-[#eefaf8] ring-2 ring-[#006e68]/15'
+                    : 'border-[#d8e3ec] bg-white hover:border-[#9cb4c7]',
+                )}
+              >
+                <div className="text-[13px] font-semibold text-[#132a3e]">
+                  跨分支对比模式（迁移验收）
+                </div>
+                <div className="text-xs text-[#52687c] mt-1">
+                  统一对比「Oracle 基线分支」→「GaussDB 改造分支」
                 </div>
               </button>
             </div>
@@ -3863,26 +3820,10 @@ function ScanPage({
               >
                 取消
               </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="border-[#006e68] text-[#006e68] hover:bg-[#eefaf8]"
-                loading={importAction === 'stay'}
-                disabled={importSubmitting}
-                onClick={() => handleConfirmImport(true)}
-              >
-                导入并留在当前页
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                loading={importAction === 'go'}
-                disabled={importSubmitting}
-                onClick={() => handleConfirmImport(false)}
-              >
-                <span>导入并前往 SQL 测试</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Button>
+            <Button variant="primary" size="sm" loading={importSubmitting}
+              disabled={!selectedResults.length || importSubmitting} onClick={()=>handleConfirmImport(true)}>
+              确认导入 ({Math.max(0,selectedResults.length-importSummary.sameIdDupCount)})
+            </Button>
             </>
           }
         >
@@ -3965,6 +3906,14 @@ function ScanPage({
                 </span>
               </div>
             )}
+            <details>
+              <summary className="cursor-pointer text-blue-700">查看全部明细 · 含筛选外 {hiddenCount} 项</summary>
+              {selectedResults.map(x=><div className="flex gap-2 items-center border-b py-2" key={x.id}>
+                <span className="flex-1 break-all">{x.service} · {x.name}</span>
+                {existingCaseIds.has(x.id)?'自动跳过':existingCaseNames.has((x.service||'')+'::'+(x.name||''))?'新建 · 尝试继承参数':'新建'}
+                <Button size="xs" disabled={importSubmitting} onClick={()=>toggleSingleResult(x.id,false)}>排除</Button>
+              </div>)}
+            </details>
           </div>
         </ModalDialog>
       ) : null}
@@ -4150,7 +4099,10 @@ function GenerateApis({repos,rows,existing,close,afterGenerate,onImport}) {
   const [saved,setSaved]=useState([]);
   const [omit,setOmit]=useState([]);
   const drafts=draftsFor(rows,...env,[...(existing || []),...saved]);
-  const chosen=drafts.filter(x=>!omit.includes(x.name+x.path+x.body));
+  const keyOf = x => JSON.stringify([x.method,x.path,x.body]);
+  const chosen = drafts.filter(x=>!omit.includes(keyOf(x)));
+  const available = new Set(drafts.map(keyOf));
+  const candidates = draftsFor(rows,...env,[]);
   async function generate(){
     setBusy(true);
     try {
@@ -4169,16 +4121,31 @@ function GenerateApis({repos,rows,existing,close,afterGenerate,onImport}) {
     } catch(e){setError(e.message);} finally{setBusy(false);}
   }
   return <ModalDialog open title="生成双环境接口用例" size="lg" error={error} closable={!busy} onClose={close}
-    footer={<Button variant="primary" disabled={!chosen.length || !env[0] || !env[1]} loading={busy} onClick={generate}>导入关联 SQL 并保存 {chosen.length} 条</Button>}>
+    footer={<div className="flex gap-3 items-center"><span>已选 {chosen.length} 项</span>
+      <Button variant="primary" disabled={!chosen.length || !env[0] || !env[1]} loading={busy} onClick={generate}>导入关联 SQL 并保存草稿</Button></div>}>
     <p>仅保存草稿，不发送请求。重复接口保留首条 SQL 关联，路径占位符和业务参数请在测试前补全。</p>
     <div className="grid md:grid-cols-3 gap-3 my-4">{['原系统地址','迁移后地址','服务前缀（可选）'].map((label,i)=>
       <label key={label}>{label}<input className="w-full rounded-lg border p-2" disabled={busy} value={env[i]} onChange={e=>setEnv(env.map((v,k)=>k===i?e.target.value:v))}/></label>)}</div>
-    {!drafts.length && <p>无新增接口，请确认已开启深度扫描或接口已存在。</p>}
-    {drafts.map((x,i)=><div className="border-t py-3 break-all" key={i}>
-      <label><input type="checkbox" disabled={busy} checked={chosen.includes(x)} onChange={e=>{
-        const k=x.name+x.path+x.body;setOmit(e.target.checked?omit.filter(y=>y!==k):[...omit,k]);
-      }}/> {x.name}</label>
-      <div className="grid md:grid-cols-2 gap-3 font-mono text-xs"><div>{address(env[0],x.path)}</div><div>{address(env[1],x.path)}</div></div>
-    </div>)}
+    {!candidates.length ? <p>无接口，请确认已开启深度扫描并选择关联 SQL。</p> : <>
+      <div className="flex gap-3 items-center px-3 py-2 bg-blue-50 rounded-t-lg">
+        <Checkbox className={selectionStyle} aria-label="全选新接口" disabled={busy||!drafts.length}
+          checked={!chosen.length?false:chosen.length===drafts.length?true:'indeterminate'}
+          onCheckedChange={on=>setOmit(on?[]:drafts.map(keyOf))}/>
+        <b>请求方式与路径</b><span className="ml-auto text-xs text-slate-500">可生成 {drafts.length} 项</span>
+      </div>
+      {candidates.map(x=>{
+        const key=keyOf(x), exists=!available.has(key);
+        return <div className="flex gap-3 items-center border-b px-3 py-3" key={key}>
+          <Checkbox className={selectionStyle} aria-label={x.name} disabled={busy||exists} checked={!exists&&!omit.includes(key)}
+            onCheckedChange={on=>setOmit(old=>on?old.filter(y=>y!==key):[...old,key])}/>
+          <div className="flex-1 break-all"><b>{x.name}</b>
+            <div className="grid md:grid-cols-2 gap-2 font-mono text-xs text-slate-500">
+              <div>{address(env[0],x.path)}</div><div>{address(env[1],x.path)}</div>
+            </div>
+          </div>
+          {exists && <span className="text-slate-500">已存在</span>}
+        </div>;
+      })}
+    </>}
   </ModalDialog>;
 }

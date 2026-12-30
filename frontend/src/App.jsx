@@ -199,6 +199,7 @@ function AppContent() {
   const [pinnedCase, setPinnedCase] = useState(null);
   const [selectedId, setSelectedId] = useState('');
   const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const importedIds = useRef([]);
   const [caseSearch, setCaseSearch] = useState('');
   const [caseService, setCaseService] = useState('');
   const [caseFilter, setCaseFilter] = useState('');
@@ -405,6 +406,7 @@ function AppContent() {
         service: q.service || '',
         keyword: q.keyword || '',
         filter: q.filter || '',
+        importedIds: q.filter === 'imported' ? importedIds.current : undefined,
         offset: Math.max(0, q.page) * CASES_PAGE_SIZE,
         limit: CASES_PAGE_SIZE,
       });
@@ -1404,30 +1406,34 @@ function AppContent() {
     [runAction, pushToast],
   );
 
+  const showImported = useCallback((ids) => {
+    importedIds.current = ids;
+    setSelectedIds(new Set());
+    setSelectedId(ids[0]);
+    setCaseSearch('');
+    setCaseFilter('imported');
+    setCaseService('');
+    setCasePage(0);
+    setPinnedCase(null);
+    caseQueryRef.current = { service: '', keyword: '', filter: 'imported', page: 0 };
+    navigate('cases');
+  }, [navigate]);
+
   const handleImportCases = useCallback(
     async (list, opts = {}) => {
       if (!Array.isArray(list) || !list.length) return;
-      await api('import', {
+      const imported = await api('import', {
         scanId: list[0].scanId,
         ids: list.map((x) => x.id),
       });
       await refresh();
-      if (opts?.stayOnPage) {
-        pushToast(`已成功导入 ${list.length} 条 SQL 测试用例，留在当前页继续分析。`, 'success');
-        return;
-      }
-      setSelectedIds(new Set());
-      setSelectedId(list[0].id);
-      setCaseSearch('');
-      setCaseFilter('');
-      setCaseService('');
-      setCasePage(0);
-      setPinnedCase(null);
-      caseQueryRef.current = { service: '', keyword: '', filter: '', page: 0 };
-      navigate('cases');
-      pushToast(`已成功导入 ${list.length} 条 SQL 测试用例。`, 'success');
+      const ids = imported.insertedIds || [];
+      pushToast(`已新增 ${ids.length} 条 SQL 用例，跳过 ${list.length - ids.length} 条。`, 'success');
+      if (opts.stayOnPage || !ids.length) return ids;
+      showImported(ids);
+      return ids;
     },
-    [refresh, navigate, pushToast],
+    [refresh, pushToast, showImported],
   );
 
   const handleDraftChange = useCallback((id, nextFields) => {
@@ -1697,6 +1703,8 @@ function AppContent() {
                   runAction={runAction}
                   setNotice={setNotice}
                   onLaunch={handleLaunchTask}
+                  onShowImported={showImported}
+                  onBatchDelete={handleJobBatchDelete}
                   onImportCases={handleImportCases} existingApis={state.apis} afterGenerate={refresh}
                   onJobLogs={handleJobLogs}
                   onJobStop={handleJobStop}
@@ -1728,6 +1736,7 @@ function AppContent() {
 
               {tabKey === 'cases' ? (
                 <CasesPage
+                  importedIds={importedIds.current}
                   casesPageData={casesPageData}
                   casesLoading={casesLoading}
                   pinnedCase={pinnedCase}

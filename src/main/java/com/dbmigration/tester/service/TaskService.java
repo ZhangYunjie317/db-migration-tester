@@ -365,6 +365,7 @@ public class TaskService {
     String title = type + " · " + now() + " · " + uid.substring(0, 5);
 
     JsonArray scanServices = new JsonArray();
+    JsonArray scanProgress = new JsonArray();
     if ("扫描".equals(type)) {
       JsonArray rawRepos = arr(q, "repos");
       require(rawRepos.size() > 0, "请选择微服务");
@@ -396,6 +397,8 @@ public class TaskService {
         rp.addProperty("after", resolvedAfter);
         dedupRepos.add(rp);
         scanServices.add(repoName);
+        scanProgress.add(jo("id", repoId, "name", repoName, "before", resolvedBefore,
+            "after", resolvedAfter, "state", "等待中", "errors", 0));
       }
       require(dedupRepos.size() > 0, "请选择微服务");
       q.add("repos", dedupRepos);
@@ -456,7 +459,7 @@ public class TaskService {
             0);
     Job j = new Job(info);
     if ("扫描".equals(type)) {
-      j.set("services", scanServices, "deep", b(q, "deep"));
+      j.set("services", scanServices, "scanProgress", scanProgress, "deep", b(q, "deep"));
     } else if ("执行".equals(type)) {
       j.set("passed", 0, "failed", 0, "review", 0, "skipped", 0);
     }
@@ -506,7 +509,7 @@ public class TaskService {
     return jo("changes", paths, "cases", cases);
   }
 
-  public void importScanCases(JsonObject req) {
+  public JsonArray importScanCases(JsonObject req) {
     if (req.has("scanId")) {
       Set<String> selected = new HashSet<String>();
       for (JsonElement el : arr(req, "ids")) {
@@ -520,9 +523,9 @@ public class TaskService {
         }
       }
       require(chosen.size() > 0 && chosen.size() == selected.size(), "请选择有效的扫描结果");
-      stateService.addScannedCases(chosen);
+      return stateService.addScannedCases(chosen);
     } else {
-      stateService.addScannedCases(arr(req, "items"));
+      return stateService.addScannedCases(arr(req, "items"));
     }
   }
 
@@ -710,6 +713,7 @@ public class TaskService {
     for (JsonElement el : arr(q, "repos")) {
       j.check();
       JsonObject rp = el.getAsJsonObject();
+      j.scanStage(rp, "扫描中");
       j.set("current", "比对版本和公共 SQL 依赖 · " + s(rp, "name"));
       try (Git g = gitScanEngine.openGit(s(rp, "path"))) {
         GitScanEngine.SnapshotPair pair =
@@ -824,6 +828,13 @@ public class TaskService {
             }
           }
         }
+        j.scanStage(rp, "完成");
+      } catch (CancellationException e) {
+        j.scanStage(rp, "已中止");
+        throw e;
+      } catch (Exception e) {
+        j.scanStage(rp, "失败");
+        throw e;
       }
     }
   }
@@ -889,6 +900,7 @@ public class TaskService {
   private void persistScanOutcome(
       Job j, JsonObject rp, ScanFileOutcome outcome, String persistedRequestJson) {
     if (outcome.errorMessage != null) {
+      j.scanStage(rp, "文件异常");
       j.log(outcome.errorMessage);
     }
     TaskScanFileEntity fileEntity =
@@ -1383,6 +1395,21 @@ public class TaskService {
             : 0L;
       } catch (Exception e) {
         return 0L;
+      }
+    }
+
+    // 仅向任务列表提供已解析版本和状态，不传仓库路径、连接配置或整个请求。
+    synchronized void scanStage(JsonObject repo, String stage) {
+      for (JsonElement el : arr(info, "scanProgress")) {
+        JsonObject progress = el.getAsJsonObject();
+        if (!s(progress, "id").equals(s(repo, "id"))) continue;
+        if ("文件异常".equals(stage)) {
+          progress.addProperty("errors", n(progress, "errors", 0) + 1);
+        } else {
+          boolean partial = "完成".equals(stage) && n(progress, "errors", 0) > 0;
+          progress.addProperty("state", partial ? "部分失败" : stage);
+        }
+        break;
       }
     }
 

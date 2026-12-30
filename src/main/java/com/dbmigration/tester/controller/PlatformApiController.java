@@ -279,7 +279,7 @@ public class PlatformApiController {
                         pending,
                         s(q, "filter"),
                         offset,
-                        limit));
+                        limit, arr(q, "importedIds")));
     }
 
     @PostMapping("/api/runs/query")
@@ -331,8 +331,7 @@ public class PlatformApiController {
     @PostMapping("/api/import")
     public ResponseEntity<byte[]> importCases(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
-        taskService.importScanCases(q);
-        return json(jo("ok", true));
+        return json(jo("ok", true, "insertedIds", taskService.importScanCases(q)));
     }
 
     @PostMapping("/api/task/delete")
