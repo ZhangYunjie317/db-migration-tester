@@ -1209,9 +1209,10 @@ function AppContent() {
             : isExec
               ? '确认取消正在运行的批量执行？'
               : '确认取消参数生成任务？',
-          targetText: buildTaskTargetText(targetTask),
-          warningNotice: isExec
-            ? '不可续跑提醒：为防止写库 SQL 被重复重放，取消后该执行批次不支持断点续跑；未执行的用例需前往 SQL 测试页重新发起。'
+          targetText: [buildTaskTargetText(targetTask), targetTask?.total
+            ? `已完成 ${targetTask.count || 0} / ${targetTask.total}，剩余约 ${Math.max(0, targetTask.total - (targetTask.count || 0))} 项` : ''].filter(Boolean).join('\n'),
+          warningNotice: isExec && !targetTask?.resumeAllowed
+            ? '该批次不能自动续跑。请先核对写入状态，再从 SQL 测试页选择未执行用例。'
             : '',
           safetyNotice: isScan
             ? '安全说明：扫描仅读取 Git 只读快照，取消不会影响本地 Git 仓库；已完成文件的扫描结果将被保留，后续可点击「断点续扫」继续。'
@@ -1255,19 +1256,21 @@ function AppContent() {
     (id) =>
       runAction(`resume:${id}`, async () => {
         const targetTask = (tasksRef.current || []).find((t) => t.id === id);
-        if (targetTask && /失败/.test(targetTask.state || '')) {
+        if (targetTask) {
           const remaining = targetTask.total
             ? Math.max(0, targetTask.total - (targetTask.count || 0))
             : 0;
           const ok = await confirm({
-            title: '确认从断点继续失败任务？',
+            title: '确认断点续跑范围',
             targetText: [
               buildTaskTargetText(targetTask),
               targetTask.error ? `上次失败原因：${targetTask.error}` : '',
             ]
               .filter(Boolean)
               .join('\n'),
-            safetyNotice: `将跳过已完成的 ${targetTask.count ?? 0} 项，从断点继续处理剩余 ${remaining} 项。请先确认上述异常原因已修复，以免重复失败。`,
+            safetyNotice: targetTask.total
+              ? `将跳过已处理的 ${targetTask.count ?? 0} 项，继续剩余 ${remaining} 项。已处理的异常项不会自动重试。`
+              : '将跳过已处理项，剩余数量待任务启动后统计。',
             confirmText: '确认断点续跑',
             cancelText: '取消',
             variant: 'primary',
@@ -1284,11 +1287,12 @@ function AppContent() {
 
   const handleShowBatch = useCallback(
     (id) => {
+      setLatest(false);
       setRunFilter(id);
       setRunSearch('');
       setRunPage(0);
       setRunIds(new Set());
-      runQueryRef.current = { batchId: id, keyword: '', page: 0 };
+      runQueryRef.current = { latest: false, batchId: id, keyword: '', page: 0 };
       navigate('runs');
     },
     [navigate],

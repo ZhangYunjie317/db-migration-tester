@@ -622,6 +622,10 @@ public class TaskService {
       boolean isWriteExec =
           "执行".equals(s(j.info, "type"))
               && (b(requestPayload, "confirmWrite") || b(requestPayload, "commit"));
+      // Expose only the eligibility flag, never the persisted SQL request.
+      if ("执行".equals(s(j.info, "type"))) {
+        j.info.addProperty("resumeAllowed", !isWriteExec);
+      }
       require(
           !isWriteExec || n(j.info, "started", 0) == 0,
           "含写操作的执行批次禁止自动重放，请重新选择");
@@ -1143,8 +1147,10 @@ public class TaskService {
             j.tally("empty");
           } else if (st.contains("失败")) {
             j.tally("failed");
+            j.sampleIssue("failureSample", caseName, st);
           } else {
             j.tally("review");
+            j.sampleIssue("reviewSample", caseName, st);
           }
           added = 1;
         }
@@ -1410,6 +1416,12 @@ public class TaskService {
           progress.addProperty("state", partial ? "部分失败" : stage);
         }
         break;
+      }
+    }
+
+    synchronized void sampleIssue(String key, String name, String status) {
+      if (!info.has(key)) {
+        info.add(key, jo("name", name, "status", status));
       }
     }
 

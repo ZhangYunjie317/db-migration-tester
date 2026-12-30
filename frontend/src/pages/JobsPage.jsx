@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { JobColumns, JobRow, useJobColumns } from '../components/JobColumns';
 import {
   Activity,
   AlertTriangle,
@@ -23,11 +24,12 @@ import JobList, {
   getTaskTypeMeta,
 } from '../components/JobList';
 import ModalDialog from '../components/ModalDialog';
+import { canContinue, InlineLogs, IssuePreview } from '../components/JobDetails';
 import {
   Button,
   Checkbox,
   SearchInput,
-  Segmented,
+  Select,
   useConfirm,
 } from '../components/ui';
 
@@ -79,6 +81,7 @@ function buildHistoryTasksKey(list) {
         t.failed ?? '',
         t.skipped ?? '',
         t.pending ?? '',
+        t.resumeAllowed, t.failureSample?.name, t.reviewSample?.name,
         Array.isArray(t.services) ? t.services.join(',') : '',
       ].join('\u0001'),
     )
@@ -134,6 +137,11 @@ function JobsPage({
   const [historyPage, setHistoryPage] = useState(1);
   const [historyPageSize, setHistoryPageSize] = useState(10);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [logId,setLogId] = useState(null);
+  const [columns,applyColumns] = useJobColumns();
+  const [historyAge,setHistoryAge] = useState(0);
+  const [cleanupDays,setCleanupDays] = useState('30');
+  const [keepCount,setKeepCount] = useState('0');
 
   // Conditional Batch Cleanup Modal state
   const [cleanupOpen, setCleanupOpen] = useState(false);
@@ -252,6 +260,10 @@ function JobsPage({
   const filteredHistory = useMemo(() => {
     const kw = historySearch.trim().toLowerCase();
     return historyTasks.filter((t) => {
+      if (historyAge && !(Date.parse(String(t.updated || '').replace(' ', 'T')) <= Date.now()-historyAge*86400000)) return false;
+      if (historyStatus === 'issues' && !(t.type === '执行' && (t.failed || t.review))) return false;
+      if (historyStatus === 'failed' && t.state !== '失败') return false;
+      if (historyStatus === 'stopped' && t.state !== '已中止') return false;
       if (historyStatus === 'done' && t.state !== '完成') return false;
       if (historyStatus === 'abnormal' && !isAbnormalTask(t)) return false;
       if (historyType !== 'all' && t.type !== historyType) return false;
@@ -271,7 +283,7 @@ function JobsPage({
       }
       return true;
     });
-  }, [historyTasks, historyStatus, historyType, historySearch]);
+  }, [historyTasks, historyStatus, historyType, historySearch, historyAge]);
 
   const totalHistoryPages = Math.max(
     1,
@@ -296,6 +308,7 @@ function JobsPage({
   const somePageSelected =
     pagedHistory.some((row) => selectedIds.has(row.id)) && !allPageSelected;
   const hasHistoryFilters =
+    historyAge > 0 ||
     historyStatus !== 'all' ||
     historyType !== 'all' ||
     historySearch.trim().length > 0;
@@ -316,13 +329,18 @@ function JobsPage({
   // Cleanup modal live preview calculation (skipped while modal is closed)
   const cleanupMatchedTasks = useMemo(() => {
     if (!cleanupOpen) return [];
+    if (![cleanupDays,keepCount].every(v => /^\d+$/.test(v) && Number.isSafeInteger(Number(v)))) return [];
+    const timestamp = t => Date.parse(String(t.updated || '').replace(' ', 'T'));
+    const cutoff = Date.now()-Number(cleanupDays)*86400000;
     return historyTasks.filter((t) => {
       if (t.state === '完成' && !cleanupIncludeDone) return false;
       if (t.state !== '完成' && !cleanupIncludeAbnormal) return false;
       if (!cleanupTypes[t.type]) return false;
       return true;
-    });
-  }, [
+    }).sort((a,b)=>(timestamp(b)||0)-(timestamp(a)||0))
+      .slice(Number(keepCount))
+      .filter(t=>Number(cleanupDays)===0 || timestamp(t)<=cutoff);
+  }, [cleanupDays, keepCount,
     cleanupOpen,
     historyTasks,
     cleanupIncludeDone,
@@ -391,19 +409,20 @@ function JobsPage({
   };
 
   const handleResetHistoryFilters = () => {
+    setHistoryAge(0);
     setHistoryStatus('all');
     setHistoryType('all');
     setHistorySearch('');
     setHistoryPage(1);
   };
 
-  const handleToggleSelectAllPage = (checked) => {
+  const handleToggleSelectAllPage = (checked, rows = pagedHistory) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (checked) {
-        pagedHistory.forEach((row) => next.add(row.id));
+        rows.forEach((row) => next.add(row.id));
       } else {
-        pagedHistory.forEach((row) => next.delete(row.id));
+        rows.forEach((row) => next.delete(row.id));
       }
       return next;
     });
@@ -433,6 +452,7 @@ function JobsPage({
       activeScanTaskId && ids.includes(activeScanTaskId),
     );
     const warnings = [];
+    if (scanCnt) warnings.push('同时清理所选扫描任务的临时变更结果。');
     if (hiddenInTargets > 0) {
       warnings.push(
         `跨筛选提醒：所选任务中包含 ${hiddenInTargets} 条未在当前筛选视图中显示的历史记录，删除后将一并清除。`,
@@ -448,7 +468,7 @@ function JobsPage({
       targetText: `已勾选范围：Git 扫描 ${scanCnt} 条 · 批量执行 ${execCnt} 条 · 参数生成 ${paramCnt} 条`,
       warningNotice: warnings.join('\n'),
       safetyNotice:
-        '安全说明：仅清理选中的历史任务记录与运行日志，不会影响本地 Git 仓库、已导入的测试用例或历史执行报告。',
+        '安全说明：保留本地 Git 仓库、已导入的测试用例或历史执行报告。',
       confirmText: `确认删除 ${targets.length} 条`,
       cancelText: '取消',
       variant: 'danger',
@@ -469,23 +489,11 @@ function JobsPage({
     }
   };
 
-  const handleConfirmCleanup = async () => {
-    const ids = cleanupMatchedTasks.map((t) => t.id);
-    if (!ids.length || !onBatchDelete) return;
-    const deletedOk = await onBatchDelete(ids);
-    if (deletedOk === true) {
-      setCleanupOpen(false);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        ids.forEach((id) => next.delete(id));
-        return next;
-      });
-      setRetainedIds((prev) => {
-        const next = new Set(prev);
-        ids.forEach((id) => next.delete(id));
-        return next;
-      });
-    }
+  const handleConfirmCleanup = () => {
+    setSelectedIds(new Set(cleanupMatchedTasks.map(t=>t.id)));
+    handleResetHistoryFilters();
+    setCleanupOpen(false);
+    onToast?.('已替换勾选，可逐条调整后点击删除所选。','info');
   };
 
   const batchDeleteBusy = busyKey === 'batchDeleteTasks';
@@ -512,12 +520,13 @@ function JobsPage({
       value: counts.done,
       sub: `扫描 ${counts.doneScan} · 执行 ${counts.doneExec} · 参数 ${counts.doneParam}`,
       borderTop: 'border-t-[#0d9488]',
-      numCls: 'text-[#0b6b5c]',
+      numCls: 'text-[#1d4ed8]',
       pulse: false,
       selected:
         counts.all > 0 && activeTab === 'history' && historyStatus === 'done',
       onClick: () => {
         handleSwitchTab('history');
+        handleResetHistoryFilters();
         setHistoryStatus('done');
         setHistoryPage(1);
       },
@@ -540,6 +549,7 @@ function JobsPage({
         historyStatus === 'abnormal',
       onClick: () => {
         handleSwitchTab('history');
+        handleResetHistoryFilters();
         setHistoryStatus('abnormal');
         setHistoryPage(1);
       },
@@ -556,6 +566,7 @@ function JobsPage({
         counts.all > 0 && activeTab === 'history' && historyStatus === 'all',
       onClick: () => {
         handleSwitchTab('history');
+        handleResetHistoryFilters();
         setHistoryStatus('all');
         setHistoryPage(1);
       },
@@ -616,7 +627,7 @@ function JobsPage({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 [&_[role=checkbox][data-state=checked]]:!bg-blue-600 [&_[role=checkbox][data-state=checked]]:!border-blue-600 [&_[role=checkbox][data-state=indeterminate]]:!bg-blue-600">
       {/* Global Compact KPI Overview Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {kpiCards.map((k) => (
@@ -627,7 +638,7 @@ function JobsPage({
             className={cn(
               'ui-btn text-left bg-white border border-t-[3px] rounded-[9px] px-4 py-3 shadow-[0_1px_2px_rgba(15,34,52,0.04)] hover:border-[#9dc8c3] hover:-translate-y-[1px] transition cursor-pointer',
               k.selected
-                ? 'border-[#006e68] ring-2 ring-[#006e68]/15'
+                ? 'border-[#2563eb] ring-2 ring-[#2563eb]/15'
                 : 'border-[#d8e3ec]',
               k.borderTop,
             )}
@@ -677,9 +688,9 @@ function JobsPage({
               onClick={() => handleSwitchTab('live')}
               onKeyDown={(e) => handleTabKeyDown(e, 'live')}
               className={cn(
-                'ui-btn inline-flex items-center gap-2 px-4 py-3 text-[13.5px] font-medium border-0 border-b-2 rounded-none transition cursor-pointer whitespace-nowrap bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#006e68]/35',
+                'ui-btn inline-flex items-center gap-2 px-4 py-3 text-[13.5px] font-medium border-0 border-b-2 rounded-none transition cursor-pointer whitespace-nowrap bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2563eb]/35',
                 activeTab === 'live'
-                  ? 'border-b-[#006e68] text-[#005c57] bg-white/70'
+                  ? 'border-b-[#2563eb] text-[#1e40af] bg-white/70'
                   : 'border-b-transparent text-[#52687c] hover:text-[#132a3e]',
               )}
             >
@@ -700,7 +711,7 @@ function JobsPage({
                 {counts.active}
               </span>
               {retainedTasks.length > 0 ? (
-                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums leading-none bg-[#e6f7f2] text-[#0b6b5c] border border-[#b7e6da]">
+                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums leading-none bg-[#eff6ff] text-[#1d4ed8] border border-[#bfdbfe]">
                   +{retainedTasks.length} 刚结束
                 </span>
               ) : null}
@@ -719,9 +730,9 @@ function JobsPage({
               onClick={() => handleSwitchTab('history')}
               onKeyDown={(e) => handleTabKeyDown(e, 'history')}
               className={cn(
-                'ui-btn inline-flex items-center gap-2 px-4 py-3 text-[13.5px] font-medium border-0 border-b-2 rounded-none transition cursor-pointer whitespace-nowrap bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#006e68]/35',
+                'ui-btn inline-flex items-center gap-2 px-4 py-3 text-[13.5px] font-medium border-0 border-b-2 rounded-none transition cursor-pointer whitespace-nowrap bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2563eb]/35',
                 activeTab === 'history'
-                  ? 'border-b-[#006e68] text-[#005c57] bg-white/70'
+                  ? 'border-b-[#2563eb] text-[#1e40af] bg-white/70'
                   : 'border-b-transparent text-[#52687c] hover:text-[#132a3e]',
               )}
             >
@@ -731,7 +742,7 @@ function JobsPage({
                 className={cn(
                   'px-1.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums leading-none',
                   activeTab === 'history'
-                    ? 'bg-[#e6f7f5] text-[#0b6b5c]'
+                    ? 'bg-[#e6f7f5] text-[#1d4ed8]'
                     : 'bg-[#e4edf3] text-[#52687c]',
                 )}
               >
@@ -747,6 +758,8 @@ function JobsPage({
                 size="xs"
                 disabled={counts.history === 0 || batchDeleteBusy}
                 onClick={() => {
+                    setCleanupDays('30');
+                    setKeepCount('0');
                   setCleanupIncludeDone(true);
                   setCleanupIncludeAbnormal(true);
                   setCleanupTypes({ 扫描: true, 执行: true, 参数: true });
@@ -776,7 +789,7 @@ function JobsPage({
             <button
               type="button"
               onClick={() => setShowIdleBanner(false)}
-              className="ui-btn text-xs text-[#006e68] hover:underline bg-transparent border-0 p-0 cursor-pointer"
+              className="ui-btn text-xs text-[#2563eb] hover:underline bg-transparent border-0 p-0 cursor-pointer"
             >
               知道了
             </button>
@@ -794,7 +807,7 @@ function JobsPage({
             className="p-4 sm:p-5 space-y-5"
           >
             {activeTasks.length > 0 ? (
-              <JobList
+              <JobList center
                 tasks={activeTasks}
                 busyKey={busyKey}
                 activeScanTaskId={activeScanTaskId}
@@ -810,7 +823,7 @@ function JobsPage({
               />
             ) : (
               <div className="rounded-[9px] border border-dashed border-[#cbd7e2] bg-[#fafcfd] py-9 px-5 text-center space-y-2.5">
-                <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-[#e6f7f5] text-[#006e68]">
+                <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-[#e6f7f5] text-[#2563eb]">
                   <CheckCircle2 className="h-5 w-5" />
                 </div>
                 <div className="text-[14px] font-semibold text-[#132a3e]">
@@ -850,7 +863,7 @@ function JobsPage({
                     <span className="font-semibold text-[#132a3e]">
                       刚刚结束（本次会话留驻）
                     </span>
-                    <span className="px-2 py-0.5 rounded-full bg-[#e6f7f2] text-[#0b6b5c] font-mono tabular-nums text-[11px]">
+                    <span className="px-2 py-0.5 rounded-full bg-[#eff6ff] text-[#1d4ed8] font-mono tabular-nums text-[11px]">
                       {retainedTasks.length}
                     </span>
                     <span className="text-[#647b8f]">
@@ -868,7 +881,7 @@ function JobsPage({
                     全部收起
                   </button>
                 </div>
-                <JobList
+                <JobList center
                   tasks={retainedTasks}
                   busyKey={busyKey}
                   activeScanTaskId={activeScanTaskId}
@@ -897,12 +910,12 @@ function JobsPage({
             id="jobs-panel-history"
             role="tabpanel"
             aria-labelledby="jobs-tab-history"
-            className="p-4 sm:p-5 space-y-3.5"
+            className="p-4 space-y-3"
           >
             {/* Compact Filter Row */}
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex items-center gap-2 flex-wrap">
-                <Segmented
+                <Select className="w-44"
                   size="sm"
                   aria-label="历史任务状态筛选"
                   value={historyStatus}
@@ -914,34 +927,24 @@ function JobsPage({
                     { value: 'all', label: `全部历史 (${counts.history})` },
                     { value: 'done', label: `已完成 (${counts.done})` },
                     { value: 'abnormal', label: `失败/已中止 (${counts.abnormal})` },
+                    { value: 'failed', label: '仅失败' },
+                    { value: 'stopped', label: '仅已中止' },
+                    { value: 'issues', label: '含未通过用例' },
                   ]}
                 />
 
-                <div className="flex items-center gap-1 flex-wrap">
-                  {[
+                <Select size="sm" className="w-32" aria-label="历史任务类型" value={historyType}
+                  onChange={value=>{setHistoryType(value);setHistoryPage(1);}}
+                  options={[
                     { value: 'all', label: '全部类型' },
                     { value: '扫描', label: 'Git 扫描' },
                     { value: '执行', label: '批量执行' },
                     { value: '参数', label: '参数生成' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => {
-                        setHistoryType(opt.value);
-                        setHistoryPage(1);
-                      }}
-                      className={cn(
-                        'ui-btn px-2.5 py-1 rounded-full text-xs border transition cursor-pointer',
-                        historyType === opt.value
-                          ? 'bg-[#006e68] text-white border-[#006e68]'
-                          : 'bg-[#f7fafc] text-[#3b556a] border-[#dce6ee] hover:border-[#9eb7ca]',
-                      )}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+                  ]}/>
+                <Select size="sm" className="w-32" aria-label="结束时间" value={String(historyAge)}
+                  onChange={value=>{setHistoryAge(Number(value));setHistoryPage(1);}}
+                  options={[{value:'0',label:'全部时间'},{value:'7',label:'7 天前'},{value:'30',label:'30 天前'}]}/>
+                {hasHistoryFilters && <Button size="xs" onClick={handleResetHistoryFilters}>重置筛选</Button>}
               </div>
 
               <SearchInput
@@ -955,12 +958,17 @@ function JobsPage({
                 placeholder="搜索任务名、微服务或报错…"
                 className="w-full sm:w-64"
               />
+            <JobColumns columns={columns} apply={applyColumns}/>
             </div>
-
-            {/* Contextual Batch Selection Action Bar */}
-            {selectedIds.size > 0 && onBatchDelete ? (
-              <div className="px-3.5 py-2 rounded-[8px] bg-[#eefaf8] border border-[#99e2d8] flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2 flex-wrap text-[#0b5c55]">
+            {onBatchDelete && <div className="flex flex-wrap items-center gap-5 rounded-lg bg-blue-50 px-3 py-2">
+              <Checkbox label="全选当前页" disabled={!pagedHistory.length}
+                checked={allPageSelected || (somePageSelected?'indeterminate':false)}
+                onCheckedChange={handleToggleSelectAllPage}/>
+              <Checkbox label={`全选筛选结果（${filteredHistory.length}）`} disabled={!filteredHistory.length}
+                checked={visibleSelectedCount===0?false:visibleSelectedCount===filteredHistory.length?true:'indeterminate'}
+                onCheckedChange={checked=>handleToggleSelectAllPage(checked,filteredHistory)}/>
+              {selectedIds.size > 0 && <div className="flex flex-1 flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 flex-wrap text-[#1e40af]">
                   <span>
                     已勾选 <strong className="font-mono tabular-nums">{selectedIds.size}</strong> 条历史任务
                   </span>
@@ -990,7 +998,7 @@ function JobsPage({
                   <button
                     type="button"
                     onClick={() => setSelectedIds(new Set())}
-                    className="ui-btn text-xs text-[#006e68] hover:underline bg-transparent border-0 p-0 cursor-pointer"
+                    className="ui-btn text-xs text-[#2563eb] hover:underline bg-transparent border-0 p-0 cursor-pointer"
                   >
                     取消勾选
                   </button>
@@ -1004,8 +1012,8 @@ function JobsPage({
                   {!batchDeleteBusy ? <Trash2 className="h-3.5 w-3.5" /> : null}
                   <span>删除所选 ({selectedIds.size})</span>
                 </Button>
-              </div>
-            ) : null}
+              </div>}
+            </div>}
 
             {/* High-Density Compact History Table */}
             {pagedHistory.length > 0 ? (
@@ -1013,7 +1021,7 @@ function JobsPage({
                 <div className="table-wrap">
                   <table className="w-full text-xs border-separate border-spacing-0">
                     <thead>
-                      <tr>
+                      <JobRow columns={columns}>
                         {onBatchDelete ? (
                           <th className="w-9 pl-3 pr-2">
                             <Checkbox
@@ -1034,12 +1042,12 @@ function JobsPage({
                         <th className="min-w-[155px]">进度与结果摘要</th>
                         <th className="w-[104px] whitespace-nowrap">结束时间 / 耗时</th>
                         <th className="sticky right-0 z-[4] bg-[#f7fafc] text-right w-[196px] whitespace-nowrap shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">操作</th>
-                      </tr>
+                      </JobRow>
                     </thead>
                     <tbody>
                       {pagedHistory.map((t) => {
                         const checked = selectedIds.has(t.id);
-                        const canResume = t.state !== '完成' && t.type !== '执行';
+                        const canResume = canContinue(t);
                         const remaining = t.total
                           ? Math.max(0, t.total - (t.count || 0))
                           : 0;
@@ -1052,11 +1060,11 @@ function JobsPage({
                           : [];
 
                         return (
-                          <tr
-                            key={t.id}
+                          <React.Fragment key={t.id}>
+                          <JobRow columns={columns}
                             className={cn(
                               'group',
-                              checked && 'bg-[#f2fbf9] hover:!bg-[#e6f7f4]',
+                              checked && 'bg-[#eff6ff] hover:!bg-[#dbeafe]',
                               'transition-colors',
                             )}
                           >
@@ -1072,25 +1080,20 @@ function JobsPage({
                               </td>
                             ) : null}
 
-                            <td className="min-w-[150px] max-w-[260px]">
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                            <td className="max-w-[260px]">
+                              <div className="font-semibold text-[#132a3e] text-xs break-words">{t.name}</div>
+                              <div className="mt-1 flex flex-wrap items-center gap-1">
                                 <TaskTypeBadge type={t.type} compact />
-                                <span className="font-semibold text-[#132a3e] font-mono text-[12.5px] break-words">
-                                  {t.name}
-                                </span>
                                 {t.deep ? (
                                   <span className="px-1.5 py-0.5 rounded text-[10.5px] bg-[#eff6ff] text-[#1d4ed8] border border-[#bfdbfe] leading-none whitespace-nowrap">
                                     深度
                                   </span>
                                 ) : null}
                                 {isCurrentScan ? (
-                                  <span className="px-1.5 py-0.5 rounded-full text-[10.5px] bg-[#006e68] text-white leading-none whitespace-nowrap">
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10.5px] bg-[#2563eb] text-white leading-none whitespace-nowrap">
                                     当前批次
                                   </span>
                                 ) : null}
-                              </div>
-                              {servicesList.length > 0 ? (
-                                <div className="mt-1 flex items-center gap-1 flex-wrap">
                                   {servicesList.map((svc) => (
                                     <span
                                       key={svc}
@@ -1100,8 +1103,7 @@ function JobsPage({
                                       {svc}
                                     </span>
                                   ))}
-                                </div>
-                              ) : null}
+                              </div>
                               {t.error ? (
                                 <div
                                   className="mt-1 text-[11.5px] text-[#b91c1c] truncate max-w-full"
@@ -1134,6 +1136,7 @@ function JobsPage({
                                     识别 {t.found ?? 0} 项
                                   </span>
                                 )}
+                                <IssuePreview task={t} onShowBatch={onShowBatch}/>
                               </div>
                             </td>
 
@@ -1150,7 +1153,7 @@ function JobsPage({
                               className={cn(
                                 'sticky right-0 z-[2] text-right whitespace-nowrap shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)] transition-colors',
                                 checked
-                                  ? 'bg-[#f2fbf9] group-hover:bg-[#e6f7f4]'
+                                  ? 'bg-[#eff6ff] group-hover:bg-[#dbeafe]'
                                   : 'bg-white group-hover:bg-[#f7fafc]',
                               )}
                             >
@@ -1168,7 +1171,7 @@ function JobsPage({
                                   <Button
                                     variant="outline"
                                     size="xs"
-                                    className="border-[#006e68]/40 bg-[#f2fbf9] text-[#005c57] hover:bg-[#e1f6f2]"
+                                    className="border-[#2563eb]/40 bg-[#eff6ff] text-[#1e40af] hover:bg-[#e1f6f2]"
                                     loading={busyKey === `resume:${t.id}`}
                                     title={`从断点继续处理剩余 ${remaining} 项`}
                                     onClick={() => handleResumeAndFocus(t.id)}
@@ -1184,12 +1187,12 @@ function JobsPage({
                                   size="xs"
                                   loading={busyKey === `logs:${t.id}`}
                                   title="查看运行日志"
-                                  onClick={() => onLogs(t.id)}
+                                    onClick={()=>setLogId(logId===t.id?null:t.id)}
                                 >
                                   {busyKey !== `logs:${t.id}` ? (
                                     <FileText className="h-3 w-3" />
                                   ) : null}
-                                  <span>日志</span>
+                                    <span>{logId===t.id?'收起日志':'日志'}</span>
                                 </Button>
                                 {onDelete ? (
                                   <Button
@@ -1208,7 +1211,11 @@ function JobsPage({
                                 ) : null}
                               </div>
                             </td>
-                          </tr>
+                          </JobRow>
+                          {logId===t.id && <tr><td colSpan={columns.filter(c=>c.show).length+(onBatchDelete?2:1)}>
+                            <InlineLogs task={t} onLogs={onLogs} onToast={onToast}/>
+                          </td></tr>}
+                          </React.Fragment>
                         );
                       })}
                     </tbody>
@@ -1318,13 +1325,13 @@ function JobsPage({
               取消
             </Button>
             <Button
-              variant="danger"
+              variant="primary"
               size="sm"
               loading={batchDeleteBusy}
               disabled={cleanupMatchedTasks.length === 0 || batchDeleteBusy}
               onClick={handleConfirmCleanup}
             >
-              确认清理 {cleanupMatchedTasks.length} 条任务
+              预选 {cleanupMatchedTasks.length} 条并返回列表
             </Button>
           </>
         }
@@ -1337,7 +1344,7 @@ function JobsPage({
                 className={cn(
                   'flex items-center justify-between gap-2 px-3 py-2.5 rounded-[8px] border',
                   cleanupIncludeDone
-                    ? 'border-[#006e68] bg-[#f2fbf9]'
+                    ? 'border-[#2563eb] bg-[#eff6ff]'
                     : 'border-[#dce6ee] bg-[#f8fafc]',
                 )}
               >
@@ -1347,7 +1354,7 @@ function JobsPage({
                   checked={cleanupIncludeDone}
                   onCheckedChange={(v) => setCleanupIncludeDone(Boolean(v))}
                 />
-                <span className="font-mono tabular-nums text-[#0b6b5c]">
+                <span className="font-mono tabular-nums text-[#1d4ed8]">
                   {counts.done} 条
                 </span>
               </div>
@@ -1355,7 +1362,7 @@ function JobsPage({
                 className={cn(
                   'flex items-center justify-between gap-2 px-3 py-2.5 rounded-[8px] border',
                   cleanupIncludeAbnormal
-                    ? 'border-[#006e68] bg-[#f2fbf9]'
+                    ? 'border-[#2563eb] bg-[#eff6ff]'
                     : 'border-[#dce6ee] bg-[#f8fafc]',
                 )}
               >
@@ -1381,7 +1388,7 @@ function JobsPage({
                   className={cn(
                     'px-3 py-1.5 rounded-[7px] border',
                     cleanupTypes[tp]
-                      ? 'border-[#006e68] bg-[#f2fbf9]'
+                      ? 'border-[#2563eb] bg-[#eff6ff]'
                       : 'border-[#dce6ee] bg-[#f8fafc]',
                   )}
                 >
@@ -1398,6 +1405,11 @@ function JobsPage({
             </div>
           </div>
 
+          <div className="grid grid-cols-2 gap-3">
+            <label>结束距今至少（天）<input type="number" min="0" value={cleanupDays} onChange={e=>setCleanupDays(e.target.value)}/></label>
+            <label>保留最近（条）<input type="number" min="0" value={keepCount} onChange={e=>setKeepCount(e.target.value)}/></label>
+          </div>
+          <p>从全部历史中按以上条件预选，0 表示不限。返回列表将替换原有勾选，可继续调整。</p>
           <div className="px-3 py-2.5 rounded-[8px] bg-[#f5f8fb] border border-[#dce6ee] space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[#3b556a]">预计清理历史任务数：</span>
@@ -1429,11 +1441,11 @@ function JobsPage({
             </div>
           ) : null}
 
-          <div className="px-3 py-2 rounded-[8px] border border-[#bce8e2] bg-[#eefaf8] text-[#0b5c55] flex items-start gap-2 leading-relaxed">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#006e68]" />
+          <div className="px-3 py-2 rounded-[8px] border border-[#bce8e2] bg-[#eff6ff] text-[#1e40af] flex items-start gap-2 leading-relaxed">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#2563eb]" />
             <span>
               <strong>安全说明：</strong>
-              仅删除历史任务记录与临时运行日志，不会删除本地 Git 仓库、已导入的测试用例或历史执行报告。
+              预选不会删除记录。确认删除时将清理任务、日志及对应扫描结果，保留已导入用例和执行报告。
             </span>
           </div>
         </div>

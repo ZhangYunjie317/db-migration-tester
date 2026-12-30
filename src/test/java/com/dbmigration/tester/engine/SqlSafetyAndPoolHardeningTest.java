@@ -916,6 +916,7 @@ public class SqlSafetyAndPoolHardeningTest {
       JsonObject stoppedSnap = taskService.waitForTask(taskId, 3000L);
       long stopElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStart);
       assertEquals("已中止", s(stoppedSnap, "state"), stoppedSnap.toString());
+      assertTrue(stoppedSnap.get("resumeAllowed").getAsBoolean());
       assertTrue(interruptedDuringExec.get(), "stopTask must cancel(true) active batch futures");
       assertTrue(stopElapsedMs < 2000L, "Task stop should complete quickly, got " + stopElapsedMs + "ms");
 
@@ -958,6 +959,7 @@ public class SqlSafetyAndPoolHardeningTest {
       taskService.stopTask(writeTask2Id);
       JsonObject wStopped = taskService.waitForTask(writeTask2Id, 3000L);
       assertEquals("已中止", s(wStopped, "state"));
+      assertFalse(wStopped.get("resumeAllowed").getAsBoolean());
       IllegalArgumentException replayEx =
           assertThrows(
               IllegalArgumentException.class, () -> taskService.resumeTask(writeTask2Id));

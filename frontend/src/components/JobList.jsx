@@ -21,6 +21,7 @@ import { isActiveTask } from '../utils/sqlHelpers';
 import { cn } from '../lib/utils';
 import Badge from './Badge';
 import TaskRate, { taskRate } from './TaskRate';
+import { canContinue, IssuePreview, InlineLogs } from './JobDetails';
 import { Button } from './ui';
 import { ElapsedTimer, formatElapsed } from './ui/ElapsedTimer';
 
@@ -460,7 +461,9 @@ function JobList({
   onGoCases,
   onGoPendingCases,
   onToast = null,
+  center = false,
 }) {
+  const [logId,setLogId] = React.useState(null);
   const baseFiltered = (tasks || []).filter(
     (x) => !scanOnly || x.type === '扫描',
   );
@@ -500,8 +503,8 @@ function JobList({
     const resumeBusy = busyKey === `resume:${x.id}`;
     const deleteBusy = busyKey === `deleteTask:${x.id}`;
     const remaining = x.total ? Math.max(0, x.total - (x.count || 0)) : 0;
-    const canResume = !running && x.state !== '完成' && x.type !== '执行';
-    const execNoResumeHint = !running && x.state !== '完成' && x.type === '执行';
+    const canResume = canContinue(x);
+    const execNoResumeHint = !running && x.state !== '完成' && x.type === '执行' && !canResume;
     const isCurrentScan = Boolean(activeScanTaskId && x.id === activeScanTaskId);
     const isRetained = Boolean(retainedIds && retainedIds.has(x.id));
 
@@ -546,10 +549,10 @@ function JobList({
               variant="outline"
               size="xs"
               loading={logsBusy}
-              onClick={() => onLogs(x.id)}
+                onClick={() => center ? setLogId(logId===x.id?null:x.id) : onLogs(x.id)}
             >
               {!logsBusy ? <FileText className="h-3.5 w-3.5" /> : null}
-              <span>查看日志</span>
+                <span>{center && logId===x.id?'收起日志':'查看日志'}</span>
             </Button>
 
             {canResume ? (
@@ -562,7 +565,7 @@ function JobList({
               >
                 {!resumeBusy ? <Play className="h-3.5 w-3.5" /> : null}
                 <span>
-                  {x.type === '扫描' ? '断点续扫' : '继续补参'}
+                  {x.type === '扫描' ? '断点续扫' : x.type === '执行' ? '继续执行' : '继续补参'}
                   {remaining > 0 ? ` (剩 ${remaining} 项)` : ''}
                 </span>
               </Button>
@@ -571,10 +574,10 @@ function JobList({
             {execNoResumeHint ? (
               <span
                 className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] text-[#647b8f] bg-[#f7fafc] border border-[#e2ebf1]"
-                title="为防止写库 SQL 重复执行，已中止或失败的执行批次不支持自动续跑，请前往 SQL 测试页重新发起"
+                  title="该批次未确认可安全续跑或没有剩余用例"
               >
                 <Info className="h-3 w-3 shrink-0" />
-                <span>执行批次不支持续跑（防重复写库）</span>
+                  <span>该批次不可续跑</span>
               </span>
             ) : null}
           </div>
@@ -687,12 +690,12 @@ function JobList({
             {x.type === '扫描' ? '个文件' : '条用例'} ·{' '}
             {x.type === '扫描' ? '识别' : '处理'} {x.found ?? 0} 项
           </span>
-          <TaskStatPills task={x} />
         </div>
-
-        {/* Row 3: Progress Bar */}
         <TaskProgressBar task={x} />
+        <div className="mt-2 text-xs"><TaskStatPills task={x} /></div>
+        {center && <IssuePreview task={x} onShowBatch={onShowBatch}/>}
         {actions}
+        {center && logId===x.id && <InlineLogs task={x} onLogs={onLogs} onToast={onToast}/>}
       </div>
     );
   };
@@ -728,7 +731,7 @@ function JobList({
   }
 
   return (
-    <div id="job-panel" className="space-y-3">
+    <div className={center && !retainedIds ? 'grid grid-cols-1 min-[1120px]:grid-cols-2 items-start gap-3' : 'space-y-3'}>
       {filtered.map((x) => renderTaskCard(x, false))}
     </div>
   );

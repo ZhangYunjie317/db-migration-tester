@@ -1797,8 +1797,8 @@ describe('全量页面交互与组件升级测试', () => {
     await user.click(screen.getByRole('button', { name: /待补参 \(1\)/ }));
     expect(onGoPendingCases).toHaveBeenCalledTimes(1);
 
-    // 状态分段筛选「失败/已中止」
-    await user.click(screen.getByRole('radio', { name: /失败\/已中止 \(1\)/ }));
+    await user.click(screen.getByRole('combobox', { name: '历史任务状态筛选' }));
+    await user.click(screen.getByRole('option', { name: /失败\/已中止 \(1\)/ }));
     expect(screen.queryByText('扫描 acct-core')).not.toBeInTheDocument();
     expect(screen.getByText('扫描 billing-svc')).toBeInTheDocument();
 
@@ -1814,10 +1814,51 @@ describe('全量页面交互与组件升级测试', () => {
     onBatchDelete.mockClear();
     await user.click(screen.getByRole('button', { name: /按条件清理历史/ }));
     expect(screen.getByText('按条件批量清理历史任务')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /确认清理 4 条任务/ }));
+    fireEvent.change(screen.getByLabelText(/结束距今至少/), {target:{value:'0'}});
+    await user.click(screen.getByRole('button', { name: /预选 4 条并返回列表/ }));
+    expect(onBatchDelete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: /删除所选 \(4\)/ }));
+    await user.click(screen.getByRole('button', { name: '确认删除 4 条' }));
     expect(onBatchDelete).toHaveBeenCalledWith(
       expect.arrayContaining(['job-run-1', 'job-done-1', 'job-fail-1', 'job-param-1']),
     );
+  });
+
+  it('任务全选区分当前页和筛选结果，跨筛选提醒并排除运行任务', async () => {
+    const user = userEvent.setup();
+    const remove = vi.fn().mockResolvedValue(true);
+    const tasks = Array.from({length:13},(_,i)=>({
+      name:'批次'+i,id:'j'+i,type:'执行',state:i===12?'运行中':'完成',count:1,total:1,
+    }));
+    renderWithConfirm(<JobsPage tasks={tasks} onBatchDelete={remove}/>);
+    await user.click(screen.getByRole('tab',{name:/历史记录/}));
+    await user.click(screen.getByRole('checkbox',{name:'全选当前页'}));
+    expect(screen.getByText('删除所选 (10)')).toBeInTheDocument();
+    await user.click(screen.getByRole('checkbox',{name:/全选筛选结果/}));
+    expect(screen.getByText('删除所选 (12)')).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText(/搜索任务名/),{target:{value:'批次11'}});
+    await user.click(screen.getByRole('checkbox',{name:/全选筛选结果/}));
+    await user.click(screen.getByText('删除所选 (11)'));
+    expect(screen.getByText(/跨筛选提醒/)).toBeInTheDocument();
+    await user.click(screen.getByText('确认删除 11 条'));
+    expect(remove).toHaveBeenCalledWith(tasks.slice(0,11).map(t=>t.id));
+  });
+
+  it('历史行日志可筛选和放大，执行续跑需要明确许可', async () => {
+    const user = userEvent.setup();
+    const onLogs=vi.fn();
+    mockApi.mockResolvedValue({log:['开始读取','查询失败']});
+    const tasks=[true,false].map((resumeAllowed,i)=>({
+      name:'订单'+i,id:'x'+i,type:'执行',state:'已中止',count:1,total:2,resumeAllowed,
+    }));
+    renderWithConfirm(<JobsPage tasks={tasks} onLogs={onLogs} onResume={vi.fn()}/>);
+    expect(screen.getAllByRole('button',{name:'续跑'})).toHaveLength(1);
+    await user.click(screen.getAllByText('日志')[0]);
+    await screen.findByText(/开始读取/);
+    await user.click(screen.getByText('只看异常'));
+    expect(screen.queryByText(/开始读取/)).not.toBeInTheDocument();
+    await user.click(screen.getByText('放大查看'));
+    expect(onLogs).toHaveBeenCalledWith('x0');
   });
 
   it('DriversPage 与 SourcesPage 支持内网 HTTP 剪贴板降级、JDBC 参数保留往返与 SQL 用例引用拦截', async () => {

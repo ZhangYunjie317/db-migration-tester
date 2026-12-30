@@ -432,7 +432,7 @@ export default function TaskLogsModal({
   const isRingCapped = logs.length >= 100;
   const remaining = task?.total ? Math.max(0, task.total - (task.count || 0)) : 0;
   const canResume = Boolean(
-    !running && task && task.state !== '完成' && task.type !== '执行' && onResume,
+    !running && task && task.state !== '完成' && (task.type !== '执行' || (task.resumeAllowed && remaining > 0)) && onResume,
   );
 
   return (
@@ -764,7 +764,7 @@ export default function TaskLogsModal({
             >
               {!resuming ? <Play className="h-3.5 w-3.5" /> : null}
               <span>
-                {task.type === '扫描' ? '断点续扫' : '继续补参'}
+                {task.type === '扫描' ? '断点续扫' : task.type === '执行' ? '继续执行' : '继续补参'}
                 {remaining > 0 ? ` (剩 ${remaining} 项)` : ''}
               </span>
             </Button>

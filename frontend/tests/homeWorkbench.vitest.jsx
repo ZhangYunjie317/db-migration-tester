@@ -1135,7 +1135,7 @@ describe('首页工作台与弹窗全量优化测试', () => {
     const allKpi = screen.getByRole('button', { name: /历史总记录/ });
 
     expect(liveKpi.className).toContain('border-t-[#0284c7]');
-    expect(liveKpi.className).toContain('border-[#006e68]');
+    expect(liveKpi.className).toContain('border-[#2563eb]');
     expect(doneKpi.className).toContain('border-t-[#0d9488]');
     expect(doneKpi.className).toContain('border-[#d8e3ec]');
     expect(failKpi.className).toContain('border-t-[#dc2626]');
