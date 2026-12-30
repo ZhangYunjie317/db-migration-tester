@@ -1465,23 +1465,7 @@ function AppContent() {
   );
 
   const handleAfterCaseRun = useCallback(
-    async ({ id, payload, hadDraft, result }) => {
-      if (hadDraft && draftsRef.current.has(id) && !result.error) {
-        try {
-          await saveItem('cases', payload);
-        } catch (err) {
-          setNotice(
-            `数据库已执行，但用例保存失败，切勿直接重试。${err.message}`,
-            {
-              tone: 'error',
-              title: '保存失败 · 请勿直接重试',
-              sticky: true,
-            },
-          );
-          openRunDetail(result);
-          return;
-        }
-      }
+    async () => {
       setRunFilter('');
       setRunSearch('');
       setRunPage(0);
@@ -1492,11 +1476,8 @@ function AppContent() {
         return;
       }
       await refresh();
-      if (pageRef.current === 'cases' && !modalOpenRef.current) {
-        openRunDetail(result);
-      }
     },
-    [saveItem, setNotice, openRunDetail, refresh],
+    [setNotice, refresh],
   );
 
   const openNewCaseModal = useCallback(() => {

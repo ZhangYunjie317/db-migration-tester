@@ -7,7 +7,6 @@ import {
   ExternalLink,
   Eye,
   GitCompareArrows,
-  History,
   Link2,
   Play,
   RotateCcw,
@@ -16,7 +15,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { isPlainJsonObject, parseExact, prettyJson } from '../utils/jsonExact';
+import { SqlPair, InlineRun, Parameters } from './SqlWorkspace';
+import { casePayload, locateSqlError } from '../utils/caseWorkspace';
+import { prettyJson } from '../utils/jsonExact';
 import { joinMetaParts } from '../utils/uiHelpers';
 import Badge from './Badge';
 import DiffBox from './DiffBox';
@@ -78,7 +79,10 @@ export function CaseEditor({
   onLinkApi,
   onEditApi,
   onAfterRun,
+  onReview,
 }) {
+  const [recent, setRecent] = useState(null);
+  const [loaded, setLoaded] = useState(null);
   const confirm = useConfirm();
   const id = caseItem?.id || '';
   const [fields, setFields] = useState(() => buildInitialFields(caseItem, draft));
@@ -162,53 +166,7 @@ export function CaseEditor({
     }
   };
 
-  const buildPayload = () => {
-    let params;
-    try {
-      params = parseExact(fields.paramsText);
-      if (!isPlainJsonObject(params)) {
-        throw new Error();
-      }
-    } catch {
-      throw new Error(
-        '绑定参数需填写 JSON 对象，例如 {"id":10}。无参数时填 {}。',
-      );
-    }
-    const numericTolerance = (fields.numericTolerance || '').trim();
-    if (
-      numericTolerance &&
-      !/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(numericTolerance)
-    ) {
-      throw new Error('数值误差容忍度需填写非负数字，例如 0.0001');
-    }
-    if (draft && fields.baseVersion && caseItem.updatedAt !== fields.baseVersion) {
-      throw new Error('用例已被其他操作更新，请复制当前编辑内容并放弃草稿，核对最新参数后重试');
-    }
-    const unchanged = Boolean(id && !draft);
-    return {
-      ...(caseItem || {}),
-      id,
-      expectedVersion: fields.baseVersion,
-      name: fields.name.trim(),
-      source: fields.source,
-      target: fields.target,
-      oldScript: fields.oldScript,
-      newScript: fields.newScript,
-      params,
-      keys: (fields.keys || '').trim(),
-      oldVerify: fields.oldVerify,
-      newVerify: fields.newVerify,
-      strictColumnNames: Boolean(fields.strictColumnNames),
-      emptyStringAsNull: Boolean(fields.emptyStringAsNull),
-      ignoreMidnightTime: Boolean(fields.ignoreMidnightTime),
-      ignoreColumns: (fields.ignoreColumns || '').trim(),
-      numericTolerance,
-      commit,
-      status: unchanged ? caseItem.status : '人工填写',
-      pending: unchanged ? Boolean(caseItem.pending) : false,
-      origin: unchanged ? caseItem.origin : '人工填写',
-    };
-  };
+  const buildPayload = () => casePayload(caseItem, fieldsRef.current, draft, commit);
 
   const handleInfer = () =>
     runCaseOp(`infer:${id}`, async () => {
@@ -282,11 +240,37 @@ export function CaseEditor({
       if (!payload.source || !payload.target || payload.source === payload.target) {
         throw new Error('请选择两个不同的数据源');
       }
-      const hadDraft = Boolean(draft);
-      if (payload.commit) setCommit(false);
+      if (payload.commit) {
+        setCommit(false);
+        if (!await confirm({
+          title: '确认向双库提交真实变更？',
+          description: '两库独立提交，无法跨库原子回滚。请确认已获授权。',
+          confirmText: '确认提交', variant: 'danger',
+        })) return;
+      }
+      if (draft) await onSaveCase(payload, { inModal: false });
       const result = await api('run', payload);
-      await onAfterRun({ id, payload, hadDraft, result });
+      setRecent({ result, previous: lastRun?.id });
+      await onAfterRun();
     });
+
+  const fresh = recent && (lastRun?.id === recent.previous || lastRun?.id === recent.result.id)
+    ? recent.result : null;
+  const summary = fresh || lastRun;
+  const stale = Boolean(draft || caseItem?.contentChangedAt > summary?.time);
+  const location = stale ? null : locateSqlError(fresh || (loaded?.id === summary?.id ? loaded : summary), fields);
+  useEffect(() => {
+    if (!id || inModal) return;
+    const save = e => {
+      if (document.getElementById('editor')?.closest('[hidden]')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !document.querySelector('[role="dialog"]')) {
+        e.preventDefault();
+        if (draft && !busyKey && !localBusyOp) handleSave();
+      }
+    };
+    window.addEventListener('keydown', save);
+    return () => window.removeEventListener('keydown', save);
+  });
 
   const linkedApis = id ? (apis || []).filter((a) => a.caseId === id) : [];
   const hasCustomVerify = Boolean(
@@ -306,12 +290,12 @@ export function CaseEditor({
   const endpointsCount = (caseItem?.endpoints || []).length;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" inert={localBusyOp || busyKey === 'batch' || busyKey === 'saveDrafts' ? '' : undefined}>
       {!inModal || id ? (
         <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#e5edf3]">
           <div className="flex items-center gap-2.5 min-w-0">
             <h2 className="m-0 text-base font-semibold text-[#132a3e]">
-              SQL 测试用例
+              {caseItem?.name || "SQL 测试用例"}
             </h2>
             {id ? <Badge text={caseItem.status || '待确认'} /> : null}
           </div>
@@ -320,21 +304,11 @@ export function CaseEditor({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => onShowSqlDiff(caseItem)}
+                onClick={() => onShowSqlDiff({ ...caseItem, oldScript: fields.oldScript, newScript: fields.newScript })}
               >
                 <GitCompareArrows className="h-3.5 w-3.5" />
                 <span>查看 SQL 差异</span>
               </Button>
-              {lastRun ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => onOpenRun(lastRun.id)}
-                >
-                  <History className="h-3.5 w-3.5" />
-                  <span>最近结果</span>
-                </Button>
-              ) : null}
               <Button
                 variant="danger-outline"
                 size="sm"
@@ -351,6 +325,14 @@ export function CaseEditor({
                   <Trash2 className="h-3.5 w-3.5" />
                 ) : null}
                 <span>删除用例</span>
+              </Button>
+              <Button variant="outline" size="sm" disabled={!!(busyKey || localBusyOp)}
+                loading={isOpBusy(`caseCopy:${id}`)} onClick={handleCopy}><Copy size={14}/>另存为</Button>
+              <Button variant="outline" size="sm" disabled={!!(busyKey || localBusyOp)}
+                loading={isOpBusy(`caseSave:${id}`)} onClick={handleSave}><Save size={14}/>保存用例</Button>
+              <Button variant={commit ? 'danger' : 'primary'} size="sm"
+                loading={isOpBusy(`caseRun:${id}`)} disabled={!!(localBusyOp || busyKey)} onClick={handleRun}>
+                <Play size={14}/>{commit ? '真实写入' : draft ? '保存并执行' : '立即执行'}
               </Button>
             </div>
           ) : null}
@@ -391,36 +373,8 @@ export function CaseEditor({
         </div>
       ) : null}
 
-      {id && (metaText || caseItem.trials || caseItem.review || caseItem.reviewHistory?.length > 0) ? (
-        <div className="space-y-2.5">
-          {caseItem.review ? (
-            <div className="flex items-center gap-2 flex-wrap text-xs text-[#3b556a]">
-              <Badge text={caseItem.review} />
-              {caseItem.reviewNote ? <span>{caseItem.reviewNote}</span> : null}
-            </div>
-          ) : null}
-          {metaText ? (
-            <p className="muted m-0 font-mono text-xs break-words">{metaText}</p>
-          ) : null}
-          {caseItem.reviewHistory?.length > 0 ? (
-            <Collapsible title={`处理记录（${caseItem.reviewHistory.length}）`}>
-              <div className="space-y-1 text-xs font-mono text-[#3b556a]">
-                {caseItem.reviewHistory.map((h, i) => (
-                  <div key={i}>
-                    {h.time} · {h.by} · {h.decision} {h.note}
-                  </div>
-                ))}
-              </div>
-            </Collapsible>
-          ) : null}
-          {caseItem.trials ? (
-            <Collapsible title="参数验证记录">
-              <pre className="m-0">{prettyJson(caseItem.trials)}</pre>
-            </Collapsible>
-          ) : null}
-        </div>
-      ) : null}
-
+      <details open={!id || !fields.source || !fields.target} className="sql-settings">
+        <summary>名称与数据源　{[fields.source, fields.target].map(key => sources?.find(s => s.id === key)?.name || '未绑定').join(' → ')}</summary>
       <FormField label="测试项名称" htmlFor="cname">
         <Input
           id="cname"
@@ -459,77 +413,9 @@ export function CaseEditor({
           />
         </FormField>
       </div>
-
-      <div className="split">
-        <CodeTextarea
-          id="cold"
-          label="Oracle SQL / MyBatis script"
-          badge="Oracle"
-          minHeight={185}
-          placeholder="粘贴 Oracle SQL 或 MyBatis 片段…"
-          value={fields.oldScript}
-          onChange={(e) => updateField('oldScript', e.target.value)}
-        />
-        <CodeTextarea
-          id="cnew"
-          label="GaussDB SQL / MyBatis script"
-          badge="GaussDB"
-          minHeight={185}
-          placeholder="粘贴 GaussDB SQL 或 MyBatis 片段…"
-          value={fields.newScript}
-          onChange={(e) => updateField('newScript', e.target.value)}
-        />
-      </div>
-
-      <Collapsible
-        title="Git 原始 Mapper 与识别说明"
-        badge={
-          caseItem?.warning ? (
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff6e0] text-[#a16207] font-medium">
-              含识别说明
-            </span>
-          ) : null
-        }
-      >
-        <div className="space-y-3">
-          {caseItem?.oldRaw ? (
-            <div>
-              <div className="text-xs font-medium text-[#52687c] mb-1">
-                Oracle 原始片段
-              </div>
-              <pre className="m-0">{caseItem.oldRaw}</pre>
-            </div>
-          ) : null}
-          {caseItem?.newRaw ? (
-            <div>
-              <div className="text-xs font-medium text-[#52687c] mb-1">
-                GaussDB 原始片段
-              </div>
-              <pre className="m-0">{caseItem.newRaw}</pre>
-            </div>
-          ) : null}
-          {!caseItem?.oldRaw && !caseItem?.newRaw ? (
-            <p className="m-0 text-xs text-[#647b8f]">
-              当前用例无 Git 原始 Mapper 记录。
-            </p>
-          ) : null}
-          {caseItem?.warning ? (
-            <div className="px-3 py-2 rounded-[6px] border border-[#f4d58d] bg-[#fffbeb] text-xs text-[#92400e]">
-              {caseItem.warning}
-            </div>
-          ) : null}
-        </div>
-      </Collapsible>
-
-      <div className="space-y-2.5">
-        <CodeTextarea
-          id="cparams"
-          label='绑定参数 JSON（直接 JDBC ? 使用 {"_args":[...]}）'
-          badge="JSON"
-          minHeight={96}
-          value={fields.paramsText}
-          onChange={(e) => updateField('paramsText', e.target.value)}
-        />
+      </details>
+      <SqlPair fields={fields} location={location} update={updateField} />
+      <Parameters value={fields.paramsText} update={value => updateField('paramsText', value)} />
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
@@ -568,8 +454,6 @@ export function CaseEditor({
             <span>预览最终 SQL</span>
           </Button>
         </div>
-      </div>
-
       <div
         id="candidates"
         className={candidatesData ? 'space-y-2.5' : undefined}
@@ -626,6 +510,33 @@ export function CaseEditor({
         ) : null}
       </div>
 
+        {inModal && onCancel && (
+          <div className="flex items-center gap-2 ml-auto">
+            <Button
+              variant="outline"
+              size="md"
+              disabled={Boolean(localBusyOp || busyKey)}
+              onClick={onCancel}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              loading={isOpBusy(`caseSave:${id}`)}
+              disabled={Boolean(localBusyOp || busyKey)}
+              onClick={handleSave}
+            >
+              {!isOpBusy(`caseSave:${id}`) ? (
+                <Save className="h-4 w-4" />
+              ) : null}
+              <span>保存用例</span>
+            </Button>
+          </div>
+        )}
+
+      {id && <InlineRun key={summary?.id || 'none'} summary={summary} fresh={fresh}
+        stale={stale} location={location} review={onReview} open={onOpenRun} busy={Boolean(busyKey)} onLoaded={setLoaded} />}
       <FormField
         label="业务键（多列用英文逗号分隔）"
         htmlFor="caseKeys"
@@ -754,76 +665,75 @@ export function CaseEditor({
         />
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-[#e5edf3]">
-        {inModal && onCancel ? (
-          <div className="flex items-center gap-2 ml-auto">
-            <Button
-              variant="outline"
-              size="md"
-              disabled={Boolean(localBusyOp)}
-              onClick={onCancel}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              loading={isOpBusy(`caseSave:${id}`)}
-              disabled={Boolean(localBusyOp)}
-              onClick={handleSave}
-            >
-              {!isOpBusy(`caseSave:${id}`) ? (
-                <Save className="h-4 w-4" />
-              ) : null}
-              <span>保存用例</span>
-            </Button>
-          </div>
-        ) : (
-          <>
-            <Button
-              variant="primary"
-              size="md"
-              loading={isOpBusy(`caseSave:${id}`)}
-              disabled={Boolean(localBusyOp)}
-              onClick={handleSave}
-            >
-              {!isOpBusy(`caseSave:${id}`) ? (
-                <Save className="h-4 w-4" />
-              ) : null}
-              <span>保存用例</span>
-            </Button>
-            {id ? (
-              <>
-                <Button
-                  variant="outline"
-                  size="md"
-                  loading={isOpBusy(`caseCopy:${id}`)}
-                  disabled={Boolean(localBusyOp)}
-                  onClick={handleCopy}
-                >
-                  {!isOpBusy(`caseCopy:${id}`) ? (
-                    <Copy className="h-4 w-4" />
-                  ) : null}
-                  <span>另存为独立用例</span>
-                </Button>
-                <Button
-                  variant={commit ? 'danger' : 'primary'}
-                  size="md"
-                  className="ml-auto"
-                  loading={isOpBusy(`caseRun:${id}`)}
-                  disabled={Boolean(localBusyOp)}
-                  onClick={handleRun}
-                >
-                  {!isOpBusy(`caseRun:${id}`) ? (
-                    <Play className="h-4 w-4" />
-                  ) : null}
-                  <span>立即执行</span>
-                </Button>
-              </>
-            ) : null}
-          </>
-        )}
-      </div>
+      {id && (metaText || caseItem.trials || caseItem.review || caseItem.reviewHistory?.length > 0) ? (
+        <div className="space-y-2.5">
+          {caseItem.review ? (
+            <div className="flex items-center gap-2 flex-wrap text-xs text-[#3b556a]">
+              <Badge text={caseItem.review} />
+              {caseItem.reviewNote ? <span>{caseItem.reviewNote}</span> : null}
+            </div>
+          ) : null}
+          {metaText ? (
+            <p className="muted m-0 font-mono text-xs break-words">{metaText}</p>
+          ) : null}
+          {caseItem.reviewHistory?.length > 0 ? (
+            <Collapsible title={`处理记录（${caseItem.reviewHistory.length}）`}>
+              <div className="space-y-1 text-xs font-mono text-[#3b556a]">
+                {caseItem.reviewHistory.map((h, i) => (
+                  <div key={i}>
+                    {h.time} · {h.by} · {h.decision} {h.note}
+                  </div>
+                ))}
+              </div>
+            </Collapsible>
+          ) : null}
+          {caseItem.trials ? (
+            <Collapsible title="参数验证记录">
+              <pre className="m-0">{prettyJson(caseItem.trials)}</pre>
+            </Collapsible>
+          ) : null}
+        </div>
+      ) : null}
+
+      <Collapsible
+        title="Git 原始 Mapper 与识别说明"
+        badge={
+          caseItem?.warning ? (
+            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff6e0] text-[#a16207] font-medium">
+              含识别说明
+            </span>
+          ) : null
+        }
+      >
+        <div className="space-y-3">
+          {caseItem?.oldRaw ? (
+            <div>
+              <div className="text-xs font-medium text-[#52687c] mb-1">
+                Oracle 原始片段
+              </div>
+              <pre className="m-0">{caseItem.oldRaw}</pre>
+            </div>
+          ) : null}
+          {caseItem?.newRaw ? (
+            <div>
+              <div className="text-xs font-medium text-[#52687c] mb-1">
+                GaussDB 原始片段
+              </div>
+              <pre className="m-0">{caseItem.newRaw}</pre>
+            </div>
+          ) : null}
+          {!caseItem?.oldRaw && !caseItem?.newRaw ? (
+            <p className="m-0 text-xs text-[#647b8f]">
+              当前用例无 Git 原始 Mapper 记录。
+            </p>
+          ) : null}
+          {caseItem?.warning ? (
+            <div className="px-3 py-2 rounded-[6px] border border-[#f4d58d] bg-[#fffbeb] text-xs text-[#92400e]">
+              {caseItem.warning}
+            </div>
+          ) : null}
+        </div>
+      </Collapsible>
 
       <Collapsible
         title="关联接口候选"

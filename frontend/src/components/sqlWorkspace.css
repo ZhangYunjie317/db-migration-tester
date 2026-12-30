@@ -1,0 +1,88 @@
+.sql-workspace {
+  --sql-border: #dce6f2;
+  --sql-blue: #205cce;
+  container-type: inline-size;
+  color: #193654;
+  font-size: 13px;
+}
+.sql-grid {display:grid; grid-template-columns:var(--left) 10px minmax(0,1fr); min-width:0}
+.sql-grid > * {min-width:0}
+.sql-resize {cursor:col-resize;touch-action:none;background:linear-gradient(to right, transparent 40%,#cedbed 40% 60%,transparent 60%);border:none;padding:0;width:100%;border-radius:0}
+.sql-resize:hover,.sql-resize:focus-visible {background:#9cc5ff}
+.sql-list,.sql-editor,.sql-toolbar,.sql-params,.sql-result,.sql-side {
+  background:white; border:1px solid #dae5f1; border-radius:10px; box-shadow:0 2px 5px #23466f06;
+}
+.sql-toolbar {padding:10px 12px;margin-bottom:10px;position:sticky;top:52px;z-index:8}
+.sql-editor {padding:14px;container-type:inline-size;overflow-wrap:anywhere}
+.sql-editor > .space-y-4 > * + * {margin-top:10px}
+.sql-list {align-self:start;position:sticky;top:calc(62px + var(--sql-tools, 96px));overflow:hidden}
+.sql-scroll {max-height:max(220px,calc(100vh - 310px - var(--sql-tools, 96px)));overflow:auto;scrollbar-gutter:stable}
+.sql-editor :is(input,textarea,button,summary) {scroll-margin-top:calc(75px + var(--sql-tools, 96px))}
+.sql-bar,.sql-entry,.sql-group,.sql-group>button:last-child {display:flex;align-items:center;gap:9px}
+.sql-bar,.sql-entry,.sql-group {padding:9px 12px;border-bottom:1px solid #e6edf6;flex-wrap:wrap;overflow-wrap:anywhere}
+.sql-bar {font-size:13px}
+.sql-bar>button:not(.ui-btn) {color:#245bb1;padding:4px 2px;background:transparent;border:0;border-bottom:2px solid transparent}
+.sql-bar>button.current {border-color:#2167ea;color:#1652bf;font-weight:600}
+.sql-bar>button:hover:not(:disabled) {color:#103e95}
+.sql-bar>button:disabled {opacity:.5}
+.sql-group,.sql-settings {background:#f1f6fc;color:#456281}
+.sql-group>button:last-child,.sql-entry>button:nth-child(2) {flex:1;text-align:left;min-width:0}
+.sql-group>button:last-child {flex-wrap:wrap;gap:5px}
+.sql-group small {margin-left:auto}
+.sql-group small,.sql-entry small,.sql-result small {color:#637994;font-size:12px}
+.sql-entry {padding-left:21px;flex-wrap:nowrap}
+.sql-group>button:last-child,.sql-entry>button:not([role=checkbox]) {
+  background:transparent;color:inherit;padding:0;border:0;font:inherit;cursor:pointer;
+}
+.sql-entry>button:disabled {opacity:1;cursor:default}
+.sql-entry>button.issue:not([role=checkbox]) {color:#ab4516;background:#fff4e4;padding:3px 6px}
+.sql-entry>button:last-child:not([role=checkbox]) {font-size:12px}
+.sql-entry>button:last-child:not(.issue) {color:#637994}
+.sql-toolbar>div>div.ml-auto {margin-left:0}
+.sql-code :is(#cold,#cnew) {min-height:0}
+.sql-entry small {display:block;margin-top:3px}
+.sql-entry:hover {background:#f7faff}
+.sql-entry.active {box-shadow:inset 3px 0 #2167ea;background:#eaf3ff;color:#184eaa}
+.sql-entry>button:last-child {font-size:12px;color:#5d728d;max-width:33%}
+.sql-entry>button.issue,.sql-alert {color:#ab4516;background:#fff4e4;padding:3px 6px;border-radius:5px}
+.sql-entry i {color:#2268eb;font-style:normal}
+.sql-list [role=checkbox]:is([data-state=checked],[data-state=indeterminate]) {background:#2268eb;border-color:#2268eb}
+.sql-list .pager {padding:10px; margin:0;justify-content:space-between;flex-wrap:wrap}
+.sql-settings {padding:9px 12px;border-radius:7px}
+.sql-settings[open] summary {margin-bottom:10px}
+.sql-settings summary,.sql-result summary {cursor:pointer}
+.sql-side {overflow:hidden}
+.sql-side label {display:block;margin:0;padding:8px 12px;color:#1f5ab4;background:#edf5ff;font-weight:600}
+.sql-target label {background:#e7f8f5;color:#067869}
+.sql-code {position:relative;height:185px;min-height:100px;resize:vertical;overflow:hidden}
+.sql-code pre,.sql-code textarea {
+  position:absolute;inset:0;display:block;box-sizing:border-box;width:100%;height:100%;max-height:none;
+  margin:0;border:0;border-radius:0;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;
+  font:13px/23px Consolas,monospace;letter-spacing:normal;tab-size:2;resize:none;overflow:auto;
+  background:white;color:#203e65;scrollbar-gutter:stable;
+}
+.sql-code textarea {background:transparent;color:transparent;caret-color:#113c73}
+.sql-code textarea:focus {outline:2px solid #7baefa;outline-offset:-2px;background:transparent;color:transparent}
+.sql-code pre span {display:block;min-height:23px}
+.sql-code .sql-changed {background:#fff5df}
+.sql-code mark {background:#ffda9f;color:#8b3800;padding:0}
+.sql-code u {text-decoration:underline wavy #b42318;background:#ffe1dd}
+.sql-params textarea {width:100%;min-height:64px;border:0;padding:10px;font:13px/21px Consolas,monospace;resize:vertical}
+.sql-params .sql-bar {padding-block:5px}
+.sql-params input {border:1px solid #cedceb;padding:5px;border-radius:6px;min-width:100px}
+.sql-result {padding:0 10px 8px}
+.sql-result .table-wrap {max-height:380px;overflow:auto}
+.sql-result pre,.sql-check {max-height:230px;overflow:auto;white-space:pre-wrap}
+.sql-result .sql-bar {padding-inline:0}
+.sql-result .sql-alert {padding:8px}
+.sql-check small {display:block;margin:8px;color:#536980}
+@container (max-width:800px) {
+  .sql-outer {display:block}
+  .sql-outer>.sql-resize {display:none}
+  .sql-list,.sql-toolbar {position:static;margin-bottom:10px}
+  .sql-scroll {max-height:260px}
+}
+@container (max-width:470px) {
+  .sql-inner {display:block}
+  .sql-inner>.sql-resize {display:none}
+}

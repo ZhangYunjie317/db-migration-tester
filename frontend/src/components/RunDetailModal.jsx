@@ -224,11 +224,12 @@ function RawSideTable({ data, sideLabel, sideTone = 'oracle', onInspectCell }) {
   );
 }
 
-function CompareTable({
+export function CompareTable({
   oracle,
   gauss,
   aligned,
   onlyRows,
+  onlyFields = onlyRows,
   cellWrap = false,
   onInspectCell,
 }) {
@@ -339,7 +340,7 @@ function CompareTable({
                 })
                 .join(' / ');
               const missing = !left || !right;
-              const indexes = onlyRows
+              const indexes = onlyFields
                 ? missing
                   ? [-1]
                   : p.fields || []

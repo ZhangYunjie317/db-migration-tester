@@ -3,13 +3,15 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
-  Filter,
+  ChevronDown,
   Info,
   Play,
   Plus,
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { SqlSplit, usePreference } from '../components/SqlWorkspace';
+import { casePayload, mapperName, previewCase } from '../utils/caseWorkspace';
 import { api } from '../api/client';
 import { isSelectSql } from '../utils/sqlHelpers';
 import Badge from '../components/Badge';
@@ -77,9 +79,12 @@ const BATCH_MODE_OPTIONS = [
 export { CaseEditor } from '../components/CaseEditor';
 import { CaseEditor } from '../components/CaseEditor';
 
-function BatchExecuteModal({ ids, writeCount, onConfirm, onCancel }) {
+function BatchExecuteModal({ ids, items, sources, writeCount, onConfirm, onCancel }) {
   const confirm = useConfirm();
   const [mode, setMode] = useState('read');
+  const [expanded, setExpanded] = useState(false);
+  const rows = items.map(item => ({item, reason: previewCase(item, mode, sources)}));
+  const warnings = rows.filter(row => row.reason);
   const [submitting, setSubmitting] = useState(false);
 
   return (
@@ -109,6 +114,15 @@ function BatchExecuteModal({ ids, writeCount, onConfirm, onCancel }) {
         </div>
       </FormField>
 
+      <div className="sql-check">
+        <div className="sql-bar">
+          <b>预计跳过或待核对 {warnings.length} 条</b>
+          <button className="ml-auto" onClick={() => setExpanded(!expanded)}>{expanded ? '只看异常' : '展开全部'}</button>
+        </div>
+        {(expanded ? [...warnings, ...rows.filter(row => !row.reason)] : warnings).map(({item,reason}) =>
+          <div className="sql-bar" key={item.id}><span>{item.name}</span><span className={reason ? 'text-amber-800' : ''}>{reason || '可提交'}</span></div>)}
+        <small>提交全部勾选项，由执行引擎按实际参数与权限判定并记录跳过原因。</small>
+      </div>
       {mode === 'commit' ? (
         <div className="px-3.5 py-2.5 rounded-[8px] border border-[#f5c2bf] bg-[#fef2f2] text-xs text-[#b91c1c] flex items-start gap-2 leading-relaxed">
           <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -163,7 +177,7 @@ function BatchExecuteModal({ ids, writeCount, onConfirm, onCancel }) {
 }
 
 const CASES_PAGE_SIZE = 50;
-const MAX_SELECT_ALL_CASES = 500;
+const FETCH_SIZE = 500;
 
 function CasesPage({
   casesPageData,
@@ -210,7 +224,21 @@ function CasesPage({
   const [searchInput, setSearchInput] = useState(caseSearch);
   const [reviewModal, setReviewModal] = useState(null);
   const [reviewSubmitting, setReviewSubmitting] = useState(false);
-  const caseMetaCacheRef = useRef(new Map());
+  const [folded, setFolded] = usePreference('sql.mapper.folded', []);
+  const [failCount, setFailCount] = useState(null);
+  const [reviewed, setReviewed] = useState(null);
+  const toolbar = useRef(null);
+  useEffect(() => {
+    const el = toolbar.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      el.parentElement.style.setProperty('--sql-tools', el.offsetHeight + 'px');
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const latestDrafts = useRef(drafts);
+  latestDrafts.current = drafts;
 
   useEffect(() => {
     setSearchInput(caseSearch);
@@ -222,23 +250,21 @@ function CasesPage({
   const safePage = Math.max(0, Math.min(casePage, totalPages - 1));
 
   // Populate lightweight metadata cache for cross-page batch operations
+
   useEffect(() => {
-    const cache = caseMetaCacheRef.current;
-    for (const c of pageCases) {
-      if (c && c.id) {
-        cache.set(c.id, {
-          name: c.name || '',
-          isSelect: isSelectSql(c.oldScript),
-        });
+    let live = true;
+    if (caseFilter === 'fail') setFailCount(total);
+    else if (!document.hidden && total) {
+      async function countFailures() {
+        try {
+          const res = await api('cases/query', {service: caseService, keyword: caseSearch, filter: 'fail', limit: 1});
+          if (live) setFailCount(res?.total ?? null);
+        } catch { if (live) setFailCount(null); }
       }
-    }
-    if (pinnedCase && pinnedCase.id) {
-      cache.set(pinnedCase.id, {
-        name: pinnedCase.name || '',
-        isSelect: isSelectSql(pinnedCase.oldScript),
-      });
-    }
-  }, [pageCases, pinnedCase]);
+      countFailures();
+    } else if (!caseFilter) setFailCount(0);
+    return () => { live = false; };
+  }, [caseService, caseSearch, caseFilter, total, casesPageData]);
 
   const serviceList = useMemo(() => {
     if (Array.isArray(services) && services.length > 0) {
@@ -261,7 +287,7 @@ function CasesPage({
   const pageGroups = useMemo(() => {
     const map = new Map();
     for (const c of pageCases) {
-      const k = `${c.group || c.id}|${c.after || ''}`;
+      const k = JSON.stringify([c.service, mapperName(c)]);
       if (!map.has(k)) map.set(k, []);
       map.get(k).push(c);
     }
@@ -269,7 +295,7 @@ function CasesPage({
   }, [pageCases]);
 
   useEffect(() => {
-    if (casesLoading) return;
+    if (casesLoading || (reviewed && reviewed.id === selectedId)) return;
     if (pageCases.length > 0 && !pageCases.some((c) => c.id === selectedId)) {
       if (!pinnedCase || pinnedCase.id !== selectedId) {
         setSelectedId(pageCases[0].id);
@@ -277,7 +303,7 @@ function CasesPage({
     } else if (pageCases.length === 0 && !pinnedCase && selectedId) {
       setSelectedId('');
     }
-  }, [pageCases, selectedId, setSelectedId, casesLoading, pinnedCase]);
+  }, [pageCases, selectedId, setSelectedId, casesLoading, pinnedCase, reviewed]);
 
   const selectedCount = selectedIds.size;
 
@@ -287,6 +313,7 @@ function CasesPage({
     setCaseService(nextService);
     setCaseFilter(nextFilter);
     setCasePage(0);
+    setReviewed(null);
     setSelectedIds(new Set());
     onLoadCasesPage({
       service: nextService,
@@ -296,40 +323,62 @@ function CasesPage({
     });
   };
 
+  async function collect(query) {
+    const items = [];
+    let total;
+    do {
+      const res = await api('cases/query', { ...query, offset: items.length, limit: FETCH_SIZE });
+      if (total != null && total !== res.total) throw new Error('用例数量有变化，请刷新后重新选择');
+      total = res.total;
+      if (!res.items.length && items.length < total) throw new Error('未能读取全部用例');
+      items.push(...res.items);
+    } while (items.length < total);
+    if (new Set(items.map(x => x.id)).size !== total) throw new Error('用例列表已变化，请刷新后重试');
+    return items;
+  }
+
   const handleSelectAllFiltered = () =>
     runAction('selectAllCases', async () => {
-      if (total <= pageCases.length) {
-        setSelectedIds(new Set(pageCases.map((c) => c.id)));
-        return;
-      }
-      const res = await api('cases/query', {
-        service: caseService || '',
-        keyword: caseSearch || '',
-        filter: caseFilter || '',
+      const items = total <= pageCases.length ? pageCases : await collect({
+        service: caseService, keyword: caseSearch, filter: caseFilter,
         importedIds: caseFilter === 'imported' ? importedIds : undefined,
-        offset: 0,
-        limit: MAX_SELECT_ALL_CASES,
       });
-      const items = Array.isArray(res?.items) ? res.items : [];
-      const cache = caseMetaCacheRef.current;
-      for (const c of items) {
-        if (c && c.id) {
-          cache.set(c.id, {
-            name: c.name || '',
-            isSelect: isSelectSql(c.oldScript),
-          });
-        }
-      }
-      setSelectedIds(new Set(items.map((c) => c.id)));
-      const matchedTotal = res?.total ?? items.length;
-      if (matchedTotal > items.length) {
-        setNotice(
-          `已勾选前 ${items.length} 条筛选结果（共 ${matchedTotal} 条）。`,
-          false,
-        );
-      }
+      setSelectedIds(new Set(items.map(c => c.id)));
     });
 
+  async function selectedCases(ids) {
+    const cache = new Map(pageCases.map(c => [c.id, c]));
+    const missing = ids.filter(id => !cache.has(id));
+    if (missing.length) {
+      const items = await collect({filter:'imported', importedIds:missing});
+      items.forEach(c => cache.set(c.id, c));
+    }
+    if (!ids.every(id => cache.has(id))) throw new Error('部分用例已移除，请刷新后重试');
+    return ids.map(id => cache.get(id));
+  }
+
+  async function saveDrafts(items) {
+    const pending = items.filter(c => drafts.has(c.id)).map(c => {
+      const draft = drafts.get(c.id);
+      try {
+        return { c, draft, payload: casePayload(c, draft, draft) };
+      } catch (err) { throw new Error(c.name + ' · ' + err.message); }
+    });
+    for (const { c, draft, payload } of pending) {
+      if (latestDrafts.current.get(c.id) !== draft) throw new Error('草稿已变化，请重新核对');
+      try { await onSaveCase(payload, { inModal: false }); }
+      catch (err) { throw new Error(c.name + ' 保存失败，已暂停 · ' + err.message); }
+    }
+    return pending.length;
+  }
+
+  const toggle = (items, checked) => setSelectedIds(prev => {
+    const next = new Set(prev);
+    for (const c of items) checked ? next.add(c.id) : next.delete(c.id);
+    return next;
+  });
+  const checked = items => items.every(c => selectedIds.has(c.id)) ? true :
+    items.some(c => selectedIds.has(c.id)) ? 'indeterminate' : false;
   const getValidatedSelectedIds = () => {
     const ids = Array.from(selectedIds);
     if (!ids.length) {
@@ -337,9 +386,7 @@ function CasesPage({
     }
     const unsaved = ids.find((cid) => drafts.has(cid));
     if (unsaved) {
-      const found =
-        caseMetaCacheRef.current.get(unsaved) ||
-        pageCases.find((c) => c.id === unsaved);
+      const found = pageCases.find(c => c.id === unsaved);
       throw new Error(
         `${found?.name || unsaved} 有未保存修改，请先保存或放弃修改后再批量操作`,
       );
@@ -364,6 +411,10 @@ function CasesPage({
     try {
       await runAction('review', async () => {
         await api('cases/review', { ids, decision, note: note.trim() });
+        if (caseFilter && ids.includes(selectedId)) {
+          const [updated] = await collect({ filter: 'imported', importedIds: [selectedId] });
+          setReviewed(updated || null);
+        }
         setReviewModal(null);
         await onLoadCasesPage({ refreshMeta: true, preservePinnedIds: ids });
         setNotice?.(
@@ -384,22 +435,25 @@ function CasesPage({
 
   const handleOpenBatchModal = () =>
     runAction('batch', async () => {
-      const ids = getValidatedSelectedIds();
-      const writeCount = ids.filter((cid) => {
-        const cached = caseMetaCacheRef.current.get(cid);
-        return cached ? !cached.isSelect : true;
-      }).length;
+      const ids = [...selectedIds];
+      if (!ids.length) throw new Error('请勾选用例');
+      let items = await selectedCases(ids);
+      if (await saveDrafts(items)) items = await collect({ filter:'imported', importedIds:ids });
+      if (items.length !== ids.length) throw new Error('用例已变更，请重新选择');
+      const writeCount = items.filter(c => !isSelectSql(c.oldScript) || !isSelectSql(c.newScript)).length;
       openModal(
         <BatchExecuteModal
+          items={items}
+          sources={sources || []}
           ids={ids}
           writeCount={writeCount}
           onCancel={closeModal}
           onConfirm={(mode) =>
             runAction('doBatch', async () => {
-              const latestIds = getValidatedSelectedIds();
+              if (ids.some(id => latestDrafts.current.has(id))) throw new Error('草稿已变化，请重新核对');
               await onLaunch({
                 type: '执行',
-                ids: latestIds,
+                ids,
                 commit: mode === 'commit',
                 confirmWrite: mode !== 'read',
               });
@@ -417,6 +471,7 @@ function CasesPage({
 
   const activeCase =
     pageCases.find((c) => c.id === selectedId) ||
+    (reviewed?.id === selectedId ? reviewed : null) ||
     (pinnedCase && pinnedCase.id === selectedId ? pinnedCase : null);
   const activeLastRun = activeCase
     ? activeCase.lastRun || latestRunMap?.get(activeCase.id) || null
@@ -426,107 +481,14 @@ function CasesPage({
 
   return (
     <>
-      <div className="card space-y-3">
+      <div className="sql-workspace">
+      <div className="sql-toolbar" ref={toolbar}>
         {caseFilter === 'imported' && <div className="flex items-center gap-3 text-blue-700 text-sm">
           本次导入 · {total} 条
           <Button size="xs" onClick={() => applyFilter('', '', '')}>查看全部用例</Button>
         </div>}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <SearchInput
-            id="caseSearch"
-            placeholder="查找 SQL ID 或 Mapper 文件…"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            onSearch={(kw) => applyFilter(kw, caseService, caseFilter)}
-            className="flex-1 min-w-[210px] max-w-[300px]"
-          />
-          <Select
-            id="caseService"
-            value={caseService}
-            onChange={(v) => applyFilter(searchInput, v, caseFilter)}
-            searchable
-            placeholder="全部微服务"
-            aria-label="按微服务筛选"
-            className="w-[180px]"
-            options={serviceOptions}
-          />
-          <Select
-            id="caseFilter"
-            value={caseFilter}
-            onChange={(v) => applyFilter(searchInput, caseService, v)}
-            aria-label="按状态筛选"
-            className="w-[180px]"
-            options={importedIds.length ? [...CASE_FILTER_OPTIONS, { value: 'imported', label: '本次导入' }] : CASE_FILTER_OPTIONS}
-          />
-          <Button
-            variant="outline"
-            size="md"
-            onClick={() => applyFilter(searchInput, caseService, caseFilter)}
-          >
-            <Filter className="h-3.5 w-3.5" />
-            <span>筛选</span>
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            className="ml-auto"
-            onClick={onOpenNewCaseModal}
-          >
-            <Plus className="h-4 w-4" />
-            <span>新增手工用例</span>
-          </Button>
-        </div>
-
-        <div className="pt-3 border-t border-[#e5edf3] flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              variant="outline"
-              size="sm"
-              loading={busyKey === 'selectAllCases'}
-              disabled={total === 0}
-              onClick={handleSelectAllFiltered}
-            >
-              全选筛选结果
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!pageCases.length}
-              onClick={() =>
-                setSelectedIds((prev) => {
-                  const next = new Set(prev);
-                  for (const c of pageCases) next.add(c.id);
-                  return next;
-                })
-              }
-            >
-              全选本页
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!pageCases.length}
-              onClick={() =>
-                setSelectedIds((prev) => {
-                  const next = new Set(prev);
-                  for (const c of pageCases) {
-                    if (next.has(c.id)) next.delete(c.id);
-                    else next.add(c.id);
-                  }
-                  return next;
-                })
-              }
-            >
-              反选
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={selectedCount === 0}
-              onClick={() => setSelectedIds(new Set())}
-            >
-              清空
-            </Button>
             <span
               id="picked"
               className="inline-flex items-center h-8 px-2.5 rounded-full border border-[#d5e2ea] bg-[#f2f7fa] text-xs font-medium tabular-nums"
@@ -537,6 +499,12 @@ function CasesPage({
               </strong>{' '}
               条
             </span>
+            <Button size="sm" onClick={onOpenNewCaseModal}><Plus size={14}/>新增用例</Button>
+            <Button size="sm" disabled={!drafts.size || !!busyKey} onClick={() =>
+              runAction('saveDrafts', async () => {
+                const count = await saveDrafts(await selectedCases([...drafts.keys()]));
+                setNotice('已保存 ' + count + ' 条草稿', 'success');
+              })}>保存全部草稿 · {drafts.size}</Button>
             <Select
               size="sm"
               aria-label="处理用例"
@@ -554,7 +522,7 @@ function CasesPage({
               }}
             />
             <Button
-              variant="primary"
+              variant="outline"
               size="sm"
               loading={busyKey === 'auto'}
               disabled={Boolean(busyKey) || !selectedCount}
@@ -598,8 +566,9 @@ function CasesPage({
             </div>
 
             <Button
-              variant="primary"
+              variant="outline"
               size="sm"
+              disabled={!selectedCount || !!busyKey}
               loading={busyKey === 'params'}
               onClick={handleBatchParams}
             >
@@ -611,6 +580,7 @@ function CasesPage({
             <Button
               variant="primary"
               size="sm"
+              disabled={!selectedCount || !!busyKey}
               loading={busyKey === 'batch'}
               onClick={handleOpenBatchModal}
             >
@@ -618,7 +588,7 @@ function CasesPage({
               <span>批量执行</span>
             </Button>
             <Button
-              variant="danger"
+              variant="danger-outline"
               size="sm"
               loading={isDeletingCases}
               disabled={!selectedCount || Boolean(busyKey)}
@@ -636,40 +606,89 @@ function CasesPage({
           </div>
         </div>
       </div>
-
-      <div className="space-y-4">
-        <section className="card">
-          <div className="table-wrap">
-            <table className="min-w-[880px]">
-              <thead><tr>{['选择','用例 / 服务','参数','最近执行','人工结论','操作'].map(h => <th key={h}>{h}</th>)}</tr></thead>
-              <tbody>{pageCases.map(x => {
-                const lr = x.lastRun || latestRunMap?.get(x.id);
-                const open = () => {
-                  setSelectedId(x.id);
-                  requestAnimationFrame(() => document.getElementById('editor')?.scrollIntoView({block:'start'}));
-                };
-                return <tr key={x.id} className={x.id === selectedId ? 'bg-blue-50' : ''}>
-                  <td><Checkbox aria-label={'选择 '+x.name} checked={selectedIds.has(x.id)}
-                    onCheckedChange={v => setSelectedIds(prev => {
-                      const next = new Set(prev);
-                      if(v) next.add(x.id); else next.delete(x.id);
-                      return next;
-                    })}/></td>
-                  <td className="max-w-[320px] break-all"><button className="text-left font-medium text-blue-800" onClick={open}>{x.name}</button>
-                    <div className="text-xs text-slate-500">{x.service} · 分支 {x.variant || 1}
-                    {drafts.has(x.id) && ' · 未保存'} {casesPageData.changed?.includes(x.id) && ' · 已更新'}</div></td>
-                  <td><Badge text={x.status || '待确认'}/></td>
-                  <td>{lr ? <button className="text-left" onClick={()=>onOpenRun(lr.id)}><Badge text={lr.status}/>
-                    <div className="text-xs text-slate-500">{lr.time}</div>
-                    {lr.retryId && <small>另有复测</small>}
-                    {x.contentChangedAt > lr.time && <small>用例已修改，待重测</small>}</button> : '未执行'}</td>
-                  <td title={x.reviewNote}>{x.review || '—'}</td>
-                  <td><Button size="xs" onClick={open}>详情</Button>
-                    <Button size="xs" disabled={!!busyKey} onClick={()=>review([x.id],x.review || '待人工复核')}>修改状态</Button></td>
-                </tr>;
-              })}</tbody>
-            </table>
-            {!pageCases.length && <p>{casesLoading ? '加载中…' : '暂无匹配用例'}</p>}
+      <SqlSplit>
+        <section className="sql-list">
+          <div className="sql-bar">
+            <b>测试用例 · {total}</b>
+            <button className="ml-auto" onClick={() => {
+              const keys = pageGroups.map(group => JSON.stringify([group[0].service, mapperName(group[0])]));
+              setFolded(keys.some(k => folded.includes(k)) ? folded.filter(k => !keys.includes(k)) : [...folded, ...keys]);
+            }}>{pageGroups.some(g => folded.includes(JSON.stringify([g[0].service, mapperName(g[0])]))) ? '展开本页' : '收起本页'}</button>
+          </div>
+          <div className="sql-bar">
+          <SearchInput
+            id="caseSearch"
+            placeholder="查找 SQL ID 或 Mapper 文件…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            onSearch={(kw) => applyFilter(kw, caseService, caseFilter)}
+            className="flex-1 min-w-[130px]"
+          />
+          <Select
+            id="caseService"
+            value={caseService}
+            onChange={(v) => applyFilter(searchInput, v, caseFilter)}
+            searchable
+            placeholder="全部微服务"
+            aria-label="按微服务筛选"
+            className="w-[124px]"
+            options={serviceOptions}
+          />
+          </div>
+          <div className="sql-bar">
+            <button className={!caseFilter ? 'current' : ''} onClick={() => applyFilter(searchInput,caseService,'')}>全部</button>
+            <button className={caseFilter === 'fail' ? 'current' : ''} onClick={() => applyFilter(searchInput,caseService,'fail')}>异常 {failCount}</button>
+          <Select
+            id="caseFilter"
+            value={caseFilter}
+            onChange={(v) => applyFilter(searchInput, caseService, v)}
+            aria-label="按状态筛选"
+            className="ml-auto w-[135px]"
+            options={importedIds.length ? [...CASE_FILTER_OPTIONS, { value: 'imported', label: '本次导入' }] : CASE_FILTER_OPTIONS}
+          />
+          </div>
+          <div className="sql-bar">
+            <Checkbox aria-label="全选本页" disabled={!pageCases.length} checked={!!pageCases.length && checked(pageCases)} onCheckedChange={v => toggle(pageCases,v)}/>
+            本页
+            <button onClick={handleSelectAllFiltered} disabled={!total || !!busyKey || casesLoading}>全选筛选结果</button>
+            <button onClick={() => setSelectedIds(prev => {
+              const next = new Set(prev);
+              pageCases.forEach(c => prev.has(c.id) ? next.delete(c.id) : next.add(c.id));
+              return next;
+            })}>反选</button>
+            <button disabled={!selectedCount} onClick={() => setSelectedIds(new Set())}>清空</button>
+          </div>
+          <div className="sql-scroll" key={safePage}>
+            {pageGroups.map(group => {
+              const first = group[0];
+              const name = mapperName(first);
+              const key = JSON.stringify([first.service,name]);
+              const closed = folded.includes(key);
+              return <React.Fragment key={key}>
+                <div className="sql-group">
+                  <Checkbox aria-label={'勾选本页 ' + name} checked={checked(group)} onCheckedChange={v => toggle(group,v)} />
+                  <button aria-expanded={!closed} onClick={() => setFolded(closed ? folded.filter(k => k !== key) : [...folded,key])}>
+                    <ChevronDown size={14} className={closed ? '-rotate-90' : ''}/>
+                    <b>{name}</b><small>{first.service}</small><span>{group.length}</span>
+                  </button>
+                </div>
+                {!closed && group.map(x => {
+                  const lr = x.lastRun || latestRunMap?.get(x.id);
+                  const status = lr?.status || '未执行';
+                  return <div className={'sql-entry ' + (x.id === selectedId ? 'active' : '')} key={x.id}>
+                    <Checkbox aria-label={'选择 '+x.name} checked={selectedIds.has(x.id)} onCheckedChange={v => toggle([x],v)} />
+                    <button onClick={() => { setReviewed(null); setSelectedId(x.id); }}>
+                      <span>{drafts.has(x.id) && <i aria-label="有草稿">● </i>}{x.name}</span>
+                      <small>{[x.status, '分支 '+(x.variant || 1), x.review, casesPageData.changed?.includes(x.id) && '已更新',
+                        x.contentChangedAt > lr?.time && '待重测'].filter(Boolean).join(' · ')}</small>
+                    </button>
+                    <button disabled={!lr} title={lr?.time} onClick={() => onOpenRun(lr.id)}
+                      className={/失败|差异|异常|确认|警告/.test(status) ? 'issue' : ''}>{status}{lr?.retryId && ' · 复测'}</button>
+                  </div>;
+                })}
+              </React.Fragment>;
+            })}
+            {!pageCases.length && <p className="p-4">{casesLoading ? '加载中…' : '暂无匹配用例'}</p>}
           </div>
           <div className="row pager pt-2.5 mt-3 border-t border-[#e8eff4]">
             <Button
@@ -678,6 +697,7 @@ function CasesPage({
               disabled={safePage <= 0 || casesLoading}
               onClick={() => {
                 const nextPage = Math.max(0, safePage - 1);
+                setReviewed(null);
                 setCasePage(nextPage);
                 onLoadCasesPage({
                   service: caseService,
@@ -700,6 +720,7 @@ function CasesPage({
               disabled={safePage >= totalPages - 1 || casesLoading}
               onClick={() => {
                 const nextPage = Math.min(totalPages - 1, safePage + 1);
+                setReviewed(null);
                 setCasePage(nextPage);
                 onLoadCasesPage({
                   service: caseService,
@@ -716,7 +737,7 @@ function CasesPage({
           </div>
         </section>
 
-        <section id="editor" className="card">
+        <section id="editor" className="sql-editor">
           {activeCase ? (
             <CaseEditor
               key={activeCase.id}
@@ -737,6 +758,7 @@ function CasesPage({
               onOpenRun={onOpenRun}
               onLinkApi={onLinkApi}
               onEditApi={onEditApi}
+              onReview={decision => review([activeCase.id],decision)}
               onAfterRun={onAfterRun}
             />
           ) : (
@@ -757,6 +779,7 @@ function CasesPage({
             </div>
           )}
         </section>
+      </SqlSplit>
       </div>
 
       <ModalDialog
