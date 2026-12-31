@@ -1184,7 +1184,10 @@ describe('全量页面交互与组件升级测试', () => {
     );
 
     await user.click(screen.getByRole('button', { name: '全选' }));
-    await user.click(screen.getByRole('button', { name: /批量执行已选接口（2）/ }));
+    await user.click(screen.getByRole('button', { name: /批量执行（2）/ }));
+    await user.type(screen.getByLabelText('原系统 · Oracle'), 'https://old.example');
+    await user.type(screen.getByLabelText('迁移后 · GaussDB'), 'https://new.example');
+    await user.click(screen.getByRole('button', { name: '确认执行两端' }));
 
     await waitFor(() => {
       expect(mockApi).toHaveBeenCalledWith(

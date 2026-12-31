@@ -1,0 +1,48 @@
+.http-page { container-type:inline-size; font-size:13px; color:#193552; overflow-wrap:anywhere }
+.http-card { background:white; border-radius:10px; border:1px solid #dce6f2; min-width:0 }
+.http-bar { display:flex; gap:9px; align-items:center; flex-wrap:wrap; padding:10px 12px; border-bottom:1px solid #e5edf7 }
+.http-bar>* { min-width:0 }
+.http-grow { flex:1 1 140px }
+.http-top { border:none; padding:0 0 12px }
+.http-top b { font-size:16px }
+.http-page small { color:#586e89; font-size:12px }
+.http-page .http-alert { color:#ad5008 }
+.http-page .http-error,.http-page [role=alert] { color:#b42323 }
+.http-page [role=alert] { padding:8px 12px }
+.http-page .http-blue { color:#205edb }
+.http-page .ui-input-wrap { background:white; border-color:#cfddec }
+.http-fields { display:grid; gap:12px; padding:10px 12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)) }
+.http-fields label { display:grid; gap:5px; font-size:12px; margin:0; min-width:0 }
+.http-fields label:first-child,.http-address div:first-child { color:#195bb5 }
+.http-fields label:nth-child(2),.http-address div:nth-child(2),.http-method { color:#077666 }
+.http-public textarea,.http-list select { width:100%; background:white; font-size:13px; border:1px solid #cfddec; border-radius:6px; padding:6px 8px; min-height:34px }
+.http-list select { width:auto }
+.http-public textarea { font-family:Consolas,monospace; min-height:36px; resize:vertical }
+.http-page .http-head { background:#f1f6fd; color:#264e79; font-weight:600 }
+.http-list { align-self:start; overflow:hidden }
+.http-scroll { overflow:auto; max-height:max(290px,55vh) }
+.http-page .http-name,.http-page .http-link { background:transparent; padding:3px 0; color:#205dbb; border:0; cursor:pointer; text-align:left; font:inherit; white-space:normal; overflow-wrap:anywhere }
+.http-page .http-name { color:#183754; flex:1 }
+.http-page .http-name:hover,.http-page .http-link:hover { color:#144fc9; text-decoration:underline }
+.http-row { flex-wrap:nowrap; padding:9px 12px }
+.http-row small { max-width:33% }
+.http-method { font:600 12px Consolas,monospace }
+.http-row.is-current { background:#eaf3ff; box-shadow:inset 3px 0 #286bdd }
+.http-combo { position:relative; display:flex; gap:1px }
+.http-combo>button:first-child { border-radius:6px 0 0 6px }
+.http-combo>button:nth-child(2) { border-radius:0 6px 6px 0 }
+.http-menu { position:absolute; top:100%; right:0; display:grid; padding:5px; gap:4px; z-index:5; background:white; box-shadow:0 5px 18px #18365423; border:1px solid #dce6f2; border-radius:8px; width:165px }
+.http-address,.http-note { padding:9px 12px; background:#f6faff; font-size:12px; line-height:1.8 }
+.http-page details { padding:0; border-top:1px solid #e5edf7; background:white; border-radius:8px }
+.http-page summary { cursor:pointer; color:#205dbb; padding:10px 12px; font-weight:500 }
+.http-page pre { max-height:320px; overflow:auto; white-space:pre-wrap; color:#214773; background:#f7fbff }
+.http-diff { display:grid; grid-template-columns:17px 1.35fr 1fr 1fr; align-items:center; padding:9px 12px; border-bottom:1px solid #e8eff7; gap:8px }
+.http-diff>* { min-width:0; white-space:pre-wrap }
+.http-path { color:#204883; font:500 13px/1.55 Consolas,"Microsoft YaHei",monospace; background:transparent }
+.http-diff:not(.http-head):hover { background:#f6faff }
+.http-diff:not(.http-head):has([aria-checked=true]) { background:#edf5ff }
+.http-page [role=checkbox]:is([data-state=checked],[data-state=indeterminate]) { background:#2169d2; border-color:#2169d2 }
+@container(max-width:800px) {
+  .http-list { margin-bottom:10px }
+  .http-list .http-scroll { max-height:235px }
+}

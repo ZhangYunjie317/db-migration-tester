@@ -37,7 +37,7 @@ const HTTP_METHOD_COLORS = {
   OPTIONS: '#0891b2',
 };
 
-const HTTP_METHOD_OPTIONS = HTTP_METHODS.map((m) => ({
+export const HTTP_METHOD_OPTIONS = HTTP_METHODS.map((m) => ({
   value: m,
   label: m,
   mono: true,

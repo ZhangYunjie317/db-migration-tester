@@ -277,7 +277,21 @@ public class StateService {
     out.add("repos", toArray(listItems("repos")));
     out.add("batches", toArray(listItems("batches")));
     out.add("presets", toArray(listItems("presets")));
-    out.add("apis", toArray(listItems("apis")));
+    List<JsonObject> apis = listItems("apis");
+    out.add("apis", toArray(apis));
+    List<String> apiIds = new ArrayList<String>();
+    for (JsonObject item : apis) {
+      apiIds.add(s(item, "id"));
+    }
+    // Keep execution metadata separate from editable API payloads.
+    JsonObject apiLastRuns = new JsonObject();
+    for (Map.Entry<String, JsonObject> entry : findLatestRunsByCaseIds(apiIds).entrySet()) {
+      JsonObject run = entry.getValue();
+      if ("HTTP".equals(s(run, "type"))) {
+        apiLastRuns.add(entry.getKey(), jo("id", s(run, "id"), "status", s(run, "status")));
+      }
+    }
+    out.add("apiLastRuns", apiLastRuns);
 
     JsonArray servicesArr = new JsonArray();
     for (String svc : testCaseMapper.findDistinctServices()) {

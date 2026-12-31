@@ -643,6 +643,10 @@ class PlatformIntegrationTest {
             assertEquals(1, n(apiBatchResp, "total", -1));
             assertEquals(1, n(apiBatchResp, "passed", -1));
             assertEquals(0, n(apiBatchResp, "failed", -1));
+            JsonObject latest = obj(obj(postApi("meta", new JsonObject()), "apiLastRuns"), s(apiItem, "id"));
+            assertEquals("响应一致", s(latest, "status"));
+            assertEquals(s(arr(apiBatchResp, "results").get(0).getAsJsonObject(), "id"), s(latest, "id"));
+            assertFalse(latest.has("oracle"));
         } finally {
             mockHttp.stop(0);
         }

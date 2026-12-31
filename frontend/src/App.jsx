@@ -207,6 +207,10 @@ function AppContent() {
   const [cap, setCap] = useState(3);
   const [drafts, setDrafts] = useState(() => new Map());
   const presetDrafts = useState(() => new Map());
+  const apiDrafts = useState(() => new Map());
+  const [apiFocus,setApiFocus] = useState(null);
+  const apiDraftRef = useRef(null);
+  apiDraftRef.current = apiDrafts[0];
   const presetDraftRef = useRef(null);
   presetDraftRef.current = presetDrafts[0];
 
@@ -354,10 +358,10 @@ function AppContent() {
     setModal((prev) => (prev.error ? { ...prev, error: '' } : prev));
   }, []);
 
-  // Warn user before leaving if unsaved case or MCP drafts exist
+  // Keep unsaved workspace drafts in memory until the browser closes.
   useEffect(() => {
     const handler = (e) => {
-      if (draftsRef.current.size > 0 || presetDraftRef.current.size > 0 || mcpDirtyRef.current) {
+      if (draftsRef.current.size || presetDraftRef.current.size || apiDraftRef.current.size || mcpDirtyRef.current) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -1015,7 +1019,12 @@ function AppContent() {
           onSave={(buildItemFn) =>
             runAction('apiSave', async () => {
               const item = await buildItemFn();
-              await saveItem('apis', item);
+              const updated = await saveItem('apis', item);
+              if (!id && pageRef.current === 'apis') {
+                const known = new Set(state.apis.map(a => a.id));
+                const added = updated.apis.filter(a => !known.has(a.id));
+                if (added.length === 1) setApiFocus({id:added[0].id});
+              }
               closeModal();
               pushToast(id ? '接口用例已保存' : '接口用例已创建', 'success');
             })
@@ -1128,8 +1137,12 @@ function AppContent() {
   );
 
   const handleEditApi = useCallback(
-    (aid) => openApiEditorModal(aid),
-    [openApiEditorModal],
+    (aid) => {
+      closeModal();
+      setApiFocus({id:aid});
+      navigate('apis');
+    },
+    [closeModal, navigate],
   );
 
   const handleUpdateMeta = useCallback(
@@ -1783,6 +1796,12 @@ function AppContent() {
 
               {tabKey === 'apis' ? (
                 <ApisPage
+                  active={page === tabKey}
+                  draftState={apiDrafts}
+                  focusRequest={apiFocus}
+                  latest={state.apiLastRuns}
+                  onSave={saveItem}
+                  onOpenRun={openRunDetail}
                   apis={state.apis}
                   caseOptions={state.caseOptions}
                   busyKey={busyKey}
