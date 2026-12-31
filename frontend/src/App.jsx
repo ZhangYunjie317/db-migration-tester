@@ -206,6 +206,9 @@ function AppContent() {
   const [casePage, setCasePage] = useState(0);
   const [cap, setCap] = useState(3);
   const [drafts, setDrafts] = useState(() => new Map());
+  const presetDrafts = useState(() => new Map());
+  const presetDraftRef = useRef(null);
+  presetDraftRef.current = presetDrafts[0];
 
   // Runs & reports state (server-side paginated)
   const [runsPageData, setRunsPageData] = useState({
@@ -354,7 +357,7 @@ function AppContent() {
   // Warn user before leaving if unsaved case or MCP drafts exist
   useEffect(() => {
     const handler = (e) => {
-      if (draftsRef.current.size > 0 || mcpDirtyRef.current) {
+      if (draftsRef.current.size > 0 || presetDraftRef.current.size > 0 || mcpDirtyRef.current) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -1766,6 +1769,8 @@ function AppContent() {
 
               {tabKey === 'preset' ? (
                 <PresetsPage
+                  active={page === tabKey}
+                  draftState={presetDrafts}
                   repos={state.repos}
                   presets={state.presets}
                   busyKey={busyKey}

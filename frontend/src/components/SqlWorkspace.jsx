@@ -21,13 +21,13 @@ export function usePreference(key, fallback) {
   return [value, set];
 }
 
-export function SqlSplit({ children, inner = false }) {
-  const initial = inner ? 50 : 35;
-  const [width, setWidth] = usePreference(inner ? 'sql.columns' : 'sql.list', initial);
+export function SqlSplit({ children, inner = false, preset = false }) {
+  const initial = preset ? 26 : inner ? 50 : 35;
+  const [width, setWidth] = usePreference(preset ? 'presets.width' : inner ? 'sql.columns' : 'sql.list', initial);
   const adjust = n => setWidth(Math.max(25, Math.min(inner ? 75 : 55, n)));
   return <div className={inner ? 'sql-grid sql-inner' : 'sql-grid sql-outer'} style={{ '--left': width + '%' }}>
     {children[0]}
-    <button type="button" className="sql-resize" aria-label={inner ? '调整双库宽度' : '调整用例列表宽度'}
+    <button type="button" className="sql-resize" aria-label={preset ? '调整配置范围宽度' : inner ? '调整双库宽度' : '调整用例列表宽度'}
       title="拖动调宽，双击还原" onDoubleClick={() => setWidth(initial)}
       onKeyDown={e => {
         if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {

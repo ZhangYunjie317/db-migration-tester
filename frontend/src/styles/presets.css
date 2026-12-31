@@ -1,0 +1,31 @@
+.pr-page { container-type:inline-size; color:#193654; font-size:13px; overflow-wrap:anywhere }
+.pr-box { container-type:inline-size; border:1px solid #dce6f2; border-radius:10px; background:white; overflow:hidden; min-height:340px }
+.pr-box.pr-tree { max-height:max(400px,70vh); overflow:auto }
+.pr-bar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:10px 14px; border-bottom:1px solid #e6edf6 }
+.pr-bar > * { min-width:0 }
+.pr-top { border:none; padding:0 0 12px }
+.pr-top b { font-size:16px }
+.pr-page small { font-size:12px; color:#5b718b }
+.pr-page input,.pr-page select { min-width:0; width:100%; padding:6px 8px; border:1px solid #d7e3ef; border-radius:6px; background:white; font-size:13px; height:32px }
+.pr-page input:focus,.pr-page select:focus { outline:2px solid #c4dcff; border-color:#4886df }
+section.pr-box input[type=search] { width:min(190px,100%) }
+.pr-page .pr-tab,.pr-page .pr-link,.pr-page .pr-scope,.pr-page .pr-project { background:transparent; border:0; color:#42607d; padding:6px; cursor:pointer; font-size:13px; border-radius:5px }
+.pr-page .pr-link { color:#205cce; padding:4px 0 }
+.pr-page .pr-tab[aria-pressed=true],.pr-page .pr-tab:hover,.pr-page .pr-scope:hover,.pr-page .pr-link:hover { background:#edf5ff; color:#1856bd }
+.pr-page .pr-scope,.pr-page .pr-project { display:flex; text-align:left; width:100%; padding:10px 14px; align-items:center; justify-content:space-between; gap:6px; border-radius:0 }
+.pr-scope small { flex-shrink:0 }
+.pr-page .pr-project { background:#f5f8fc; font-weight:600 }
+.pr-page .pr-scope[aria-pressed=true] { color:#1856bd; box-shadow:inset 3px 0 #3076df; background:#eaf3ff; font-weight:600 }
+.pr-scope i,.pr-page section b + small { color:#2169d2; font-style:normal }
+.pr-page fieldset { border:0; margin:0; padding:0 }
+.pr-scroll { max-height:max(300px,52vh); overflow:auto }
+.pr-row { display:grid; grid-template-columns:18px minmax(0,1.1fr) 82px minmax(0,1.4fr) minmax(64px,.7fr) 64px; min-width:540px; gap:8px; align-items:center; padding:9px 14px; border-bottom:1px solid #e8eef6 }
+.pr-head { position:sticky; top:0; z-index:1; background:#f1f6fc; color:#486480; font-weight:600 }
+.pr-inherited { color:#56728c; background:#fafcff }
+.pr-highlight,.pr-info { background:#edf6ff }
+.pr-info { padding:10px 40px; line-height:1.85 }
+.pr-page [role=alert] { padding:4px 40px; color:#b42318 }
+.pr-page [role=checkbox][data-state=checked],.pr-page [role=checkbox][data-state=indeterminate] { background:#2169d2; border-color:#2169d2 }
+@container (max-width:800px) {
+  .pr-box.pr-tree { min-height:0; max-height:210px; margin-bottom:12px }
+}

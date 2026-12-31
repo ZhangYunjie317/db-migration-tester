@@ -872,7 +872,7 @@ describe('全量页面交互与组件升级测试', () => {
     expect(setScanDeep).toHaveBeenCalledWith(true);
     unmount();
 
-    // PresetsPage grouped Select
+    // PresetsPage scope list
     const onSavePreset = vi.fn().mockResolvedValue(undefined);
     const { unmount: unmountPreset } = renderWithConfirm(
       <PresetsPage
@@ -884,8 +884,8 @@ describe('全量页面交互与组件升级测试', () => {
         onDelete={vi.fn()}
       />,
     );
-    await user.click(document.getElementById('scope'));
-    await user.click(screen.getByRole('option', { name: /^全局/ }));
+
+    await user.click(screen.getByRole('button', { name: /全局默认/ }));
     await user.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => {
       expect(onSavePreset).toHaveBeenCalledWith('presets', {
@@ -1605,8 +1605,8 @@ describe('全量页面交互与组件升级测试', () => {
       />,
     );
 
-    // 点击表格行「编辑」按钮载入当前预设
-    await user.click(screen.getByRole('button', { name: /编辑/ }));
+    // 切换 JSON 查看当前预设
+    await user.click(screen.getByRole('button', { name: 'JSON' }));
     expect(document.getElementById('defaults')).toHaveValue(
       JSON.stringify({ tenantId: '1001' }, null, 2),
     );
