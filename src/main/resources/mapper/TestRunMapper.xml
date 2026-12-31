@@ -298,6 +298,19 @@
         </foreach>
     </delete>
 
+    <select id="summariesByIds" resultType="com.dbmigration.tester.model.TestRunEntity">
+        SELECT id, summary_json FROM test_runs WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
+    <sql id="reportKey">
+        <choose>
+          <when test="manual">
+            CASE WHEN r.summary_json LIKE '%"type":"HTTP"%' OR r.summary_json LIKE '%"type": "HTTP"%'
+              THEN '' ELSE COALESCE(r.case_id, '') END
+          </when>
+          <otherwise>COALESCE(r.status, '')</otherwise>
+        </choose>
+    </sql>
     <sql id="reportFrom">
         FROM test_runs r
         <if test="latest">
@@ -313,10 +326,15 @@
         <where>
           <if test="batchId != null">AND r.batch_id = #{batchId}</if>
           <if test="keyword != null">AND LOCATE(LOWER(#{keyword}), LOWER(r.summary_json)) &gt; 0</if>
+          <if test="_parameter.containsKey('keys') and keys != null and !keys.isEmpty()">
+            AND <include refid="reportKey"/> <if test="exclude">NOT</if> IN
+            <foreach collection="keys" item="key" open="(" separator="," close=")">#{key}</foreach>
+          </if>
         </where>
     </sql>
     <select id="reportCounts" resultType="com.dbmigration.tester.model.TestRunEntity">
-        SELECT r.status, COUNT(*) AS seq <include refid="reportFrom"/> GROUP BY r.status
+        SELECT <include refid="reportKey"/> AS status, COUNT(*) AS seq
+        <include refid="reportFrom"/> GROUP BY <include refid="reportKey"/>
     </select>
     <select id="reportPage" resultType="com.dbmigration.tester.model.TestRunEntity">
         SELECT r.id, r.summary_json <include refid="reportFrom"/>

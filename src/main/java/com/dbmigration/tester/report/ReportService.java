@@ -112,12 +112,19 @@ public class ReportService {
             if (b(req,"includeParams")) safe.add("values", arr(obj(row,field),"values"));
             summary.add(field,safe);
           }
-          if (!b(req,"includeDiff")) summary.remove("difference");
+          if (!b(req,"includeDiff")) {
+            summary.remove("difference");
+            summary.remove("brief");
+          }
           picked.set(i,summary);
           row = summary;
         }
-        if (b(req,"includeDecision")) stateService.attachDecision(row,cache);
+        if (b(req,"includeDecision")) {
+          stateService.attachDecision(row,cache);
+          if (s(row,"review").isEmpty()) row.addProperty("review", "未人工标注");
+        }
       }
+      stateService.attachRetries(picked, false);
     }
     BatchLabelResolver batchLabels = new BatchLabelResolver(stateService);
 
@@ -139,7 +146,10 @@ public class ReportService {
   }
 
   private static String reviewText(JsonObject r) {
-    return String.join(" ", s(r,"acceptance"), s(r,"reviewNote"), argsText(r,"old"), argsText(r,"new")).trim();
+    String retry = s(r,"retryStatus").isEmpty() ? "" : "复测 " + s(r,"retryStatus") + " " + s(r,"retryTime");
+    String review = s(r,"review");
+    if (!review.isEmpty() && !review.equals(s(r,"acceptance"))) review += " · " + s(r,"acceptance");
+    return String.join(" ", retry, review, s(r,"reviewNote"), argsText(r,"old"), argsText(r,"new")).trim();
   }
 
   public String contentType(String format) {
@@ -175,7 +185,12 @@ public class ReportService {
     return s(obj(r, side), "sql");
   }
 
+  private static String reportBrief(JsonObject r) {
+    return r.has("brief") ? s(r,"brief") : SqlExecutionEngine.brief(r);
+  }
+
   private String delta(JsonObject r) {
+    if (!obj(r,"old").has("sql") && !obj(r,"new").has("sql")) return "";
     String a = sql(r, "old");
     String z = sql(r, "new");
     if (a.equals(z)) {
@@ -259,7 +274,7 @@ public class ReportService {
           "用例分支",
           "执行方式",
           "Oracle 已提交",
-          "GaussDB 已提交", "当前验收", "备注", "源端参数", "目标端参数"
+          "GaussDB 已提交", "当前验收", "备注", "源端参数", "目标端参数", "人工结论", "复测结果", "复测时间"
         });
     for (JsonObject r : picked) {
       JsonObject t = SqlExecutionEngine.summary(r);
@@ -273,7 +288,7 @@ public class ReportService {
             s(r, "difference"),
             s(t, "oracleCount") + s(t, "oracleAffected"),
             s(t, "gaussCount") + s(t, "gaussAffected"),
-            SqlExecutionEngine.brief(r),
+            reportBrief(r),
             delta(r),
             sql(r, "old"),
             sql(r, "new"),
@@ -283,7 +298,7 @@ public class ReportService {
             s(r, "mode"),
             s(r, "oracleCommitted"),
             s(r, "gaussCommitted"), s(r,"acceptance"), s(r,"reviewNote"),
-            argsText(r,"old"), argsText(r,"new")
+            argsText(r,"old"), argsText(r,"new"), s(r,"review"), s(r,"retryStatus"), s(r,"retryTime")
           });
     }
     rows.add(new String[] {overview(picked)});
@@ -296,7 +311,7 @@ public class ReportService {
       JsonObject r = item.deepCopy();
       r.addProperty("sqlDiff", delta(r));
       r.addProperty("batchName", batchLabels.resolve(r));
-      r.addProperty("brief", SqlExecutionEngine.brief(r));
+      r.addProperty("brief", reportBrief(r));
       array.add(r);
     }
     return utf(G.toJson(array));
@@ -391,7 +406,7 @@ public class ReportService {
           .append("</span></h3><p>")
           .append(esc(batchLabels.resolve(r) + " · " + s(r, "time") + " " + s(r, "difference") + " " + reviewText(r)))
           .append("</p><b>")
-          .append(esc(SqlExecutionEngine.brief(r)))
+          .append(esc(reportBrief(r)))
           .append("</b><pre>")
           .append(esc(delta(r)))
           .append("</pre>");
@@ -566,7 +581,7 @@ public class ReportService {
                 + s(r, "name")
                 + " | "
                 + s(r, "status"));
-        lines.add(s(r, "difference") + " " + SqlExecutionEngine.brief(r));
+        lines.add(s(r, "difference") + " " + reportBrief(r));
         if (!sql(r,"old").isEmpty()) lines.add(sql(r,"old"));
         if (!sql(r,"new").isEmpty()) lines.add(sql(r,"new"));
         if (!reviewText(r).isEmpty()) lines.add(reviewText(r));

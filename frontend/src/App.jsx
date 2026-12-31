@@ -224,6 +224,7 @@ function AppContent() {
   });
   const [runsLoading, setRunsLoading] = useState(false);
   const [runFilter, setRunFilter] = useState('');
+  const [runFacet, setRunFacet] = useState({});
   const [latest,setLatest] = useState(true);
   const [runSearch, setRunSearch] = useState('');
   const [runPage, setRunPage] = useState(0);
@@ -269,7 +270,7 @@ function AppContent() {
     page: casePage,
   };
   runQueryRef.current = {
-    latest, batchId: runFilter,
+    latest, facet: runFacet, batchId: runFilter,
     keyword: runSearch,
     page: runPage,
   };
@@ -453,6 +454,8 @@ function AppContent() {
 
   const loadRunsPage = useCallback(async (opts = {}) => {
     const q = {
+      latest: opts.latest ?? runQueryRef.current.latest ?? true,
+      facet: opts.facet ?? runQueryRef.current.facet,
       batchId:
         opts.batchId !== undefined ? opts.batchId : runQueryRef.current.batchId,
       keyword:
@@ -463,7 +466,7 @@ function AppContent() {
     setRunsLoading(true);
     try {
       const res = await api('runs/query', {
-        latest: opts.latest ?? runQueryRef.current.latest ?? true,
+        latest: q.latest, ...q.facet,
         batchId: q.batchId || '',
         keyword: q.keyword || '',
         offset: Math.max(0, q.page) * RUNS_PAGE_SIZE,
@@ -1304,6 +1307,7 @@ function AppContent() {
   const handleShowBatch = useCallback(
     (id) => {
       setLatest(false);
+      setRunFacet({});
       setRunFilter(id);
       setRunSearch('');
       setRunPage(0);
@@ -1482,6 +1486,7 @@ function AppContent() {
 
   const handleAfterCaseRun = useCallback(
     async () => {
+      setRunFacet({});
       setRunFilter('');
       setRunSearch('');
       setRunPage(0);
@@ -1820,6 +1825,7 @@ function AppContent() {
                   runsLoading={runsLoading}
                   batches={state.batches}
                   caseOptions={state.caseOptions}
+                  facet={runFacet} setFacet={setRunFacet}
                   latest={latest} setLatest={setLatest}
                   runFilter={runFilter}
                   setRunFilter={setRunFilter}

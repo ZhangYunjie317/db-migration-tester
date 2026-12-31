@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  CheckSquare,
+  ChevronDown, ChevronUp, CheckSquare,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -11,9 +11,10 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { formatCell } from '../utils/jsonExact';
-import { joinMetaParts } from '../utils/uiHelpers';
+import { JobColumns, JobRow, useJobColumns } from '../components/JobColumns';
+import '../styles/runs.css';
 import ModalDialog from '../components/ModalDialog';
-import Badge from '../components/Badge';
+
 import {
   Button,
   Checkbox,
@@ -22,7 +23,6 @@ import {
   NumberStepper,
   SearchInput,
   Select,
-  Switch,
   Textarea,
   useConfirm,
 } from '../components/ui';
@@ -163,7 +163,81 @@ function CleanupForm({ onConfirm, onCancel }) {
 const RUNS_PAGE_SIZE = 25;
 const MAX_SELECT_ALL_RUNS = 200;
 
+const reportColumns = {
+  key: 'dmt:reports:columns:v1',
+  labels: ['用例 / 服务', '源库 / 目标库', '主执行', '复测', '人工结论', '摘要'],
+  defaults: [175,105,118,118,110,160].map((width,id) => ({id,width,show:true})),
+};
+
+function tone(status) {
+  if (/失败|不通过/.test(status)) return 'bad';
+  if (/差异|复核|异常|待重测/.test(status)) return 'warn';
+  if (/通过|响应一致/.test(status)) return 'good';
+  return '';
+}
+
+function Result({status, time}) {
+  return <><span className={tone(status)}>{status || '—'}</span>
+    {time && <small title={time}>{time.replace('T',' ').slice(0,16)}</small>}</>;
+}
+
+function countsOf(row) {
+  return [row.oracleCount ?? row.oracleAffected, row.gaussCount ?? row.gaussAffected]
+    .map(value => formatCell(value ?? '—')).join(' / ');
+}
+
+function decisionOf(row) {
+  return row.review || '未人工标注';
+}
+
+function Comparison({row, onOpenRun}) {
+  return <div className="report-compare">
+    {['记录','源库 / 目标库','技术结果','摘要'].map(label => <strong key={label}>{label}</strong>)}
+    {[row,row.retry].filter(Boolean).map((run,index) => {
+      const label = index || run.retryOf ? '复测' : '主执行';
+      return <React.Fragment key={run.id}>
+        <span>{label} · {run.time}</span><span>{countsOf(run)}</span>
+        <span className={tone(run.status)}>{run.status}</span>
+        <span>{run.brief || run.difference || '—'}</span>
+        <button type="button" className="report-link" onClick={()=>onOpenRun(run.id)}>{label}详情</button>
+      </React.Fragment>;
+    })}
+    <div>当前人工结论　{decisionOf(row)}　{row.reviewNote}
+      {row.acceptance === '待重测' && ' · 用例已修改，待重测'}
+      {row.retryId && !row.retry && ' · 复测明细不可用'}
+    </div>
+  </div>;
+}
+
+function ExportPreview({query, fields, format, selected}) {
+  const [preview,setPreview] = useState(null);
+  const key = JSON.stringify(query);
+  useEffect(() => {
+    let active = true;
+    setPreview(null);
+    api('runs/query', JSON.parse(key)).then(data => {
+      if (active) setPreview(data);
+    }).catch(() => { if (active) setPreview({error:true}); });
+    return () => { active = false; };
+  }, [key]);
+  const labels = fields.filter(([checked])=>checked).map(([, ,label])=>label);
+  return <details open className="report-preview">
+    <summary>{format.toUpperCase()} · 导出内容预览 {preview && !preview.error && ' · 共 '+(selected ?? preview.total)+' 条'}</summary>
+    <p>用例、执行结果与时间、复测结果与时间{labels.length ? '、'+labels.join('、') : ''}</p>
+    {!preview ? '加载中…' : preview.error ? '预览加载失败' : preview.items?.length ?
+      <><small>前 3 条记录 · 仅预览摘要</small>
+      {preview.items.slice(0,3).map(row=><div key={row.id}>
+        <b>{row.name}</b><span>{row.retryOf?'复测 · ':''}{row.status} <small>{row.time}</small></span>
+        <span>{!row.retryOf && '复测　'+(row.retryStatus || '—')}　{row.retryTime}</span>
+        {(fields[0][0] || fields[1][0]) && <small>
+          {fields[0][0] && decisionOf(row)+' '+(row.reviewNote || '')}　{fields[1][0] && (row.brief || row.difference)}
+        </small>}
+      </div>)}</> : '当前范围没有记录'}
+  </details>;
+}
+
 function RunsPage({
+  facet = {}, setFacet,
   tasks = [],
   latest, setLatest, runsPageData,
   runsLoading,
@@ -189,6 +263,9 @@ function RunsPage({
   openModal,
   closeModal,
 }) {
+  const [columns,applyColumns] = useJobColumns(reportColumns);
+  const [expanded,setExpanded] = useState('');
+  const {manual=false,category=''} = facet;
   const [review,setReview]=useState(null);
   const [searchInput, setSearchInput] = useState(runSearch);
   const [includeRaw, setIncludeRaw] = useState(false);
@@ -257,7 +334,7 @@ function RunsPage({
         return;
       }
       const res = await api('runs/query', {
-        latest,
+        latest, ...facet,
         batchId: runFilter || '',
         keyword: runSearch || '',
         offset: 0,
@@ -371,15 +448,41 @@ function RunsPage({
     );
   };
 
+  const rawAvailable = format==='html' || format==='json';
+  const raw = rawAvailable && includeRaw;
+  const fields = [
+    [includeDecision,setIncludeDecision,'人工结论与备注'],
+    [includeDiff || raw,setIncludeDiff,'差异摘要'],
+    [includeSql || raw,setIncludeSql,'SQL 原文'],
+    [includeParams || raw,setIncludeParams,'绑定参数'],
+    ...(rawAvailable ? [[includeRaw,setIncludeRaw,'完整技术记录（含结果数据）']] : []),
+  ];
+  const exportQuery = {
+    latest: scope==='all' ? false : latest,
+    batchId: scope==='all' ? '' : runFilter,
+    ...(scope==='filtered' ? {keyword:runSearch,...facet} : {}),
+  };
+  const stats = runsPageData?.counts || {};
+  const groups = manual ? ['已确认通过','待人工复核','确认不通过','未人工标注'] :
+    ['执行通过','空结果一致','存在差异','执行失败'];
+  const categories = [...new Set([...groups,...Object.keys(stats),...(category?[category]:[])])];
+  const changeFacet = (next, view=latest) => {
+    setFacet(next);
+    setLatest(view);
+    setExpanded('');
+    setRunIds(new Set());
+    setRunPage(0);
+    onLoadRunsPage({latest:view,facet:next,page:0});
+  };
+
   const handleExport = (fmt) =>
     runAction(`export:${fmt}`, async () => {
       const ids = Array.from(runIds);
       if (scope==='selected' && !ids.length) {
         throw new Error('请先勾选要导出的记录');
       }
-      const payload = {ids, includeRaw, includeSql, includeParams, includeDecision, includeDiff,
-        reportScope:scope, latest:scope==='all'?false:latest, batchId:scope==='all'?'':runFilter,
-        keyword:scope==='filtered'?runSearch:''};
+      const payload = {ids, includeRaw:raw, includeSql, includeParams, includeDecision, includeDiff,
+        reportScope:scope, ...exportQuery};
       const blob = await api(`report/${fmt}`, payload, true);
       const a = document.createElement('a');
       const url = URL.createObjectURL(blob);
@@ -392,20 +495,32 @@ function RunsPage({
     });
 
   return (
-    <div className="card">
-      <div className="flex flex-wrap gap-3 items-center mb-4">
-        <h2>验收总览</h2>
-        {[true,false].map(v=><Button key={String(v)} variant={latest===v?'primary':'outline'}
-          onClick={()=>{setLatest(v);setRunIds(new Set());setRunPage(0);onLoadRunsPage({latest:v,page:0});}}>
-          {v?'最新结果':'全部历史'}</Button>)}
-        <small>共 {total} 条 · 按全部筛选结果统计，人工结论单列显示</small>
+    <div className="card report-page">
+      <div className="report-bar">
+        <div className="report-tabs">
+          {[true,false].map(v=><button key={String(v)} aria-pressed={latest===v}
+            onClick={()=>changeFacet(facet,v)}>{v?'最新结果':'全部历史'}</button>)}
+        </div>
+        <span className="grow"/>
+        <Button variant="primary" onClick={()=>{setScope(selectedCount?'selected':'filtered');setExportOpen(true);}}>
+          <Download className="h-4 w-4"/>导出报告</Button>
       </div>
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-4">
-        {['执行通过','存在差异','执行失败','空结果一致','其他'].map(label=>
-          <div key={label} className="bg-slate-50 rounded-xl p-4 border border-slate-200">{label}
-            <strong className="block text-xl">{runsPageData?.counts?.[label] || 0}</strong>
-          </div>)}
-      </div>
+      <section className="report-overview">
+        <div className="report-bar">
+          <b>验收总览</b>
+          <small className="grow">共 {Object.values(stats).reduce((n,v)=>n+Number(v),0)} 条{latest?'主执行':'记录'}
+            {!manual && ' · 通过 '+(Number(stats['执行通过']||0)+Number(stats['空结果一致']||0))+' 条（含空结果一致）'}</small>
+          <div className="report-tabs">
+            {[false,true].map(v=><button key={String(v)} aria-pressed={manual===v}
+              onClick={()=>changeFacet({manual:v})}>{v?'人工结论':'技术结果'}</button>)}
+          </div>
+        </div>
+        <div className="report-metrics">
+          {categories.map(label=><button key={label} aria-pressed={category===label}
+            onClick={()=>changeFacet({manual,category:category===label?'':label})}>
+            {label}<b className={tone(label)}>{stats[label] || 0}</b></button>)}
+        </div>
+      </section>
       {review && <ModalDialog open title="修改用例状态" onClose={()=>setReview(null)}
         footer={<Button loading={busyKey==='review'} onClick={()=>runAction('review', async()=>{
           await api('cases/review',review); setReview(null); await onRefresh();
@@ -456,11 +571,12 @@ function RunsPage({
         </Button>
       </div>
 
-      <p className="muted">
+      {(category || runFilter) && <div className="report-bar text-xs">
+        <span>共 {total} 条</span>
+        {category && <button className="report-link" onClick={()=>changeFacet({manual})}>{category} × 清除筛选</button>}
         {runFilter && <TaskRate task={tasks.find(t => t.id === runFilter)} />}
-        {activeBatch?.note ||
-          '导出时可选择范围和格式。明细可能包含业务数据，请按行内要求保管。'}
-      </p>
+        {activeBatch?.note}
+      </div>}
 
       <div className="toolbar">
         <Button
@@ -499,14 +615,13 @@ function RunsPage({
         <span id="runCount" className="px-1 font-medium">
           已选 {selectedCount} 条
         </span>
-        <Button variant="outline" disabled={!pageRows.some(x=>runIds.has(x.id)&&caseIds.has(x.caseId))}
-          onClick={()=>setReview({ids:[...new Set(pageRows.filter(x=>runIds.has(x.id)&&caseIds.has(x.caseId)).map(x=>x.caseId))],decision:'待人工复核',note:''})}>
+        <Button variant="outline" disabled={!pageRows.some(x=>runIds.has(x.id)&&caseIds.has(x.caseId)&&x.type!=='HTTP')}
+          onClick={()=>setReview({ids:[...new Set(pageRows.filter(x=>runIds.has(x.id)&&caseIds.has(x.caseId)&&x.type!=='HTTP').map(x=>x.caseId))],decision:'待人工复核',note:''})}>
           修改本页勾选状态</Button>
-        <Button variant="primary" onClick={()=>{setScope(selectedCount?'selected':'filtered');setExportOpen(true);}}>
-          <Download className="h-4 w-4"/>导出报告</Button>
+        <JobColumns config={reportColumns} columns={columns} apply={applyColumns}/>
       </div>
-      {exportOpen && <ModalDialog open title="导出报告" onClose={()=>setExportOpen(false)}
-        footer={<Button variant="primary" loading={!!busyKey} onClick={()=>handleExport(format)}>确认导出</Button>}>
+      {exportOpen && <ModalDialog open size="lg" title="导出报告" onClose={()=>setExportOpen(false)}
+        footer={<Button variant="primary" disabled={scope==='selected'&&!selectedCount || scope==='filtered'&&!total} loading={!!busyKey} onClick={()=>handleExport(format)}>确认导出</Button>}>
         <div className="space-y-4">
           <FormField label="导出范围"><Select value={scope} onChange={setScope} options={[
             {value:'selected',label:'勾选记录（'+selectedCount+'）'},
@@ -515,27 +630,22 @@ function RunsPage({
             {value:'all',label:'全部历史（含其他批次）'}]}/></FormField>
           <FormField label="文件格式"><Select value={format} onChange={setFormat} options={
             ['xlsx','html','pdf','json'].map((value,i)=>({value,label:['Excel · 统计','HTML · 浏览','PDF · 汇报','JSON · 数据'][i]}))}/></FormField>
-          {[[includeDecision,setIncludeDecision,'当前验收结论与备注'],[includeDiff,setIncludeDiff,'差异摘要'],
-            [includeSql,setIncludeSql,'SQL 原文'],[includeParams,setIncludeParams,'绑定参数'],
-            ...(format==='html'||format==='json'?[[includeRaw,setIncludeRaw,'完整技术记录（包含原文、参数及结果数据）']]:[])
-          ].map(([v,set,label])=><label className="flex gap-2 items-center" key={label}><Switch checked={v} onCheckedChange={set}/>{label}</label>)}
-          <p className="muted">含业务数据的文件请按行内要求保管。</p>
+          <div className="flex flex-wrap gap-4">
+            {fields.map(([v,set,label],i)=><Checkbox key={label} label={label} checked={v}
+              disabled={raw && i>=1 && i<=3} onCheckedChange={set}/>)}
+          </div>
+          {raw || includeParams || includeSql ?
+            <p className="text-amber-700">已包含原始业务信息，请核对接收范围。</p> :
+            <p className="muted">不附 SQL 原文、绑定参数和完整技术记录。</p>}
+          <ExportPreview fields={fields} format={format} selected={scope==='selected'?selectedCount:null}
+            query={scope==='selected'?{previewIds:Array.from(runIds).slice(0,3)}:{...exportQuery,limit:3}}/>
         </div>
       </ModalDialog>}
       <div className="table-wrap">
-        <table className="table-fixed w-full min-w-[900px]">
-          <colgroup>
-            <col style={{ width: '4%' }} />
-            <col style={{ width: '28%' }} />
-            <col style={{ width: '7%' }} />
-            <col style={{ width: '7%' }} />
-            <col style={{ width: '16%' }} />
-            <col style={{ width: '24%' }} />
-            <col style={{ width: '14%' }} />
-          </colgroup>
+        <table className="report-table" style={{minWidth:columns.reduce((sum,c)=>sum+(c.show?c.width:0),205)}}>
           <thead>
-            <tr>
-              <th>
+            <JobRow columns={columns}>
+              <th style={{width:40}}>
                 <div className="flex items-center justify-center">
                   <Checkbox
                     aria-label="全选本页记录"
@@ -561,18 +671,15 @@ function RunsPage({
                   />
                 </div>
               </th>
-              <th>时间 / 用例</th>
-              <th>源库</th>
-              <th>目标库</th>
-              <th>执行结果 / 当前验收</th>
-              <th>数据对比 / 错误摘要</th>
-              <th>操作</th>
-            </tr>
+              {reportColumns.labels.map(label=><th key={label}>{label}</th>)}
+              <th style={{width:165}}>操作</th>
+            </JobRow>
           </thead>
           <tbody>
             {pageRows.length ? (
               pageRows.map((x) => (
-                <tr key={x.id}>
+                <React.Fragment key={x.id}>
+                <JobRow columns={columns} className={(expanded===x.id?'report-open ':'')+(runIds.has(x.id)?'report-checked':'')}>
                   <td>
                     <div className="flex items-center justify-center">
                       <Checkbox
@@ -589,56 +696,36 @@ function RunsPage({
                       />
                     </div>
                   </td>
-                  <td className="break-words">
-                    <small>{joinMetaParts(x.time, x.service)}</small>
-                    <div className="break-words font-medium text-[#132a3e]">
-                      {x.name}
-                    </div>
-                    {x.variant ? <small>用例 {x.variant}</small> : null}
+                  <td><b>{x.name}</b><small>{x.service}{x.variant && ' · '+x.variant}</small></td>
+                  <td>{countsOf(x)}</td>
+                  <td>{x.retryOf ? '—' : <Result status={x.status} time={x.time}/>}</td>
+                  <td>{x.retryOf ? <Result status={x.status} time={x.time}/> :
+                    <Result status={x.retryStatus} time={x.retryTime}/>}</td>
+                  <td title={x.reviewNote}><span className={tone(x.review)}>{decisionOf(x)}</span>
+                    {x.acceptance==='待重测' && <small className="warn">待重测</small>}</td>
+                  <td><div className="line-clamp-2" title={x.brief || x.difference}>{x.brief || x.difference || '—'}</div></td>
+                  <td><div className="report-actions">
+                    <button className="report-link" aria-expanded={expanded===x.id}
+                      onClick={()=>setExpanded(expanded===x.id?'':x.id)}>
+                      详情{expanded===x.id?<ChevronUp size={14}/>:<ChevronDown size={14}/>}
+                    </button>
+                    {caseIds.has(x.caseId) && x.type!=='HTTP' && <>
+                      <button className="report-link" onClick={()=>setReview({ids:[x.caseId],
+                        decision:x.review || '待人工复核',note:x.reviewNote || ''})}>修改状态</button>
+                      <button className="report-link" onClick={()=>onOpenCase(x.caseId)}>重测</button>
+                    </>}
+                  </div></td>
+                </JobRow>
+                {expanded===x.id && <tr className="report-open">
+                  <td colSpan={columns.filter(c=>c.show).length+2}>
+                    <Comparison row={x} onOpenRun={onOpenRun}/>
                   </td>
-                  <td className="cell-num">
-                    {formatCell(x.oracleCount ?? x.oracleAffected ?? '—')}
-                  </td>
-                  <td className="cell-num">
-                    {formatCell(x.gaussCount ?? x.gaussAffected ?? '—')}
-                  </td>
-                  <td>
-                    <Badge text={x.status} />
-                    <div className="text-xs mt-1" title={x.reviewNote}>{x.acceptance}</div>
-                    {x.retryId ? <small>另有复测</small> : null}
-                  </td>
-                  <td className="break-words text-xs">
-                    {x.brief || x.difference || '—'}
-                  </td>
-                  <td className="cell-actions">
-                    <div className="flex items-center flex-wrap gap-1">
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        className="px-2 !mr-0"
-                        onClick={() => onOpenRun(x.id)}
-                      >
-                        详情
-                      </Button>
-                      {caseIds.has(x.caseId) && x.type!=='HTTP' && <Button size="xs"
-                        onClick={()=>setReview({ids:[x.caseId],decision:x.review || '待人工复核',note:x.reviewNote || ''})}>修改状态</Button>}
-                      {caseIds.has(x.caseId) ? (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          className="px-2 !mr-0"
-                          onClick={() => onOpenCase(x.caseId)}
-                        >
-                          重测
-                        </Button>
-                      ) : null}
-                    </div>
-                  </td>
-                </tr>
+                </tr>}
+                </React.Fragment>
               ))
             ) : (
               <tr>
-                <td colSpan={7} className="muted">
+                <td colSpan={columns.filter(c=>c.show).length+2} className="muted">
                   {runsLoading ? '加载中…' : '暂无记录'}
                 </td>
               </tr>

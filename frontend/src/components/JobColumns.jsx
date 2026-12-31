@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import { Button, Checkbox } from './ui';
 
-const labels = ['任务与范围','状态','进度与结果摘要','结束时间 / 耗时'];
-const defaults = [235,85,225,125].map((width,id)=>({id,width,show:true}));
-const key = 'dmt:jobs:columns:v1';
+const jobLabels = ['任务与范围','状态','进度与结果摘要','结束时间 / 耗时'];
+const jobDefaults = [235,85,225,125].map((width,id)=>({id,width,show:true}));
+const jobs = { labels: jobLabels, defaults: jobDefaults, key: 'dmt:jobs:columns:v1' };
 
-export function useJobColumns() {
+export function useJobColumns({labels,defaults,key} = jobs) {
   const [columns,setColumns] = useState(()=>{
     try {
       const items = JSON.parse(localStorage.getItem(key));
@@ -23,7 +23,8 @@ export function useJobColumns() {
   return [columns,apply];
 }
 
-export function JobColumns({columns,apply}) {
+export function JobColumns({columns,apply,config = jobs}) {
+  const { labels, defaults } = config;
   function move(index,delta) {
     const next=columns.slice();
     next.splice(index+delta,0,...next.splice(index,1));
@@ -52,7 +53,7 @@ export function JobColumns({columns,apply}) {
 export function JobRow({columns,children,...props}) {
   const cells=React.Children.toArray(children);
   const action=cells.pop();
-  const selection=cells.length>labels.length ? cells.shift() : null;
+  const selection=cells.length>columns.length ? cells.shift() : null;
   return <tr {...props}>{selection}
     {columns.filter(c=>c.show).map(({id,width})=>React.cloneElement(cells[id],{
       key:id,style:{width,minWidth:width,overflowWrap:'anywhere',whiteSpace:'normal'}

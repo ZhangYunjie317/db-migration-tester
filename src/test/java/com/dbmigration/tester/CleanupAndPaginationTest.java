@@ -642,4 +642,50 @@ class CleanupAndPaginationTest {
                                         "user", "sa",
                                         "password", "new-password")));
     }
+
+    @Autowired
+    private com.dbmigration.tester.report.ReportService reports;
+
+    @Test
+    void reportFiltersBeforePaginationAndKeepsRetryOnMainRow() throws Exception {
+        stateService.saveItem("cases", jo("id", "c1", "name", "sample", "review", "待人工复核"));
+        JsonObject main = jo("id", "m", "caseId", "c1", "batch", "b", "status", "存在差异",
+                "retryId", "r", "time", "2026-01-01 10:00:00");
+        JsonObject retry = jo("id", "r", "caseId", "c1", "batch", "b", "status", "执行通过",
+                "retryOf", "m", "time", "2026-01-01 10:16:00", "oracleCount", "12");
+        stateService.persistRun(main, main.deepCopy());
+        stateService.persistRun(retry, retry.deepCopy());
+        seedRun("e", "c2", "b", "empty", "空结果一致", "2026-01-01 11:00:00");
+        JsonObject q = jo("latest", true, "category", "存在差异", "reportScope", "filtered");
+        JsonObject result = stateService.reportPage(q, 0, 1);
+        assertEquals(1, n(result, "total", -1));
+        assertEquals(1, n(obj(result, "counts"), "空结果一致", -1));
+        JsonObject row = arr(result, "items").get(0).getAsJsonObject();
+        assertEquals("m", s(row, "id"));
+        assertEquals("12", s(obj(row, "retry"), "oracleCount"));
+        String json = new String(reports.generateReport("json", q), StandardCharsets.UTF_8);
+        assertTrue(json.contains("retryTime") && json.contains("10:16:00"));
+        assertFalse(json.contains("oracleCount") || json.contains("空结果一致"));
+        byte[] excel = reports.generateReport("xlsx", q);
+        try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(
+                new java.io.ByteArrayInputStream(excel))) {
+            int sheets = 0;
+            for (java.util.zip.ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
+                if (!entry.getName().startsWith("xl/worksheets/")) continue;
+                sheets++;
+                String xml = org.springframework.util.StreamUtils.copyToString(zip, StandardCharsets.UTF_8);
+                assertTrue(xml.contains("复测结果") && xml.contains("复测时间"));
+                assertTrue(xml.contains("执行通过") && xml.contains("10:16:00"));
+                assertFalse(xml.contains("空结果一致</t>"));
+            }
+            assertEquals(1, sheets);
+        }
+        q.addProperty("manual", true);
+        q.addProperty("category", "待人工复核");
+        assertEquals(1, n(stateService.reportPage(q, 0, 1), "total", -1));
+        q.addProperty("latest", false);
+        assertEquals(2, n(stateService.reportPage(q, 1, 1), "total", -1));
+        q.addProperty("category", "未人工标注");
+        assertEquals(1, n(stateService.reportPage(q, 0, 1), "total", -1));
+    }
 }

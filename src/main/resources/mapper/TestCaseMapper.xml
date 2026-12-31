@@ -150,4 +150,8 @@
             status = #{status}, updated_at = #{updatedAt}
         WHERE id = #{id} AND payload_json = #{previous}
     </update>
+
+    <select id="findWithReview" resultType="com.dbmigration.tester.model.TestCaseEntity">
+        SELECT id, payload_json FROM test_cases WHERE payload_json LIKE '%"review"%'
+    </select>
 </mapper>

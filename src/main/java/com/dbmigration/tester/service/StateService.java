@@ -1925,26 +1925,91 @@ public class StateService {
     String batch = trimToNull(s(q, "batchId"));
     String keyword = trimToNull(s(q, "keyword"));
     boolean latest = b(q, "latest");
+    boolean manual = b(q, "manual");
+    String filter = s(q, "category");
+    Map<String,String> reviews = new java.util.HashMap<>();
+    if (manual) {
+      for (TestCaseEntity c : testCaseMapper.findWithReview()) {
+        String review = s(parse(c.getPayloadJson()), "review");
+        if (!review.isEmpty()) reviews.put(c.getId(), review);
+      }
+    }
     int total = 0;
     Map<String,Integer> counts = new java.util.HashMap<>();
-    for (TestRunEntity stat : testRunMapper.reportCounts(batch,keyword,latest)) {
-      String status = stat.getStatus() == null ? "" : stat.getStatus();
+    // For unmarked cases, exclude only reviewed IDs instead of enumerating every case.
+    boolean exclude = manual && "未人工标注".equals(filter);
+    List<String> keys = new ArrayList<>();
+    for (TestRunEntity stat : testRunMapper.reportCounts(batch, keyword, latest, manual)) {
+      String key = stat.getStatus();
       int count = stat.getSeq().intValue();
-      String group = "空结果一致".equals(status) ? status : isPassRunStatus(status) ? "执行通过"
-          : status.contains("差异") ? "存在差异" : status.contains("失败") ? "执行失败" : "其他";
-      counts.put(group, counts.getOrDefault(group,0) + count);
-      total += count;
+      String group = manual ? reviews.getOrDefault(key, "未人工标注") : technicalGroup(key);
+      counts.put(group, counts.getOrDefault(group, 0) + count);
+      if (filter.isEmpty() || filter.equals(group)) total += count;
+      if (!filter.isEmpty() && filter.equals(group) != exclude) keys.add(key);
     }
+    List<JsonObject> rows = new ArrayList<>();
+    if (total > offset) {
+      for (TestRunEntity row : testRunMapper.reportPage(batch, keyword, latest, manual, keys, exclude, offset, limit)) {
+        rows.add(parse(row.getSummaryJson()));
+      }
+    }
+    JsonObject result = buildPage(total, offset, limit, reportItems(rows));
+    result.add("counts", G_COMPACT.toJsonTree(counts));
+    return result;
+  }
+
+  private static String technicalGroup(String status) {
+    if ("空结果一致".equals(status)) return status;
+    if (isPassRunStatus(status)) return "执行通过";
+    if (status.contains("差异")) return "存在差异";
+    if (status.contains("失败")) return "执行失败";
+    return "其他";
+  }
+
+  private Map<String,JsonObject> runSummaries(List<String> ids) {
+    Map<String,JsonObject> byId = new java.util.HashMap<>();
+    for (int i = 0; i < ids.size(); i += 200) {
+      for (TestRunEntity row : testRunMapper.summariesByIds(ids.subList(i, Math.min(i + 200, ids.size())))) {
+        byId.put(row.getId(), parse(row.getSummaryJson()));
+      }
+    }
+    return byId;
+  }
+
+  public JsonObject previewRuns(JsonArray ids) {
+    require(ids.size() <= 3, "最多预览三条记录");
+    List<String> keys = new ArrayList<>();
+    for (JsonElement id : ids) keys.add(id.getAsString());
+    Map<String,JsonObject> summaries = runSummaries(keys);
+    List<JsonObject> rows = new ArrayList<>();
+    for (String key : keys) if (summaries.containsKey(key)) rows.add(summaries.get(key));
+    return jo("items", reportItems(rows));
+  }
+
+  private JsonArray reportItems(List<JsonObject> rows) {
+    attachRetries(rows, true);
     JsonArray items = new JsonArray();
-    Map<String, JsonObject> cache = new java.util.HashMap<String, JsonObject>();
-    for (TestRunEntity row : testRunMapper.reportPage(batch, keyword, latest, offset, limit)) {
-      JsonObject item = parse(row.getSummaryJson());
+    Map<String,JsonObject> cache = new java.util.HashMap<>();
+    for (JsonObject item : rows) {
       attachDecision(item, cache);
       items.add(item);
     }
-    JsonObject result = buildPage(total,offset,limit,items);
-    result.add("counts",G_COMPACT.toJsonTree(counts));
-    return result;
+    return items;
+  }
+
+  public void attachRetries(List<JsonObject> rows, boolean withSummary) {
+    List<String> ids = new ArrayList<>();
+    for (JsonObject row : rows) {
+      if (!s(row, "retryId").isEmpty()) ids.add(s(row, "retryId"));
+    }
+    Map<String,JsonObject> retries = runSummaries(ids);
+    for (JsonObject row : rows) {
+      JsonObject retry = retries.get(s(row, "retryId"));
+      if (retry == null) continue;
+      row.addProperty("retryTime", s(retry, "time"));
+      row.addProperty("retryStatus", s(retry, "status"));
+      if (withSummary) row.add("retry", retry);
+    }
   }
 
   public void attachDecision(JsonObject item, Map<String, JsonObject> cache) {

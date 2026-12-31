@@ -58,4 +58,6 @@ public interface TestCaseMapper {
       @Param("payload") String payload, @Param("updatedAt") String updatedAt);
 
   int deleteById(@Param("id") String id);
+
+  List<TestCaseEntity> findWithReview();
 }

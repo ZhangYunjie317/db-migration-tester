@@ -1500,6 +1500,32 @@ describe('全量页面交互与组件升级测试', () => {
     });
   });
 
+  it('报告详情与勾选独立，按全量技术结果筛选，导出预览保持敏感项关闭', async () => {
+    const user = userEvent.setup();
+    const load = vi.fn();
+    const open = vi.fn();
+    const item = {id:'m',name:'订单查询',status:'存在差异',retryStatus:'执行通过',
+      retry:{id:'r',status:'执行通过',oracleCount:12,gaussCount:12}};
+    mockApi.mockResolvedValue({items:[item],total:42});
+    render(<ConfirmProvider><RunsPage latest setLatest={vi.fn()} setFacet={vi.fn()}
+      runsPageData={{items:[item],total:42,counts:{存在差异:42}}} runSearch="" runPage={1}
+      runIds={new Set()} setRunIds={vi.fn()} setRunPage={vi.fn()} onLoadRunsPage={load}
+      onOpenRun={open} runAction={noopRunAction}/></ConfirmProvider>);
+    const detail = screen.getByRole('button',{name:'详情'});
+    await user.click(detail);
+    expect(detail.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('checkbox',{name:'选择记录'}).getAttribute('aria-checked')).toBe('false');
+    await user.click(screen.getByRole('button',{name:'复测详情'}));
+    expect(open).toHaveBeenCalledWith('r');
+    await user.click(detail);
+    expect(detail.getAttribute('aria-expanded')).toBe('false');
+    await user.click(screen.getByRole('button',{name:/存在差异.*42/}));
+    expect(load).toHaveBeenCalledWith({latest:true,facet:{manual:false,category:'存在差异'},page:0});
+    await user.click(screen.getByRole('button',{name:'导出报告'}));
+    expect(await screen.findByText(/导出内容预览.*42/)).toBeTruthy();
+    expect(screen.getByRole('checkbox',{name:'SQL 原文'}).getAttribute('aria-checked')).toBe('false');
+  });
+
   it('RunsPage CleanupForm 显示精确天数/条数、0/0 清空高危警告，且 !res.meta 分支显式重载第 0 页', async () => {
     const user = userEvent.setup();
     const onLoadRunsPage = vi.fn().mockResolvedValue(undefined);
