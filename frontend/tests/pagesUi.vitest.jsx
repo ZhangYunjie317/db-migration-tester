@@ -931,6 +931,7 @@ describe('全量页面交互与组件升级测试', () => {
         onEditMcp={onEditMcp}
       />,
     );
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
     await user.click(document.getElementById('mcp-compact-catalog'));
     await user.click(screen.getByRole('button', { name: /保存并生效/ }));
     await waitFor(() => {
@@ -1097,7 +1098,7 @@ describe('全量页面交互与组件升级测试', () => {
 
       // 内网 HTTP（navigator.clipboard === undefined）在接入配置弹窗降级复制成功并提示
       await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
-      const connectDialog = screen.getByRole('dialog');
+      const connectDialog = screen.getByRole('region', { name: /客户端接入配置/ });
       await user.click(
         within(connectDialog).getByRole('button', { name: /复制当前配置/ }),
       );
@@ -1113,6 +1114,7 @@ describe('全量页面交互与组件升级测试', () => {
       );
 
       // NumberStepper 支持直接键入 25000（不再被 min=2000 首位截断）并通过悬浮条保存
+      await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
       const budgetInput = document.getElementById('mcp-budget');
       await user.clear(budgetInput);
       await user.type(budgetInput, '25000');
@@ -2097,11 +2099,13 @@ describe('全量页面交互与组件升级测试', () => {
       );
 
       // 1. parseExact decimal object ({ $type: 'decimal', value: '0.5' }) renders 50% (not '—')
+      await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+      await user.click(screen.getByText('元数据缓存与审计记录'));
       expect(screen.getByText('50%')).toBeInTheDocument();
 
       // 2. Modal 1 connectivity probe rejects HTTP 200 JSON-RPC error, then passes valid response
       await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
-      const connectDialog = screen.getByRole('dialog');
+      const connectDialog = screen.getByRole('region', { name: /客户端接入配置/ });
       await user.click(
         within(connectDialog).getByRole('button', { name: /立即探测 \/mcp/ }),
       );
@@ -2130,13 +2134,9 @@ describe('全量页面交互与组件升级测试', () => {
       await user.type(guideEl, 'unsaved draft guide');
       await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
       await user.click(screen.getByText('list_services'));
-      const toolModal = screen.getByRole('dialog');
       const toolDesc = document.getElementById('mcp-modal-tool-desc');
       await user.clear(toolDesc);
       await user.type(toolDesc, 'unsaved draft rule');
-      await user.click(
-        within(toolModal).getByRole('button', { name: '应用到草稿' }),
-      );
 
       await user.click(screen.getByRole('button', { name: /恢复默认配置/ }));
       const resetDialog = screen.getByRole('dialog');
@@ -2169,8 +2169,9 @@ describe('全量页面交互与组件升级测试', () => {
 
       // Open Modal 7 for the truncated latest call (get_table_metadata)
       const latestRow = screen.getByText('get_table_metadata').closest('tr');
+      await user.click(within(latestRow).getByRole('button',{name:/^详情/}));
       await user.click(
-        within(latestRow).getByRole('button', { name: /诊断详情/ }),
+        screen.getByRole('button', { name: /诊断详情/ }),
       );
       const auditDialog = screen.getByRole('dialog');
       expect(

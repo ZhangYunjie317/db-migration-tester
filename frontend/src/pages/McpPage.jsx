@@ -18,7 +18,6 @@ import {
   FileText,
   GitCompareArrows,
   Link2,
-  Pencil,
   Power,
   RefreshCw,
   RotateCcw,
@@ -44,11 +43,13 @@ import {
   useConfirm,
 } from '../components/ui';
 import McpAuditDetailModal from '../components/mcp/McpAuditDetailModal';
-import McpConnectModal from '../components/mcp/McpConnectModal';
+import McpConnectPanel from '../components/mcp/McpConnectPanel';
 import McpGuideDiffModal from '../components/mcp/McpGuideDiffModal';
 import McpInfoModal from '../components/mcp/McpInfoModal';
 import McpResetModal from '../components/mcp/McpResetModal';
-import McpToolEditorModal from '../components/mcp/McpToolEditorModal';
+import McpToolEditor from '../components/mcp/McpToolEditor';
+import { SqlSplit, usePreference } from '../components/SqlWorkspace';
+import '../styles/mcp.css';
 import {
   AUDIT_PAGE_SIZE_OPTIONS,
   AUDIT_RETENTION_PRESETS,
@@ -68,7 +69,6 @@ import {
   MIN_AUDIT_RETENTION,
   MIN_BUDGET,
   MIN_CACHE_TTL,
-  SAFETY_META,
   TOOL_GROUPS,
   TOOL_TO_GROUP,
   clampInt,
@@ -83,7 +83,6 @@ import {
   formatRelativeTime,
   getNextBudgetStep,
   getSoftFailHint,
-  getToolSafety,
   normalizeAuditStatus,
   normalizeDisabledList,
   parseAuditTimeMs,
@@ -137,7 +136,31 @@ function McpPage({
   busyKeyRef.current = busyKey;
 
   // Workspace tabs & filters
-  const [activeTab, setActiveTab] = useState('policy'); // policy | tools | audit
+  const [activeTab, setActiveTab] = useState(() => {
+    try {
+      const tab = localStorage.getItem('mcp.tab');
+      if (['tools','audit','policy'].includes(tab)) return tab;
+    } catch { /* Storage may be disabled. */ }
+    return 'tools';
+  });
+  useEffect(() => {
+    try { localStorage.setItem('mcp.tab', activeTab); } catch { /* session only */ }
+  }, [activeTab]);
+  const [sections, setSections] = usePreference('mcp.sections', ['common']);
+  const [folded, setFolded] = usePreference('mcp.groups', []);
+  const [auditView, setAuditView] = useState('time');
+  const [expandedAudit, setExpandedAudit] = useState(null);
+  const [switchPending, setSwitchPending] = useState(null);
+  const saving = Boolean(switchPending || MCP_MUTATION_KEYS.has(busyKey));
+  const section = (id, title, content) => (
+    <details open={sections.includes(id)} className="mcp-section">
+      <summary className="mcp-heading" onClick={(e) => {
+        e.preventDefault();
+        setSections(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev,id]);
+      }}>{title}</summary>
+      {content}
+    </details>
+  );
   const [toolSearch, setToolSearch] = useState('');
   const [toolFilter, setToolFilter] = useState('all'); // all | exposed | disabled | hidden | custom
   const [toolGroupFilter, setToolGroupFilter] = useState('all');
@@ -170,7 +193,7 @@ function McpPage({
   const [resetGuideChk, setResetGuideChk] = useState(false);
   const [resetRulesChk, setResetRulesChk] = useState(false);
   const [resetPolicyChk, setResetPolicyChk] = useState(false);
-  const [editingToolName, setEditingToolName] = useState('');
+  const [selectedTool, setEditingToolName] = useState('');
   const [guideDiffOpen, setGuideDiffOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [selectedAudit, setSelectedAudit] = useState(null);
@@ -1237,6 +1260,7 @@ function McpPage({
         disabledSet.has(k) || Boolean(aliasTarget && disabledSet.has(aliasTarget));
       const isHidden = compactCatalog && hiddenToolSet.has(k);
       const isCustom = defaultRules[k] !== undefined && desc !== defaultRules[k];
+      if (toolFilter === 'enabled' && isDis) return false;
       if (toolFilter === 'exposed' && (isDis || isHidden)) return false;
       if (toolFilter === 'disabled' && !isDis) return false;
       if (toolFilter === 'hidden' && !isHidden) return false;
@@ -1293,7 +1317,6 @@ function McpPage({
   // Callbacks for extracted modals (kept stable with useCallback)
   const closeConnectModal = useCallback(() => setConnectOpen(false), []);
   const closeResetModal = useCallback(() => setResetOpen(false), []);
-  const closeToolModal = useCallback(() => setEditingToolName(''), []);
   const closeGuideDiffModal = useCallback(() => setGuideDiffOpen(false), []);
   const closeInfoModal = useCallback(() => setInfoOpen(false), []);
   const closeAuditDetailModal = useCallback(() => setSelectedAudit(null), []);
@@ -1307,84 +1330,51 @@ function McpPage({
     [setNotice],
   );
 
-  const handleApplyToolToDraft = useCallback(
-    (targetName, nextText, nextEnabled) => {
-      if (!targetName) return;
-      setRules((prev) => ({ ...prev, [targetName]: nextText }));
-      setDisabledTools((prev) => {
-        const next = new Set(prev);
-        if (nextEnabled) next.delete(targetName);
-        else next.add(targetName);
+  const firstTool = groupedTools[0]?.items[0];
+  useEffect(() => {
+    if (firstTool && !ruleKeys.includes(selectedTool)) setEditingToolName(firstTool);
+  }, [firstTool, ruleKeys, selectedTool]);
+
+  const handleSaveSingleToolNow = (name, text) =>
+    runAction('mcpSaveSingleTool', async () => {
+      const updated = await onEditMcp({ rules: { [name]: text } });
+      const effective = extractSavedSnapshot(updated)?.rules[name] ?? text;
+      setRules(prev => prev[name] === text ? { ...prev, [name]: effective } : prev);
+      setNotice?.(`已保存 ${name} 调用说明并立即生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录`, 'success');
+    });
+
+  // Send only the saved switches plus this change. Group edits and descriptions stay in the draft.
+  const handleToggleToolEnabled = (name, enabled) =>
+    runAction('mcpSaveSingleTool', async () => {
+      const toggle = values => {
+        const next = new Set(values);
+        if (enabled) next.delete(name);
+        else next.add(name);
         return Array.from(next).sort();
-      });
-      setEditingToolName('');
-      setNotice?.(`已更新 ${targetName} 配置到草稿`, 'info');
-    },
-    [setNotice],
-  );
-
-  const handleSaveSingleToolNow = useCallback(
-    (targetName, nextText, nextEnabled) =>
-      runAction('mcpSaveSingleTool', async () => {
-        if (!targetName) return;
-        const wasSavedEnabled = !savedDisabledTools.includes(targetName);
-        const switchChanged = Boolean(nextEnabled) !== wasSavedEnabled;
-        const textChanged = nextText !== (savedRules[targetName] || '');
-        const catalogAffected = switchChanged || textChanged;
-        const patch = { rules: { [targetName]: nextText } };
-        let nextDisabledList = null;
-        if (switchChanged) {
-          const nextSet = new Set(savedDisabledTools);
-          if (nextEnabled) nextSet.delete(targetName);
-          else nextSet.add(targetName);
-          nextDisabledList = Array.from(nextSet).sort();
-          patch.disabledTools = nextDisabledList;
+      };
+      setSwitchPending({name, enabled});
+      try {
+        const updated = await onEditMcp({ disabledTools: toggle(savedDisabledTools) });
+        if (updated?.disabledTools?.includes(name) === enabled) {
+          throw new Error('工具状态未更新，请刷新后重试');
         }
-        const updated = await onEditMcp(patch);
-        const nextSaved = extractSavedSnapshot(updated);
-        const effectiveText =
-          nextSaved && targetName in nextSaved.rules
-            ? nextSaved.rules[targetName]
-            : nextText;
-        const effectiveDisabled = nextSaved
-          ? nextSaved.disabledTools
-          : nextDisabledList;
+        setDisabledTools(toggle);
+        setNotice?.(`${name} 已${enabled ? '启用' : '禁用'}，请刷新客户端工具目录或重连`, 'success');
+      } finally {
+        setSwitchPending(null);
+      }
+    });
 
-        if (nextSaved) {
-          prevSavedRef.current = nextSaved;
-        } else if (prevSavedRef.current) {
-          prevSavedRef.current = {
-            ...prevSavedRef.current,
-            rules: {
-              ...prevSavedRef.current.rules,
-              [targetName]: effectiveText,
-            },
-            ...(effectiveDisabled ? { disabledTools: [...effectiveDisabled] } : {}),
-          };
-        }
-        setRules((prev) => ({ ...prev, [targetName]: effectiveText }));
-        if (switchChanged) {
-          setDisabledTools((prev) => {
-            const next = new Set(prev);
-            if (nextEnabled) next.delete(targetName);
-            else next.add(targetName);
-            return Array.from(next).sort();
-          });
-        }
-        setEditingToolName('');
-        const baseNotice = switchChanged
-          ? `已保存 ${targetName} 开关与调用说明并立即生效`
-          : `已保存 ${targetName} 调用说明并立即生效`;
-        setNotice?.(
-          catalogAffected
-            ? `${baseNotice}；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录`
-            : baseNotice,
-          'success',
-        );
-      }),
-    [runAction, savedDisabledTools, savedRules, onEditMcp, setNotice],
-  );
-
+  const showAudit = filter => {
+    setAuditView('time');
+    setAuditSearch('');
+    setDebouncedAuditSearch('');
+    setAuditToolFilter('');
+    setExpandedAudit(null);
+    setAuditFilter(filter);
+    setAuditPage(0);
+    setActiveTab('audit');
+  };
   const nextSavedBudgetStep = getNextBudgetStep(savedBudget, maxBudgetLimit);
   const nextDraftBudgetStep = getNextBudgetStep(safeBudget, maxBudgetLimit);
 
@@ -1437,15 +1427,6 @@ function McpPage({
     }
   };
 
-  const handleToggleToolEnabled = (toolName, nextEnabled) => {
-    setDisabledTools((prev) => {
-      const next = new Set(prev);
-      if (nextEnabled) next.delete(toolName);
-      else next.add(toolName);
-      return Array.from(next).sort();
-    });
-  };
-
   const handleBatchToggleGroup = (toolNames, nextEnabled) => {
     if (!Array.isArray(toolNames) || toolNames.length === 0) return;
     setDisabledTools((prev) => {
@@ -1461,11 +1442,14 @@ function McpPage({
   // Direct page-reset handlers to avoid double /api/mcp/audit fetches on page 2+
   const handleAuditFilterChange = (nextFilter) => {
     setAuditFilter(nextFilter);
+    setExpandedAudit(null);
     setAuditPage(0);
   };
 
   const handleAuditToolFilterChange = (nextTool) => {
     setAuditToolFilter(nextTool);
+    setAuditView('time');
+    setExpandedAudit(null);
     setAuditPage(0);
   };
 
@@ -1559,16 +1543,16 @@ function McpPage({
         dirty.changedToolsCount > 0;
       const cleanRules = {};
       ruleKeys.forEach((k) => {
-        if (k in rules) {
+        if (k in rules && rules[k] !== savedRules[k]) {
           cleanRules[k] = rules[k] || '';
         }
       });
       const updated = await onEditMcp({
         guide,
-        rules: cleanRules,
+        ...(dirty.changedToolsCount ? { rules: cleanRules } : {}),
         maxResponseChars: safeBudget,
         compactCatalog,
-        disabledTools: normalizedDisabledDraft,
+        ...(dirty.disabledChanged ? { disabledTools: normalizedDisabledDraft } : {}),
         metaCacheTtlSeconds: safeMetaCacheTtl,
         auditRetentionCount: safeAuditRetention,
       });
@@ -1828,6 +1812,10 @@ function McpPage({
     (safeAuditPage + 1) * auditPageSize,
   );
 
+  const editingToolName = ruleKeys.includes(selectedTool) ? selectedTool : firstTool || '';
+  const cacheHits = toExactNumber(metadataCache?.hits, 0);
+  const cacheMisses = toExactNumber(metadataCache?.misses, 0);
+  const cacheSize = toExactNumber(metadataCache?.size, 0);
   const editingAliasTarget = editingToolName
     ? LEGACY_TOOL_ALIASES[editingToolName] || ''
     : '';
@@ -1841,16 +1829,16 @@ function McpPage({
       return <ArrowUpDown className="h-3 w-3 opacity-45" />;
     }
     return auditSortDir === 'asc' ? (
-      <ArrowUp className="h-3 w-3 text-[#0f766e]" />
+      <ArrowUp className="h-3 w-3 text-[#1d5cb9]" />
     ) : (
-      <ArrowDown className="h-3 w-3 text-[#0f766e]" />
+      <ArrowDown className="h-3 w-3 text-[#1d5cb9]" />
     );
   };
 
   return (
     <div id="mcp-body" className={cn('space-y-4', dirty.isDirty && 'pb-20')}>
       {/* 1. Compact Hero Status & Onboarding Card */}
-      <section className="card !mb-0 !p-4 sm:!p-5">
+      <section className="card !mb-0 !p-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="min-w-0 space-y-2.5">
             <div className="flex items-center gap-2 flex-wrap">
@@ -1872,15 +1860,11 @@ function McpPage({
                 />
                 {mcp.enabled ? '服务运行中' : '服务已停用'}
               </span>
-              <span className="text-xs px-2 py-0.5 rounded bg-[#eef4f7] text-[#355469] border border-[#d5e2ea] font-mono">
-                JSON-RPC 2.0
-              </span>
-              <span className="text-xs px-2 py-0.5 rounded bg-[#eef4f7] text-[#355469] border border-[#d5e2ea]">
-                Streamable HTTP · IDEA / Cursor 直连
-              </span>
-              <span className="text-xs px-2 py-0.5 rounded bg-[#eefaf8] text-[#0f766e] border border-[#bce8e2]">
-                纯内网免鉴权
-              </span>
+              <small>已启用 {ruleKeys.length-toolFilterCounts.disabled} / {ruleKeys.length} · 暴露 {draftTokenStats.exposedCount} 项</small>
+              <small>近 {auditSummary.total} 次 · 均 {auditSummary.avgMs}ms · 成功率 {auditSummary.total ? auditSummary.successRate+'%' : '—'}</small>
+              {auditSummary.errorCount>0 && <button className="ui-btn mcp-alert text-red-700" onClick={()=>showAudit('error')}>{auditSummary.errorCount} 次失败</button>}
+              {auditSummary.truncCount>0 && <button className="ui-btn mcp-alert text-amber-700" onClick={()=>showAudit('truncated')}>{auditSummary.truncCount} 次截断</button>}
+              {auditSummary.softFailCount>0 && <button className="ui-btn mcp-alert text-amber-700" onClick={()=>showAudit('soft_fail')}>{auditSummary.softFailCount} 次软失败</button>}
             </div>
 
             <div className="flex items-center gap-2.5 flex-wrap">
@@ -1893,7 +1877,7 @@ function McpPage({
                   type="button"
                   onClick={handleCopyUrl}
                   title="复制端点 URL"
-                  className="ui-btn inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#e6f7f5] border border-[#cbd7e2] text-xs font-medium text-[#0f766e] cursor-pointer transition-colors shrink-0"
+                  className="ui-btn inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#eaf3ff] border border-[#cbd7e2] text-xs font-medium text-[#1d5cb9] cursor-pointer transition-colors shrink-0"
                 >
                   {copiedUrl ? (
                     <>
@@ -1910,7 +1894,7 @@ function McpPage({
               </div>
               <span className="text-xs text-[#52687c]">
                 128k BPE 常驻{' '}
-                <strong className="mon-mono text-[#0f766e]">
+                <strong className="mon-mono text-[#1d5cb9]">
                   ~{draftTokenStats.totalResidentTokens.toLocaleString()} Tokens (
                   {draftTokenStats.pct128k})
                 </strong>{' '}
@@ -1923,17 +1907,18 @@ function McpPage({
             <Button
               variant="primary"
               size="sm"
-              onClick={() => setConnectOpen(true)}
+              onClick={() => setConnectOpen(prev=>!prev)}
+              aria-expanded={connectOpen}
             >
               <Link2 className="h-3.5 w-3.5" />
-              <span>接入配置与自检</span>
+              <span>接入配置与自检 {connectOpen?'⌃':'⌄'}</span>
             </Button>
             <Button
               variant="outline"
               size="sm"
               onClick={() => setInfoOpen(true)}
             >
-              <ShieldCheck className="h-3.5 w-3.5 text-[#0f766e]" />
+              <ShieldCheck className="h-3.5 w-3.5 text-[#1d5cb9]" />
               <span>能力与安全说明</span>
             </Button>
             <Button
@@ -1952,217 +1937,27 @@ function McpPage({
             </Button>
           </div>
         </div>
+      <McpConnectPanel
+        open={connectOpen}
+        onClose={closeConnectModal}
+        url={url}
+        isLocalhostHost={isLocalhostHost}
+        enabled={Boolean(mcp.enabled)}
+        busyKey={busyKey}
+        runAction={runAction}
+        onEditMcp={onEditMcp}
+        setNotice={setNotice}
+      />
       </section>
-
-      {/* 2. Four KPI Metric Cards */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-        {/* KPI 1: Exposed Tool Catalog & BPE Tokens */}
-        <button
-          type="button"
-          onClick={() => setActiveTab('tools')}
-          className="ui-btn text-left bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0f766e] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] hover:bg-[#f8fcfb] hover:border-[#9ed0c8] hover:shadow-[0_4px_12px_rgba(15,118,110,0.08)] hover:-translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between"
-        >
-          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
-            <span className="text-xs font-medium text-[#446073] whitespace-nowrap">
-              暴露工具目录
-            </span>
-            <span className="text-xs px-1.5 py-0.5 rounded bg-[#e6f7f5] text-[#0f766e] font-medium whitespace-nowrap">
-              {compactCatalog
-                ? savePct !== null
-                  ? `Smart-Compact · 省 ${savePct}%`
-                  : 'Smart-Compact'
-                : '全量目录'}
-            </span>
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
-            <span className="text-2xl font-bold text-[#15364e] mon-mono">
-              {draftTokenStats.exposedCount}
-            </span>
-            <span className="text-xs text-[#647b8f] mon-mono whitespace-nowrap">
-              / {toExactNumber(catalogStats?.totalTools, ruleKeys.length)} 项
-              {normalizedDisabledDraft.length > 0
-                ? ` · ${normalizedDisabledDraft.length} 禁用`
-                : ''}
-            </span>
-          </div>
-          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1.5 w-full flex-wrap">
-            <span className="mon-mono whitespace-nowrap">
-              {draftTokenStats.catalogDirty ? '草稿 ' : ''}~
-              {draftTokenStats.catalogTokens.toLocaleString()} Tok (
-              {formatPct128k(draftTokenStats.catalogTokens)})
-            </span>
-            <span className="text-[#0f766e] font-medium whitespace-nowrap">
-              管理开关 →
-            </span>
-          </div>
-        </button>
-
-        {/* KPI 2: Response Budget */}
-        <button
-          type="button"
-          onClick={() => setActiveTab('policy')}
-          className="ui-btn text-left bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0f766e] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] hover:bg-[#f8fcfb] hover:border-[#9ed0c8] hover:shadow-[0_4px_12px_rgba(15,118,110,0.08)] hover:-translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between"
-        >
-          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
-            <span className="text-xs font-medium text-[#446073] whitespace-nowrap">
-              单次响应预算护栏
-            </span>
-            <span className="text-xs px-1.5 py-0.5 rounded bg-[#eef4f7] text-[#355469] font-medium whitespace-nowrap">
-              防撑爆
-            </span>
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
-            <span className="text-2xl font-bold text-[#15364e] mon-mono">
-              {savedBudget.toLocaleString()}
-            </span>
-            <span className="text-xs text-[#647b8f] whitespace-nowrap">字符</span>
-          </div>
-          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1.5 w-full flex-wrap">
-            <span className="mon-mono whitespace-nowrap">
-              ≈ {estimateBudgetTokens(savedBudget).toLocaleString()} Tok (
-              {formatPct128k(estimateBudgetTokens(savedBudget))})
-            </span>
-            <span className="text-[#0f766e] font-medium whitespace-nowrap">
-              调整策略 →
-            </span>
-          </div>
-        </button>
-
-        {/* KPI 3: Table Metadata Cache */}
-        {(() => {
-          const cacheSize = toExactNumber(metadataCache?.size, 0);
-          const cacheHits = toExactNumber(metadataCache?.hits, 0);
-          const cacheMisses = toExactNumber(metadataCache?.misses, 0);
-          return (
-            <div className="bg-white border border-[#d8e3ec] border-t-[3px] border-t-[#0284c7] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] flex flex-col justify-between">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-medium text-[#446073] inline-flex items-center gap-1 whitespace-nowrap">
-                  <Database className="h-3.5 w-3.5 text-[#0284c7]" />
-                  <span>表元数据缓存</span>
-                </span>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={busyKey === 'mcpClearCache'}
-                  disabled={
-                    !metadataCache ||
-                    (cacheSize === 0 && cacheHits === 0 && cacheMisses === 0)
-                  }
-                  onClick={handleClearMetadataCache}
-                >
-                  清空缓存
-                </Button>
-              </div>
-              <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
-                <span className="text-2xl font-bold text-[#15364e] mon-mono">
-                  {cacheSize}
-                </span>
-                <span className="text-xs text-[#647b8f]">
-                  张表 · 命中率{' '}
-                  <strong className="text-[#0b6b5c]">
-                    {cacheHits + cacheMisses > 0
-                      ? formatHitRate(
-                          metadataCache?.hitRate,
-                          cacheHits,
-                          cacheMisses,
-                        )
-                      : '—'}
-                  </strong>
-                </span>
-              </div>
-              <div className="mt-1.5 text-xs text-[#52687c] mon-mono">
-                命中 {cacheHits} / 未命中 {cacheMisses} · TTL {savedMetaCacheTtl}s
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* KPI 4: Recent Call Health */}
-        <button
-          type="button"
-          onClick={() => setActiveTab('audit')}
-          className={cn(
-            'ui-btn text-left bg-white border border-[#d8e3ec] border-t-[3px] rounded-[10px] p-4 shadow-[0_1px_3px_rgba(15,34,52,0.045)] hover:bg-[#f8fcfb] hover:border-[#9ed0c8] hover:shadow-[0_4px_12px_rgba(15,118,110,0.08)] hover:-translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between',
-            auditSummary.errorCount > 0
-              ? 'border-t-[#dc2626]'
-              : auditSummary.softFailCount > 0 || auditSummary.truncCount > 0
-                ? 'border-t-[#d97706]'
-                : 'border-t-[#0d9488]',
-          )}
-        >
-          <div className="flex items-center justify-between gap-2 w-full flex-wrap">
-            <span className="text-xs font-medium text-[#446073] whitespace-nowrap">
-              近期调用健康度
-            </span>
-            {auditSummary.errorCount > 0 ? (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fef1f0] text-[#b91c1c] font-medium whitespace-nowrap">
-                {auditSummary.errorCount} 异常
-                {auditSummary.softFailCount > 0
-                  ? ` · ${auditSummary.softFailCount} 软失败`
-                  : ''}
-              </span>
-            ) : auditSummary.softFailCount > 0 ? (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fff7e0] text-[#9a5b00] font-medium whitespace-nowrap">
-                {auditSummary.softFailCount} 软失败
-              </span>
-            ) : auditSummary.truncCount > 0 ? (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#fff7e0] text-[#9a5b00] font-medium whitespace-nowrap">
-                {auditSummary.truncCount} 截断
-              </span>
-            ) : (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-[#e6f7f2] text-[#0b6b5c] font-medium whitespace-nowrap">
-                {auditSummary.total > 0 ? '健康' : '待调用'}
-              </span>
-            )}
-          </div>
-          <div className="mt-2 flex items-baseline gap-1.5 flex-wrap">
-            <span
-              className={cn(
-                'text-2xl font-bold mon-mono',
-                auditSummary.errorCount > 0
-                  ? 'text-[#b91c1c]'
-                  : auditSummary.softFailCount > 0
-                    ? 'text-[#b45309]'
-                    : 'text-[#15364e]',
-              )}
-            >
-              {auditSummary.total > 0 ? `${auditSummary.successRate}%` : '—'}
-            </span>
-            <span className="text-xs text-[#647b8f] whitespace-nowrap">
-              近 {auditSummary.total} 次 · 均 {auditSummary.avgMs}ms
-            </span>
-          </div>
-          <div className="mt-1.5 text-xs text-[#52687c] flex items-center justify-between gap-1.5 w-full flex-wrap">
-            <span className="whitespace-nowrap">
-              {auditSummary.fallbackCount > 0
-                ? `截断 ${auditSummary.truncCount} · 降级 ${auditSummary.fallbackCount}`
-                : auditSummary.truncCount > 0
-                  ? `预算截断 ${auditSummary.truncCount} 次`
-                  : '无响应截断'}
-            </span>
-            <span className="text-[#0f766e] font-medium whitespace-nowrap">
-              审计排障 →
-            </span>
-          </div>
-        </button>
-      </section>
-
       {/* 3. Segmented 3-Tab Workspace */}
       <section className="card !mb-0 !p-0 overflow-hidden">
         <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-[#e2ebf1] bg-[#f8fafc] flex flex-wrap items-center justify-between gap-3">
           <div
             role="tablist"
             aria-label="MCP 配置与诊断页签"
-            className="inline-flex items-center p-1 rounded-[8px] bg-[#e6eef4] border border-[#d4e0ea] overflow-x-auto max-w-full gap-0.5"
+            className="mcp-tabs"
           >
             {[
-              {
-                key: 'policy',
-                label: '运行策略与 AI 指引',
-                Icon: SlidersHorizontal,
-                badge: dirty.policyDirty ? '未保存' : '',
-                tone: dirty.policyDirty ? 'amber' : 'neutral',
-              },
               {
                 key: 'tools',
                 label: '工具目录与说明',
@@ -2173,6 +1968,13 @@ function McpPage({
                     : ''
                 }`,
                 tone: dirty.toolsDirty ? 'amber' : 'neutral',
+              },
+              {
+                key: 'policy',
+                label: '运行策略与 AI 指引',
+                Icon: SlidersHorizontal,
+                badge: dirty.policyDirty ? '未保存' : '',
+                tone: dirty.policyDirty ? 'amber' : 'neutral',
               },
               {
                 key: 'audit',
@@ -2214,7 +2016,7 @@ function McpPage({
                           : tone === 'fail'
                             ? 'bg-[#fee2e2] text-[#b91c1c]'
                             : active
-                              ? 'bg-[#e6f7f5] text-[#0f766e]'
+                              ? 'bg-[#eaf3ff] text-[#1d5cb9]'
                               : 'bg-white/80 text-[#52687c]',
                       )}
                     >
@@ -2229,7 +2031,7 @@ function McpPage({
           <Button
             variant="outline"
             size="sm"
-            disabled={!customStats.anyCustom}
+            disabled={saving || !customStats.anyCustom}
             loading={busyKey === 'resetRules'}
             title={
               customStats.anyCustom
@@ -2249,11 +2051,12 @@ function McpPage({
           {/* TAB 1: Policy, 128k Tuning & AI Guide */}
           {activeTab === 'policy' ? (
             <div className="space-y-5">
+              {section('common','工具目录与响应', <>
               {/* 128k Resident Token Breakdown Bar */}
-              <div className="rounded-[10px] border border-[#cde4e0] bg-[#f4fbfa] px-4 py-3 space-y-2">
+              <div className="rounded-[10px] border border-[#d6e5fc] bg-[#f4f8ff] px-4 py-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-semibold text-[#0b5e58]">
+                    <span className="font-semibold text-[#204982]">
                       128k 窗口常驻上下文估算（BPE 加权实时计算）
                     </span>
                     {dirty.isDirty ? (
@@ -2262,7 +2065,7 @@ function McpPage({
                       </span>
                     ) : null}
                   </div>
-                  <span className="mon-mono font-bold text-[#0f766e]">
+                  <span className="mon-mono font-bold text-[#1d5cb9]">
                     ~{draftTokenStats.totalResidentTokens.toLocaleString()} / 128,000
                     Tokens（占 {draftTokenStats.pct128k}）
                   </span>
@@ -2288,7 +2091,7 @@ function McpPage({
                     style={{
                       width: `${Math.min(100, (draftTokenStats.catalogTokens / CONTEXT_WINDOW_128K) * 100)}%`,
                     }}
-                    className="h-full bg-[#0f766e]"
+                    className="h-full bg-[#1d5cb9]"
                     title={`工具目录：~${draftTokenStats.catalogTokens} Tokens`}
                   />
                 </div>
@@ -2304,7 +2107,7 @@ function McpPage({
                     </span>
                   ) : null}
                   <span>
-                    <i className="inline-block w-2 h-2 rounded-sm bg-[#0f766e] mr-1" />
+                    <i className="inline-block w-2 h-2 rounded-sm bg-[#1d5cb9] mr-1" />
                     暴露目录（{draftTokenStats.exposedCount} 项）~
                     {draftTokenStats.catalogTokens.toLocaleString()} Tok
                   </span>
@@ -2357,7 +2160,7 @@ function McpPage({
                         setActiveTab('tools');
                         setToolFilter('hidden');
                       }}
-                      className="ui-btn border-0 bg-transparent p-0 text-[#0f766e] hover:underline font-medium cursor-pointer text-xs"
+                      className="ui-btn border-0 bg-transparent p-0 text-[#1d5cb9] hover:underline font-medium cursor-pointer text-xs"
                     >
                       去目录查看 →
                     </button>
@@ -2387,7 +2190,7 @@ function McpPage({
                         </span>
                       ) : null}
                     </div>
-                    <span className="text-xs mon-mono font-semibold text-[#0f766e] bg-[#e6f7f5] px-2 py-0.5 rounded">
+                    <span className="text-xs mon-mono font-semibold text-[#1d5cb9] bg-[#eaf3ff] px-2 py-0.5 rounded">
                       ≈ {estimateBudgetTokens(safeBudget).toLocaleString()} Tokens (
                       {formatPct128k(estimateBudgetTokens(safeBudget))})
                     </span>
@@ -2407,8 +2210,8 @@ function McpPage({
                           className={cn(
                             'ui-btn px-2.5 py-1 rounded-[6px] text-xs font-medium border cursor-pointer transition-colors',
                             active
-                              ? 'bg-[#006e68] border-[#006e68] text-white'
-                              : 'bg-white border-[#cbd7e2] text-[#3b556a] hover:border-[#006e68] hover:text-[#006e68]',
+                              ? 'bg-[#2563eb] border-[#2563eb] text-white'
+                              : 'bg-white border-[#cbd7e2] text-[#3b556a] hover:border-[#2563eb] hover:text-[#2563eb]',
                           )}
                         >
                           {p.label}
@@ -2429,7 +2232,7 @@ function McpPage({
                         onChange={(e) =>
                           setMaxResponseChars(Number(e.target.value))
                         }
-                        className="ui-native-reset w-full h-1.5 rounded-full bg-[#dce5ed] accent-[#0f766e] cursor-pointer"
+                        className="ui-native-reset w-full h-1.5 rounded-full bg-[#dce5ed] accent-[#1d5cb9] cursor-pointer"
                       />
                       <div className="relative h-4 mt-1 text-[11px] font-mono text-[#647b8f] select-none">
                         <span style={{ left: '0%' }} className="absolute top-0">
@@ -2441,7 +2244,7 @@ function McpPage({
                             style={{ left: pctPos(tick.val) }}
                             className={cn(
                               'absolute top-0 -translate-x-1/2',
-                              tick.highlight && 'text-[#0f766e] font-semibold',
+                              tick.highlight && 'text-[#1d5cb9] font-semibold',
                             )}
                           >
                             {tick.label}
@@ -2487,133 +2290,8 @@ function McpPage({
                   ) : null}
                 </div>
               </div>
-
-              {/* Editable Metadata Cache TTL & Audit Retention Count */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div
-                  className={cn(
-                    'rounded-[10px] border p-4 space-y-2.5 transition-colors',
-                    dirty.cacheTtlChanged
-                      ? 'border-[#f59e0b] bg-[#fffdf7]'
-                      : 'border-[#cfdce6] bg-[#f7fafc]',
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <label
-                        htmlFor="mcp-meta-cache-ttl"
-                        className="m-0 text-[13px] font-semibold text-[#132a3e]"
-                      >
-                        元数据缓存 TTL（秒）
-                      </label>
-                      {dirty.cacheTtlChanged ? (
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] font-medium">
-                          未保存
-                        </span>
-                      ) : null}
-                    </div>
-                    <span className="text-xs mon-mono text-[#52687c]">
-                      范围 {MIN_CACHE_TTL}~{MAX_CACHE_TTL}s
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {CACHE_TTL_PRESETS.map((p) => (
-                        <button
-                          key={p.val}
-                          type="button"
-                          onClick={() => setMetaCacheTtlSeconds(p.val)}
-                          className={cn(
-                            'ui-btn px-2 py-1 rounded-[6px] text-xs font-medium border cursor-pointer transition-colors',
-                            safeMetaCacheTtl === p.val
-                              ? 'bg-[#006e68] border-[#006e68] text-white'
-                              : 'bg-white border-[#cbd7e2] text-[#3b556a] hover:border-[#006e68] hover:text-[#006e68]',
-                          )}
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
-                    <NumberStepper
-                      id="mcp-meta-cache-ttl"
-                      min={MIN_CACHE_TTL}
-                      max={MAX_CACHE_TTL}
-                      step={30}
-                      suffix="秒"
-                      value={metaCacheTtlSeconds}
-                      onChange={setMetaCacheTtlSeconds}
-                      className="w-[155px]"
-                    />
-                  </div>
-                  <p className="text-xs text-[#5c7285] m-0">
-                    控制双库表结构元数据进程缓存有效期（保存后立即更新缓存策略，数据源变更仍自动失效）。
-                  </p>
-                </div>
-
-                <div
-                  className={cn(
-                    'rounded-[10px] border p-4 space-y-2.5 transition-colors',
-                    dirty.retentionChanged
-                      ? 'border-[#f59e0b] bg-[#fffdf7]'
-                      : 'border-[#cfdce6] bg-[#f7fafc]',
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <label
-                        htmlFor="mcp-audit-retention"
-                        className="m-0 text-[13px] font-semibold text-[#132a3e]"
-                      >
-                        审计日志保留条数
-                      </label>
-                      {dirty.retentionChanged ? (
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] font-medium">
-                          未保存
-                        </span>
-                      ) : null}
-                    </div>
-                    <span className="text-xs mon-mono text-[#52687c]">
-                      范围 {MIN_AUDIT_RETENTION}~
-                      {MAX_AUDIT_RETENTION.toLocaleString()} 条
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {AUDIT_RETENTION_PRESETS.map((p) => (
-                        <button
-                          key={p.val}
-                          type="button"
-                          onClick={() => setAuditRetentionCount(p.val)}
-                          className={cn(
-                            'ui-btn px-2 py-1 rounded-[6px] text-xs font-medium border cursor-pointer transition-colors',
-                            safeAuditRetention === p.val
-                              ? 'bg-[#006e68] border-[#006e68] text-white'
-                              : 'bg-white border-[#cbd7e2] text-[#3b556a] hover:border-[#006e68] hover:text-[#006e68]',
-                          )}
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
-                    <NumberStepper
-                      id="mcp-audit-retention"
-                      min={MIN_AUDIT_RETENTION}
-                      max={MAX_AUDIT_RETENTION}
-                      step={100}
-                      suffix="条"
-                      value={auditRetentionCount}
-                      onChange={setAuditRetentionCount}
-                      className="w-[155px]"
-                    />
-                  </div>
-                  <p className="text-xs text-[#5c7285] m-0">
-                    独立审计表 <code className="mon-mono">mcp_audit_log</code>{' '}
-                    自动滚动裁剪保留上限，支撑按工具聚合统计与长周期排障追溯。
-                  </p>
-                </div>
-              </div>
-
-              {/* AI Analysis Guide Editor */}
+              </>)}
+              {section('guide','AI 分析指引',
               <div className="space-y-3">
                 <CodeTextarea
                   id="guide"
@@ -2680,6 +2358,149 @@ function McpPage({
                   </div>
                 ) : null}
               </div>
+              )}
+              {section('limits','元数据缓存与审计记录', <>
+                <div className="flex items-center flex-wrap gap-3 py-3 text-xs">
+                  <Database size={15}/>表元数据缓存 {cacheSize} 张表 · 命中率
+                  <strong>{cacheHits+cacheMisses ? formatHitRate(metadataCache?.hitRate,cacheHits,cacheMisses) : '—'}</strong>
+                  <span>命中 {cacheHits} / 未命中 {cacheMisses} · TTL {savedMetaCacheTtl}s</span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={busyKey === 'mcpClearCache'}
+                  disabled={
+                    !metadataCache ||
+                    (cacheSize === 0 && cacheHits === 0 && cacheMisses === 0)
+                  }
+                  onClick={handleClearMetadataCache}
+                >
+                  清空缓存
+                </Button>
+                </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div
+                  className={cn(
+                    'rounded-[10px] border p-4 space-y-2.5 transition-colors',
+                    dirty.cacheTtlChanged
+                      ? 'border-[#f59e0b] bg-[#fffdf7]'
+                      : 'border-[#cfdce6] bg-[#f7fafc]',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <label
+                        htmlFor="mcp-meta-cache-ttl"
+                        className="m-0 text-[13px] font-semibold text-[#132a3e]"
+                      >
+                        元数据缓存 TTL（秒）
+                      </label>
+                      {dirty.cacheTtlChanged ? (
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] font-medium">
+                          未保存
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="text-xs mon-mono text-[#52687c]">
+                      范围 {MIN_CACHE_TTL}~{MAX_CACHE_TTL}s
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {CACHE_TTL_PRESETS.map((p) => (
+                        <button
+                          key={p.val}
+                          type="button"
+                          onClick={() => setMetaCacheTtlSeconds(p.val)}
+                          className={cn(
+                            'ui-btn px-2 py-1 rounded-[6px] text-xs font-medium border cursor-pointer transition-colors',
+                            safeMetaCacheTtl === p.val
+                              ? 'bg-[#2563eb] border-[#2563eb] text-white'
+                              : 'bg-white border-[#cbd7e2] text-[#3b556a] hover:border-[#2563eb] hover:text-[#2563eb]',
+                          )}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                    <NumberStepper
+                      id="mcp-meta-cache-ttl"
+                      min={MIN_CACHE_TTL}
+                      max={MAX_CACHE_TTL}
+                      step={30}
+                      suffix="秒"
+                      value={metaCacheTtlSeconds}
+                      onChange={setMetaCacheTtlSeconds}
+                      className="w-[155px]"
+                    />
+                  </div>
+                  <p className="text-xs text-[#5c7285] m-0">
+                    控制双库表结构元数据进程缓存有效期（保存后立即更新缓存策略，数据源变更仍自动失效）。
+                  </p>
+                </div>
+
+                <div
+                  className={cn(
+                    'rounded-[10px] border p-4 space-y-2.5 transition-colors',
+                    dirty.retentionChanged
+                      ? 'border-[#f59e0b] bg-[#fffdf7]'
+                      : 'border-[#cfdce6] bg-[#f7fafc]',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <label
+                        htmlFor="mcp-audit-retention"
+                        className="m-0 text-[13px] font-semibold text-[#132a3e]"
+                      >
+                        审计日志保留条数
+                      </label>
+                      {dirty.retentionChanged ? (
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] font-medium">
+                          未保存
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="text-xs mon-mono text-[#52687c]">
+                      范围 {MIN_AUDIT_RETENTION}~
+                      {MAX_AUDIT_RETENTION.toLocaleString()} 条
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {AUDIT_RETENTION_PRESETS.map((p) => (
+                        <button
+                          key={p.val}
+                          type="button"
+                          onClick={() => setAuditRetentionCount(p.val)}
+                          className={cn(
+                            'ui-btn px-2 py-1 rounded-[6px] text-xs font-medium border cursor-pointer transition-colors',
+                            safeAuditRetention === p.val
+                              ? 'bg-[#2563eb] border-[#2563eb] text-white'
+                              : 'bg-white border-[#cbd7e2] text-[#3b556a] hover:border-[#2563eb] hover:text-[#2563eb]',
+                          )}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                    <NumberStepper
+                      id="mcp-audit-retention"
+                      min={MIN_AUDIT_RETENTION}
+                      max={MAX_AUDIT_RETENTION}
+                      step={100}
+                      suffix="条"
+                      value={auditRetentionCount}
+                      onChange={setAuditRetentionCount}
+                      className="w-[155px]"
+                    />
+                  </div>
+                  <p className="text-xs text-[#5c7285] m-0">
+                    独立审计表 <code className="mon-mono">mcp_audit_log</code>{' '}
+                    自动滚动裁剪保留上限，支撑按工具聚合统计与长周期排障追溯。
+                  </p>
+                </div>
+              </div>
+              </>)}
             </div>
           ) : null}
 
@@ -2687,17 +2508,9 @@ function McpPage({
           {activeTab === 'tools' ? (
             <div className="space-y-4">
               {compactCatalog ? (
-                <div className="rounded-[9px] border border-[#bce8e2] bg-[#eefaf8] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#0b5e58]">
-                  <span>
-                    <strong>Smart-Compact 模式生效中：</strong>
-                    当前列表优先展示 AI 在 <code className="mon-mono">tools/list</code>{' '}
-                    实际收到的精简契约（目录约{' '}
-                    <strong className="mon-mono">
-                      ~{draftTokenStats.catalogTokens.toLocaleString()} Tokens /{' '}
-                      {formatPct128k(draftTokenStats.catalogTokens)}
-                    </strong>
-                    ）；可随时切换「完整 Schema」或按需禁用非必要工具进一步省 Token。
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>Smart-Compact · {draftTokenStats.catalogDirty ? '草稿 ' : ''}~{draftTokenStats.catalogTokens.toLocaleString()} Tokens
+                    {savePct !== null && ` · 节省 ${savePct}%`}</span>
                   <Segmented
                     aria-label="目录契约视图切换"
                     size="sm"
@@ -2725,6 +2538,7 @@ function McpPage({
                   onChange={setToolFilter}
                   options={[
                     { value: 'all', label: `全部 (${toolFilterCounts.all})` },
+                    { value: 'enabled', label: `已启用 (${ruleKeys.length - toolFilterCounts.disabled})` },
                     {
                       value: 'exposed',
                       label: `已暴露 (${toolFilterCounts.exposed})`,
@@ -2744,264 +2558,139 @@ function McpPage({
                   ]}
                 />
               </div>
-
-              {/* Group quick filter pills */}
-              {availableToolGroups.length > 1 ? (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => setToolGroupFilter('all')}
-                    className={cn(
-                      'ui-btn px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition-colors',
-                      toolGroupFilter === 'all'
-                        ? 'bg-[#132a3e] border-[#132a3e] text-white'
-                        : 'bg-white border-[#cfdce6] text-[#446073] hover:border-[#0f766e]',
-                    )}
-                  >
-                    全部分组 ({ruleKeys.length})
-                  </button>
-                  {availableToolGroups.map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      onClick={() => setToolGroupFilter(g.id)}
-                      className={cn(
-                        'ui-btn px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition-colors',
-                        toolGroupFilter === g.id
-                          ? 'bg-[#006e68] border-[#006e68] text-white'
-                          : 'bg-white border-[#cfdce6] text-[#446073] hover:border-[#0f766e]',
-                      )}
-                    >
-                      {g.label} ({g.count})
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
-              {groupedTools.length > 0 ? (
-                <div className="space-y-3.5">
-                  {groupedTools.map((group) => {
-                    const enabledInGroup = group.items.filter(
-                      (n) => !disabledSet.has(n),
-                    ).length;
-                    return (
-                      <div
-                        key={group.id}
-                        className="rounded-[10px] border border-[#dce6ee] overflow-hidden bg-white"
-                      >
-                        <div className="px-4 py-2.5 bg-[#f4f7fa] border-b border-[#e2ebf1] flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-bold text-[#132a3e]">
-                              {group.label}
-                            </span>
-                            <span className="text-xs mon-mono px-1.5 py-0.5 rounded-full bg-white border border-[#d5e2ea] text-[#4b6478]">
-                              启用 {enabledInGroup}/{group.items.length}
-                            </span>
-                            <span className="text-xs text-[#647b8f] hidden md:inline">
-                              · {group.desc}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              disabled={enabledInGroup === group.items.length}
-                              onClick={() =>
-                                handleBatchToggleGroup(group.items, true)
-                              }
-                            >
-                              全启用
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              disabled={enabledInGroup === 0}
-                              onClick={() =>
-                                handleBatchToggleGroup(group.items, false)
-                              }
-                            >
-                              全禁用
-                            </Button>
-                          </div>
-                        </div>
-                        <div className="divide-y divide-[#edf2f6]">
-                          {group.items.map((name) => {
-                            const draftDesc = rules[name] || '';
-                            const preview = effectiveCatalogPreview?.[name] || null;
-                            const schemaObj = toolSchemaMap.get(name);
-                            const paramCount = toolParamCountMap.get(name) || 0;
-                            const isDisabled = disabledSet.has(name);
-                            const aliasTarget = LEGACY_TOOL_ALIASES[name] || '';
-                            const inheritedDisabled = Boolean(
-                              aliasTarget &&
-                                !isDisabled &&
-                                disabledSet.has(aliasTarget),
-                            );
-                            const isHidden =
-                              compactCatalog && hiddenToolSet.has(name);
-                            const isCustom =
-                              defaultRules[name] !== undefined &&
-                              draftDesc !== defaultRules[name];
-                            const isUnsavedDesc =
-                              draftDesc !== (savedRules[name] || '');
-                            const isUnsavedSwitch =
-                              isDisabled !== savedDisabledTools.includes(name);
-                            const showEffectiveDesc =
-                              catalogViewMode === 'effective' &&
-                              compactCatalog &&
-                              !isUnsavedDesc &&
-                              Boolean(preview?.description);
-                            const displayDesc = showEffectiveDesc
-                              ? preview.description
-                              : draftDesc || preview?.description || '';
-                            const sf =
-                              SAFETY_META[getToolSafety(name, schemaObj)];
-                            const toolTok =
-                              draftTokenStats.perToolTokens.get(name) ??
-                              estimateTokens(displayDesc);
-
-                            let charsHint = '';
-                            if (
-                              preview &&
-                              typeof preview.compactChars === 'number' &&
-                              typeof preview.fullChars === 'number'
-                            ) {
-                              if (
-                                preview.compactChars === 0 &&
-                                (preview.legacy || hiddenToolSet.has(name))
-                              ) {
-                                charsHint = ` (隐藏 · 完整 ${preview.fullChars}字)`;
-                              } else if (preview.fullChars > preview.compactChars) {
-                                charsHint = ` (${preview.compactChars}/${preview.fullChars}字)`;
-                              }
-                            }
-
-                            return (
-                              <div
-                                key={name}
-                                onClick={() => setEditingToolName(name)}
-                                className={cn(
-                                  'px-4 py-3 hover:bg-[#f7fbfc] flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition-colors',
-                                  (isHidden || isDisabled || inheritedDisabled) &&
-                                    'bg-[#fafcfd]',
-                                  (isDisabled || inheritedDisabled) && 'opacity-75',
-                                )}
-                              >
-                                <div className="flex items-start gap-3 min-w-0 flex-1">
-                                  <div
-                                    className="pt-0.5 shrink-0"
-                                    onClick={(e) => e.stopPropagation()}
-                                  >
-                                    <Switch
-                                      id={`mcp-tool-enable-${name}`}
-                                      size="sm"
-                                      checked={!isDisabled}
-                                      onCheckedChange={(checked) =>
-                                        handleToggleToolEnabled(name, checked)
-                                      }
-                                      aria-label={`启用或禁用工具 ${name}`}
-                                    />
-                                  </div>
-                                  <div className="min-w-0 flex-1 space-y-1">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <code
-                                        className={cn(
-                                          'mon-mono text-xs font-bold',
-                                          isDisabled || inheritedDisabled
-                                            ? 'line-through text-[#94a3b8]'
-                                            : isHidden
-                                              ? 'text-[#647b8f]'
-                                              : 'text-[#132a3e]',
-                                        )}
-                                      >
-                                        {name}
-                                      </code>
-                                      <span
-                                        className={cn(
-                                          'text-[11px] px-1.5 py-0.5 rounded border leading-none',
-                                          sf.cls,
-                                        )}
-                                      >
-                                        {sf.label}
-                                      </span>
-                                      {isDisabled ? (
-                                        <span className="text-[11px] px-1.5 py-0.5 rounded border border-[#f5c6c4] bg-[#fef1f0] text-[#b91c1c] leading-none">
-                                          已禁用 · 调用拦截
-                                        </span>
-                                      ) : null}
-                                      {inheritedDisabled ? (
-                                        <span
-                                          className="text-[11px] px-1.5 py-0.5 rounded border border-[#f5d08a] bg-[#fff7e0] text-[#9a5b00] leading-none"
-                                          title={`目标核心工具 ${aliasTarget} 已禁用，旧入口调用也会被拦截`}
-                                        >
-                                          继承禁用（{aliasTarget}）
-                                        </span>
-                                      ) : null}
-                                      {isHidden ? (
-                                        <span className="text-[11px] px-1.5 py-0.5 rounded border border-[#d8e3ec] bg-[#eef4f7] text-[#52687c] leading-none">
-                                          128k 隐藏 · 兼容调用
-                                        </span>
-                                      ) : null}
-                                      {showEffectiveDesc ? (
-                                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#e6f7f5] text-[#0f766e] leading-none">
-                                          AI 实际所见
-                                        </span>
-                                      ) : null}
-                                      {isCustom ? (
-                                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fef3c7] text-[#92400e] font-medium leading-none">
-                                          已自定义
-                                        </span>
-                                      ) : null}
-                                      {isUnsavedDesc || isUnsavedSwitch ? (
-                                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#fff4d8] border border-[#f5d08a] text-[#9a5b00] font-medium leading-none">
-                                          未保存
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                    <p
-                                      className="text-xs text-[#4b6478] m-0 truncate"
-                                      title={displayDesc}
-                                    >
-                                      {displayDesc || '（未填写说明）'}
-                                    </p>
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-2.5 shrink-0 pl-9 sm:pl-0">
-                                  <span className="text-xs mon-mono text-[#647b8f] whitespace-nowrap">
-                                    {paramCount > 0 ? `${paramCount} 参 · ` : ''}~
-                                    {toolTok} Tok{charsHint}
-                                  </span>
-                                  <Button
-                                    variant="outline"
-                                    size="xs"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setEditingToolName(name);
-                                    }}
-                                  >
-                                    <Pencil className="h-3 w-3" />
-                                    <span>编辑 / 参数</span>
-                                  </Button>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
+              <SqlSplit preference="mcp.width" defaultWidth={37} label="调整工具目录宽度">
+                <div className="mcp-list">
+                  {availableToolGroups.length > 1 && (
+                    <select className="mcp-group-filter" aria-label="按功能分组筛选" value={toolGroupFilter}
+                      onChange={e=>setToolGroupFilter(e.target.value)}>
+                      <option value="all">全部分组 ({ruleKeys.length})</option>
+                      {availableToolGroups.map(g=><option key={g.id} value={g.id}>{g.label} ({g.count})</option>)}
+                    </select>
+                  )}
+                  {groupedTools.map(group => {
+                    const count = group.items.filter(name=>!disabledSet.has(name)).length;
+                    const collapsed = folded.includes(group.id) && !toolSearch.trim();
+                    return <div key={group.id}>
+                      <div className="mcp-heading flex flex-wrap items-center gap-2">
+                        <button type="button" className="ui-btn mr-auto" aria-expanded={!collapsed}
+                          disabled={Boolean(toolSearch.trim())}
+                          onClick={()=>setFolded(prev=>collapsed ? prev.filter(x=>x!==group.id) : [...prev,group.id])}>
+                          {collapsed?'▸':'▾'} {group.label}
+                        </button>
+                        <small>启用 {count}/{group.items.length}</small>
+                        {[true,false].map(enable=><button key={String(enable)} type="button" className="ui-btn mcp-link"
+                          disabled={saving || count===(enable ? group.items.length : 0)}
+                          title="整组更改将在保存后生效"
+                          onClick={()=>handleBatchToggleGroup(group.items,enable)}>{enable?'全启用':'全禁用'}</button>)}
                       </div>
-                    );
+                      {!collapsed && group.items.map(name=>{
+                        const draftDesc = rules[name] || '';
+                        const preview = effectiveCatalogPreview?.[name] || null;
+                        const paramCount = toolParamCountMap.get(name) || 0;
+                        const isDisabled = disabledSet.has(name);
+                        const aliasTarget = LEGACY_TOOL_ALIASES[name] || '';
+                        const inheritedDisabled = Boolean(
+                          aliasTarget &&
+                            !isDisabled &&
+                            disabledSet.has(aliasTarget),
+                        );
+                        const isHidden =
+                          compactCatalog && hiddenToolSet.has(name);
+                        const isCustom =
+                          defaultRules[name] !== undefined &&
+                          draftDesc !== defaultRules[name];
+                        const isUnsavedDesc =
+                          draftDesc !== (savedRules[name] || '');
+                        const isUnsavedSwitch =
+                          isDisabled !== savedDisabledTools.includes(name);
+                        const showEffectiveDesc =
+                          catalogViewMode === 'effective' &&
+                          compactCatalog &&
+                          !isUnsavedDesc &&
+                          Boolean(preview?.description);
+                        const displayDesc = showEffectiveDesc
+                          ? preview.description
+                          : draftDesc || preview?.description || '';
+                        const toolTok =
+                          draftTokenStats.perToolTokens.get(name) ??
+                          estimateTokens(displayDesc);
+
+                        let charsHint = '';
+                        if (
+                          preview &&
+                          typeof preview.compactChars === 'number' &&
+                          typeof preview.fullChars === 'number'
+                        ) {
+                          if (
+                            preview.compactChars === 0 &&
+                            (preview.legacy || hiddenToolSet.has(name))
+                          ) {
+                            charsHint = ` (隐藏 · 完整 ${preview.fullChars}字)`;
+                          } else if (preview.fullChars > preview.compactChars) {
+                            charsHint = ` (${preview.compactChars}/${preview.fullChars}字)`;
+                          }
+                        }
+                        return <div className="mcp-item" key={name} data-current={editingToolName===name}>
+                          <button type="button" className="ui-btn mcp-pick" onClick={()=>setEditingToolName(name)}
+                            aria-pressed={editingToolName===name} title={displayDesc}>
+                            <strong>{name}</strong>
+                            {(isUnsavedDesc || isUnsavedSwitch) && <span className="text-amber-700"> · 未保存</span>}
+                            {inheritedDisabled && <span className="text-amber-700">继承禁用（{aliasTarget}）</span>}
+                            <small>{displayDesc || '未填写说明'}</small>
+                            <small>{isHidden?'精简隐藏 · ':''}{isCustom?'已自定义 · ':''}{paramCount} 参 · ~{toolTok} Tok{charsHint}</small>
+                          </button>
+                          <Switch id={`mcp-tool-enable-${name}`} size="sm" disabled={saving}
+                            checked={switchPending?.name === name ? switchPending.enabled : !isDisabled}
+                            onCheckedChange={on=>handleToggleToolEnabled(name,on)}
+                            aria-label={`启用或禁用工具 ${name}`}/>
+                        </div>;
+                      })}
+                    </div>;
                   })}
+                  {!groupedTools.length && <div className="muted p-3">没有匹配的工具，请调整筛选条件。</div>}
                 </div>
-              ) : (
-                <div className="rounded-[10px] border border-dashed border-[#cbd7e2] py-10 text-center text-xs text-[#52687c]">
-                  没有匹配的工具，请尝试清空搜索词或切换筛选条件。
-                </div>
-              )}
+                <McpToolEditor key={editingToolName} toolName={editingToolName}
+                  editingText={rules[editingToolName] || ''} savedText={savedRules[editingToolName] || ''}
+                  setEditingText={value=>setRules(prev=>({...prev,[editingToolName]:value}))}
+                  editingDisabled={disabledSet.has(editingToolName)}
+                  catalogViewMode={catalogViewMode}
+                  defaultDesc={editingToolName ? defaultRules[editingToolName] ?? '' : ''}
+                  compactCatalog={compactCatalog}
+                  isHidden={
+                    Boolean(editingToolName) &&
+                    compactCatalog &&
+                    hiddenToolSet.has(editingToolName)
+                  }
+                  inheritedDisabledTarget={editingInheritedDisabledTarget}
+                  schemaObj={editingToolName ? toolSchemaMap.get(editingToolName) : null}
+                  previewObj={
+                    editingToolName
+                      ? effectiveCatalogPreview?.[editingToolName] || null
+                      : null
+                  }
+                  effectiveParams={
+                    editingToolName
+                      ? toolParamsEffectiveMap.get(editingToolName) || EMPTY_ARRAY
+                      : EMPTY_ARRAY
+                  }
+                  fullParams={
+                    editingToolName
+                      ? toolParamsFullMap.get(editingToolName) || EMPTY_ARRAY
+                      : EMPTY_ARRAY
+                  }
+                  busyKey={saving} onSaveNow={handleSaveSingleToolNow}/>
+              </SqlSplit>
             </div>
           ) : null}
-
           {/* TAB 3: 128k Observability, Tool Aggregate Board & Server-Backed Audit */}
           {activeTab === 'audit' ? (
             <div className="space-y-4">
+              <div className="flex items-center flex-wrap gap-3">
+                <Segmented size="sm" aria-label="审计视图" value={auditView}
+                  options={[{value:'time',label:'调用明细'},{value:'group',label:'按工具汇总'}]}
+                  onChange={view=>{setAuditView(view);setAuditToolFilter('');setAuditPage(0);setExpandedAudit(null);}}/>
+                {auditToolFilter && <button className="ui-btn mcp-link" onClick={()=>handleAuditToolFilterChange('')}>已按 {auditToolFilter} 筛选 ×</button>}
+              </div>
               {auditSummary.truncCount > 0 || auditSummary.fallbackCount > 0 ? (
                 <div className="rounded-[9px] border border-[#f4dca0] bg-[#fffbeb] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
                   <div className="flex items-center gap-2 min-w-0">
@@ -3030,7 +2719,7 @@ function McpPage({
                     variant="outline"
                     size="xs"
                     className="border-[#f4dca0] bg-white text-[#9a5b00] hover:bg-[#fef3c7] shrink-0"
-                    onClick={() => setActiveTab('policy')}
+                    onClick={() => {setSections(prev=>prev.includes('common') ? prev : [...prev,'common']);setActiveTab('policy');}}
                   >
                     去调大预算 →
                   </Button>
@@ -3064,28 +2753,18 @@ function McpPage({
                 </div>
               ) : null}
 
-              {/* Per-Tool Aggregate Diagnostic Board */}
-              {auditByToolList.length > 0 ? (
+              {auditView==='group' ? (
                 <div className="rounded-[10px] border border-[#dce6ee] bg-white overflow-hidden">
                   <div className="px-4 py-2.5 bg-[#f4f7fa] border-b border-[#e2ebf1] flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-[#132a3e]">
-                        按工具维度聚合诊断看板（点击行筛选下方明细）
+                        按工具维度聚合诊断看板（点击工具查看明细）
                       </span>
                       <span className="text-xs mon-mono text-[#52687c]">
                         累计 ~{auditSummary.totalTokens.toLocaleString()} Tokens (
                         {formatPct128k(auditSummary.totalTokens)} / 128k)
                       </span>
                     </div>
-                    {auditToolFilter ? (
-                      <button
-                        type="button"
-                        onClick={() => handleAuditToolFilterChange('')}
-                        className="ui-btn px-2 py-0.5 rounded-full bg-[#e6f7f5] border border-[#bce8e2] text-[#0f766e] text-xs font-medium cursor-pointer"
-                      >
-                        已按 {auditToolFilter} 筛选 ×
-                      </button>
-                    ) : null}
                   </div>
                   <div className="table-wrap !border-0 !rounded-none !max-h-[260px]">
                     <table>
@@ -3101,6 +2780,7 @@ function McpPage({
                         </tr>
                       </thead>
                       <tbody>
+                        {!auditByToolList.length && <tr><td colSpan={10}>暂无调用记录</td></tr>}
                         {auditByToolList.map((row) => {
                           const calls = toExactNumber(row.calls, 0);
                           const okC = toExactNumber(row.okCount, 0);
@@ -3129,12 +2809,12 @@ function McpPage({
                               }
                               className={cn(
                                 'cursor-pointer transition-colors',
-                                selected && '!bg-[#e6f7f5]',
+                                selected && '!bg-[#eaf3ff]',
                               )}
                             >
                               <td className="mon-mono font-semibold text-[#132a3e]">
                                 <div className="inline-flex items-center gap-1.5 flex-wrap">
-                                  <span>{row.tool}</span>
+                                  <button className="ui-btn mcp-link">{row.tool}</button>
                                   {row.retryAlert ? (
                                     <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[#fef1f0] border border-[#f5c6c4] text-[#b91c1c] font-sans font-semibold">
                                       高频重试告警
@@ -3220,8 +2900,7 @@ function McpPage({
                     </table>
                   </div>
                 </div>
-              ) : null}
-
+              ) : <>
               {/* Filter, Search & Actions Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
@@ -3408,12 +3087,10 @@ function McpPage({
                             : Number.isFinite(respCharsVal)
                               ? estimateBudgetTokens(respCharsVal)
                               : null;
+                          const expanded = expandedAudit===rowKey;
                           return (
-                            <tr
-                              key={rowKey}
-                              onClick={() => setSelectedAudit(x)}
-                              className="cursor-pointer"
-                            >
+                            <React.Fragment key={rowKey}>
+                            <tr className={expanded?'mcp-open':''}>
                               <td className="cell-num" title={x.time}>
                                 <div className="font-medium text-[#132a3e]">
                                   {formatRelativeTime(x.time)}
@@ -3540,20 +3217,25 @@ function McpPage({
                                   ) : null}
                                 </div>
                               </td>
-                              <td className="cell-actions !text-right">
-                                <Button
-                                  variant="outline"
-                                  size="xs"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedAudit(x);
-                                  }}
-                                >
-                                  <FileText className="h-3 w-3" />
-                                  <span>诊断详情</span>
-                                </Button>
+                              <td className="text-right">
+                                <button className="ui-btn mcp-link" aria-expanded={expanded}
+                                  onClick={()=>setExpandedAudit(expanded?null:rowKey)}>
+                                  详情 {expanded?'⌃':'⌄'}
+                                </button>
                               </td>
                             </tr>
+                            {expanded && <tr className="mcp-open">
+                              <td colSpan={6}>
+                                <div className="flex gap-3 items-center flex-wrap whitespace-normal break-all">
+                                  <span>{x.time}</span>
+                                  <span>{x.error || x.argsSummary || x.errorCode || x.tool}</span>
+                                  <button className="ui-btn mcp-link ml-auto" onClick={()=>setSelectedAudit(x)}>
+                                    <FileText size={14}/> 诊断详情
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>}
+                            </React.Fragment>
                           );
                         })}
                       </tbody>
@@ -3604,6 +3286,7 @@ function McpPage({
                   </div>
                 </div>
               )}
+              </>}
             </div>
           ) : null}
         </div>
@@ -3615,14 +3298,14 @@ function McpPage({
           className="fixed bottom-4 right-0 z-40 pointer-events-none flex justify-center px-4"
           style={{ left: 'var(--sidebar-offset, 210px)' }}
         >
-          <div className="pointer-events-auto w-full max-w-[780px] rounded-[12px] border border-[#f5d08a] bg-[#10283b] text-white px-4 py-3 shadow-xl flex flex-wrap items-center justify-between gap-3">
+          <div className="pointer-events-auto w-full max-w-[780px] rounded-[12px] border border-[#f5d08a] bg-white text-slate-800 px-4 py-3 shadow-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-2.5 h-2.5 rounded-full bg-[#f59e0b] kpi-pulse-amber shrink-0" />
               <div className="text-xs leading-snug min-w-0">
-                <strong className="text-[#fde68a]">
+                <strong className="text-amber-800">
                   有 {dirty.count} 类未保存更改
                 </strong>
-                <span className="text-[#c5d7e5] ml-1.5">
+                <span className="text-slate-600 ml-1.5">
                   {dirty.labels.join(' · ')}
                 </span>
               </div>
@@ -3631,7 +3314,7 @@ function McpPage({
               <Button
                 variant="outline"
                 size="sm"
-                className="border-[#3a617d] bg-transparent text-[#d5e4ef] hover:bg-[#1a3c54] hover:text-white hover:border-[#4c7b9e]"
+                disabled={saving}
                 onClick={handleDiscardDraft}
               >
                 放弃修改
@@ -3639,7 +3322,7 @@ function McpPage({
               <Button
                 variant="primary"
                 size="sm"
-                loading={busyKey === 'mcpSave'}
+                disabled={saving} loading={busyKey === 'mcpSave'}
                 onClick={handleSaveDraft}
               >
                 {busyKey === 'mcpSave' ? null : <Save className="h-3.5 w-3.5" />}
@@ -3651,18 +3334,6 @@ function McpPage({
       ) : null}
 
       {/* Extracted Memoized Modals */}
-      <McpConnectModal
-        open={connectOpen}
-        onClose={closeConnectModal}
-        url={url}
-        isLocalhostHost={isLocalhostHost}
-        enabled={Boolean(mcp.enabled)}
-        busyKey={busyKey}
-        runAction={runAction}
-        onEditMcp={onEditMcp}
-        setNotice={setNotice}
-      />
-
       <McpResetModal
         open={resetOpen}
         onClose={closeResetModal}
@@ -3680,42 +3351,6 @@ function McpPage({
         setResetPolicyChk={setResetPolicyChk}
         busyKey={busyKey}
         onConfirmReset={handleConfirmReset}
-      />
-
-      <McpToolEditorModal
-        toolName={editingToolName}
-        initialDesc={editingToolName ? rules[editingToolName] || '' : ''}
-        initialEnabled={
-          editingToolName ? !disabledSet.has(editingToolName) : true
-        }
-        defaultDesc={editingToolName ? defaultRules[editingToolName] ?? '' : ''}
-        compactCatalog={compactCatalog}
-        isHidden={
-          Boolean(editingToolName) &&
-          compactCatalog &&
-          hiddenToolSet.has(editingToolName)
-        }
-        inheritedDisabledTarget={editingInheritedDisabledTarget}
-        schemaObj={editingToolName ? toolSchemaMap.get(editingToolName) : null}
-        previewObj={
-          editingToolName
-            ? effectiveCatalogPreview?.[editingToolName] || null
-            : null
-        }
-        effectiveParams={
-          editingToolName
-            ? toolParamsEffectiveMap.get(editingToolName) || EMPTY_ARRAY
-            : EMPTY_ARRAY
-        }
-        fullParams={
-          editingToolName
-            ? toolParamsFullMap.get(editingToolName) || EMPTY_ARRAY
-            : EMPTY_ARRAY
-        }
-        busyKey={busyKey}
-        onClose={closeToolModal}
-        onApplyToDraft={handleApplyToolToDraft}
-        onSaveNow={handleSaveSingleToolNow}
       />
 
       <McpGuideDiffModal

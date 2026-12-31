@@ -374,6 +374,8 @@ function StatefulMcpHost({
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
+  localStorage.removeItem('mcp.tab');
+  localStorage.removeItem('mcp.sections');
   mockApi.mockReset();
   globalThis.fetch = originalFetch;
 });
@@ -465,6 +467,9 @@ describe('McpPage Tab 1：BPE 预算调优、缓存 TTL / 审计保留与 onDirt
       />,
     );
 
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+    await user.click(screen.getByText('AI 分析指引'));
+    await user.click(screen.getByText('元数据缓存与审计记录'));
     // Initial dirty state callback
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
 
@@ -585,6 +590,8 @@ describe('McpPage Tab 1：BPE 预算调优、缓存 TTL / 审计保留与 onDirt
     ).toBeInTheDocument();
     await user.click(within(infoDialog).getByRole('button', { name: '知道了' }));
 
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+    await user.click(screen.getByText('AI 分析指引'));
     // Modal 5: AI Guide Diff vs System Default
     await user.click(screen.getByRole('button', { name: /对照默认 Diff/ }));
     const diffDialog = screen.getByRole('dialog');
@@ -618,7 +625,7 @@ describe('McpPage Tab 1：BPE 预算调优、缓存 TTL / 审计保留与 onDirt
   });
 });
 
-describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所见预览与服务启停', () => {
+describe('McpPage Tab 2 & 工具编辑区：工具目录、禁用开关、AI 实际所见预览与服务启停', () => {
   it('支持单个工具启停、分组筛选与批量启停、Smart-Compact 视图切换及自定义描述实时更新草稿 Token', async () => {
     const user = userEvent.setup();
     const onEditSpy = vi.fn();
@@ -636,8 +643,6 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
 
     // 1. Smart-Compact default view shows AI-effective compact description
     expect(screen.getByText('精简：批量 SELECT 双库比对')).toBeInTheDocument();
-    expect(screen.queryByText(/并发执行多条 SELECT SQL 双库比对/)).not.toBeInTheDocument();
-
     // Switch Tab 2 banner view to 「完整 Schema」
     const viewSwitch = screen.getByRole('radiogroup', { name: '目录契约视图切换' });
     await user.click(within(viewSwitch).getByRole('radio', { name: '完整 Schema' }));
@@ -652,7 +657,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
     expect(scanSwitch).toHaveAttribute('data-state', 'checked');
     await user.click(scanSwitch);
     expect(scanSwitch).toHaveAttribute('data-state', 'unchecked');
-    expect(screen.getByText('已禁用 · 调用拦截')).toBeInTheDocument();
+    expect(onEditSpy).toHaveBeenCalledWith({disabledTools:['scan_sql_changes']});
 
     // Filter to 「已禁用 (1)」 verifies only scan_sql_changes is listed
     const toolFilterGroup = screen.getByRole('radiogroup', { name: '工具筛选' });
@@ -662,7 +667,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
     await user.click(within(toolFilterGroup).getByRole('radio', { name: /全部 \(7\)/ }));
 
     // 3. Group filter & batch disable/enable within 「用例与参数治理」
-    await user.click(screen.getByRole('button', { name: /用例与参数治理 \(2\)/ }));
+    await user.selectOptions(screen.getByLabelText('按功能分组筛选'),screen.getByRole('option',{name:/用例与参数治理/}));
     expect(screen.getByText('get_pending_cases')).toBeInTheDocument();
     expect(screen.getByText('get_table_metadata')).toBeInTheDocument();
     expect(screen.queryByText('run_select_tests')).not.toBeInTheDocument();
@@ -685,11 +690,11 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
     expect(screen.getByRole('button', { name: '全启用' })).toBeDisabled();
 
     // Return to all groups
-    await user.click(screen.getByRole('button', { name: /全部分组 \(7\)/ }));
+    await user.selectOptions(screen.getByLabelText('按功能分组筛选'),'all');
 
-    // 4. Modal 4: Smart-Compact 「AI 实际所见 / 完整 Schema」 param preview + custom description live Token update
+    // 4. 工具编辑区: Smart-Compact 「AI 实际所见 / 完整 Schema」 param preview + custom description live Token update
     const getRunSelectRowTokens = () => {
-      const row = screen.getByText('run_select_tests').closest('div.px-4.py-3');
+      const row = screen.getByText('run_select_tests').closest('.mcp-item');
       const m = row.textContent.match(/~(\d+)\s*Tok/);
       return m ? Number(m[1]) : 0;
     };
@@ -697,7 +702,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
     expect(tokensBefore).toBeGreaterThan(0);
 
     await user.click(screen.getByText('run_select_tests'));
-    const toolDialog = screen.getByRole('dialog');
+    const toolDialog = screen.getByRole('region',{name:'工具说明'});
     expect(
       within(toolDialog).getByText('入参 Schema 速览（AI 实际所见 · Smart-Compact）'),
     ).toBeInTheDocument();
@@ -705,10 +710,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
     expect(within(toolDialog).queryByText('maxRows')).not.toBeInTheDocument();
 
     // Toggle modal schema view to 「完整 Schema」
-    const modalSchemaSeg = within(toolDialog).getByRole('radiogroup', {
-      name: '弹窗 Schema 视图切换',
-    });
-    await user.click(within(modalSchemaSeg).getByRole('radio', { name: '完整 Schema' }));
+    await user.click(within(viewSwitch).getByRole('radio',{name:'完整 Schema'}));
     expect(
       within(toolDialog).getByText('入参 Schema 速览（完整 Schema）'),
     ).toBeInTheDocument();
@@ -726,18 +728,15 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
       within(toolDialog).getByText(new RegExp(`~${expectedDescTokens} Tokens`)),
     ).toBeInTheDocument();
 
-    await user.click(within(toolDialog).getByRole('button', { name: '应用到草稿' }));
-
     const tokensAfter = getRunSelectRowTokens();
     expect(tokensAfter).toBeGreaterThan(tokensBefore);
     expect(screen.getByText(/草稿 ~\d+/)).toBeInTheDocument();
 
-    // Save draft -> verifies disabledTools + customized rule persisted together
+    // The switch is already persisted. Saving the description must not replay it.
     await user.click(screen.getByRole('button', { name: /保存并生效/ }));
     await waitFor(() => {
       expect(onEditSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          disabledTools: ['scan_sql_changes'],
           rules: expect.objectContaining({
             run_select_tests: expect.stringContaining('format=compact'),
           }),
@@ -828,7 +827,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
     ).not.toBeInTheDocument();
   });
 
-  it('Modal 4 支持弹窗内切换启用状态、恢复单工具默认说明与「应用并立即保存」', async () => {
+  it('工具编辑区 支持弹窗内切换启用状态、恢复单工具默认说明与「保存说明」', async () => {
     const user = userEvent.setup();
     const onEditSpy = vi.fn();
     const setNotice = vi.fn();
@@ -843,10 +842,10 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
 
     await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
     await user.click(screen.getByText('list_services'));
-    const toolDialog = screen.getByRole('dialog');
+    const toolDialog = screen.getByRole('region',{name:'工具说明'});
 
-    // Toggle tool disabled inside Modal 4
-    const modalSwitch = document.getElementById('mcp-modal-tool-enable');
+    // Toggle tool disabled inside 工具编辑区
+    const modalSwitch = document.getElementById('mcp-tool-enable-list_services');
     expect(modalSwitch).toHaveAttribute('data-state', 'checked');
     await user.click(modalSwitch);
     expect(modalSwitch).toHaveAttribute('data-state', 'unchecked');
@@ -865,7 +864,7 @@ describe('McpPage Tab 2 & Modal 4：工具目录、禁用开关、AI 实际所�
 
     await user.clear(descBox);
     await user.type(descBox, '立即保存的自定义 list_services 说明');
-    await user.click(within(toolDialog).getByRole('button', { name: /应用并立即保存/ }));
+    await user.click(within(toolDialog).getByRole('button', { name: /保存说明/ }));
 
     await waitFor(() => {
       expect(onEditSpy).toHaveBeenCalledWith({
@@ -1025,6 +1024,7 @@ describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选
     });
 
     // 1. Aggregate diagnostic board renders retryAlert, amber soft_fail badge & fallbackUsed alert
+    await user.click(screen.getByRole('radio',{name:'按工具汇总'}));
     expect(screen.getByText('高频重试告警')).toBeInTheDocument();
     const aggSoftFailBadge = screen.getByText('软失败 3');
     expect(aggSoftFailBadge.className).toContain('bg-[#fff7e0]');
@@ -1033,6 +1033,7 @@ describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选
     expect(screen.getByText('83%')).toBeInTheDocument(); // 5/6 cache hit rate for get_table_metadata
 
     // 2. Detail table renders amber soft_fail badge, fallbackUsed, omittedItems & slow call ms
+    await user.click(screen.getByRole('radio',{name:'调用明细'}));
     const detailSoftBadge = screen.getByText('软失败');
     expect(detailSoftBadge.className).toContain('bg-[#fff7e0]');
     expect(detailSoftBadge.className).toContain('text-[#9a5b00]');
@@ -1041,6 +1042,7 @@ describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选
     expect(screen.getByText('ORA-00942')).toBeInTheDocument();
 
     // 3. Click tool row in aggregate board -> linked filter
+    await user.click(screen.getByRole('radio',{name:'按工具汇总'}));
     const aggRow = screen.getByText('高频重试告警').closest('tr');
     await user.click(aggRow);
     await waitFor(() => {
@@ -1146,6 +1148,7 @@ describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选
     });
 
     // 8. Open Modal 7 for soft_fail + fallbackUsed row
+    await user.click(screen.getAllByRole('button',{name:/^详情/})[0]);
     const diagBtn = screen.getAllByRole('button', { name: /诊断详情/ })[0];
     await user.click(diagBtn);
     const detailDialog = screen.getByRole('dialog');
@@ -1208,6 +1211,8 @@ describe('McpPage Tab 3 & Modal 7：128k 聚合诊断看板、审计多维筛选
     );
 
     // 1. Clear metadata cache confirmation dialog
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+    await user.click(screen.getByText('元数据缓存与审计记录'));
     await user.click(screen.getByRole('button', { name: '清空缓存' }));
     const cacheConfirm = screen.getByRole('alertdialog');
     expect(
@@ -1346,7 +1351,7 @@ describe('McpPage Modal 1：IDEA 插件接入与标准 4 步 Streamable HTTP 探
     render(<StatefulMcpHost initialMcp={createSampleMcp()} />);
 
     await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
-    const dialog = screen.getByRole('dialog');
+    const dialog = screen.getByRole('region', { name: /客户端接入配置/ });
 
     // 1. Default selected JetBrains IDEA plugin card + IDEA instructions + streamable-http JSON
     const clientGroup = within(dialog).getByRole('radiogroup', { name: '客户端类型' });
@@ -1441,7 +1446,7 @@ describe('McpPage Modal 1：IDEA 插件接入与标准 4 步 Streamable HTTP 探
     );
 
     await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
-    const dialog = screen.getByRole('dialog');
+    const dialog = screen.getByRole('region', { name: /客户端接入配置/ });
 
     // Disabled notice banner in Modal 1
     expect(within(dialog).getByText(/404 Disabled/)).toBeInTheDocument();
@@ -1850,6 +1855,8 @@ describe('McpPage 回归：parseExact JSON.rawJSON 浮点统计渲染防白屏',
     // Tab 1 (Policy) renders cleanly with rounded avgMs (106ms) and cache hitRate (80%)
     expect(screen.getByText(/服务运行中/)).toBeInTheDocument();
     expect(screen.getByText(/均 106ms/)).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+    await user.click(screen.getByText('元数据缓存与审计记录'));
     expect(screen.getByText('80%')).toBeInTheDocument();
 
     // Tab 2 (Tools) renders cleanly
@@ -1861,12 +1868,30 @@ describe('McpPage 回归：parseExact JSON.rawJSON 浮点统计渲染防白屏',
     await waitFor(() => {
       expect(onFetchMcpAudit).toHaveBeenCalled();
     });
+    await user.click(screen.getByRole('radio',{name:'按工具汇总'}));
     expect(screen.getByText('175ms')).toBeInTheDocument();
   });
 });
 
 describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', () => {
-  it('Modal 4 局部开关状态：取消回滚描述与开关、应用到草稿双更新、应用并立即保存单次持久化 rules + disabledTools', async () => {
+  it('单个开关保存失败时回滚，编辑中的说明不丢失', async () => {
+    const user = userEvent.setup();
+    const edit = vi.fn().mockRejectedValue(new Error('模拟失败'));
+    const failed = vi.fn();
+    render(<ConfirmProvider><McpPage mcp={createSampleMcp()} onEditMcp={edit}
+      runAction={async (_,fn)=>fn().catch(failed)} /></ConfirmProvider>);
+    const description = document.getElementById('mcp-modal-tool-desc');
+    await user.clear(description);
+    await user.type(description,'保留草稿');
+    const control = document.getElementById('mcp-tool-enable-list_services');
+    await user.click(control);
+    await waitFor(()=>expect(failed).toHaveBeenCalledOnce());
+    expect(control).toHaveAttribute('aria-checked','true');
+    expect(description).toHaveValue('保留草稿');
+    expect(edit).toHaveBeenCalledWith({disabledTools:['list_services']});
+  });
+
+  it('开关只提交状态，切换工具保留草稿，单独保存说明不提交其他更改', async () => {
     const user = userEvent.setup();
     const onEditSpy = vi.fn();
     const setNotice = vi.fn();
@@ -1879,54 +1904,20 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
       />,
     );
 
-    await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
-
-    // 1. Open Modal 4 for scan_sql_changes, toggle OFF + edit desc, then Cancel -> page draft untouched
+    expect(screen.getByRole('tab',{name:/工具目录与说明/})).toHaveAttribute('aria-selected','true');
     await user.click(screen.getByText('scan_sql_changes'));
-    const dialog1 = screen.getByRole('dialog');
-    await user.click(document.getElementById('mcp-modal-tool-enable'));
-    expect(within(dialog1).getByText('已禁用（调用拦截）')).toBeInTheDocument();
-    const descBox1 = document.getElementById('mcp-modal-tool-desc');
-    await user.type(descBox1, '不应保留的修改');
-    await user.click(within(dialog1).getByRole('button', { name: '取消' }));
-
-    expect(
-      document.getElementById('mcp-tool-enable-scan_sql_changes'),
-    ).toHaveAttribute('data-state', 'checked');
-    expect(screen.queryByRole('button', { name: /保存并生效/ })).not.toBeInTheDocument();
-    expect(onEditSpy).not.toHaveBeenCalled();
-
-    // 2. Re-open Modal 4 for scan_sql_changes, toggle OFF + edit desc, click 「应用到草稿」 -> both applied to draft
-    await user.click(screen.getByText('scan_sql_changes'));
-    const dialog2 = screen.getByRole('dialog');
-    await user.click(document.getElementById('mcp-modal-tool-enable'));
-    await user.clear(document.getElementById('mcp-modal-tool-desc'));
-    await user.type(document.getElementById('mcp-modal-tool-desc'), '草稿新说明');
-    await user.click(within(dialog2).getByRole('button', { name: '应用到草稿' }));
-
-    expect(
-      document.getElementById('mcp-tool-enable-scan_sql_changes'),
-    ).toHaveAttribute('data-state', 'unchecked');
-    expect(screen.getByText('草稿新说明')).toBeInTheDocument();
-    expect(onEditSpy).not.toHaveBeenCalled();
-
-    // 3. Open Modal 4 for list_services, toggle OFF + edit desc, click 「应用并立即保存」 -> single onEditMcp with BOTH rules & disabledTools
+    const desc = () => document.getElementById('mcp-modal-tool-desc');
+    await user.clear(desc());
+    await user.type(desc(), '草稿新说明');
+    await user.click(document.getElementById('mcp-tool-enable-list_services'));
+    expect(onEditSpy).toHaveBeenCalledWith({disabledTools:['list_services']});
+    expect(desc()).toHaveValue('草稿新说明');
     await user.click(screen.getByText('list_services'));
-    const dialog3 = screen.getByRole('dialog');
-    await user.click(document.getElementById('mcp-modal-tool-enable'));
-    await user.clear(document.getElementById('mcp-modal-tool-desc'));
-    await user.type(document.getElementById('mcp-modal-tool-desc'), '保存时同步禁用');
-    await user.click(
-      within(dialog3).getByRole('button', { name: /应用并立即保存/ }),
-    );
-
-    await waitFor(() => {
-      expect(onEditSpy).toHaveBeenCalledTimes(1);
-      expect(onEditSpy).toHaveBeenCalledWith({
-        rules: { list_services: '保存时同步禁用' },
-        disabledTools: ['list_services'],
-      });
-    });
+    await user.click(screen.getByText('scan_sql_changes'));
+    expect(desc()).toHaveValue('草稿新说明');
+    await user.click(screen.getByRole('button',{name:'保存说明'}));
+    expect(onEditSpy).toHaveBeenLastCalledWith({rules:{scan_sql_changes:'草稿新说明'}});
+    expect(onEditSpy).toHaveBeenCalledTimes(2);
   });
 
   it('Modal 1 探针：Step 4 ping 失败不显示绿色握手成功（改显示琥珀色部分通过告警），且非 JSON 响应给出清晰诊断', async () => {
@@ -1989,7 +1980,7 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
 
     render(<StatefulMcpHost initialMcp={createSampleMcp()} />);
     await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
-    const dialog = screen.getByRole('dialog');
+    const dialog = screen.getByRole('region', { name: /客户端接入配置/ });
 
     // Run Probe 1 -> Step 4 ping failure must NOT render green "握手成功"
     await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
@@ -2225,6 +2216,8 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
 
     render(<StatefulMcpHost initialMcp={initialMcp} />);
 
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
+    await user.click(screen.getByText('元数据缓存与审计记录'));
     // Edit draft guide & budget back to exact defaults WITHOUT saving
     const guideBox = document.getElementById('guide');
     await user.clear(guideBox);
@@ -2565,7 +2558,7 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
     );
   });
 
-  it('McpConnectModal 收到 HTTP 403 时展示清晰的安全 Origin 拦截提示与配置指引', async () => {
+  it('McpConnectPanel 收到 HTTP 403 时展示清晰的安全 Origin 拦截提示与配置指引', async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn().mockResolvedValueOnce({
       ok: false,
@@ -2577,7 +2570,7 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
     render(<StatefulMcpHost initialMcp={createSampleMcp()} />);
 
     await user.click(screen.getByRole('button', { name: /接入配置与自检/ }));
-    const dialog = screen.getByRole('dialog');
+    const dialog = screen.getByRole('region', { name: /客户端接入配置/ });
 
     await user.click(within(dialog).getByRole('button', { name: /立即探测 \/mcp/ }));
 
@@ -2675,6 +2668,7 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
       />,
     );
 
+    await user.click(screen.getByRole('tab', { name: /运行策略与 AI 指引/ }));
     // 1. Change ONLY maxResponseChars -> no catalog refresh hint
     await user.click(screen.getByRole('button', { name: '24k 宽松' }));
     await user.click(screen.getByRole('button', { name: /保存并生效/ }));
@@ -2700,28 +2694,9 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
     setNotice.mockClear();
     await user.click(screen.getByRole('tab', { name: /工具目录与说明/ }));
     await user.click(document.getElementById('mcp-tool-enable-list_services'));
-    await user.click(screen.getByRole('button', { name: /保存并生效/ }));
-    await waitFor(() => {
-      expect(setNotice).toHaveBeenLastCalledWith(
-        'MCP 运行策略与工具规则已保存并实时生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录',
-        'success',
-      );
-    });
-
-    // 4. Single-tool immediate save toggling switch -> shows switch notice + client refresh hint
-    setNotice.mockClear();
-    await user.click(screen.getByText('scan_sql_changes'));
-    const toolDialog = screen.getByRole('dialog');
-    await user.click(document.getElementById('mcp-modal-tool-enable'));
-    await user.click(
-      within(toolDialog).getByRole('button', { name: /应用并立即保存/ }),
-    );
-    await waitFor(() => {
-      expect(setNotice).toHaveBeenLastCalledWith(
-        '已保存 scan_sql_changes 开关与调用说明并立即生效；已连接的 AI 客户端请刷新工具列表或重连以同步最新目录',
-        'success',
-      );
-    });
+    expect(setNotice).toHaveBeenLastCalledWith(expect.stringContaining('请刷新客户端工具目录'),'success');
+    await user.click(document.getElementById('mcp-tool-enable-scan_sql_changes'));
+    expect(setNotice).toHaveBeenLastCalledWith(expect.stringContaining('scan_sql_changes 已禁用'),'success');
   });
 
   it('[P3.2] ResourceMonitorDrawer 按 Math.ceil(queueCapacity * 0.7) 精确区分红/琥珀色队列告警，且 pools 为空时不渲染线程池卡片', async () => {

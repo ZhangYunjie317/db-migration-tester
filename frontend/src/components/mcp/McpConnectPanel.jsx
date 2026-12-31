@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, Link2 } from 'lucide-react';
 import { copyTextSafe } from '../../utils/clipboard';
 import { cn } from '../../lib/utils';
-import ModalDialog from '../ModalDialog';
 import { Button, FormField, Input, NumberStepper, Segmented } from '../ui';
 import {
   PROBE_TIMEOUT_MS,
@@ -13,7 +12,7 @@ import {
   parseJsonResponseSafe,
 } from './mcpUtils';
 
-const McpConnectModal = React.memo(function McpConnectModal({
+const McpConnectPanel = React.memo(function McpConnectPanel({
   open,
   onClose,
   url,
@@ -671,18 +670,11 @@ const McpConnectModal = React.memo(function McpConnectModal({
     }
   };
 
+  if (!open) return null;
   return (
-    <ModalDialog
-      open={open}
-      onClose={handleClose}
-      title="客户端接入配置与连通性自检"
-      titleIcon={<Link2 className="h-4 w-4 text-[#0f766e]" />}
-      size="lg"
-      footer={
-        <>
-          <Button variant="outline" size="sm" onClick={handleClose}>
-            关闭
-          </Button>
+    <section aria-label="客户端接入配置与连通性自检" className="mcp-connect">
+      <div className="flex items-center gap-2 flex-wrap mb-3">
+        <Link2 size={16} /> <strong className="mr-auto">客户端接入配置与连通性自检</strong>
           <Button
             variant="primary"
             size="sm"
@@ -700,10 +692,10 @@ const McpConnectModal = React.memo(function McpConnectModal({
             )}
             <span>{copiedSnippet ? '已复制到剪贴板' : '复制当前配置'}</span>
           </Button>
-        </>
-      }
-    >
-      {open ? (
+          <Button variant="outline" size="sm" onClick={handleClose}>
+            关闭
+          </Button>
+      </div>
         <div className="space-y-4">
           {!enabled ? (
             <div className="rounded-[8px] border border-[#f5d08a] bg-[#fffbeb] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#92400e]">
@@ -948,9 +940,8 @@ const McpConnectModal = React.memo(function McpConnectModal({
             )}
           </div>
         </div>
-      ) : null}
-    </ModalDialog>
+    </section>
   );
 });
 
-export default McpConnectModal;
+export default McpConnectPanel;
