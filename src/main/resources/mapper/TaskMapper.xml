@@ -42,10 +42,17 @@
     <select id="findCasesByIds" resultType="com.dbmigration.tester.model.TestCaseEntity">
         SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
         FROM test_cases
-        WHERE id IN
-        <foreach collection="ids" item="item" open="(" separator="," close=")">
-            #{item}
-        </foreach>
+        <choose>
+            <when test="ids != null and ids.size() &gt; 0">
+                WHERE id IN
+                <foreach collection="ids" item="item" open="(" separator="," close=")">
+                    #{item}
+                </foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
     </select>
 
     <delete id="deleteTaskById">
@@ -55,10 +62,17 @@
 
     <delete id="deleteTasksByIds">
         DELETE FROM async_tasks
-        WHERE id IN
-        <foreach collection="ids" item="item" open="(" separator="," close=")">
-            #{item}
-        </foreach>
+        <choose>
+            <when test="ids != null and ids.size() &gt; 0">
+                WHERE id IN
+                <foreach collection="ids" item="item" open="(" separator="," close=")">
+                    #{item}
+                </foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
     </delete>
 
     <select id="findScanFilesByTaskId" resultType="com.dbmigration.tester.model.TaskScanFileEntity">
@@ -92,10 +106,17 @@
 
     <delete id="deleteScanFilesByTaskIds">
         DELETE FROM task_scan_files
-        WHERE task_id IN
-        <foreach collection="taskIds" item="item" open="(" separator="," close=")">
-            #{item}
-        </foreach>
+        <choose>
+            <when test="taskIds != null and taskIds.size() &gt; 0">
+                WHERE task_id IN
+                <foreach collection="taskIds" item="item" open="(" separator="," close=")">
+                    #{item}
+                </foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
     </delete>
 
 </mapper>

@@ -1,11 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { diffWordsWithSpace } from 'diff';
 import { api } from '../api/client';
+import { copyTextSafe } from '../utils/clipboard';
 import { parseExact, isPlainJsonObject } from '../utils/jsonExact';
 import { Button } from './ui';
 import { CompareTable } from './RunDetailModal';
 import Badge from './Badge';
 import './sqlWorkspace.css';
+
+export function SoftBreakText({ text }) {
+  if (typeof text !== 'string' || !text.includes('.')) return text ?? null;
+  const parts = text.split('.');
+  return parts.map((part, i) => (
+    <React.Fragment key={i}>
+      {part}
+      {i < parts.length - 1 ? <>.<wbr /></> : null}
+    </React.Fragment>
+  ));
+}
 
 export function usePreference(key, fallback) {
   const [value, set] = useState(() => {
@@ -127,12 +139,32 @@ export function Parameters({ value, update }) {
   </div>;
 }
 
-export function InlineRun({ summary, fresh, stale, location, review, open, busy, onLoaded }) {
+export function InlineRun({ summary, fresh, stale, location, review, open, busy, onLoaded, onNotice }) {
   const [record, setRecord] = useState(null);
   const [error, setError] = useState('');
   const [mode, setMode] = useState(1);
   const [cell, setCell] = useState(null);
+  const [copyState, setCopyState] = useState('');
+  const copyTimer = useRef(null);
   const id = summary?.id;
+  useEffect(() => () => {
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+  }, []);
+  useEffect(() => {
+    if (copyTimer.current) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+    }
+    setCopyState('');
+  }, [cell]);
+  async function handleCopyCell() {
+    if (!cell) return;
+    const ok = await copyTextSafe(cell.value);
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    setCopyState(ok ? 'copied' : 'failed');
+    onNotice?.(ok ? '已复制单元格值' : '复制失败，请手动选中复制', ok ? 'success' : 'warn');
+    copyTimer.current = window.setTimeout(() => setCopyState(''), 2000);
+  }
   useEffect(() => {
     let live = true;
     setError('');
@@ -168,8 +200,16 @@ export function InlineRun({ summary, fresh, stale, location, review, open, busy,
       </div>}
       <CompareTable oracle={run.oracle} gauss={run.gauss} aligned={run.alignment}
         onlyRows={mode !== 0} onlyFields={mode === 2} onInspectCell={setCell} />
-      {cell && <div className="sql-bar">{cell.side} · {cell.column}
-        <button onClick={() => setCell(null)}>关闭</button><pre className="w-full">{cell.value}</pre></div>}
+      {cell && <div className="sql-bar sql-cell-inspect">
+        <span>{cell.side} · {cell.column}</span>
+        {copyState === 'copied' && <span role="status" className="text-xs text-[#0f766e]">已复制到剪贴板</span>}
+        {copyState === 'failed' && <span role="status" className="text-xs text-[#b45309]">复制失败，请手动选中复制</span>}
+        <div className="sql-bar-actions ml-auto flex items-center gap-2 shrink-0">
+          <button type="button" onClick={handleCopyCell}>{copyState === 'copied' ? '已复制' : '复制'}</button>
+          <button type="button" onClick={() => setCell(null)}>关闭</button>
+        </div>
+        <pre className="w-full">{cell.value}</pre>
+      </div>}
     </>}
     {review && <div className="sql-bar justify-end">
       <Button size="sm" disabled={busy || stale || !run} onClick={() => review('确认不通过')}>确认不通过</Button>

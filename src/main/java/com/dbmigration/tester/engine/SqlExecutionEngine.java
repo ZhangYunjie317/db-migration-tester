@@ -896,6 +896,7 @@ public class SqlExecutionEngine {
     final JsonObject strictReq = req.deepCopy();
     strictReq.addProperty("commit", false);
     strictReq.addProperty("requireWhereClause", true);
+    strictReq.addProperty("allowFullTableDml", false);
     return runWithWriteLock(
         new Callable<JsonObject>() {
           @Override
@@ -1020,11 +1021,11 @@ public class SqlExecutionEngine {
     boolean write = !"SELECT".equals(k);
     boolean commit = b(req, "commit");
     require(!commit || !"MERGE".equals(k), "MERGE 仅支持回滚测试，请取消真实写入");
-    if (b(req, "requireWhereClause")) {
+    if (b(req, "requireWhereClause") && !b(req, "allowFullTableDml")) {
       if ("UPDATE".equals(k) || "DELETE".equals(k)) {
         require(
             SqlClassifier.hasWhereClause(old.sql) && SqlClassifier.hasWhereClause(ne.sql),
-            "安全拦截：UPDATE/DELETE 回滚测试必须包含明确 WHERE 条件，禁止无条件全表修改/锁表");
+            "安全拦截：UPDATE/DELETE 必须包含明确 WHERE 条件，禁止无条件全表修改/锁表（确需执行请显式传 allowFullTableDml=true）");
       } else if ("MERGE".equals(k)) {
         require(
             SqlClassifier.hasBoundedMergeFilter(old.sql)
@@ -1328,9 +1329,14 @@ public class SqlExecutionEngine {
     String typ = SqlClassifier.kind(oldBound.sql);
     JsonObject r;
     if (!"SELECT".equals(typ)) {
+      JsonObject runReq = c;
+      if (!b(c, "allowFullTableDml") && !c.has("requireWhereClause")) {
+        runReq = c.deepCopy();
+        runReq.addProperty("requireWhereClause", true);
+      }
       writeLock.lockInterruptibly();
       try {
-        r = doRun(c, oldBound, newBound);
+        r = doRun(runReq, oldBound, newBound);
       } finally {
         writeLock.unlock();
       }

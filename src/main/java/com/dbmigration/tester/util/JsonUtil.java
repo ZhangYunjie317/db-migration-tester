@@ -6,8 +6,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
+import com.google.gson.JsonSyntaxException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -97,7 +99,7 @@ public final class JsonUtil {
   }
 
   public static JsonObject parse(String x) {
-    JsonElement el = JsonParser.parseString(x);
+    JsonElement el = parseElement(x);
     if (el == null || !el.isJsonObject()) {
       throw new IllegalArgumentException("请求体必须是 JSON 对象");
     }
@@ -105,7 +107,14 @@ public final class JsonUtil {
   }
 
   public static JsonElement parseElement(String x) {
-    return JsonParser.parseString(x);
+    if (x == null) {
+      throw new JsonSyntaxException("请求体 JSON 格式无效");
+    }
+    try {
+      return JsonParser.parseString(x);
+    } catch (JsonParseException e) {
+      throw new JsonSyntaxException("请求体 JSON 格式无效", e);
+    }
   }
 
   public static String id() {

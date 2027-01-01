@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Button, Checkbox, CodeTextarea, Input, Select, TagInput } from './ui';
 import { HTTP_METHOD_OPTIONS } from './ApiEditorForm';
 import { address } from '../utils/apiDrafts';
-import { prettyJson } from '../utils/jsonExact';
+import { parseExact, prettyJson } from '../utils/jsonExact';
 import { normalizeStoredHeaders, parseHeadersSafely, validateApiCaseInput } from '../utils/uiHelpers';
 
 export function readApi(item) {
@@ -68,6 +68,28 @@ const pathsOf = text => text.split(/[,，;\r\n]+/).map(s=>s.trim()).filter(Boole
 const selectable = path => path && !/[,，;*\r\n]|\[\]/.test(path) && (!path.startsWith('$')||/^\$\[\d+\]/.test(path));
 const display = v => v===undefined?'—':typeof v==='string'?v:JSON.stringify(v);
 
+export function formatHttpBodyExact(body) {
+  if (typeof body !== 'string') return body;
+  const trimmed = body.trim();
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return parseExact(trimmed);
+    } catch {
+      return body;
+    }
+  }
+  return body;
+}
+
+function formatHttpSideForPreview(side) {
+  if (!side || typeof side !== 'object' || typeof side.body !== 'string') return side;
+  const parsed = formatHttpBodyExact(side.body);
+  return parsed === side.body ? side : { ...side, body: parsed };
+}
+
 function Result({run, ignored, add, onOpenRun, busy, outdated}) {
   const [picked,setPicked]=useState(new Set());
   const diffs=run.comparison?.fieldDiffs||[];
@@ -111,7 +133,7 @@ function Result({run, ignored, add, onOpenRun, busy, outdated}) {
       </div>
     </>}
     <details><summary>查看本次响应内容</summary>
-      <pre>{prettyJson({oracle:run.oracle,gauss:run.gauss})}</pre>
+      <pre>{prettyJson({oracle:formatHttpSideForPreview(run.oracle),gauss:formatHttpSideForPreview(run.gauss)})}</pre>
     </details>
   </div>;
 }

@@ -49,32 +49,70 @@ export default function Workspace({ pages, page, tabs, navigate, close, counts, 
   const [fold, setFold] = usePreference('dmt:nav-fold', '0');
   const [density, setDensity] = usePreference('dmt:density', 'auto');
   const [settings, setSettings] = useState(false);
+  const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
   const selected = useRef(null);
+  const tabsBarRef = useRef(null);
   const folded = fold === '1';
   const title = key => pages.find(([id]) => key === id)?.[1];
+
+  const syncTabsOverflow = React.useCallback(() => {
+    const bar = tabsBarRef.current;
+    if (!bar) return;
+    const left = bar.scrollLeft > 1;
+    const right = bar.scrollWidth - bar.clientWidth - bar.scrollLeft > 1;
+    setTabOverflow(prev => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('ws-sidebar-folded', folded);
+    return () => {
+      root.classList.remove('ws-sidebar-folded');
+    };
+  }, [folded]);
+
   useLayoutEffect(() => {
     const tab = selected.current;
-    if (!tab) return;
-    const bar = tab.parentElement;
-    if (tab.offsetLeft < bar.scrollLeft || tab.offsetLeft + tab.offsetWidth > bar.scrollLeft + bar.clientWidth) {
-      bar.scrollLeft = tab.offsetLeft;
+    if (tab) {
+      const bar = tab.parentElement;
+      if (tab.offsetLeft < bar.scrollLeft || tab.offsetLeft + tab.offsetWidth > bar.scrollLeft + bar.clientWidth) {
+        bar.scrollLeft = tab.offsetLeft;
+      }
     }
-  }, [page, tabs, folded]);
+    syncTabsOverflow();
+  }, [page, tabs, folded, syncTabsOverflow]);
+
+  useEffect(() => {
+    window.addEventListener('resize', syncTabsOverflow);
+    return () => window.removeEventListener('resize', syncTabsOverflow);
+  }, [syncTabsOverflow]);
+
+  const tabsClass = `ws-tabs${tabOverflow.left ? ' is-overflow-left' : ''}${tabOverflow.right ? ' is-overflow-right' : ''}`;
+
   return (
     <div className={folded ? 'workspace is-folded' : 'workspace'} data-density={density}>
       <aside className="ws-sidebar">
         <div className="ws-brand"><Layers size={32} /><span>迁移测试平台<small>DB Migration Tester</small></span></div>
         <nav id="nav" aria-label="业务模块">
-          {pages.map(([key, label, Icon]) => (
-            <React.Fragment key={key}>
-              {sections[key] && <div className="ws-group">{sections[key]}</div>}
-              <button className="ui-btn" aria-current={page === key ? 'page' : undefined}
-                title={label} aria-label={label} onClick={() => navigate(key)}>
-                <Icon size={17} /><span>{label}</span>
-                {counts[key] ? <small>{counts[key]}</small> : null}
-              </button>
-            </React.Fragment>
-          ))}
+          {pages.map(([key, label, Icon]) => {
+            const countVal = counts[key];
+            const isNumericCount = typeof countVal === 'number';
+            const badgeText = folded && isNumericCount && countVal > 99 ? '99+' : countVal;
+            return (
+              <React.Fragment key={key}>
+                {sections[key] && <div className="ws-group">{sections[key]}</div>}
+                <button className="ui-btn" aria-current={page === key ? 'page' : undefined}
+                  title={countVal ? `${label}（${countVal}）` : label} aria-label={label} onClick={() => navigate(key)}>
+                  <Icon size={17} /><span>{label}</span>
+                  {countVal ? (
+                    <small className={isNumericCount ? 'ws-nav-badge' : 'ws-nav-badge is-dot'}>
+                      {badgeText}
+                    </small>
+                  ) : null}
+                </button>
+              </React.Fragment>
+            );
+          })}
         </nav>
         <div className="sider-footer"><EngineStatusCard /></div>
       </aside>
@@ -82,7 +120,7 @@ export default function Workspace({ pages, page, tabs, navigate, close, counts, 
         <header className="ws-top">
           <button className="ui-btn" aria-label="切换侧栏" aria-expanded={!folded}
             onClick={() => setFold(folded ? '0' : '1')}><PanelLeft size={17} /></button>
-          <div className="ws-tabs" aria-label="已打开模块">
+          <div ref={tabsBarRef} className={tabsClass} aria-label="已打开模块" onScroll={syncTabsOverflow}>
             {tabs.map(key => (
               <div key={key} ref={page === key ? selected : null} className={page === key ? 'is-current' : ''}>
                 <button className="ui-btn" aria-pressed={page === key} onClick={() => navigate(key)}>{title(key)}</button>
@@ -99,7 +137,7 @@ export default function Workspace({ pages, page, tabs, navigate, close, counts, 
           <button id="refresh" className="ui-btn" disabled={refreshing} onClick={refresh} title="刷新数据" aria-label="刷新数据">
             <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} />
           </button>
-          <button className="ui-btn" aria-expanded={settings} aria-label="显示设置" onClick={() => setSettings(!settings)}>
+          <button className="ui-btn" title="显示设置" aria-expanded={settings} aria-label="显示设置" onClick={() => setSettings(!settings)}>
             <SlidersHorizontal size={16} /><span>显示设置</span>
           </button>
         </header>

@@ -373,6 +373,7 @@ public class ReportService {
                 + ".badge-pass{background:#e8f7f0;color:#0f7a53}"
                 + ".badge-review{background:#fff4e5;color:#b26a00}"
                 + ".badge-fail{background:#fdecec;color:#c62828}"
+                + ".badge-skip{background:#edf1f5;color:#52657a}"
                 + "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f7fa;padding:10px 12px;border-radius:6px;border:1px solid #e2ebf2}"
                 + "b{color:#126655}"
                 + "</style><h1>回归测试报告</h1>"

@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { copyTextSafe } from '../utils/clipboard';
-import { formatCell, formatCellOrNull, prettyJson } from '../utils/jsonExact';
+import { formatCell, formatCellOrNull, parseExact, prettyJson } from '../utils/jsonExact';
 import { buildClientAlignment, hasColumnMetaWarning } from '../utils/uiHelpers';
 import { cn } from '../lib/utils';
 import Badge from './Badge';
@@ -45,15 +45,16 @@ function getTypeBadgeClass(type) {
   return 'bg-[#eef4f7] text-[#3b556a]';
 }
 
-function tryPrettyValue(text) {
-  if (typeof text !== 'string') return String(text ?? '');
+export function tryPrettyValue(text) {
+  if (text === null || text === undefined) return '';
+  if (typeof text !== 'string') return String(text);
   const trimmed = text.trim();
   if (
     (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
     (trimmed.startsWith('[') && trimmed.endsWith(']'))
   ) {
     try {
-      return JSON.stringify(JSON.parse(trimmed), null, 2);
+      return prettyJson(parseExact(trimmed));
     } catch {
       return text;
     }
@@ -350,9 +351,13 @@ export function CompareTable({
                 const diff = missing || p.fields?.includes(i);
                 const colLabel = String(columns[i]?.name || '整行记录');
 
-                const renderCell = (data, sideName, style) => {
+                const renderDataCell = (data, sideName, style) => {
                   if (!data) {
-                    return <span className="text-[#94a3b8] italic">缺失</span>;
+                    return (
+                      <td className="font-mono text-xs">
+                        <span className="text-[#94a3b8] italic">缺失</span>
+                      </td>
+                    );
                   }
                   if (i < 0) {
                     const rowObj = {};
@@ -366,21 +371,29 @@ export function CompareTable({
                         : base;
                       rowObj[fieldKey] = formatCellOrNull(data[k]);
                     });
-                    const fullRowText = JSON.stringify(rowObj, null, 2);
+                    const fullRowText = prettyJson(rowObj);
+                    const openRowInspect = () =>
+                      onInspectCell?.({
+                        column: `${key || `#${start + index + 1}`} · 整行`,
+                        side: sideName,
+                        value: fullRowText,
+                      });
                     return (
-                      <button
-                        type="button"
-                        className="ui-btn text-xs font-mono text-[#006e68] hover:underline bg-transparent border-0 p-0 cursor-pointer"
-                        onClick={() =>
-                          onInspectCell?.({
-                            column: `${key || `#${start + index + 1}`} · 整行`,
-                            side: sideName,
-                            value: fullRowText,
-                          })
-                        }
+                      <td
+                        role="button"
+                        tabIndex={0}
+                        title={`查看整行（${columns.length} 列）`}
+                        className="font-mono text-xs text-[#006e68] cursor-pointer hover:underline"
+                        onClick={openRowInspect}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            openRowInspect();
+                          }
+                        }}
                       >
                         [点击查看整行 {columns.length} 列]
-                      </button>
+                      </td>
                     );
                   }
                   const text = formatCellOrNull(data[i]);
@@ -391,11 +404,11 @@ export function CompareTable({
                       value: text,
                     });
                   return (
-                    <span
+                    <td
                       role="button"
                       tabIndex={0}
                       title={`${text}（点击查看完整值）`}
-                      className="cursor-pointer hover:underline"
+                      className="font-mono text-xs cursor-pointer hover:underline"
                       onClick={openInspect}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
@@ -405,7 +418,7 @@ export function CompareTable({
                       }}
                     >
                       {diff ? <mark className={style}>{text}</mark> : text}
-                    </span>
+                    </td>
                   );
                 };
 
@@ -437,12 +450,8 @@ export function CompareTable({
                     <td className="font-mono text-xs text-[#3b556a]">
                       {colLabel}
                     </td>
-                    <td className="font-mono text-xs">
-                      {renderCell(left, 'Oracle', 'minus')}
-                    </td>
-                    <td className="font-mono text-xs">
-                      {renderCell(right, 'GaussDB', 'plus')}
-                    </td>
+                    {renderDataCell(left, 'Oracle', 'minus')}
+                    {renderDataCell(right, 'GaussDB', 'plus')}
                     <td>{statusPill}</td>
                   </tr>
                 );
@@ -708,8 +717,8 @@ function HttpRunSection({ run }) {
       {hasBody ? (
         <Collapsible title="响应正文对比" defaultOpen className="mt-3">
           <DiffBox
-            left={oracle.body || ''}
-            right={gauss.body || ''}
+            left={tryPrettyValue(oracle.body ?? '')}
+            right={tryPrettyValue(gauss.body ?? '')}
             leftTitle="Oracle 响应正文"
             rightTitle="GaussDB 响应正文"
           />
@@ -1170,7 +1179,9 @@ export default function RunDetailModal({
       ) : null}
 
       {run.mode && run.type !== 'SELECT' ? (
-        <p className="text-xs text-[#4b6478] m-0">{run.mode}</p>
+        <div className="flex items-center gap-2">
+          <Badge text={run.mode} />
+        </div>
       ) : null}
 
       {run.type === 'HTTP' ? <HttpRunSection run={run} /> : null}

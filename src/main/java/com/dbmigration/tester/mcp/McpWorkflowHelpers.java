@@ -18,12 +18,15 @@ import com.dbmigration.tester.util.JsonUtil;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLWarning;
 import java.sql.Statement;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.ArrayList;
@@ -1716,12 +1719,24 @@ public final class McpWorkflowHelpers {
               (md != null && md.getURL() != null) ? md.getURL().toLowerCase(Locale.ROOT) : "";
 
           boolean isOracle = prod.contains("oracle") || url.startsWith("jdbc:oracle:");
+          boolean isDm =
+              !isOracle
+                  && (prod.contains("dm dbms")
+                      || prod.contains("dameng")
+                      || "dm".equals(prod)
+                      || url.startsWith("jdbc:dm:"));
           boolean isPgGauss =
-              prod.contains("gauss")
-                  || prod.contains("postgre")
-                  || url.startsWith("jdbc:opengauss:")
-                  || url.startsWith("jdbc:postgresql:");
-          boolean isH2 = prod.equals("h2") || url.startsWith("jdbc:h2:");
+              !isOracle
+                  && !isDm
+                  && (prod.contains("gauss")
+                      || prod.contains("postgre")
+                      || url.startsWith("jdbc:opengauss:")
+                      || url.startsWith("jdbc:postgresql:"));
+          boolean isH2 =
+              !isOracle
+                  && !isDm
+                  && !isPgGauss
+                  && (prod.equals("h2") || url.startsWith("jdbc:h2:"));
 
           String oracleStmtId = null;
           String oracleExplainBody = null;
@@ -1735,6 +1750,14 @@ public final class McpWorkflowHelpers {
                     + oracleStmtId
                     + "' INTO SYS.PLAN_TABLE$ FOR "
                     + oracleExplainBody;
+          } else if (isDm) {
+            String dmExplainBody = bindLiteralsForDmExplain(cleanSql, bound);
+            if (dmExplainBody == null) {
+              return new ExplainOutcome(
+                  null,
+                  "DM8 EXPLAIN 暂不支持当前复杂绑定参数类型（如超长二进制或自定义对象），请改用无参或标量参数 SQL");
+            }
+            explainSql = "EXPLAIN " + dmExplainBody;
           } else if (isPgGauss) {
             explainSql = "EXPLAIN (COSTS true) " + cleanSql;
           } else {
@@ -1749,7 +1772,7 @@ public final class McpWorkflowHelpers {
           boolean autoCommitChanged = false;
 
           try {
-            if (isOracle || isPgGauss) {
+            if (isOracle || isPgGauss || isDm) {
               try {
                 prevAutoCommit = con.getAutoCommit();
               } catch (Throwable ignored) {
@@ -1819,6 +1842,10 @@ public final class McpWorkflowHelpers {
                   && planLines.get(0).getAsString().startsWith("Error: cannot fetch plan")) {
                 return new ExplainOutcome(null, planLines.get(0).getAsString());
               }
+            } else if (isDm) {
+              // DM8 JDBC PreparedStatement rejects EXPLAIN with "执行未准备SQL语句" or "序列号无效".
+              // Execute via plain Statement.executeQuery with safely inlined literal parameters.
+              executeDmExplainStatement(con, explainSql, guard, planLines, truncatedFlag);
             } else {
               try {
                 executeStandardExplainQuery(
@@ -1871,7 +1898,10 @@ public final class McpWorkflowHelpers {
           }
 
           long ms = (System.nanoTime() - start) / 1000000L;
-          String dialect = isOracle ? "oracle" : isPgGauss ? "gaussdb" : isH2 ? "h2" : "other";
+          String dialect =
+              isOracle
+                  ? "oracle"
+                  : isDm ? "dm" : isPgGauss ? "gaussdb" : isH2 ? "h2" : "other";
           JsonObject payload =
               jo(
                   "sourceId", sourceId,
@@ -1949,6 +1979,244 @@ public final class McpWorkflowHelpers {
     } finally {
       guard.clearStatement(null);
     }
+  }
+
+  private static void executeDmExplainStatement(
+      Connection con,
+      String explainSql,
+      JdbcExecutionGuard guard,
+      JsonArray planLines,
+      boolean[] truncatedFlag)
+      throws Exception {
+    try (Statement st = con.createStatement()) {
+      st.setQueryTimeout(EXPLAIN_QUERY_TIMEOUT_SEC);
+      guard.bindStatement(st);
+      if (guard.isCancelled() || Thread.currentThread().isInterrupted()) {
+        throw new InterruptedException("EXPLAIN 执行被中断");
+      }
+      try (ResultSet rs = st.executeQuery(explainSql)) {
+        if (rs != null) {
+          collectPlanLines(rs, planLines, truncatedFlag);
+        }
+      }
+      if (planLines.size() == 0) {
+        try {
+          while (!truncatedFlag[0] && st.getMoreResults()) {
+            try (ResultSet extraRs = st.getResultSet()) {
+              if (extraRs != null) {
+                collectPlanLines(extraRs, planLines, truncatedFlag);
+              }
+            }
+          }
+        } catch (Throwable ignored) {
+        }
+      }
+      if (planLines.size() == 0) {
+        try {
+          collectWarningLines(st.getWarnings(), planLines, truncatedFlag);
+          if (planLines.size() == 0) {
+            collectWarningLines(con.getWarnings(), planLines, truncatedFlag);
+          }
+        } catch (Throwable ignored) {
+        }
+      }
+    } finally {
+      guard.clearStatement(null);
+    }
+  }
+
+  private static void collectWarningLines(
+      SQLWarning warning, JsonArray planLines, boolean[] truncatedFlag) {
+    SQLWarning cur = warning;
+    int guardCount = 0;
+    while (cur != null && guardCount < 64 && !truncatedFlag[0]) {
+      guardCount++;
+      String msg = cur.getMessage();
+      if (msg != null && !msg.trim().isEmpty()) {
+        String[] splitLines = normalizeLineEndings(msg).split("\n", -1);
+        for (int i = 0; i < splitLines.length; i++) {
+          if (planLines.size() >= MAX_EXPLAIN_LINES) {
+            truncatedFlag[0] = true;
+            return;
+          }
+          planLines.add(truncateLine(splitLines[i], MAX_EXPLAIN_LINE_CHARS));
+        }
+      }
+      cur = cur.getNextWarning();
+    }
+  }
+
+  /**
+   * 将达梦 DM8 EXPLAIN 主体中位于非注释、非字面量、非双引号标识符位置的 `?` 安全替换为字面量，
+   * 规避 DM8 JDBC 对带参/无参 PreparedStatement EXPLAIN 报「序列号无效」/「执行未准备SQL语句」。
+   * 若存在无法安全字面量化的复杂参数（如含空字节字符串、超长二进制、非有限浮点或自定义对象），返回 {@code null}。
+   */
+  static String bindLiteralsForDmExplain(String sql, BoundSqlResult bound) {
+    if (sql == null || sql.indexOf('?') < 0) {
+      return sql == null ? "" : sql;
+    }
+    int len = sql.length();
+    StringBuilder out = new StringBuilder(len + 32);
+    int paramIdx = 0;
+    int i = 0;
+    while (i < len) {
+      char c = sql.charAt(i);
+      if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+        int start = i;
+        i += 2;
+        while (i < len && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') {
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+        int start = i;
+        i += 2;
+        while (i < len) {
+          if (sql.charAt(i) == '*' && i + 1 < len && sql.charAt(i + 1) == '/') {
+            i += 2;
+            break;
+          }
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if (c == '\'' || c == '"') {
+        char quote = c;
+        int start = i;
+        i++;
+        while (i < len) {
+          if (sql.charAt(i) == quote) {
+            if (i + 1 < len && sql.charAt(i + 1) == quote) {
+              i += 2;
+              continue;
+            }
+            i++;
+            break;
+          }
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if ((c == 'q' || c == 'Q')
+          && i + 2 < len
+          && sql.charAt(i + 1) == '\''
+          && (i == 0
+              || !(Character.isLetterOrDigit(sql.charAt(i - 1))
+                  || sql.charAt(i - 1) == '_'
+                  || sql.charAt(i - 1) == '$')
+              || ((sql.charAt(i - 1) == 'n' || sql.charAt(i - 1) == 'N')
+                  && (i == 1
+                      || !(Character.isLetterOrDigit(sql.charAt(i - 2))
+                          || sql.charAt(i - 2) == '_'
+                          || sql.charAt(i - 2) == '$'))))) {
+        int start = i;
+        char open = sql.charAt(i + 2);
+        char close =
+            open == '['
+                ? ']'
+                : open == '{' ? '}' : open == '(' ? ')' : open == '<' ? '>' : open;
+        i += 3;
+        while (i < len) {
+          if (sql.charAt(i) == close && i + 1 < len && sql.charAt(i + 1) == '\'') {
+            i += 2;
+            break;
+          }
+          i++;
+        }
+        out.append(sql, start, i);
+      } else if (c == '?') {
+        Object val =
+            (bound != null && bound.values != null && paramIdx < bound.values.size())
+                ? bound.values.get(paramIdx)
+                : null;
+        int jdbcType =
+            (bound != null && bound.types != null && paramIdx < bound.types.size())
+                ? bound.types.get(paramIdx).intValue()
+                : Types.NULL;
+        String literal = formatDmExplainLiteral(val, jdbcType);
+        if (literal == null) {
+          return null;
+        }
+        out.append(literal);
+        paramIdx++;
+        i++;
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    return out.toString();
+  }
+
+  private static String formatDmExplainLiteral(Object v, int jdbcType) {
+    if (v == null) {
+      return "NULL";
+    }
+    if (v instanceof Boolean) {
+      return ((Boolean) v).booleanValue() ? "TRUE" : "FALSE";
+    }
+    if (v instanceof BigDecimal) {
+      return ((BigDecimal) v).toPlainString();
+    }
+    if (v instanceof Double) {
+      double d = ((Double) v).doubleValue();
+      if (Double.isNaN(d) || Double.isInfinite(d)) {
+        return null;
+      }
+      return BigDecimal.valueOf(d).toPlainString();
+    }
+    if (v instanceof Float) {
+      float f = ((Float) v).floatValue();
+      if (Float.isNaN(f) || Float.isInfinite(f)) {
+        return null;
+      }
+      return Float.toString(f);
+    }
+    if (v instanceof Number) {
+      return v.toString();
+    }
+    if (v instanceof Timestamp) {
+      return "TIMESTAMP '" + v.toString().replace("'", "''") + "'";
+    }
+    if (v instanceof Date) {
+      return "DATE '" + v.toString().replace("'", "''") + "'";
+    }
+    if (v instanceof Time) {
+      return "TIME '" + v.toString().replace("'", "''") + "'";
+    }
+    if (v instanceof java.util.Date) {
+      return "TIMESTAMP '" + new Timestamp(((java.util.Date) v).getTime()).toString() + "'";
+    }
+    if (v instanceof byte[]) {
+      byte[] bytes = (byte[]) v;
+      if (bytes.length > 256) {
+        return null;
+      }
+      StringBuilder hex = new StringBuilder(bytes.length * 2 + 12);
+      hex.append("HEXTORAW('");
+      final char[] digits = "0123456789ABCDEF".toCharArray();
+      for (int idx = 0; idx < bytes.length; idx++) {
+        int b = bytes[idx] & 0xFF;
+        hex.append(digits[b >>> 4]).append(digits[b & 0x0F]);
+      }
+      hex.append("')");
+      return hex.toString();
+    }
+    if (v instanceof String) {
+      String text = (String) v;
+      if (text.indexOf('\0') >= 0 || text.length() > 4000) {
+        return null;
+      }
+      if (jdbcType == Types.DATE || jdbcType == Types.TIMESTAMP) {
+        Object temporal = parseIsoTemporal(text, jdbcType);
+        if (temporal instanceof Date) {
+          return "DATE '" + temporal.toString() + "'";
+        }
+        if (temporal instanceof Timestamp) {
+          return "TIMESTAMP '" + temporal.toString() + "'";
+        }
+      }
+      return "'" + text.replace("'", "''") + "'";
+    }
+    return null;
   }
 
   private static boolean isOraclePlanTableAccessError(Throwable t) {

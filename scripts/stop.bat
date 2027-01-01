@@ -15,6 +15,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  for ($i = 0; $i -lt 16; $i++) { if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { return }; Start-Sleep -Milliseconds 250 }; " ^
   "  Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue " ^
   "}; " ^
+  "function Get-ProcPort([string]$cmdLine) { " ^
+  "  if ($cmdLine -match '(?:^|\s|\x22|'')(?:--port=|--server\.port=|-Dserver\.port=)(\d+)(?=\s|$|\x22|'')') { return [int]$Matches[1] }; " ^
+  "  return 8080 " ^
+  "}; " ^
   "$allJarProcs = @(Get-CimInstance Win32_Process -Filter \"Name='java.exe' OR Name='javaw.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'db-migration-tester(?:-[^\s\x22''/\\]+)?\.jar' }); " ^
   "$listenPids = @(); " ^
   "try { $listenPids = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) } catch {}; " ^
@@ -32,15 +36,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  if ($rawPid -and ($rawPid.Trim() -match '^\d+$')) { " ^
   "    $filePid = [int]$rawPid.Trim(); " ^
   "    $match = $allJarProcs | Where-Object { [int]$_.ProcessId -eq $filePid } | Select-Object -First 1; " ^
-  "    if ($match) { " ^
-  "      $otherPort = ($match.CommandLine -match '(?:--port=|--server\.port=)(\d+)') -and ([int]$Matches[1] -ne $port); " ^
-  "      if (-not $otherPort) { Stop-ProcGracefully $filePid; $stoppedIds += $filePid } " ^
+  "    if ($match -and ((Get-ProcPort $match.CommandLine) -eq $port)) { " ^
+  "      Stop-ProcGracefully $filePid; $stoppedIds += $filePid " ^
   "    } " ^
   "  } " ^
   "}; " ^
   "if ($stoppedIds.Count -eq 0) { " ^
-  "  $portArgRe = '(?:--port=|--server\.port=)' + $port + '(?:\s|$|\x22|'')'; " ^
-  "  $cmdTargets = @($allJarProcs | Where-Object { $_.CommandLine -match $portArgRe }); " ^
+  "  $cmdTargets = @($allJarProcs | Where-Object { (Get-ProcPort $_.CommandLine) -eq $port }); " ^
   "  foreach ($p in $cmdTargets) { Stop-ProcGracefully ([int]$p.ProcessId); $stoppedIds += [int]$p.ProcessId } " ^
   "}; " ^
   "if (Test-Path -LiteralPath $pidFile) { " ^

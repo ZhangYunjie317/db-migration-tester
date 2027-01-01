@@ -3,7 +3,7 @@ import { Button, Checkbox, CodeTextarea } from '../components/ui';
 import ModalDialog from '../components/ModalDialog';
 import { SqlSplit, usePreference } from '../components/SqlWorkspace';
 import { prettyJson } from '../utils/jsonExact';
-import { validate, fromParams, parseDraft, scopesFor, resolve, impact } from '../utils/presetModel';
+import { validate, fromParams, parseDraft, scopesFor, resolve, impact, paramsEqual } from '../utils/presetModel';
 import '../styles/presets.css';
 
 const show = v => typeof v === 'string' ? v : JSON.stringify(v);
@@ -13,6 +13,18 @@ const toggle = (set,key,yes) => {
   if (yes) next.add(key); else next.delete(key);
   return next;
 };
+const BADGE_BY_KIND = {
+  repo: { label: '仓库', tone: 'repo' },
+  service: { label: '服务', tone: 'service' },
+  mapper: { label: 'Mapper', tone: 'mapper' },
+};
+function softBreakScope(text) {
+  if (typeof text !== 'string' || !/[.:]/.test(text)) return text;
+  const parts = text.split(/([.:])/);
+  return parts.map((part, i) => (part === '.' || part === ':'
+    ? <React.Fragment key={i}>{part}<wbr /></React.Fragment>
+    : <React.Fragment key={i}>{part}</React.Fragment>));
+}
 const tab = (label,active,click) => <button className="ui-btn pr-tab" aria-pressed={active} onClick={click}>{label}</button>;
 
 export default function PresetsPage({repos=[], presets=[], busyKey, runAction, setNotice, onSave, onDelete,
@@ -52,8 +64,53 @@ export default function PresetsPage({repos=[], presets=[], busyKey, runAction, s
   const busy = !!busyKey || saving;
   const projects = [...scopes].filter(([id])=>id.startsWith('project:'));
   const services = [...scopes].filter(([id])=>id.startsWith('repo:'));
+  const standaloneRepos = services.filter(([,s])=>!s.project);
+  const customEntries = useMemo(() => {
+    const raw = [...scopes].filter(([id,s])=>
+      id!=='global' && !id.startsWith('project:') && !id.startsWith('record:') && !id.startsWith('repo:') && !s.project);
+    const serviceScopes = raw.filter(([,s])=>s.kind==='service');
+    const mapperScopes = raw.filter(([,s])=>s.kind==='mapper');
+    const others = raw.filter(([,s])=>s.kind!=='service' && s.kind!=='mapper');
+    const usedMappers = new Set();
+    const ordered = [];
+    for (const entry of serviceScopes) {
+      ordered.push(entry);
+      for (const m of mapperScopes) {
+        if (m[1].service === entry[0]) {
+          ordered.push(m);
+          usedMappers.add(m[0]);
+        }
+      }
+    }
+    for (const m of mapperScopes) {
+      if (!usedMappers.has(m[0])) ordered.push(m);
+    }
+    return [...ordered, ...others];
+  }, [scopes]);
+  const repoNameSet = useMemo(() => new Set(services.map(([,s])=>s.name)), [services]);
+  const serviceScopeNameSet = useMemo(() => new Set(customEntries.filter(([,s])=>s.kind==='service').map(([,s])=>s.name)), [customEntries]);
+  const sourceLabel = id => {
+    const info = scopes.get(id);
+    if (!info) return id;
+    if (info.kind === 'repo' && serviceScopeNameSet.has(info.name)) return '仓库 · ' + info.name;
+    if (info.kind === 'service' && repoNameSet.has(info.name)) return '服务 · ' + info.name;
+    return info.name;
+  };
   const preview = !wide ? [] : [...scopes].flatMap(([id])=>state(id).rows
     .filter(r=>matches(r.key,query)).map(r=>({...r,id})));
+
+  function matchesBaseline(targetId, nextDraft) {
+    if (!nextDraft || nextDraft.invalid) return false;
+    const res = validate(nextDraft.rows);
+    if (res.invalid) return false;
+    const baseline = lookup(targetId);
+    if (!paramsEqual(res.params, baseline)) return false;
+    if (typeof nextDraft.text === 'string') {
+      return nextDraft.text.trim() === prettyJson(baseline).trim();
+    }
+    if (nextDraft.rows.some(r => r.type === '日期')) return false;
+    return true;
+  }
 
   function reset() {
     setSelected(new Set()); setDetail(null); setFlash(null);
@@ -64,7 +121,22 @@ export default function PresetsPage({repos=[], presets=[], busyKey, runAction, s
     if (key!=null) setMode(0);
   }
   function edit(next) {
-    setDrafts(prev=>new Map(prev).set(scope,next));
+    setDrafts(prev => {
+      const map = new Map(prev);
+      if (matchesBaseline(scope, next)) map.delete(scope);
+      else map.set(scope, next);
+      return map;
+    });
+  }
+  function discardCurrent() {
+    setDrafts(prev => {
+      const map = new Map(prev);
+      map.delete(scope);
+      return map;
+    });
+    setDialog(null);
+    reset();
+    setNotice?.('已放弃当前范围的未保存修改', 'info');
   }
   function patch(i,values) {
     edit({rows:rows.map((r,j)=>j===i?{...r,...values}:r)});
@@ -142,30 +214,44 @@ export default function PresetsPage({repos=[], presets=[], busyKey, runAction, s
       const list=[...(next.get(id)||state(id)).rows];
       const i=list.findIndex(r=>r.key===row.key);
       if(i<0)list.push({...row});else list[i]={...row};
-      next.set(id,{rows:list});
+      const nextDraft = {rows:list};
+      if (matchesBaseline(id, nextDraft)) next.delete(id);
+      else next.set(id, nextDraft);
     }
     setDrafts(next); setDialog(null); reset();
     setNotice?.('已复制 '+enabled.length+' 项至目标草稿','success');
   }
-  function scopeButton(id, label=name(id)) {
+  function scopeButton(id, label=name(id), opts={}) {
     if(only && !saved.has(id) && !drafts.has(id))return null;
     const count=state(id).rows.length;
+    const info=scopes.get(id);
+    const badge=BADGE_BY_KIND[info?.kind] || null;
+    const cls = 'ui-btn pr-scope' + (opts.child ? ' pr-scope-child' : '');
     return <React.Fragment key={id}>
-    {scopes.get(id).chain.filter(k=>k.startsWith('record:')&&saved.get(k)?.scope===id).map(k=>scopeButton(k))}
-    <button className="ui-btn pr-scope" aria-pressed={id===scope} onClick={()=>visit(id)}>
-      <span>{label} {drafts.has(id)&&<i aria-label="有草稿">●</i>}</span><small>{count?count+' 项':'未配置'}</small>
+    {info.chain.filter(k=>k.startsWith('record:')&&saved.get(k)?.scope===id).map(k=>scopeButton(k, undefined, opts))}
+    <button className={cls} aria-pressed={id===scope} title={badge ? `${badge.label}：${label}` : label} onClick={()=>visit(id)}>
+      <span className="pr-scope-main">
+        {badge && <><span className={'pr-badge pr-badge-' + badge.tone}>{badge.label}</span>{' '}</>}
+        <span className="pr-scope-label">{softBreakScope(label)}{' '}{drafts.has(id)&&<i aria-label="有草稿">●</i>}</span>
+      </span>
+      <small>{count?count+' 项':'未配置'}</small>
     </button></React.Fragment>;
   }
   const visible = id=>matches(name(id),search);
+  const visibleCustom = customEntries.filter(([id])=>visible(id)&&(!only||saved.has(id)||drafts.has(id)));
+  const visibleCustomIds = new Set(visibleCustom.map(([id])=>id));
+  const visibleStandaloneRepos = standaloneRepos.filter(([id])=>visible(id)&&(!only||saved.has(id)||drafts.has(id)));
   const source = (key,id) => <button className="ui-btn pr-link" onClick={()=>setDetail(detail===key?null:key)}>
-    {id===scope?'本级':name(id)} {detail===key?'▴':'▾'}</button>;
+    {id===scope?'本级':sourceLabel(id)} {detail===key?'▴':'▾'}</button>;
   function history(key) {
     const info=effective.get(key);
     if(detail!==key||!info)return null;
-    return <div className="pr-info">{info.history.map(a=><div key={a.scope}>{name(a.scope)}　{show(a.value)}</div>)}
+    return <div className="pr-info">{info.history.map(a=><div key={a.scope}>{sourceLabel(a.scope)}　{show(a.value)}</div>)}
       <b>预设生效值　{show(info.value)}</b></div>;
   }
-  const dialogTitles={del:'确认删除 '+picked.length+' 个本级参数？',copy:'复制到微服务草稿',save:'核对配置变更'};
+  const hasScopeDraft = saved.has(scope) && [...drafts.keys()].some(k=>saved.get(k)?.scope===saved.get(scope).scope);
+  const currentBadge = BADGE_BY_KIND[scopes.get(scope)?.kind] || null;
+  const dialogTitles={del:'确认删除 '+picked.length+' 个本级参数？',copy:'复制到微服务草稿',save:'核对配置变更',discard:'确认放弃未保存的修改？'};
   return <div className="pr-page" ref={host}>
     <div className="pr-bar pr-top">
       <b>常用参数</b><small>人工填写 ＞ 微服务 ＞ 项目 ＞ 全局　·　仅限测试数据，请勿填写密码或令牌</small>
@@ -182,20 +268,48 @@ export default function PresetsPage({repos=[], presets=[], busyKey, runAction, s
           const closed=fold.includes(id)&&!search;
           return <div key={id}>
             <button className="ui-btn pr-project" aria-expanded={!closed} onClick={()=>setFold(closed?fold.filter(k=>k!==id):[...fold,id])}>{closed?'▸':'▾'}　{p.name}</button>
-            {!closed&&<>{scopeButton(id,'项目默认')}{children.map(([k])=>scopeButton(k))}</>}
+            {!closed&&<>{scopeButton(id,'项目默认',{child:true})}{children.map(([k])=>scopeButton(k,undefined,{child:true}))}</>}
           </div>;
         })}
-        {[...scopes].filter(([id,s])=>id!=='global'&&!id.startsWith('project:')&&!id.startsWith('record:')&&!s.project&&visible(id)).map(([id])=>scopeButton(id))}
+        {visibleStandaloneRepos.map(([id])=>scopeButton(id))}
+        {visibleCustom.length > 0 && (
+          <div className="pr-section-group">
+            <div className="pr-section-title">服务 / Mapper 级预设</div>
+            {visibleCustom.map(([id, s]) =>
+              scopeButton(id, undefined, { child: s.kind === 'mapper' && visibleCustomIds.has(s.service) }),
+            )}
+          </div>
+        )}
       </div>
       <section className="pr-box">
-        <div className="pr-bar">
-          <b>{name(scope)}</b>{drafts.has(scope)&&<small>● 未保存</small>}
-          {tab('表格',!json,()=>{if(!current.invalid)setMode(0)})}
-          {tab('JSON',!!json,()=>{if(!check.invalid){setMode(1);setWide(false);reset()}})}
-          <span className="ml-auto"/>
-          {saved.has(scope)&&<Button size="xs" variant="danger-outline" disabled={busy||[...drafts.keys()].some(k=>saved.get(k)?.scope===saved.get(scope).scope)}
-            onClick={()=>onDelete('presets',saved.get(scope).id,{title:'确认删除这条配置及其全部参数？',targetText:name(scope),successMessage:'参数配置已删除'})}>删除整条配置</Button>}
-          <Button size="sm" variant="primary" disabled={busy||invalid} onClick={()=>save([scope])}>保存配置</Button>
+        <div className="pr-bar pr-editor-head">
+          <div className="pr-editor-title">
+            {currentBadge && <span className={'pr-badge pr-badge-' + currentBadge.tone}>{currentBadge.label}</span>}
+            <b title={name(scope)}>{softBreakScope(name(scope))}</b>
+            {drafts.has(scope)&&<small>● 未保存</small>}
+          </div>
+          <div className="pr-editor-tabs">
+            {tab('表格',!json,()=>{
+              if(!current.invalid) {
+                setMode(0);
+                if (drafts.has(scope) && !check.invalid && paramsEqual(check.params, lookup(scope))) {
+                  setDrafts(prev => { const next = new Map(prev); next.delete(scope); return next; });
+                }
+              }
+            })}
+            {tab('JSON',!!json,()=>{if(!check.invalid){setMode(1);setWide(false);reset()}})}
+          </div>
+          <div className="pr-editor-actions ml-auto flex items-center gap-2 shrink-0">
+            {drafts.has(scope) && (
+              <Button size="xs" variant="outline" disabled={busy} onClick={()=>setDialog({kind:'discard'})}>
+                放弃修改
+              </Button>
+            )}
+            {saved.has(scope)&&<Button size="xs" variant="danger-outline" disabled={busy||hasScopeDraft}
+              title={hasScopeDraft ? '当前范围存在未保存修改，请先保存或放弃修改后再删除' : '删除当前已保存的整条参数配置'}
+              onClick={()=>onDelete('presets',saved.get(scope).id,{title:'确认删除这条配置及其全部参数？',targetText:name(scope),successMessage:'参数配置已删除'})}>删除整条配置</Button>}
+            <Button size="sm" variant="primary" disabled={busy||invalid} onClick={()=>save([scope])}>保存配置</Button>
+          </div>
         </div>
         <fieldset disabled={busy} className="min-w-0">
         {json?<div className="p-3">
@@ -262,13 +376,14 @@ export default function PresetsPage({repos=[], presets=[], busyKey, runAction, s
     </SqlSplit>
     {dialog&&<ModalDialog open title={dialogTitles[dialog.kind]} size="md" fullscreenable={false} onClose={()=>setDialog(null)}
       footer={<div className="pr-bar justify-end">
-        <Button onClick={()=>setDialog(null)}>取消</Button>
-        <Button variant={dialog.kind==='del'?'danger':'primary'} disabled={dialog.kind==='copy'&&!enabled.length}
-          onClick={()=>dialog.kind==='del'?remove(picked):dialog.kind==='copy'?copy():persist(dialog.plans)}>
-          {dialog.kind==='del'?'确认删除':dialog.kind==='copy'?'加入草稿':'确认保存'}
+        <Button onClick={()=>setDialog(null)}>{dialog.kind==='discard'?'继续编辑':'取消'}</Button>
+        <Button variant={dialog.kind==='del'||dialog.kind==='discard'?'danger':'primary'} disabled={dialog.kind==='copy'&&!enabled.length}
+          onClick={()=>dialog.kind==='del'?remove(picked):dialog.kind==='copy'?copy():dialog.kind==='discard'?discardCurrent():persist(dialog.plans)}>
+          {dialog.kind==='del'?'确认删除':dialog.kind==='copy'?'加入草稿':dialog.kind==='discard'?'放弃修改':'确认保存'}
         </Button>
       </div>}>
       <div className="pr-page">
+        {dialog.kind==='discard'&&<p>当前范围（{name(scope)}）的本地未保存修改将被还原为已保存配置。</p>}
         {dialog.kind==='del'&&<>
           <p>{name(scope)} · 以下参数将从本级草稿中删除，保存后生效。</p>
           {picked.map(i=>{

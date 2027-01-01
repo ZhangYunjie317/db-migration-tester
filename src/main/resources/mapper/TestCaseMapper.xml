@@ -25,34 +25,19 @@
     <sql id="caseFilterWhere">
         <where>
             <if test="service != null and service != ''">
-                AND <choose>
-                    <when test="service.indexOf(&quot;%&quot;) &lt; 0 and service.indexOf(&quot;_&quot;) &lt; 0 and service.indexOf(&quot;\\&quot;) &lt; 0">
-                        LOCATE(LOWER(#{service}), LOWER(COALESCE(service, ''))) &gt; 0
-                    </when>
-                    <otherwise>LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')</otherwise>
-                </choose>
+                AND LOCATE(LOWER(#{service}), LOWER(COALESCE(service, ''))) &gt; 0
             </if>
             <if test="status != null and status != ''">
-                AND LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{status}), '%')
+                AND LOCATE(LOWER(#{status}), LOWER(COALESCE(status, ''))) &gt; 0
             </if>
             <if test="pending != null">
                 AND pending = #{pending}
             </if>
             <if test="keyword != null and keyword != ''">
                 <bind name="escapedKw" value="keyword.replace(&quot;&amp;&quot;, &quot;\\u0026&quot;).replace(&quot;&lt;&quot;, &quot;\\u003c&quot;).replace(&quot;&gt;&quot;, &quot;\\u003e&quot;).replace(&quot;=&quot;, &quot;\\u003d&quot;).replace(&quot;'&quot;, &quot;\\u0027&quot;)"/>
-                AND (<choose>
-                    <when test="keyword.indexOf(&quot;%&quot;) &lt; 0 and keyword.indexOf(&quot;_&quot;) &lt; 0 and keyword.indexOf(&quot;\\&quot;) &lt; 0">
-                        LOCATE(LOWER(#{keyword}), LOWER(COALESCE(service, ''))) &gt; 0
-                    </when>
-                    <otherwise>LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')</otherwise>
-                </choose>
-                     OR LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                     OR <choose>
-                    <when test="keyword.indexOf(&quot;%&quot;) &lt; 0 and keyword.indexOf(&quot;_&quot;) &lt; 0 and keyword.indexOf(&quot;\\&quot;) &lt; 0">
-                        LOCATE(LOWER(#{keyword}), LOWER(payload_json)) &gt; 0
-                    </when>
-                    <otherwise>LOWER(payload_json) LIKE CONCAT('%', LOWER(#{keyword}), '%')</otherwise>
-                </choose>
+                AND (LOCATE(LOWER(#{keyword}), LOWER(COALESCE(service, ''))) &gt; 0
+                     OR LOCATE(LOWER(#{keyword}), LOWER(COALESCE(status, ''))) &gt; 0
+                     OR LOCATE(LOWER(#{keyword}), LOWER(payload_json)) &gt; 0
                      <if test="escapedKw != keyword">
                      OR LOCATE(LOWER(#{escapedKw}), LOWER(payload_json)) &gt; 0
                      </if>
@@ -109,13 +94,13 @@
     <select id="countBySourceId" resultType="int">
         SELECT COUNT(*)
         FROM test_cases
-        WHERE payload_json LIKE CONCAT('%', #{sourceId}, '%')
+        WHERE LOCATE(#{sourceId}, payload_json) &gt; 0
     </select>
 
     <select id="findBySourceIdLike" resultType="com.dbmigration.tester.model.TestCaseEntity">
         SELECT id, seq, payload_json, service, status, pending, group_key, scan_id, updated_at
         FROM test_cases
-        WHERE payload_json LIKE CONCAT('%', #{sourceId}, '%')
+        WHERE LOCATE(#{sourceId}, payload_json) &gt; 0
     </select>
 
     <insert id="insert" parameterType="com.dbmigration.tester.model.TestCaseEntity">

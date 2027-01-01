@@ -17,7 +17,7 @@
 .http-fields label:nth-child(2),.http-address div:nth-child(2),.http-method { color:#077666 }
 .http-public textarea,.http-list select { width:100%; background:white; font-size:13px; border:1px solid #cfddec; border-radius:6px; padding:6px 8px; min-height:34px }
 .http-list select { width:auto }
-.http-public textarea { font-family:Consolas,monospace; min-height:36px; resize:vertical }
+.http-public textarea { font-family:var(--mono); min-height:36px; resize:vertical }
 .http-page .http-head { background:#f1f6fd; color:#264e79; font-weight:600 }
 .http-list { align-self:start; overflow:hidden }
 .http-scroll { overflow:auto; max-height:max(290px,55vh) }
@@ -26,7 +26,7 @@
 .http-page .http-name:hover,.http-page .http-link:hover { color:#144fc9; text-decoration:underline }
 .http-row { flex-wrap:nowrap; padding:9px 12px }
 .http-row small { max-width:33% }
-.http-method { font:600 12px Consolas,monospace }
+.http-method { font-weight:600; font-size:12px; font-family:var(--mono) }
 .http-row.is-current { background:#eaf3ff; box-shadow:inset 3px 0 #286bdd }
 .http-combo { position:relative; display:flex; gap:1px }
 .http-combo>button:first-child { border-radius:6px 0 0 6px }
@@ -36,13 +36,30 @@
 .http-page details { padding:0; border-top:1px solid #e5edf7; background:white; border-radius:8px }
 .http-page summary { cursor:pointer; color:#205dbb; padding:10px 12px; font-weight:500 }
 .http-page pre { max-height:320px; overflow:auto; white-space:pre-wrap; color:#214773; background:#f7fbff }
-.http-diff { display:grid; grid-template-columns:17px 1.35fr 1fr 1fr; align-items:center; padding:9px 12px; border-bottom:1px solid #e8eff7; gap:8px }
+.http-diff { display:grid; grid-template-columns:17px minmax(0,1.35fr) minmax(0,1fr) minmax(0,1fr); align-items:center; padding:9px 12px; border-bottom:1px solid #e8eff7; gap:8px }
 .http-diff>* { min-width:0; white-space:pre-wrap }
-.http-path { color:#204883; font:500 13px/1.55 Consolas,"Microsoft YaHei",monospace; background:transparent }
+.http-path { color:#204883; font-weight:500; font-size:13px; line-height:1.55; font-family:var(--mono); background:transparent }
 .http-diff:not(.http-head):hover { background:#f6faff }
 .http-diff:not(.http-head):has([aria-checked=true]) { background:#edf5ff }
-.http-page [role=checkbox]:is([data-state=checked],[data-state=indeterminate]) { background:#2169d2; border-color:#2169d2 }
-@container(max-width:800px) {
+.http-page [role=checkbox]:hover:not(:disabled) { border-color:var(--accent,#2563eb) }
+.http-page [role=checkbox]:is([data-state=checked],[data-state=indeterminate]) { background:var(--accent,#2563eb); border-color:var(--accent,#2563eb) }
+@container (max-width:800px) {
   .http-list { margin-bottom:10px }
   .http-list .http-scroll { max-height:235px }
+}
+@container (max-width:640px) {
+  .http-diff { grid-template-columns:17px minmax(0,1fr); gap:4px 8px; align-items:start }
+  .http-diff.http-head>:nth-child(n+3) { display:none }
+  .http-diff:not(.http-head)>:nth-child(3),
+  .http-diff:not(.http-head)>:nth-child(4) { grid-column:2 }
+  .http-diff:not(.http-head)>:nth-child(3)::before { content:"原系统："; color:#586e89; font-size:11px }
+  .http-diff:not(.http-head)>:nth-child(4)::before { content:"迁移后："; color:#586e89; font-size:11px }
+}
+@media (max-width:640px) {
+  .http-diff { grid-template-columns:17px minmax(0,1fr); gap:4px 8px; align-items:start }
+  .http-diff.http-head>:nth-child(n+3) { display:none }
+  .http-diff:not(.http-head)>:nth-child(3),
+  .http-diff:not(.http-head)>:nth-child(4) { grid-column:2 }
+  .http-diff:not(.http-head)>:nth-child(3)::before { content:"原系统："; color:#586e89; font-size:11px }
+  .http-diff:not(.http-head)>:nth-child(4)::before { content:"迁移后："; color:#586e89; font-size:11px }
 }

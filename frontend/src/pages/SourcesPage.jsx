@@ -71,6 +71,19 @@ function inferDialectFromDriver(driver) {
   return 'oracle';
 }
 
+function resolveJdbcBadgeLabel(url, role, builderDialect) {
+  const trimmed = String(url || '').trim().toLowerCase();
+  if (trimmed.startsWith('jdbc:dm:')) return '达梦 DM';
+  if (trimmed.startsWith('jdbc:opengauss:') || trimmed.startsWith('jdbc:postgresql:')) {
+    return 'openGauss / GaussDB';
+  }
+  if (trimmed.startsWith('jdbc:oracle:')) return 'Oracle';
+  if (trimmed.startsWith('jdbc:mysql:')) return 'MySQL';
+  if (role === 'target') return 'openGauss / GaussDB';
+  if (role === 'source') return 'Oracle';
+  return DIALECT_META[builderDialect]?.label || 'Oracle';
+}
+
 function parseEndpointSummary(url) {
   if (!url) return '';
   const oraSvc = url.match(/jdbc:oracle:thin:@\/\/(\[[^\]]+\]|[^:/?;\s]+):(\d+)\/([^?;&\s]+)/i);
@@ -1135,15 +1148,15 @@ export default function SourcesPage({
 
         {/* 数据源列表表格 */}
         <div className="table-wrap">
-          <table className="table-fixed w-full min-w-[890px]">
+          <table className="table-fixed w-full min-w-[790px] border-separate border-spacing-0">
             <thead>
               <tr>
-                <th className="w-[19%] px-2">数据源 / 角色</th>
-                <th className="w-[23%] px-2">JDBC 连接串</th>
-                <th className="w-[10.5%] px-2">用户 / Schema</th>
-                <th className="w-[12%] px-2">连通状态</th>
-                <th className="w-[12%] px-2">关联引用</th>
-                <th className="w-[23.5%] px-2 text-right">操作</th>
+                <th className="!px-2">数据源 / 角色</th>
+                <th className="!px-2">JDBC 连接串</th>
+                <th className="w-[96px] !px-2">用户 / Schema</th>
+                <th className="w-[104px] !px-2">连通状态</th>
+                <th className="w-[92px] !px-2">关联引用</th>
+                <th className="sticky right-0 z-[4] w-[198px] bg-[#f7fafc] !px-2 text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1339,7 +1352,13 @@ export default function SourcesPage({
                         )}
                       </td>
 
-                      <td className="px-2 whitespace-nowrap text-right">
+                      <td
+                        className={`sticky right-0 z-[1] !px-2 whitespace-nowrap text-right shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.14)] transition-colors ${
+                          status?.state === 'error'
+                            ? 'bg-[#fef6f6] group-hover:bg-[#fdecec]'
+                            : 'bg-white group-hover:bg-[#f7fbfc]'
+                        }${isNew ? ' row-just-added' : ''}`}
+                      >
                         <div className="inline-flex items-center justify-end gap-1">
                           <Button variant="ghost" size="xs" className="px-1.5 text-blue-700" loading={testing}
                             disabled={testingAll} onClick={() => handleRowTest(x)}>测试</Button>
@@ -1662,7 +1681,7 @@ export default function SourcesPage({
                   />
                   <span>可视化生成 / 解析 JDBC 连接串</span>
                   <span className="rounded-full border border-[#bce8e2] bg-[#e6f7f5] px-2 py-0.5 text-[11px] font-medium text-[#0f766e]">
-                    {DIALECT_META[builderDialect]?.label || 'Oracle'}
+                    {resolveJdbcBadgeLabel(fUrl, fRole, builderDialect)}
                   </span>
                 </span>
                 <span className="text-[11px] font-normal text-[#647b8f] shrink-0">

@@ -93,15 +93,22 @@
         INNER JOIN (
             SELECT case_id, MAX(seq) AS max_seq
             FROM test_runs
-            WHERE case_id IN
-            <foreach collection="caseIds" item="item" open="(" separator="," close=")">
-                #{item}
-            </foreach>
-              AND (summary_json NOT LIKE '%"retryOf"%'
-                   OR summary_json LIKE '%"retryOf":null%'
-                   OR summary_json LIKE '%"retryOf": null%'
-                   OR summary_json LIKE '%"retryOf":""%'
-                   OR summary_json LIKE '%"retryOf": ""%')
+            <choose>
+                <when test="caseIds != null and caseIds.size() &gt; 0">
+                    WHERE case_id IN
+                    <foreach collection="caseIds" item="item" open="(" separator="," close=")">
+                        #{item}
+                    </foreach>
+                      AND (summary_json NOT LIKE '%"retryOf"%'
+                           OR summary_json LIKE '%"retryOf":null%'
+                           OR summary_json LIKE '%"retryOf": null%'
+                           OR summary_json LIKE '%"retryOf":""%'
+                           OR summary_json LIKE '%"retryOf": ""%')
+                </when>
+                <otherwise>
+                    WHERE 1 = 0
+                </otherwise>
+            </choose>
             GROUP BY case_id
         ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
     </select>
@@ -129,7 +136,7 @@
         ) m ON r.case_id = m.case_id AND r.seq = m.max_seq
         <where>
             <if test="service != null and service != ''">
-                AND LOWER(COALESCE(r.service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+                AND LOCATE(LOWER(#{service}), LOWER(COALESCE(r.service, ''))) &gt; 0
             </if>
         </where>
         ORDER BY r.seq DESC
@@ -147,7 +154,7 @@
         <where>
             AND (r.passed IS NULL OR r.passed = FALSE)
             <if test="service != null and service != ''">
-                AND LOWER(COALESCE(r.service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+                AND LOCATE(LOWER(#{service}), LOWER(COALESCE(r.service, ''))) &gt; 0
             </if>
         </where>
         ORDER BY r.seq DESC
@@ -178,10 +185,10 @@
                 AND batch_id = #{batchId}
             </if>
             <if test="service != null and service != ''">
-                AND LOWER(COALESCE(service, '')) LIKE CONCAT('%', LOWER(#{service}), '%')
+                AND LOCATE(LOWER(#{service}), LOWER(COALESCE(service, ''))) &gt; 0
             </if>
             <if test="status != null and status != ''">
-                AND LOWER(COALESCE(status, '')) LIKE CONCAT('%', LOWER(#{status}), '%')
+                AND LOCATE(LOWER(#{status}), LOWER(COALESCE(status, ''))) &gt; 0
             </if>
             <if test="onlyFailed">
                 AND (passed IS NULL OR passed = FALSE)
@@ -224,7 +231,7 @@
             </if>
             <if test="keyword != null and keyword != ''">
                 <bind name="escapedKw" value="keyword.replace(&quot;&amp;&quot;, &quot;\\u0026&quot;).replace(&quot;&lt;&quot;, &quot;\\u003c&quot;).replace(&quot;&gt;&quot;, &quot;\\u003e&quot;).replace(&quot;=&quot;, &quot;\\u003d&quot;).replace(&quot;'&quot;, &quot;\\u0027&quot;)"/>
-                AND (LOWER(summary_json) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                AND (LOCATE(LOWER(#{keyword}), LOWER(summary_json)) &gt; 0
                      <if test="escapedKw != keyword">
                      OR LOCATE(LOWER(#{escapedKw}), LOWER(summary_json)) &gt; 0
                      </if>
@@ -292,15 +299,30 @@
 
     <delete id="deleteByIds">
         DELETE FROM test_runs
-        WHERE id IN
-        <foreach collection="ids" item="item" open="(" separator="," close=")">
-            #{item}
-        </foreach>
+        <choose>
+            <when test="ids != null and ids.size() &gt; 0">
+                WHERE id IN
+                <foreach collection="ids" item="item" open="(" separator="," close=")">
+                    #{item}
+                </foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
     </delete>
 
     <select id="summariesByIds" resultType="com.dbmigration.tester.model.TestRunEntity">
-        SELECT id, summary_json FROM test_runs WHERE id IN
-        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+        SELECT id, summary_json FROM test_runs
+        <choose>
+            <when test="ids != null and ids.size() &gt; 0">
+                WHERE id IN
+                <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </when>
+            <otherwise>
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
     </select>
     <sql id="reportKey">
         <choose>
@@ -325,7 +347,14 @@
         </if>
         <where>
           <if test="batchId != null">AND r.batch_id = #{batchId}</if>
-          <if test="keyword != null">AND LOCATE(LOWER(#{keyword}), LOWER(r.summary_json)) &gt; 0</if>
+          <if test="keyword != null and keyword != ''">
+            <bind name="escapedKw" value="keyword.replace(&quot;&amp;&quot;, &quot;\\u0026&quot;).replace(&quot;&lt;&quot;, &quot;\\u003c&quot;).replace(&quot;&gt;&quot;, &quot;\\u003e&quot;).replace(&quot;=&quot;, &quot;\\u003d&quot;).replace(&quot;'&quot;, &quot;\\u0027&quot;)"/>
+            AND (LOCATE(LOWER(#{keyword}), LOWER(r.summary_json)) &gt; 0
+              <if test="escapedKw != keyword">
+              OR LOCATE(LOWER(#{escapedKw}), LOWER(r.summary_json)) &gt; 0
+              </if>
+            )
+          </if>
           <if test="_parameter.containsKey('keys') and keys != null and !keys.isEmpty()">
             AND <include refid="reportKey"/> <if test="exclude">NOT</if> IN
             <foreach collection="keys" item="key" open="(" separator="," close=")">#{key}</foreach>

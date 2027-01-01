@@ -7,22 +7,22 @@ if "%PORT%"=="" set "PORT=8080"
 if "%DATA_DIR%"=="" set "DATA_DIR=%~dp0migration-data"
 if "%JAVA_OPTS%"=="" set "JAVA_OPTS=-Xms256m -Xmx1024m"
 set "APP_DIR=%~dp0"
+if not "%JAR_FILE%"=="" goto :jar_resolved
+if exist "%~dp0db-migration-tester-0.10.0.jar" (
+    set "JAR_FILE=%~dp0db-migration-tester-0.10.0.jar"
+    goto :jar_resolved
+)
+for /f "usebackq delims=" %%F in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$best = @(Get-ChildItem -LiteralPath $env:APP_DIR -Filter 'db-migration-tester-*.jar' -File -ErrorAction SilentlyContinue | ForEach-Object { $v = [long[]]@(0,0,0,0); $rel = 0; $ok = 0; if ($_.BaseName -match '^db-migration-tester-(\d+(?:\.\d+)*)(?:-(.+))?$') { $ok = 1; $parts = $Matches[1].Split('.'); for ($i = 0; $i -lt [Math]::Min($parts.Length, 4); $i++) { try { $v[$i] = [long]$parts[$i] } catch {} }; if (-not $Matches.ContainsKey(2)) { $rel = 1 } }; [PSCustomObject]@{ Path = $_.FullName; Ok = $ok; V0 = $v[0]; V1 = $v[1]; V2 = $v[2]; V3 = $v[3]; Rel = $rel; Name = $_.Name } } | Sort-Object -Descending -Property Ok, V0, V1, V2, V3, Rel, Name | Select-Object -First 1); if ($best.Count -gt 0) { Write-Output $best[0].Path }"`) do (
+    if not defined JAR_FILE set "JAR_FILE=%%F"
+)
 if "%JAR_FILE%"=="" (
-    if exist "%~dp0db-migration-tester-0.10.0.jar" (
-        set "JAR_FILE=%~dp0db-migration-tester-0.10.0.jar"
+    if exist "%~dp0db-migration-tester.jar" (
+        set "JAR_FILE=%~dp0db-migration-tester.jar"
     ) else (
-        for /f "delims=" %%F in ('dir /b /o-n "%~dp0db-migration-tester-*.jar" 2^>nul') do (
-            if "!JAR_FILE!"=="" set "JAR_FILE=%~dp0%%F"
-        )
-        if "!JAR_FILE!"=="" (
-            if exist "%~dp0db-migration-tester.jar" (
-                set "JAR_FILE=%~dp0db-migration-tester.jar"
-            ) else (
-                set "JAR_FILE=%~dp0db-migration-tester-0.10.0.jar"
-            )
-        )
+        set "JAR_FILE=%~dp0db-migration-tester-0.10.0.jar"
     )
 )
+:jar_resolved
 set "PID_FILE=%~dp0app.pid"
 set "OUT_LOG=%~dp0app.log"
 set "ERR_LOG=%~dp0app-error.log"
@@ -49,21 +49,25 @@ if errorlevel 1 (
     )
 )
 
-if exist "%PID_FILE%" (
+if not exist "%PID_FILE%" goto :after_pid_check
+set "OLD_PID="
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$raw = (Get-Content -LiteralPath $env:PID_FILE -ErrorAction SilentlyContinue | Select-Object -First 1); " ^
+  "if ($raw -and ($raw.Trim() -match '^\d+$')) { " ^
+  "  $pidVal = [int]$raw.Trim(); " ^
+  "  $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $pidVal) -ErrorAction SilentlyContinue; " ^
+  "  if ($proc -and ($proc.Name -match '^javaw?\.exe$') -and ($proc.CommandLine -match 'db-migration-tester(?:-[^\s\x22''/\\]+)?\.jar')) { exit 10 } " ^
+  "}; exit 0"
+if "%ERRORLEVEL%"=="10" (
     set /p OLD_PID=<"%PID_FILE%"
-    if defined OLD_PID (
-        tasklist /FI "PID eq !OLD_PID!" 2>nul | findstr /R /C:" !OLD_PID! " >nul
-        if not errorlevel 1 (
-            echo [提示] DB Migration Tester 已在运行中 ^(PID: !OLD_PID!^)。
-            echo 访问地址: http://127.0.0.1:%PORT%
-            if not "%NO_OPEN_BROWSER%"=="1" start "" "http://127.0.0.1:%PORT%"
-            if not "%NO_PAUSE%"=="1" timeout /t 3 >nul
-            exit /b 0
-        ) else (
-            del /f /q "%PID_FILE%" >nul 2>&1
-        )
-    )
+    echo [提示] DB Migration Tester 已在运行中 ^(PID: !OLD_PID!^)。
+    echo 访问地址: http://127.0.0.1:%PORT%
+    if not "%NO_OPEN_BROWSER%"=="1" start "" "http://127.0.0.1:%PORT%"
+    if not "%NO_PAUSE%"=="1" timeout /t 3 >nul
+    exit /b 0
 )
+del /f /q "%PID_FILE%" >nul 2>&1
+:after_pid_check
 
 echo 正在启动 DB Migration Tester ^(端口: %PORT%^) ...
 echo 数据目录: %DATA_DIR%

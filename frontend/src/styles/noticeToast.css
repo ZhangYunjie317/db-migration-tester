@@ -1,9 +1,9 @@
 /* 主内容区顶部居中 · 云隙毛玻璃 + 轻重分层双轨全局通知（参考 billDraftSimulator 方案 C） */
 
 .notice-toast-viewport {
-  --notice-left-offset: var(--sidebar-offset, 210px);
+  --notice-left-offset: var(--sidebar-offset, 204px);
   position: fixed;
-  top: 16px;
+  top: 62px;
   left: var(--notice-left-offset);
   right: 0;
   z-index: 10200;
@@ -16,16 +16,15 @@
   transition: left 180ms ease;
 }
 
-@media (max-width: 1150px) and (min-width: 711px) {
-  .notice-toast-viewport {
-    --notice-left-offset: 188px;
-  }
+:root.ws-sidebar-folded .notice-toast-viewport {
+  --notice-left-offset: 62px;
 }
 
 @media (max-width: 710px) {
-  .notice-toast-viewport {
+  .notice-toast-viewport,
+  :root.ws-sidebar-folded .notice-toast-viewport {
     --notice-left-offset: 0px;
-    top: 12px;
+    top: 62px;
     padding: 0 12px;
   }
 }
@@ -301,6 +300,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .notice-toast-viewport {
+    transition: none;
+  }
   .notice-toast-item,
   .notice-toast-item.is-closing {
     animation-duration: 1ms;

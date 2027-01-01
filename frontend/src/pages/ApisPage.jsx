@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { Button, Checkbox, Input } from '../components/ui';
 import { SqlSplit, usePreference } from '../components/SqlWorkspace';
@@ -50,19 +50,44 @@ function ApisPage({apis=[],caseOptions,cases,busyKey,runAction,setNotice,onRefre
   const local=results.get(id);
   const recordId=latest[id]?.id;
   const run=local||((recordId&&loaded?.id===recordId)?loaded:null);
+  const prevApiIdsRef=useRef(new Set(apis.map(a=>a.id)));
+  const awaitingNewApiRef=useRef(false);
+  const handledFocusRef=useRef(null);
+  useEffect(()=>{
+    if(!active)awaitingNewApiRef.current=false;
+  },[active]);
   useEffect(()=>{
     if(!focusRequest)return;
-    setCurrent(focusRequest.id);
-    setReview(false);
-    setOnlyBad(false);
-    setQuery('');
+    if(handledFocusRef.current!==focusRequest){
+      setCurrent(focusRequest.id);
+      setReview(false);
+      setOnlyBad(false);
+      setQuery('');
+    }
     const target=items.get(focusRequest.id);
-    if(target){
+    if(target&&handledFocusRef.current!==focusRequest){
+      handledFocusRef.current=focusRequest;
       const group=byResult?status(target.id):services.get(target.caseId)||target.service||'未关联服务';
       setFold(prev=>prev.filter(k=>k!==byResult+':'+group));
       requestAnimationFrame(()=>document.querySelector('.http-row.is-current')?.scrollIntoView?.({block:'nearest'}));
     }
-  },[focusRequest]);
+  },[focusRequest,items]);
+  useEffect(()=>{
+    const prevIds=prevApiIdsRef.current;
+    const added=apis.filter(a=>!prevIds.has(a.id));
+    prevApiIdsRef.current=new Set(apis.map(a=>a.id));
+    if(awaitingNewApiRef.current&&added.length>0){
+      awaitingNewApiRef.current=false;
+      const created=added[added.length-1];
+      setCurrent(created.id);
+      setReview(false);
+      setOnlyBad(false);
+      setQuery('');
+      const group=byResult?status(created.id):services.get(created.caseId)||created.service||'未关联服务';
+      setFold(prev=>prev.filter(k=>k!==byResult+':'+group));
+      requestAnimationFrame(()=>document.querySelector('.http-row.is-current')?.scrollIntoView?.({block:'nearest'}));
+    }
+  },[apis]);
   useEffect(()=>{
     if(!active||review||!recordId||local||loaded?.id===recordId)return;
     let cancelled=false;
@@ -183,7 +208,7 @@ function ApisPage({apis=[],caseOptions,cases,busyKey,runAction,setNotice,onRefre
       <b>HTTP 接口回归</b><small>{apis.length} 个接口</small>
       <Button size="sm" className="ml-auto" disabled={busy||!drafts.size}
         onClick={()=>save([...drafts.keys()])}>保存全部草稿 · {drafts.size}</Button>
-      <Button variant="primary" size="sm" disabled={busy} onClick={()=>onEditApi('',{})}>＋ 新增接口用例</Button>
+      <Button variant="primary" size="sm" disabled={busy} onClick={()=>{awaitingNewApiRef.current=true;onEditApi('',{})}}>＋ 新增接口用例</Button>
     </div>
     <div className="http-card mb-3">
       <div className="http-bar">
@@ -234,8 +259,7 @@ function ApisPage({apis=[],caseOptions,cases,busyKey,runAction,setNotice,onRefre
                 <Checkbox aria-label={'选择 '+label(a)} disabled={busy} checked={selected.has(a.id)} onCheckedChange={()=>pick([a.id])}/>
                 <button className="ui-btn http-name" aria-pressed={id===a.id&&!review}
                   onClick={()=>{setCurrent(a.id);setReview(false)}}>
-                  <span className="http-method">{a.method}</span> {label(a)}
-                  {drafts.has(a.id)&&<span className="http-blue" aria-label="有草稿"> ●</span>}
+                  <span className="http-method">{a.method}</span> {label(a)}{drafts.has(a.id)&&<span className="http-blue whitespace-nowrap" aria-label="有草稿">{'\u00A0●'}</span>}
                 </button>
                 <small className={status(a.id)==='执行失败'?'http-error':abnormal(status(a.id))?'http-alert':''}>{status(a.id)}</small>
               </div>)}

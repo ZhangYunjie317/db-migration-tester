@@ -54,13 +54,13 @@ public class McpController {
             return buildPreflightResponse(request);
         }
         if ("POST".equalsIgnoreCase(request.getMethod()) && wantsSse(request)) {
-            ResponseEntity<?> precheckErr = validateBrowserCsrf(request);
-            if (precheckErr != null) {
-                return precheckErr;
-            }
             ResponseEntity<?> originErr = validateOrigin(request);
             if (originErr != null) {
                 return originErr;
+            }
+            ResponseEntity<?> precheckErr = validateBrowserCsrf(request);
+            if (precheckErr != null) {
+                return precheckErr;
             }
             BodyReadResult read = readPostBody(request);
             if (read.errorResponse != null) {
@@ -122,13 +122,13 @@ public class McpController {
         }
         String body = "";
         if ("POST".equalsIgnoreCase(request.getMethod())) {
-            ResponseEntity<?> csrfErr = validateBrowserCsrf(request);
-            if (csrfErr != null) {
-                return csrfErr;
-            }
             ResponseEntity<?> originErr = validateOrigin(request);
             if (originErr != null) {
                 return originErr;
+            }
+            ResponseEntity<?> csrfErr = validateBrowserCsrf(request);
+            if (csrfErr != null) {
+                return csrfErr;
             }
             BodyReadResult read = readPostBody(request);
             if (read.errorResponse != null) {

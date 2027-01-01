@@ -807,12 +807,21 @@ public final class McpCatalogSupport {
     double pct128k =
         Math.round((totalResidentTokens * 10000.0d) / (double) CONTEXT_WINDOW_128K) / 100.0d;
 
-    int disabledValidCount = 0;
+    int explicitDisabledCount = 0;
     if (disabledTools != null) {
       for (String name : disabledTools) {
         if (DEFAULT_TOOL_DESCRIPTIONS.containsKey(name)) {
-          disabledValidCount++;
+          explicitDisabledCount++;
         }
+      }
+    }
+
+    int effectiveDisabledCount = 0;
+    Iterable<String> activeToolUniverse =
+        compact ? CORE_TOOL_NAMES : DEFAULT_TOOL_DESCRIPTIONS.keySet();
+    for (String name : activeToolUniverse) {
+      if (isToolEffectivelyDisabled(name, disabledTools)) {
+        effectiveDisabledCount++;
       }
     }
 
@@ -820,7 +829,9 @@ public final class McpCatalogSupport {
     out.addProperty("exposedTools", tools.size());
     out.addProperty("totalTools", DEFAULT_TOOL_DESCRIPTIONS.size());
     out.addProperty("coreTools", CORE_TOOL_NAMES.size());
-    out.addProperty("disabledCount", disabledValidCount);
+    out.addProperty("disabledCount", effectiveDisabledCount);
+    out.addProperty("effectiveDisabledCount", effectiveDisabledCount);
+    out.addProperty("explicitDisabledCount", explicitDisabledCount);
     out.addProperty("compact", compact);
     out.addProperty("catalogChars", catalogChars);
     out.addProperty("approxTokens", approxTokens);

@@ -431,6 +431,13 @@ public class StateService {
       String source = s(o, "source").trim();
       String target = s(o, "target").trim();
       require(!name.isEmpty() && !path.isEmpty(), "微服务名称和仓库路径不能为空");
+      Path repoDir;
+      try {
+        repoDir = java.nio.file.Paths.get(path);
+      } catch (java.nio.file.InvalidPathException e) {
+        throw new IllegalArgumentException("仓库路径格式无效");
+      }
+      require(Files.isDirectory(repoDir), "仓库路径不存在或不是目录");
       require(source.isEmpty() || !source.equals(target), "源库和目标库不能相同");
       String existingRepoId = s(o, "id").trim();
       String itemId = existingRepoId.isEmpty() ? id() : existingRepoId;
@@ -448,17 +455,12 @@ public class StateService {
         JsonObject env = obj(o, "apiEnv");
         JsonObject clean = jo();
         for (String key : new String[]{"oracleBase", "gaussBase"}) {
-          String base = s(env,key).trim();
-          if (!base.isEmpty()) {
-            java.net.URI uri = java.net.URI.create(base);
-            require(("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
-                && uri.getHost()!=null && uri.getUserInfo()==null && uri.getQuery()==null && uri.getFragment()==null,
-                "请填写不含凭据、参数或锚点的 HTTP 服务地址");
-          }
-          clean.addProperty(key,base);
+          String base = s(env, key).trim();
+          validateHttpBaseUrl(base);
+          clean.addProperty(key, base);
         }
-        require(!s(env,"prefix").matches(".*[?#@].*"), "前缀只能包含路径");
-        clean.addProperty("prefix",s(env,"prefix").trim());
+        require(!s(env, "prefix").matches(".*[?#@].*"), "前缀只能包含路径");
+        clean.addProperty("prefix", s(env, "prefix").trim());
         entity.setApiEnv(G_COMPACT.toJson(clean));
       }
       if (repoMapper.update(entity) == 0) {
@@ -475,6 +477,8 @@ public class StateService {
           !path.isEmpty() || !oracleBase.isEmpty() || !gaussBase.isEmpty(),
           "请填写接口路径或服务地址");
       require(!path.isEmpty(), "请填写接口路径");
+      validateHttpBaseUrl(oracleBase);
+      validateHttpBaseUrl(gaussBase);
       String method = s(o, "method").trim().toUpperCase(Locale.ROOT);
       if (method.isEmpty()) {
         method = "GET";
@@ -583,12 +587,14 @@ public class StateService {
     }
 
     if ("presets".equals(type)) {
-      require(!s(o, "scope").trim().isEmpty(), "请填写预设作用域");
+      String scope = s(o, "scope").trim();
+      require(!scope.isEmpty(), "请填写预设作用域");
       require(!o.has("params") || o.get("params").isJsonObject(), "参数必须是 JSON 对象");
-      String itemId = s(o, "id").isEmpty() ? id() : s(o, "id");
+      String itemId = s(o, "id").trim().isEmpty() ? id() : s(o, "id").trim();
       o.addProperty("id", itemId);
+      o.addProperty("scope", scope);
       PresetEntity entity =
-          new PresetEntity(itemId, s(o, "scope"), G_COMPACT.toJson(obj(o, "params")));
+          new PresetEntity(itemId, scope, G_COMPACT.toJson(obj(o, "params")));
       if (presetMapper.update(entity) == 0) {
         presetMapper.insert(entity);
       }
@@ -598,11 +604,30 @@ public class StateService {
     throw new IllegalArgumentException("类型不支持");
   }
 
+  private static void validateHttpBaseUrl(String base) {
+    if (base == null || base.isEmpty()) {
+      return;
+    }
+    java.net.URI uri;
+    try {
+      uri = java.net.URI.create(base);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("请填写合法的 http:// 或 https:// 服务地址");
+    }
+    require(
+        ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()))
+            && uri.getHost() != null
+            && uri.getUserInfo() == null
+            && uri.getQuery() == null
+            && uri.getFragment() == null,
+        "请填写不含凭据、参数或锚点的 HTTP 服务地址");
+  }
+
   @Transactional
   public int deleteCases(JsonArray ids) {
     LinkedHashSet<String> selected = new LinkedHashSet<String>();
     for (JsonElement item : ids) {
-      require(item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()
+      require(item != null && item.isJsonPrimitive() && item.getAsJsonPrimitive().isString()
           && !item.getAsString().trim().isEmpty(), "用例编号无效");
       selected.add(item.getAsString());
     }
@@ -621,15 +646,13 @@ public class StateService {
     if ("drivers".equals(type)) {
       require(dataSourceMapper.countByDriverId(id) == 0, "驱动仍被数据源引用");
       DriverEntity existing = driverMapper.findById(id);
+      require(existing != null, "记录不存在: drivers");
       require(
-          existing == null
-              || !JdbcConnectionManager.BUILTIN_CLASSPATH_FILE.equals(existing.getFileName()),
+          !JdbcConnectionManager.BUILTIN_CLASSPATH_FILE.equals(existing.getFileName()),
           "内置驱动不可删除");
       jdbcConnectionManager.evictDriver(id);
-      driverMapper.deleteById(id);
-      if (existing != null
-          && existing.getFileName() != null
-          && !existing.getFileName().isEmpty()) {
+      require(driverMapper.deleteById(id) > 0, "记录不存在: drivers");
+      if (existing.getFileName() != null && !existing.getFileName().isEmpty()) {
         deleteDriverJarQuietly(existing.getFileName());
       }
       return;
@@ -645,29 +668,29 @@ public class StateService {
         }
       }
       require(repoMapper.countBySourceOrTarget(id) == 0, "数据源仍被微服务引用");
+      require(dataSourceMapper.deleteById(id) > 0, "记录不存在: sources");
       jdbcConnectionManager.removeSource(id);
-      dataSourceMapper.deleteById(id);
       return;
     }
 
     if ("repos".equals(type)) {
-      repoMapper.deleteById(id);
+      require(repoMapper.deleteById(id) > 0, "记录不存在: repos");
       return;
     }
     if ("cases".equals(type)) {
-      testCaseMapper.deleteById(id);
+      require(testCaseMapper.deleteById(id) > 0, "记录不存在: cases");
       return;
     }
     if ("runs".equals(type)) {
-      testRunMapper.deleteById(id);
+      require(testRunMapper.deleteById(id) > 0, "记录不存在: runs");
       return;
     }
     if ("apis".equals(type)) {
-      apiCaseMapper.deleteById(id);
+      require(apiCaseMapper.deleteById(id) > 0, "记录不存在: apis");
       return;
     }
     if ("presets".equals(type)) {
-      presetMapper.deleteById(id);
+      require(presetMapper.deleteById(id) > 0, "记录不存在: presets");
     }
   }
 
@@ -1232,23 +1255,157 @@ public class StateService {
 
   public JsonObject getPresetDefaults(JsonObject testCase) {
     JsonObject out = new JsonObject();
-    String repoId = s(testCase, "repoId");
-    String project = "";
-    if (!repoId.isEmpty()) {
-      RepoEntity repo = repoMapper.findById(repoId);
-      if (repo != null && repo.getProject() != null) {
-        project = repo.getProject();
+    if (presetMapper == null) {
+      return out;
+    }
+    String repoId = testCase == null ? "" : s(testCase, "repoId").trim();
+    String project = testCase == null ? "" : s(testCase, "project").trim();
+    String serviceName = testCase == null ? "" : s(testCase, "service").trim();
+
+    if (repoMapper != null) {
+      RepoEntity repo = null;
+      if (!repoId.isEmpty()) {
+        repo = repoMapper.findById(repoId);
+      } else if (!serviceName.isEmpty()) {
+        List<RepoEntity> repos = repoMapper.findAll();
+        if (repos != null) {
+          for (RepoEntity candidate : repos) {
+            if (candidate != null
+                && candidate.getName() != null
+                && serviceName.equals(candidate.getName().trim())) {
+              repo = candidate;
+              if (candidate.getId() != null) {
+                repoId = candidate.getId().trim();
+              }
+              break;
+            }
+          }
+        }
+      }
+      if (repo != null) {
+        if (project.isEmpty() && repo.getProject() != null) {
+          project = repo.getProject().trim();
+        }
+        if (serviceName.isEmpty() && repo.getName() != null) {
+          serviceName = repo.getName().trim();
+        }
       }
     }
-    String[] scopes = new String[] {"global", "project:" + project, "repo:" + repoId};
+
+    String mapperFullName = "";
+    String mapperSimpleName = "";
+    if (testCase != null) {
+      String explicitMapper = stripMapperExt(s(testCase, "mapper").trim());
+      if (!explicitMapper.isEmpty()) {
+        if (explicitMapper.indexOf('.') >= 0) {
+          mapperFullName = explicitMapper;
+          mapperSimpleName = explicitMapper.substring(explicitMapper.lastIndexOf('.') + 1);
+        } else {
+          mapperSimpleName = explicitMapper;
+        }
+      }
+
+      String caseName = s(testCase, "name").trim();
+      if (!caseName.isEmpty()) {
+        int sepIdx = caseName.indexOf(" · ");
+        if (sepIdx > 0) {
+          caseName = caseName.substring(0, sepIdx).trim();
+        }
+        int wsIdx = -1;
+        for (int i = 0; i < caseName.length(); i++) {
+          if (Character.isWhitespace(caseName.charAt(i))) {
+            wsIdx = i;
+            break;
+          }
+        }
+        if (wsIdx > 0) {
+          caseName = caseName.substring(0, wsIdx);
+        }
+        String inferred = "";
+        int hashIdx = caseName.indexOf('#');
+        if (hashIdx > 0) {
+          inferred = stripMapperExt(caseName.substring(0, hashIdx).trim());
+        } else {
+          int lastDot = caseName.lastIndexOf('.');
+          if (lastDot > 0) {
+            inferred = stripMapperExt(caseName.substring(0, lastDot).trim());
+          }
+        }
+        if (!inferred.isEmpty()) {
+          if (inferred.indexOf('.') >= 0) {
+            if (mapperFullName.isEmpty()) {
+              mapperFullName = inferred;
+            }
+            if (mapperSimpleName.isEmpty()) {
+              mapperSimpleName = inferred.substring(inferred.lastIndexOf('.') + 1);
+            }
+          } else if (mapperSimpleName.isEmpty()) {
+            mapperSimpleName = inferred;
+          }
+        }
+      }
+
+      if (mapperSimpleName.isEmpty()) {
+        String casePath = s(testCase, "path").trim();
+        if (!casePath.isEmpty()) {
+          int slash = Math.max(casePath.lastIndexOf('/'), casePath.lastIndexOf('\\'));
+          String baseName = slash >= 0 ? casePath.substring(slash + 1) : casePath;
+          String lowerBase = baseName.toLowerCase(Locale.ROOT);
+          if (lowerBase.endsWith(".xml") || lowerBase.endsWith(".java")) {
+            String stripped = stripMapperExt(baseName);
+            if (!stripped.isEmpty()) {
+              mapperSimpleName = stripped;
+            }
+          }
+        }
+      }
+    }
+
+    LinkedHashSet<String> scopes = new LinkedHashSet<String>();
+    scopes.add("global");
+    if (!project.isEmpty()) {
+      scopes.add("project:" + project);
+    }
+    if (!repoId.isEmpty()) {
+      scopes.add("repo:" + repoId);
+    }
+    if (!serviceName.isEmpty()) {
+      scopes.add("service:" + serviceName);
+      scopes.add(serviceName);
+      if (!mapperSimpleName.isEmpty()) {
+        scopes.add(serviceName + ":" + mapperSimpleName);
+      }
+      if (!mapperFullName.isEmpty() && !mapperFullName.equals(mapperSimpleName)) {
+        scopes.add(serviceName + ":" + mapperFullName);
+      }
+    }
+
     for (String scope : scopes) {
-      for (PresetEntity preset : presetMapper.findByScope(scope)) {
-        if (preset.getParamsJson() != null && !preset.getParamsJson().isEmpty()) {
+      List<PresetEntity> matched = presetMapper.findByScope(scope);
+      if (matched == null) {
+        continue;
+      }
+      for (PresetEntity preset : matched) {
+        if (preset != null && preset.getParamsJson() != null && !preset.getParamsJson().isEmpty()) {
           merge(out, parse(preset.getParamsJson()));
         }
       }
     }
     return out;
+  }
+
+  private static String stripMapperExt(String value) {
+    if (value == null || value.isEmpty()) {
+      return "";
+    }
+    String lower = value.toLowerCase(Locale.ROOT);
+    if (lower.endsWith(".xml")) {
+      return value.substring(0, value.length() - 4);
+    }
+    if (lower.endsWith(".java")) {
+      return value.substring(0, value.length() - 5);
+    }
+    return value;
   }
 
   public JsonArray addScannedCases(final JsonArray casesList) {
@@ -1357,21 +1514,32 @@ public class StateService {
 
   @Transactional
   public JsonObject reviewCases(JsonArray ids, String decision, String note, boolean ai) {
-    require(ids.size() > 0 && ids.size() <= 1000, "请选择 1 至 1000 条用例");
+    require(ids != null && ids.size() > 0 && ids.size() <= 1000, "请选择 1 至 1000 条用例");
     require(java.util.Arrays.asList("待 DevAgent 检查", "已忽略", "原 SQL 异常", "业务未使用", "恢复").contains(decision)
         || (!ai && java.util.Arrays.asList("已确认通过", "确认不通过", "待人工复核").contains(decision)), "不支持此处理状态");
-    require(note.length() <= 500, "备注最多 500 字");
-    for (JsonElement id : ids) {
-      JsonObject previous = getItem("cases", id.getAsString());
+    String safeNote = note == null ? "" : note;
+    require(safeNote.length() <= 500, "备注最多 500 字");
+    List<String> validIds = new ArrayList<String>(ids.size());
+    for (JsonElement el : ids) {
+      require(
+          el != null
+              && el.isJsonPrimitive()
+              && el.getAsJsonPrimitive().isString()
+              && !el.getAsString().trim().isEmpty(),
+          "用例编号无效");
+      validIds.add(el.getAsString());
+    }
+    for (String cid : validIds) {
+      JsonObject previous = getItem("cases", cid);
       JsonObject next = previous.deepCopy();
       JsonArray events = com.dbmigration.tester.util.JsonUtil.arr(next, "reviewHistory");
-      events.add(jo("time", now(), "by", ai ? "DevAgent" : "网页", "decision", decision, "note", note));
+      events.add(jo("time", now(), "by", ai ? "DevAgent" : "网页", "decision", decision, "note", safeNote));
       next.add("reviewHistory", events);
       next.addProperty("review", "恢复".equals(decision) ? "" : decision);
-      next.addProperty("reviewNote", note);
+      next.addProperty("reviewNote", safeNote);
       updateCaseParams(previous, next);
     }
-    return jo("updated", ids.size(), "decision", decision);
+    return jo("updated", validIds.size(), "decision", decision);
   }
 
   public static boolean needsParameters(JsonObject c) {
@@ -1977,11 +2145,25 @@ public class StateService {
   }
 
   public JsonObject previewRuns(JsonArray ids) {
+    if (ids == null) {
+      return jo("items", new JsonArray());
+    }
     require(ids.size() <= 3, "最多预览三条记录");
-    List<String> keys = new ArrayList<>();
-    for (JsonElement id : ids) keys.add(id.getAsString());
+    List<String> keys = new ArrayList<String>(ids.size());
+    for (JsonElement el : ids) {
+      require(
+          el != null
+              && el.isJsonPrimitive()
+              && el.getAsJsonPrimitive().isString()
+              && !el.getAsString().trim().isEmpty(),
+          "记录编号无效");
+      keys.add(el.getAsString());
+    }
+    if (keys.isEmpty()) {
+      return jo("items", new JsonArray());
+    }
     Map<String,JsonObject> summaries = runSummaries(keys);
-    List<JsonObject> rows = new ArrayList<>();
+    List<JsonObject> rows = new ArrayList<JsonObject>();
     for (String key : keys) if (summaries.containsKey(key)) rows.add(summaries.get(key));
     return jo("items", reportItems(rows));
   }
@@ -2102,8 +2284,9 @@ public class StateService {
 
   @Transactional
   public int cleanupOldRuns(int keepLatest, int keepDays) {
-    int keep = Math.max(0, keepLatest);
-    int days = Math.max(0, keepDays);
+    require(keepLatest >= 0 && keepDays >= 0, "保留天数或条数不能为负数");
+    int keep = keepLatest;
+    int days = keepDays;
     List<String> toDelete;
     if (days == 0) {
       List<String> allIds = testRunMapper.findAllIdsOrderBySeqDesc();

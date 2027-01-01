@@ -16,6 +16,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -594,6 +596,7 @@ public class McpMetadataInspector {
         String productVersion =
             md.getDatabaseProductVersion() == null ? "" : md.getDatabaseProductVersion();
         String productLower = productName.toLowerCase(Locale.ROOT);
+        String urlLower = (md.getURL() == null ? "" : md.getURL()).toLowerCase(Locale.ROOT);
         String currentSchema = DialectMetadataLoader.safeGetSchema(con, productLower);
 
         out.addProperty("productName", productName);
@@ -605,6 +608,9 @@ public class McpMetadataInspector {
         if (productLower.contains("oracle")) {
           out.addProperty("dialect", "oracle");
           DialectMetadataLoader.queryOracleCompatParams(con, params, hints, out, guard);
+        } else if (isDmDialect(productLower, urlLower)) {
+          out.addProperty("dialect", "dm");
+          queryDmCompatParams(con, params, hints, out, guard);
         } else if (productLower.contains("gauss") || productLower.contains("postgre")) {
           out.addProperty("dialect", productLower.contains("gauss") ? "gaussdb" : "postgresql");
           DialectMetadataLoader.queryPostgresOrGaussCompatParams(con, params, hints, out, guard);
@@ -649,6 +655,170 @@ public class McpMetadataInspector {
       }
       String rawErr = e.getMessage() == null ? e.toString() : e.getMessage();
       return jo("ok", false, "sourceId", sid, "error", McpSanitizer.sanitizeError(rawErr));
+    }
+  }
+
+  private static boolean isDmDialect(String productLower, String urlLower) {
+    return productLower.contains("dm dbms")
+        || productLower.contains("dameng")
+        || "dm".equals(productLower)
+        || urlLower.startsWith("jdbc:dm:");
+  }
+
+  private static void queryDmCompatParams(
+      Connection con, JsonObject params, JsonArray hints, JsonObject out, JdbcExecutionGuard guard)
+      throws InterruptedException {
+    Map<String, String> values = new LinkedHashMap<String, String>();
+    if (DialectMetadataLoader.isGuardCancelled(guard)) {
+      JdbcConnectionManager.markPoisoned(con);
+      throw new InterruptedException("兼容参数探查已取消");
+    }
+
+    String iniSql =
+        "SELECT PARA_NAME, PARA_VALUE FROM V$DM_INI "
+            + "WHERE PARA_NAME IN ('COMPATIBLE_MODE', 'CASE_SENSITIVE', 'BLANK_PAD_MODE', "
+            + "'LENGTH_IN_CHAR', 'CALC_AS_DECIMAL', 'EXCLUDE_RESERVED_WORDS', "
+            + "'ENABLE_BACKSLASH_ESCAPE')";
+    try (PreparedStatement ps = con.prepareStatement(iniSql)) {
+      if (guard != null) {
+        guard.bindStatement(ps);
+      }
+      try {
+        ps.setQueryTimeout(15);
+      } catch (Throwable ignored) {
+      }
+      try {
+        ps.setFetchSize(200);
+      } catch (Throwable ignored) {
+      }
+      try {
+        if (DialectMetadataLoader.isGuardCancelled(guard)) {
+          JdbcConnectionManager.markPoisoned(con);
+          throw new InterruptedException("兼容参数探查已取消");
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String k = rs.getString(1);
+            String v = rs.getString(2);
+            if (k != null && v != null) {
+              values.put(k.trim(), v.trim());
+            }
+          }
+        }
+      } finally {
+        if (guard != null) {
+          guard.clearStatement(ps);
+        }
+      }
+    } catch (InterruptedException ie) {
+      throw ie;
+    } catch (Exception e) {
+      if (DialectMetadataLoader.isGuardCancelled(guard)) {
+        JdbcConnectionManager.markPoisoned(con);
+        throw new InterruptedException("兼容参数探查已取消");
+      }
+      log.debug("DM8 V$DM_INI query skipped: {}", e.getMessage());
+    }
+
+    if (DialectMetadataLoader.isGuardCancelled(guard)) {
+      JdbcConnectionManager.markPoisoned(con);
+      throw new InterruptedException("兼容参数探查已取消");
+    }
+
+    if (!values.containsKey("CASE_SENSITIVE")) {
+      try (PreparedStatement ps =
+          con.prepareStatement("SELECT SF_GET_CASE_SENSITIVE_FLAG() FROM DUAL")) {
+        if (guard != null) {
+          guard.bindStatement(ps);
+        }
+        try {
+          ps.setQueryTimeout(15);
+        } catch (Throwable ignored) {
+        }
+        try {
+          if (DialectMetadataLoader.isGuardCancelled(guard)) {
+            JdbcConnectionManager.markPoisoned(con);
+            throw new InterruptedException("兼容参数探查已取消");
+          }
+          try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+              String flag = rs.getString(1);
+              if (flag != null && !flag.trim().isEmpty()) {
+                values.put("CASE_SENSITIVE", flag.trim());
+              }
+            }
+          }
+        } finally {
+          if (guard != null) {
+            guard.clearStatement(ps);
+          }
+        }
+      } catch (InterruptedException ie) {
+        throw ie;
+      } catch (Exception e) {
+        if (DialectMetadataLoader.isGuardCancelled(guard)) {
+          JdbcConnectionManager.markPoisoned(con);
+          throw new InterruptedException("兼容参数探查已取消");
+        }
+        log.debug("DM8 SF_GET_CASE_SENSITIVE_FLAG query skipped: {}", e.getMessage());
+      }
+    }
+
+    if (DialectMetadataLoader.isGuardCancelled(guard)) {
+      JdbcConnectionManager.markPoisoned(con);
+      throw new InterruptedException("兼容参数探查已取消");
+    }
+
+    if (!out.has("currentSchema")) {
+      try (PreparedStatement ps =
+          con.prepareStatement("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL")) {
+        if (guard != null) {
+          guard.bindStatement(ps);
+        }
+        try {
+          ps.setQueryTimeout(15);
+        } catch (Throwable ignored) {
+        }
+        try {
+          if (DialectMetadataLoader.isGuardCancelled(guard)) {
+            JdbcConnectionManager.markPoisoned(con);
+            throw new InterruptedException("兼容参数探查已取消");
+          }
+          try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+              String cs = rs.getString(1);
+              if (cs != null && !cs.trim().isEmpty()) {
+                out.addProperty("currentSchema", cs.trim());
+              }
+            }
+          }
+        } finally {
+          if (guard != null) {
+            guard.clearStatement(ps);
+          }
+        }
+      } catch (InterruptedException ie) {
+        throw ie;
+      } catch (Exception e) {
+        if (DialectMetadataLoader.isGuardCancelled(guard)) {
+          JdbcConnectionManager.markPoisoned(con);
+          throw new InterruptedException("兼容参数探查已取消");
+        }
+      }
+    }
+
+    for (Map.Entry<String, String> entry : values.entrySet()) {
+      params.addProperty(entry.getKey(), entry.getValue());
+    }
+    String compatMode = values.get("COMPATIBLE_MODE");
+    if (compatMode != null && !compatMode.isEmpty() && !"2".equals(compatMode)) {
+      hints.add("DM8 COMPATIBLE_MODE=" + compatMode + "（非 Oracle 兼容模式 2），空串/日期/函数语义可能存在差异");
+    }
+    if ("1".equals(values.get("LENGTH_IN_CHAR"))) {
+      hints.add("DM8 LENGTH_IN_CHAR=1（按字符计长），迁移至目标库需关注多字节字符长度截断风险");
+    }
+    if ("0".equals(values.get("CASE_SENSITIVE"))) {
+      hints.add("DM8 CASE_SENSITIVE=0（大小写不敏感），迁移至大小写敏感目标库需关注标识符与字符串匹配差异");
     }
   }
 

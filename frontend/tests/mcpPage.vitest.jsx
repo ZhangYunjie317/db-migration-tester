@@ -16,7 +16,12 @@ vi.mock('../src/api/client', async () => {
 });
 
 import { ConfirmProvider } from '../src/components/ui';
-import { parseExact } from '../src/utils/jsonExact';
+import {
+  closeMcpSession,
+  fetchMcpAudit,
+  probeMcpEndpoint,
+} from '../src/api/client';
+import { formatCell, parseExact } from '../src/utils/jsonExact';
 import McpPage, { estimateTokens, getNextBudgetStep } from '../src/pages/McpPage';
 import {
   formatMcpProbeHttpError,
@@ -2240,13 +2245,17 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
     expect(screen.getByText(/隐藏 · 完整 200字/)).toBeInTheDocument();
     expect(screen.queryByText(/\(0\/200字\)/)).not.toBeInTheDocument();
 
-    // Disable core tool generate_test_parameters -> sample_test_data shows inherited-disabled badge
+    // Disable core tool generate_test_parameters -> sample_test_data shows inherited-disabled badge with ' · ' separator
     await user.click(
       document.getElementById('mcp-tool-enable-generate_test_parameters'),
     );
-    expect(
-      screen.getByText('继承禁用（generate_test_parameters）'),
-    ).toBeInTheDocument();
+    const inheritedBadge = screen.getByText(
+      /·\s*继承禁用（generate_test_parameters）/,
+    );
+    expect(inheritedBadge).toBeInTheDocument();
+    expect(inheritedBadge.closest('button').textContent).toContain(
+      'sample_test_data · 继承禁用（generate_test_parameters）',
+    );
   });
 
   it('ResourceMonitorDrawer：释放连接池不导致 3s 自动刷新/刷新按钮死锁，静默失败显示过期告警，且 system.mcp 已内嵌时不重复请求 system/info', async () => {
@@ -2867,5 +2876,235 @@ describe('MCP 工作台与监控抽屉专项回归（P0/P1/P2 修复验证）', 
     expect(screen.queryByText('mcp-exec')).not.toBeInTheDocument();
     expect(screen.queryByText(/队列高负载/)).not.toBeInTheDocument();
     expect(screen.queryByText(/队列排队/)).not.toBeInTheDocument();
+  });
+
+  it('[P1-9 / P2-22 / P3-17] 覆盖 .mcp-page 容器查询包装、分组头防折行、审计行点击联动、空汇总 colSpan=7、弹窗复制、空态滚动定位与 Lucide 图标替换', async () => {
+    const user = userEvent.setup();
+    const setNotice = vi.fn();
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    const origClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      'clipboard',
+    );
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const scrollIntoViewMock = vi.fn();
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      const sampleAudit = [
+        {
+          seq: 501,
+          time: '2026-12-26 17:00:00',
+          tool: 'run_select_tests',
+          status: 'soft_fail',
+          ok: false,
+          ms: 145,
+          responseChars: 115,
+          approxTokens: 47,
+          truncated: false,
+          errorCode: 'ORA-00942',
+          errorCategory: 'SQL_SYNTAX_OR_OBJECT',
+          error: 'ORA-00942: table or view does not exist',
+          argsSummary: 'ids=[c-1], format=compact',
+        },
+      ];
+
+      const { unmount } = render(
+        <StatefulMcpHost
+          initialMcp={createSampleMcp({
+            audit: sampleAudit,
+            auditByTool: [],
+            auditSummary: {
+              total: 1,
+              okCount: 0,
+              softFailCount: 1,
+              errorCount: 1,
+              truncatedCount: 1,
+              fallbackCount: 0,
+              avgMs: 145,
+              maxMs: 145,
+              totalTokens: 47,
+            },
+          })}
+          setNotice={setNotice}
+        />,
+      );
+
+      // 1. [P1-9] .mcp-page wraps .sql-grid.sql-outer
+      const mcpPageEl = document.querySelector('#mcp-body > .mcp-page');
+      expect(mcpPageEl).not.toBeNull();
+      expect(mcpPageEl.querySelector('.sql-grid.sql-outer')).not.toBeNull();
+
+      // 2. [P3-17] Hero status strip has ' · ' between exposed count and recent calls, unified text-xs on .mcp-alert, and Lucide chevron instead of ⌄/⌃
+      const connectToggleBtn = screen.getByRole('button', {
+        name: /接入配置与自检/,
+      });
+      expect(connectToggleBtn.textContent).not.toMatch(/[⌄⌃]/);
+      expect(connectToggleBtn.querySelectorAll('svg').length).toBeGreaterThanOrEqual(2);
+
+      const failAlertBtn = screen.getByRole('button', { name: '1 次失败' });
+      expect(failAlertBtn.className).toContain('text-xs');
+      const heroMetaRow = failAlertBtn.parentElement;
+      expect(heroMetaRow.textContent).toContain('暴露 6 项·近 1 次');
+
+      // 3. [P2-22] Group heading action group uses flex-nowrap shrink-0
+      const enableCountEl = screen.getAllByText(/^启用 \d+\/\d+$/)[0];
+      const headingActionGroup = enableCountEl.parentElement;
+      expect(headingActionGroup.className).toContain('flex-nowrap');
+      expect(headingActionGroup.className).toContain('shrink-0');
+      expect(within(headingActionGroup).getByRole('button', { name: '全启用' })).toBeInTheDocument();
+      expect(within(headingActionGroup).getByRole('button', { name: '全禁用' })).toBeInTheDocument();
+
+      // 4. Switch to Tab 3 (Audit)
+      await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+
+      // 4a. [P3-17] Empty auditByTool table uses colSpan=7 matching 7 headers
+      await user.click(screen.getByRole('radio', { name: '按工具汇总' }));
+      const emptyCell = screen.getByText('暂无调用记录');
+      const aggTable = emptyCell.closest('table');
+      expect(aggTable.querySelectorAll('thead th')).toHaveLength(7);
+      expect(emptyCell).toHaveAttribute('colspan', '7');
+
+      // 4b. [P2-22] Search box placeholder concise & widened
+      await user.click(screen.getByRole('radio', { name: '调用明细' }));
+      const searchInput = document.getElementById('mcp-audit-search');
+      expect(searchInput.getAttribute('placeholder')).toContain('ORA-00942）');
+      expect(searchInput.closest('.min-w-\\[290px\\]')).not.toBeNull();
+
+      // 4c. [P2-22 & P3-17] Inline '详情' button uses Lucide icon & stops propagation (expands inline row without opening modal)
+      const detailBtn = screen.getByRole('button', { name: /^详情$/ });
+      expect(detailBtn.textContent).not.toMatch(/[⌄⌃]/);
+      expect(detailBtn.querySelector('svg')).not.toBeNull();
+      await user.click(detailBtn);
+      expect(detailBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /诊断详情/ })).toBeInTheDocument();
+
+      // 4d. [P2-22] Clicking the audit <tr> row opens McpAuditDetailModal directly
+      const auditRow = detailBtn.closest('tr');
+      expect(auditRow.className).toContain('cursor-pointer');
+      await user.click(within(auditRow).getByText('run_select_tests'));
+      const modal = screen.getByRole('dialog');
+      expect(
+        within(modal).getByText('调用诊断详情 · run_select_tests'),
+      ).toBeInTheDocument();
+
+      // 4e. [P2-22] KPI ~47 Tok has whitespace-nowrap & one-click copy buttons for argsSummary and error details work
+      const tokSpan = within(modal).getByText('~47 Tok');
+      expect(tokSpan.className).toContain('whitespace-nowrap');
+
+      await user.click(within(modal).getByRole('button', { name: '复制参数摘要' }));
+      await waitFor(() => {
+        expect(writeTextMock).toHaveBeenCalledWith('ids=[c-1], format=compact');
+        expect(setNotice).toHaveBeenCalledWith('已复制参数摘要', 'success');
+      });
+
+      await user.click(within(modal).getByRole('button', { name: '复制报错详情' }));
+      await waitFor(() => {
+        expect(writeTextMock).toHaveBeenCalledWith(
+          'ORA-00942: table or view does not exist',
+        );
+        expect(setNotice).toHaveBeenCalledWith('已复制报错详情', 'success');
+      });
+
+      await user.click(within(modal).getByRole('button', { name: '关闭' }));
+      unmount();
+
+      // 5. [P3-17] Empty audit state clicking '查看客户端接入配置' opens connect panel & calls scrollIntoView
+      render(
+        <StatefulMcpHost
+          initialMcp={createSampleMcp({
+            audit: [],
+            auditByTool: [],
+            auditSummary: {
+              total: 0,
+              okCount: 0,
+              softFailCount: 0,
+              errorCount: 0,
+              truncatedCount: 0,
+              fallbackCount: 0,
+              avgMs: 0,
+              maxMs: 0,
+              totalTokens: 0,
+            },
+          })}
+          setNotice={setNotice}
+        />,
+      );
+      await user.click(screen.getByRole('tab', { name: /调用审计与诊断/ }));
+      await user.click(
+        screen.getByRole('button', { name: /查看客户端接入配置/ }),
+      );
+      await waitFor(() => {
+        expect(
+          screen.getByRole('region', { name: /客户端接入配置/ }),
+        ).toBeInTheDocument();
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+      if (origClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDescriptor);
+      } else {
+        delete navigator.clipboard;
+      }
+    }
+  });
+
+  it('[P3-9] fetchMcpAudit 使用 parseExact 保留大整数精度，且 probeMcpEndpoint / closeMcpSession 封装规范透传请求头与方法', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          '{"total":1,"items":[{"seq":9007199254740993,"tool":"list_services"}]}',
+      })
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: true, status: 204 });
+    globalThis.fetch = fetchMock;
+
+    const auditData = await fetchMcpAudit({ status: 'ok', limit: 10 });
+    expect(formatCell(auditData.items[0].seq)).toBe('9007199254740993');
+    expect(auditData.items[0].seq).not.toBe(9007199254740992);
+
+    await probeMcpEndpoint(
+      'http://localhost:8080/mcp',
+      { jsonrpc: '2.0', id: 1, method: 'ping', params: {} },
+      { headers: { 'Mcp-Session-Id': 'sess-1' } },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://localhost:8080/mcp',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'Mcp-Session-Id': 'sess-1',
+        }),
+      }),
+    );
+
+    await closeMcpSession('http://localhost:8080/mcp', 'sess-1');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      'http://localhost:8080/mcp',
+      expect.objectContaining({
+        method: 'DELETE',
+        headers: { 'Mcp-Session-Id': 'sess-1' },
+      }),
+    );
+
+    expect(await closeMcpSession('http://localhost:8080/mcp', '')).toBeNull();
   });
 });

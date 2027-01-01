@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, Link2 } from 'lucide-react';
+import * as apiClient from '../../api/client';
 import { copyTextSafe } from '../../utils/clipboard';
 import { cn } from '../../lib/utils';
 import { Button, FormField, Input, NumberStepper, Segmented } from '../ui';
@@ -12,6 +13,50 @@ import {
   parseJsonResponseSafe,
 } from './mcpUtils';
 
+function resolveClientFn(name) {
+  try {
+    if (
+      apiClient &&
+      Object.prototype.hasOwnProperty.call(apiClient, name) &&
+      typeof apiClient[name] === 'function'
+    ) {
+      return apiClient[name];
+    }
+  } catch {
+    // Partial test mock of api/client without MCP probe exports
+  }
+  return null;
+}
+
+function invokeMcpProbe(url, payload, options = {}) {
+  const fn = resolveClientFn('probeMcpEndpoint');
+  if (fn) return fn(url, payload, options);
+  const { headers = {}, signal } = options;
+  const init = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...headers,
+    },
+    body: typeof payload === 'string' ? payload : JSON.stringify(payload),
+  };
+  if (signal) init.signal = signal;
+  return globalThis.fetch(url, init);
+}
+
+function invokeMcpSessionClose(url, sessionId, options = {}) {
+  const fn = resolveClientFn('closeMcpSession');
+  if (fn) return fn(url, sessionId, options);
+  if (!sessionId) return Promise.resolve(null);
+  const init = {
+    method: 'DELETE',
+    headers: { 'Mcp-Session-Id': sessionId },
+  };
+  if (options?.signal) init.signal = options.signal;
+  return globalThis.fetch(url, init);
+}
+
 const McpConnectPanel = React.memo(function McpConnectPanel({
   open,
   onClose,
@@ -22,6 +67,7 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
   runAction,
   onEditMcp,
   setNotice,
+  sectionRef,
 }) {
   const [connectTab, setConnectTab] = useState('idea'); // idea | cursor | cline | generic | cli
   const [cliDialect, setCliDialect] = useState('powershell'); // powershell | curl
@@ -143,13 +189,9 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
     try {
       // Step 1: POST initialize
       const s1Start = performance.now();
-      const initResp = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-        },
-        body: JSON.stringify({
+      const initResp = await invokeMcpProbe(
+        url,
+        {
           jsonrpc: '2.0',
           id: 1,
           method: 'initialize',
@@ -158,9 +200,9 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
             capabilities: {},
             clientInfo: { name: 'dmt-web-probe', version: '1.0' },
           },
-        }),
-        signal: controller?.signal,
-      });
+        },
+        { signal: controller?.signal },
+      );
       if (seq !== probeSeqRef.current) return;
       const s1Ms = Math.max(1, Math.round(performance.now() - s1Start));
 
@@ -356,23 +398,23 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
       });
 
       const sessionHeaders = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/event-stream',
         'MCP-Protocol-Version': negotiatedProtocol,
         ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
       };
 
       // Step 2: POST notifications/initialized (expects HTTP 202)
       const s2Start = performance.now();
-      const notifResp = await fetch(url, {
-        method: 'POST',
-        headers: sessionHeaders,
-        body: JSON.stringify({
+      const notifResp = await invokeMcpProbe(
+        url,
+        {
           jsonrpc: '2.0',
           method: 'notifications/initialized',
-        }),
-        signal: controller?.signal,
-      });
+        },
+        {
+          headers: sessionHeaders,
+          signal: controller?.signal,
+        },
+      );
       if (seq !== probeSeqRef.current) return;
       const s2Ms = Math.max(1, Math.round(performance.now() - s2Start));
       const notifStatus = notifResp?.status || 0;
@@ -423,17 +465,19 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
 
       // Step 3: POST tools/list
       const s3Start = performance.now();
-      const listResp = await fetch(url, {
-        method: 'POST',
-        headers: sessionHeaders,
-        body: JSON.stringify({
+      const listResp = await invokeMcpProbe(
+        url,
+        {
           jsonrpc: '2.0',
           id: 2,
           method: 'tools/list',
           params: {},
-        }),
-        signal: controller?.signal,
-      });
+        },
+        {
+          headers: sessionHeaders,
+          signal: controller?.signal,
+        },
+      );
       if (seq !== probeSeqRef.current) return;
       const s3Ms = Math.max(1, Math.round(performance.now() - s3Start));
       if (!listResp || !listResp.ok) {
@@ -539,17 +583,19 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
       let pingError = '';
       const s4Start = performance.now();
       try {
-        const pingResp = await fetch(url, {
-          method: 'POST',
-          headers: sessionHeaders,
-          body: JSON.stringify({
+        const pingResp = await invokeMcpProbe(
+          url,
+          {
             jsonrpc: '2.0',
             id: 3,
             method: 'ping',
             params: {},
-          }),
-          signal: controller?.signal,
-        });
+          },
+          {
+            headers: sessionHeaders,
+            signal: controller?.signal,
+          },
+        );
         if (seq !== probeSeqRef.current) return;
         const elapsed4 = Math.max(1, Math.round(performance.now() - s4Start));
         if (pingResp && pingResp.ok) {
@@ -654,10 +700,7 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
       // Best-effort DELETE /mcp cleanup so probe never leaks temporary sessions (including early failures)
       if (sessionId) {
         try {
-          await fetch(url, {
-            method: 'DELETE',
-            headers: { 'Mcp-Session-Id': sessionId },
-          });
+          await invokeMcpSessionClose(url, sessionId);
         } catch {
           // ignore cleanup failures
         }
@@ -672,7 +715,11 @@ const McpConnectPanel = React.memo(function McpConnectPanel({
 
   if (!open) return null;
   return (
-    <section aria-label="客户端接入配置与连通性自检" className="mcp-connect">
+    <section
+      ref={sectionRef}
+      aria-label="客户端接入配置与连通性自检"
+      className="mcp-connect"
+    >
       <div className="flex items-center gap-2 flex-wrap mb-3">
         <Link2 size={16} /> <strong className="mr-auto">客户端接入配置与连通性自检</strong>
           <Button

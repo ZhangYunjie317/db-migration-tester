@@ -1,8 +1,14 @@
-.pr-page { container-type:inline-size; color:#193654; font-size:13px; overflow-wrap:anywhere }
+.pr-page { container-type:inline-size; color:#193654; font-size:13px; overflow-wrap:break-word }
 .pr-box { container-type:inline-size; border:1px solid #dce6f2; border-radius:10px; background:white; overflow:hidden; min-height:340px }
 .pr-box.pr-tree { max-height:max(400px,70vh); overflow:auto }
 .pr-bar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:10px 14px; border-bottom:1px solid #e6edf6 }
 .pr-bar > * { min-width:0 }
+.pr-editor-head { gap:8px 12px }
+.pr-editor-title { display:flex; align-items:center; gap:6px; min-width:0; max-width:100% }
+.pr-editor-title b { min-width:0; overflow-wrap:break-word }
+.pr-editor-title small { flex-shrink:0; white-space:nowrap; color:#2169d2 }
+.pr-editor-tabs { display:flex; align-items:center; gap:4px; flex-shrink:0 }
+.pr-editor-actions { flex-wrap:nowrap; white-space:nowrap }
 .pr-top { border:none; padding:0 0 12px }
 .pr-top b { font-size:16px }
 .pr-page small { font-size:12px; color:#5b718b }
@@ -12,7 +18,16 @@ section.pr-box input[type=search] { width:min(190px,100%) }
 .pr-page .pr-tab,.pr-page .pr-link,.pr-page .pr-scope,.pr-page .pr-project { background:transparent; border:0; color:#42607d; padding:6px; cursor:pointer; font-size:13px; border-radius:5px }
 .pr-page .pr-link { color:#205cce; padding:4px 0 }
 .pr-page .pr-tab[aria-pressed=true],.pr-page .pr-tab:hover,.pr-page .pr-scope:hover,.pr-page .pr-link:hover { background:#edf5ff; color:#1856bd }
-.pr-page .pr-scope,.pr-page .pr-project { display:flex; text-align:left; width:100%; padding:10px 14px; align-items:center; justify-content:space-between; gap:6px; border-radius:0 }
+.pr-page .pr-scope,.pr-page .pr-project { display:flex; text-align:left; width:100%; padding:9px 14px; align-items:center; justify-content:space-between; gap:8px; border-radius:0 }
+.pr-page .pr-scope-child { padding-left:26px }
+.pr-scope-main { display:inline-flex; align-items:center; gap:6px; min-width:0; flex:1 }
+.pr-scope-label { min-width:0; overflow-wrap:break-word }
+.pr-badge { display:inline-flex; align-items:center; flex-shrink:0; font-size:11px; line-height:1.2; font-weight:600; padding:2px 5px; border-radius:4px; border:1px solid transparent }
+.pr-badge-repo { color:#0f766e; background:#e6f7f5; border-color:#bfe8e2 }
+.pr-badge-service { color:#1d4ed8; background:#eaf2ff; border-color:#c8ddff }
+.pr-badge-mapper { color:#7c3aed; background:#f3eeff; border-color:#ddd0fe }
+.pr-section-group { margin-top:6px; border-top:1px solid #dce6f2 }
+.pr-section-title { padding:8px 14px 6px; font-size:11px; font-weight:600; color:#5b718b; background:#f5f8fc; border-bottom:1px solid #e6edf6; letter-spacing:.02em }
 .pr-scope small { flex-shrink:0 }
 .pr-page .pr-project { background:#f5f8fc; font-weight:600 }
 .pr-page .pr-scope[aria-pressed=true] { color:#1856bd; box-shadow:inset 3px 0 #3076df; background:#eaf3ff; font-weight:600 }

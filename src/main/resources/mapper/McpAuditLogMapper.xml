@@ -59,12 +59,12 @@
             </if>
             <if test="keyword != null and keyword != ''">
                 AND (
-                    LOWER(COALESCE(tool, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                    OR LOWER(COALESCE(args_summary, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                    OR LOWER(COALESCE(error_code, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                    OR LOWER(COALESCE(error_category, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                    OR LOWER(COALESCE(error_message, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
-                    OR LOWER(COALESCE(client_ip, '')) LIKE CONCAT('%', LOWER(#{keyword}), '%')
+                    LOCATE(LOWER(#{keyword}), LOWER(COALESCE(tool, ''))) &gt; 0
+                    OR LOCATE(LOWER(#{keyword}), LOWER(COALESCE(args_summary, ''))) &gt; 0
+                    OR LOCATE(LOWER(#{keyword}), LOWER(COALESCE(error_code, ''))) &gt; 0
+                    OR LOCATE(LOWER(#{keyword}), LOWER(COALESCE(error_category, ''))) &gt; 0
+                    OR LOCATE(LOWER(#{keyword}), LOWER(COALESCE(error_message, ''))) &gt; 0
+                    OR LOCATE(LOWER(#{keyword}), LOWER(COALESCE(client_ip, ''))) &gt; 0
                 )
             </if>
             <if test="minMs != null">
@@ -98,27 +98,48 @@
     </insert>
 
     <insert id="insertBatch">
-        INSERT INTO mcp_audit_log (
-            created_at, tool, status, ok, ms,
-            response_chars, raw_chars, budget_chars, approx_tokens,
-            truncated, fallback_used, omitted_items, cache_hit,
-            client_ip, protocol_version, args_summary,
-            error_code, error_category, error_message
-        )
-        VALUES
-        <foreach collection="list" item="item" separator=",">
-            (
-                #{item.createdAt}, #{item.tool}, #{item.status},
-                #{item.ok,jdbcType=BOOLEAN}, #{item.ms,jdbcType=BIGINT},
-                #{item.responseChars,jdbcType=INTEGER}, #{item.rawChars,jdbcType=INTEGER},
-                #{item.budgetChars,jdbcType=INTEGER}, #{item.approxTokens,jdbcType=INTEGER},
-                #{item.truncated,jdbcType=BOOLEAN}, #{item.fallbackUsed,jdbcType=BOOLEAN},
-                #{item.omittedItems,jdbcType=INTEGER}, #{item.cacheHit,jdbcType=BOOLEAN},
-                #{item.clientIp,jdbcType=VARCHAR}, #{item.protocolVersion,jdbcType=VARCHAR},
-                #{item.argsSummary,jdbcType=VARCHAR}, #{item.errorCode,jdbcType=VARCHAR},
-                #{item.errorCategory,jdbcType=VARCHAR}, #{item.errorMessage,jdbcType=VARCHAR}
-            )
-        </foreach>
+        <choose>
+            <when test="list != null and list.size() &gt; 0">
+                INSERT INTO mcp_audit_log (
+                    created_at, tool, status, ok, ms,
+                    response_chars, raw_chars, budget_chars, approx_tokens,
+                    truncated, fallback_used, omitted_items, cache_hit,
+                    client_ip, protocol_version, args_summary,
+                    error_code, error_category, error_message
+                )
+                VALUES
+                <foreach collection="list" item="item" separator=",">
+                    (
+                        #{item.createdAt}, #{item.tool}, #{item.status},
+                        #{item.ok,jdbcType=BOOLEAN}, #{item.ms,jdbcType=BIGINT},
+                        #{item.responseChars,jdbcType=INTEGER}, #{item.rawChars,jdbcType=INTEGER},
+                        #{item.budgetChars,jdbcType=INTEGER}, #{item.approxTokens,jdbcType=INTEGER},
+                        #{item.truncated,jdbcType=BOOLEAN}, #{item.fallbackUsed,jdbcType=BOOLEAN},
+                        #{item.omittedItems,jdbcType=INTEGER}, #{item.cacheHit,jdbcType=BOOLEAN},
+                        #{item.clientIp,jdbcType=VARCHAR}, #{item.protocolVersion,jdbcType=VARCHAR},
+                        #{item.argsSummary,jdbcType=VARCHAR}, #{item.errorCode,jdbcType=VARCHAR},
+                        #{item.errorCategory,jdbcType=VARCHAR}, #{item.errorMessage,jdbcType=VARCHAR}
+                    )
+                </foreach>
+            </when>
+            <otherwise>
+                INSERT INTO mcp_audit_log (
+                    created_at, tool, status, ok, ms,
+                    response_chars, raw_chars, budget_chars, approx_tokens,
+                    truncated, fallback_used, omitted_items, cache_hit,
+                    client_ip, protocol_version, args_summary,
+                    error_code, error_category, error_message
+                )
+                SELECT
+                    created_at, tool, status, ok, ms,
+                    response_chars, raw_chars, budget_chars, approx_tokens,
+                    truncated, fallback_used, omitted_items, cache_hit,
+                    client_ip, protocol_version, args_summary,
+                    error_code, error_category, error_message
+                FROM mcp_audit_log
+                WHERE 1 = 0
+            </otherwise>
+        </choose>
     </insert>
 
     <select id="query" resultType="com.dbmigration.tester.model.McpAuditLogEntity">

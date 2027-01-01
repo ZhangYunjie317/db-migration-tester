@@ -33,6 +33,12 @@ import {
   useConfirm,
 } from '../components/ui';
 
+const JOB_HISTORY_COLUMNS = {
+  labels: ['任务与范围', '状态', '进度与结果摘要', '结束时间 / 耗时'],
+  defaults: [175, 80, 215, 105].map((width, id) => ({ id, width, show: true })),
+  key: 'dmt:jobs:columns:v2',
+};
+
 function isAbnormalTask(task) {
   return Boolean(task && !isActiveTask(task) && task.state !== '完成');
 }
@@ -138,7 +144,7 @@ function JobsPage({
   const [historyPageSize, setHistoryPageSize] = useState(10);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [logId,setLogId] = useState(null);
-  const [columns,applyColumns] = useJobColumns();
+  const [columns,applyColumns] = useJobColumns(JOB_HISTORY_COLUMNS);
   const [historyAge,setHistoryAge] = useState(0);
   const [cleanupDays,setCleanupDays] = useState('30');
   const [keepCount,setKeepCount] = useState('0');
@@ -958,7 +964,7 @@ function JobsPage({
                 placeholder="搜索任务名、微服务或报错…"
                 className="w-full sm:w-64"
               />
-            <JobColumns columns={columns} apply={applyColumns}/>
+            <JobColumns columns={columns} apply={applyColumns} config={JOB_HISTORY_COLUMNS}/>
             </div>
             {onBatchDelete && <div className="flex flex-wrap items-center gap-5 rounded-lg bg-blue-50 px-3 py-2">
               <Checkbox label="全选当前页" disabled={!pagedHistory.length}
@@ -1023,7 +1029,7 @@ function JobsPage({
                     <thead>
                       <JobRow columns={columns}>
                         {onBatchDelete ? (
-                          <th className="w-9 pl-3 pr-2">
+                          <th className="w-8 pl-2.5 pr-1">
                             <Checkbox
                               aria-label="全选当前页历史任务"
                               checked={
@@ -1037,11 +1043,11 @@ function JobsPage({
                             />
                           </th>
                         ) : null}
-                        <th className="min-w-[150px]">任务与范围</th>
+                        <th className="min-w-[140px]">任务与范围</th>
                         <th className="w-[72px] whitespace-nowrap">状态</th>
-                        <th className="min-w-[155px]">进度与结果摘要</th>
-                        <th className="w-[104px] whitespace-nowrap">结束时间 / 耗时</th>
-                        <th className="sticky right-0 z-[4] bg-[#f7fafc] text-right w-[196px] whitespace-nowrap shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">操作</th>
+                        <th className="min-w-[180px]">进度与结果摘要</th>
+                        <th className="w-[100px] whitespace-nowrap">结束时间 / 耗时</th>
+                        <th className="sticky right-0 z-[4] bg-[#f7fafc] px-2 text-right w-[184px] whitespace-nowrap shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)]">操作</th>
                       </JobRow>
                     </thead>
                     <tbody>
@@ -1069,7 +1075,7 @@ function JobsPage({
                             )}
                           >
                             {onBatchDelete ? (
-                              <td className="pl-3 pr-2">
+                              <td className="pl-2.5 pr-1">
                                 <Checkbox
                                   aria-label={`选择任务 ${t.name}`}
                                   checked={checked}
@@ -1120,8 +1126,8 @@ function JobsPage({
 
                             <td>
                               <div className="space-y-1">
-                                <div className="flex items-center gap-2.5">
-                                  <div className="w-[108px] shrink-0">
+                                <div className="flex items-center gap-2">
+                                  <div className="w-[92px] shrink-0">
                                     <TaskProgressBar task={t} compact />
                                   </div>
                                   <span className="font-mono tabular-nums text-[11.5px] text-[#3b556a] whitespace-nowrap">
@@ -1151,7 +1157,7 @@ function JobsPage({
 
                             <td
                               className={cn(
-                                'sticky right-0 z-[2] text-right whitespace-nowrap shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)] transition-colors',
+                                'sticky right-0 z-[1] px-2 text-right whitespace-nowrap shadow-[-6px_0_10px_-8px_rgba(15,34,52,0.18)] transition-colors',
                                 checked
                                   ? 'bg-[#eff6ff] group-hover:bg-[#dbeafe]'
                                   : 'bg-white group-hover:bg-[#f7fafc]',
@@ -1186,13 +1192,13 @@ function JobsPage({
                                   variant="outline"
                                   size="xs"
                                   loading={busyKey === `logs:${t.id}`}
-                                  title="查看运行日志"
-                                    onClick={()=>setLogId(logId===t.id?null:t.id)}
+                                  title={logId === t.id ? '收起运行日志' : '查看运行日志'}
+                                  onClick={() => setLogId(logId === t.id ? null : t.id)}
                                 >
                                   {busyKey !== `logs:${t.id}` ? (
                                     <FileText className="h-3 w-3" />
                                   ) : null}
-                                    <span>{logId===t.id?'收起日志':'日志'}</span>
+                                  <span>{logId === t.id ? '收起' : '日志'}</span>
                                 </Button>
                                 {onDelete ? (
                                   <Button
@@ -1212,8 +1218,10 @@ function JobsPage({
                               </div>
                             </td>
                           </JobRow>
-                          {logId===t.id && <tr><td colSpan={columns.filter(c=>c.show).length+(onBatchDelete?2:1)}>
-                            <InlineLogs task={t} onLogs={onLogs} onToast={onToast}/>
+                          {logId===t.id && <tr><td colSpan={columns.filter(c=>c.show).length+(onBatchDelete?2:1)} className="max-w-none p-2 bg-slate-50/40">
+                            <div className="sticky left-0 max-w-[min(100%,calc(100vw-var(--sidebar-offset)-88px))] min-w-0">
+                              <InlineLogs task={t} onLogs={onLogs} onToast={onToast}/>
+                            </div>
                           </td></tr>}
                           </React.Fragment>
                         );

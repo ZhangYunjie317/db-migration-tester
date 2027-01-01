@@ -190,13 +190,14 @@ final class McpSettingsManager {
 
     if (q != null) {
       if (q.has("enabled") && !q.get("enabled").isJsonNull()) {
-        parsedEnabled = Boolean.valueOf(b(q, "enabled"));
+        parsedEnabled = Boolean.valueOf(parseStrictBoolean(q.get("enabled"), "enabled"));
       }
       if (q.has("guide") && !q.get("guide").isJsonNull()) {
-        parsedGuide = s(q, "guide");
+        parsedGuide = parseStrictString(q.get("guide"), "guide");
       }
       if (q.has("compactCatalog") && !q.get("compactCatalog").isJsonNull()) {
-        parsedCompactCatalog = Boolean.valueOf(b(q, "compactCatalog"));
+        parsedCompactCatalog =
+            Boolean.valueOf(parseStrictBoolean(q.get("compactCatalog"), "compactCatalog"));
       }
       if (q.has("maxResponseChars") && !q.get("maxResponseChars").isJsonNull()) {
         long rawBudget = parseStrictNumericLong(q.get("maxResponseChars"), "maxResponseChars");
@@ -242,14 +243,19 @@ final class McpSettingsManager {
         parsedDisabledTools = normalizedDisabled;
       }
       if (q.has("rules") && !q.get("rules").isJsonNull()) {
-        parsedIncomingRules = obj(q, "rules");
-      } else if (q.has("tools") && !q.get("tools").isJsonNull() && q.get("tools").isJsonObject()) {
-        parsedIncomingRules = obj(q, "tools");
+        require(q.get("rules").isJsonObject(), "字段类型无效: rules");
+        parsedIncomingRules = q.get("rules").getAsJsonObject();
+      }
+      if (q.has("tools") && !q.get("tools").isJsonNull()) {
+        require(q.get("tools").isJsonObject(), "字段类型无效: tools");
+        if (parsedIncomingRules == null) {
+          parsedIncomingRules = q.get("tools").getAsJsonObject();
+        }
       }
       if (parsedIncomingRules != null) {
         for (String k : McpCatalogSupport.DEFAULT_TOOL_DESCRIPTIONS.keySet()) {
-          if (parsedIncomingRules.has(k)) {
-            s(parsedIncomingRules, k);
+          if (parsedIncomingRules.has(k) && !parsedIncomingRules.get(k).isJsonNull()) {
+            parseStrictString(parsedIncomingRules.get(k), "rules." + k);
           }
         }
       }
@@ -761,6 +767,20 @@ final class McpSettingsManager {
       }
     }
     return map;
+  }
+
+  private static boolean parseStrictBoolean(JsonElement el, String fieldName) {
+    require(
+        el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isBoolean(),
+        "字段类型无效: " + fieldName);
+    return el.getAsBoolean();
+  }
+
+  private static String parseStrictString(JsonElement el, String fieldName) {
+    require(
+        el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString(),
+        "字段类型无效: " + fieldName);
+    return el.getAsString();
   }
 
   private static long parseStrictNumericLong(JsonElement el, String fieldName) {

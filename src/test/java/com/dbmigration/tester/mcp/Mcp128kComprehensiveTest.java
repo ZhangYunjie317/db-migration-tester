@@ -954,9 +954,23 @@ class Mcp128kComprehensiveTest {
             .getFirst("Access-Control-Expose-Headers")
             .contains("MCP-Protocol-Version"));
 
-    // 3. Origin present without application/json -> HTTP 415 UNSUPPORTED_MEDIA_TYPE
+    // 3a. Untrusted public Origin + non-JSON Content-Type -> HTTP 403 FORBIDDEN (Origin before CSRF)
+    HttpHeaders untrustedPlainHeaders = new HttpHeaders();
+    untrustedPlainHeaders.set("Origin", "http://untrusted.example");
+    untrustedPlainHeaders.setContentType(MediaType.TEXT_PLAIN);
+    ResponseEntity<String> untrustedPlainResp =
+        restTemplate.exchange(
+            baseUrl() + "/mcp",
+            HttpMethod.POST,
+            new HttpEntity<String>(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", untrustedPlainHeaders),
+            String.class);
+    assertEquals(HttpStatus.FORBIDDEN, untrustedPlainResp.getStatusCode());
+    assertEquals(-32600, n(obj(parse(untrustedPlainResp.getBody()), "error"), "code", 0));
+
+    // 3b. Trusted Origin present without application/json -> HTTP 415 UNSUPPORTED_MEDIA_TYPE
     HttpHeaders csrfBadHeaders = new HttpHeaders();
-    csrfBadHeaders.set("Origin", "http://untrusted.example");
+    csrfBadHeaders.set("Origin", "http://localhost:5173");
     csrfBadHeaders.setContentType(MediaType.TEXT_PLAIN);
     ResponseEntity<String> csrfResp =
         restTemplate.exchange(
@@ -1278,6 +1292,16 @@ class Mcp128kComprehensiveTest {
             new HttpEntity<String>("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", jsonHeaders),
             String.class);
     assertEquals(HttpStatus.NOT_FOUND, directSsePost.getStatusCode());
+
+    HttpHeaders optSseHeaders = new HttpHeaders();
+    optSseHeaders.set("Origin", "http://localhost:5173");
+    ResponseEntity<String> directSseOptions =
+        restTemplate.exchange(
+            baseUrl() + "/mcp/__sse",
+            HttpMethod.OPTIONS,
+            new HttpEntity<String>(optSseHeaders),
+            String.class);
+    assertEquals(HttpStatus.NOT_FOUND, directSseOptions.getStatusCode());
 
     ResponseEntity<String> get405 =
         restTemplate.exchange(

@@ -1,3 +1,4 @@
+.mcp-page {container-type:inline-size}
 #mcp-body .mcp-tabs {display:flex;gap:6px;flex-wrap:wrap}
 #mcp-body .mcp-tabs button {background:none;border-radius:0;box-shadow:none;border-bottom:2px solid transparent}
 #mcp-body .mcp-tabs [aria-selected=true] {border-color:#2563eb;color:#195cc9}
@@ -5,7 +6,7 @@
 .mcp-list {max-height:clamp(430px, 62vh, 800px);overflow:auto;scrollbar-width:thin}
 .mcp-editor {align-self:start}
 .mcp-list .mcp-heading,.mcp-heading {padding:8px 10px;background:#eff5fd;color:#264e7c;border-radius:6px;font-size:13px;font-weight:600;margin:8px 0}
-.mcp-heading small {font-weight:400}
+.mcp-heading small {font-weight:400;margin-top:0;font-size:12px}
 .mcp-heading button {font-size:12px}
 summary.mcp-heading {cursor:pointer}
 .mcp-group-filter {width:100%;font-size:13px;padding:7px 10px;border:1px solid #d2dfed;border-radius:7px;background:white}
@@ -16,6 +17,7 @@ summary.mcp-heading {cursor:pointer}
 .mcp-pick small {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#516981;font-size:12px}
 #mcp-body [role=switch][data-state=checked] {background-color:#2563eb}
 #mcp-body .mcp-pick,#mcp-body .mcp-heading button,#mcp-body .mcp-alert {background:none;box-shadow:none;border:0;padding:0;cursor:pointer}
+#mcp-body .mcp-alert {font-size:12px;line-height:1.25}
 #mcp-body .mcp-heading button:disabled {cursor:default}
 #mcp-body .mcp-section, #mcp-body .mcp-fields {padding:0}
 #mcp-body .mcp-section>div+div {margin-top:12px}
@@ -30,4 +32,7 @@ summary.mcp-heading {cursor:pointer}
 .mcp-connect {margin-top:14px;padding-top:12px;border-top:1px solid #dae6f1}
 .mcp-fields summary span+span {margin-left:14px}
 .mcp-section .mcp-heading {font-size:14px}
+@container (max-width:800px) {
+  .mcp-list {max-height:320px;margin-bottom:12px}
+}
 @media (max-width:900px) {.mcp-list {max-height:320px}}

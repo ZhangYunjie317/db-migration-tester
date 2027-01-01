@@ -108,6 +108,7 @@ public class PlatformApiController {
     @PostMapping("/api/cases/review")
     public ResponseEntity<byte[]> reviewCases(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
+        require(!q.has("ids") || q.get("ids").isJsonArray(), "字段类型无效: ids");
         return json(stateService.reviewCases(com.dbmigration.tester.util.JsonUtil.arr(q, "ids"),
                 s(q, "decision"), s(q, "note"), false));
     }
@@ -211,6 +212,9 @@ public class PlatformApiController {
     @PostMapping("/api/run")
     public ResponseEntity<byte[]> run(HttpServletRequest request) throws Exception {
         JsonObject q = parseBody(request);
+        if (!b(q, "allowFullTableDml")) {
+            q.addProperty("requireWhereClause", true);
+        }
         return json(sqlExecutionEngine.execute(q));
     }
 
@@ -267,7 +271,21 @@ public class PlatformApiController {
         if (q.has("pending") && !q.get("pending").isJsonNull()) {
             JsonElement pendingEl = q.get("pending");
             require(pendingEl.isJsonPrimitive(), "字段类型无效: pending");
-            pending = Boolean.valueOf(pendingEl.getAsBoolean());
+            com.google.gson.JsonPrimitive prim = pendingEl.getAsJsonPrimitive();
+            if (prim.isBoolean()) {
+                pending = Boolean.valueOf(prim.getAsBoolean());
+            } else if (prim.isString()) {
+                String trimmed = prim.getAsString().trim();
+                if ("true".equalsIgnoreCase(trimmed)) {
+                    pending = Boolean.TRUE;
+                } else if ("false".equalsIgnoreCase(trimmed)) {
+                    pending = Boolean.FALSE;
+                } else if (!trimmed.isEmpty()) {
+                    throw new IllegalArgumentException("字段类型无效: pending");
+                }
+            } else {
+                throw new IllegalArgumentException("字段类型无效: pending");
+            }
         }
         int offset = Math.max(0, n(q, "offset", 0));
         int limit = Math.max(1, Math.min(500, n(q, "limit", 25)));
@@ -287,7 +305,10 @@ public class PlatformApiController {
         JsonObject q = parseBody(request);
         int offset = Math.max(0, n(q, "offset", 0));
         int limit = Math.max(1, Math.min(200, n(q, "limit", 25)));
-        if (q.has("previewIds")) return json(stateService.previewRuns(arr(q, "previewIds")));
+        if (q.has("previewIds")) {
+            require(q.get("previewIds").isJsonArray(), "字段类型无效: previewIds");
+            return json(stateService.previewRuns(arr(q, "previewIds")));
+        }
         if (q.has("latest")) return json(stateService.reportPage(q, offset, limit));
         return json(
                 stateService.queryRuns(

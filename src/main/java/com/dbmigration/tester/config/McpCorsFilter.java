@@ -37,6 +37,8 @@ public class McpCorsFilter extends OncePerRequestFilter {
     private static final String JSON_CONTENT_TYPE = "application/json;charset=utf-8";
     private static final String FORBIDDEN_ORIGIN_JSON =
             "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Forbidden: untrusted Origin\"}}";
+    private static final String NOT_FOUND_JSON =
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32601,\"message\":\"Not Found\"}}";
 
     private static final List<String> INTRANET_HOST_SUFFIXES =
             Collections.unmodifiableList(
@@ -66,16 +68,29 @@ public class McpCorsFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        if (uri == null) {
+        String path = resolveRequestPath(request);
+        if (path == null) {
             return true;
         }
-        String ctx = request.getContextPath();
-        String path =
-                (ctx != null && !ctx.isEmpty() && uri.startsWith(ctx))
-                        ? uri.substring(ctx.length())
-                        : uri;
         return !("/mcp".equals(path) || path.startsWith("/mcp/"));
+    }
+
+    private static String resolveRequestPath(HttpServletRequest request) {
+        if (request == null) {
+            return null;
+        }
+        String uri = request.getRequestURI();
+        if (uri == null) {
+            return null;
+        }
+        String ctx = request.getContextPath();
+        return (ctx != null && !ctx.isEmpty() && uri.startsWith(ctx))
+                ? uri.substring(ctx.length())
+                : uri;
+    }
+
+    private static boolean isInternalSsePath(String path) {
+        return "/mcp/__sse".equals(path) || (path != null && path.startsWith("/mcp/__sse/"));
     }
 
     @Override
@@ -83,7 +98,20 @@ public class McpCorsFilter extends OncePerRequestFilter {
             HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
         if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
+            String path = resolveRequestPath(request);
             String origin = normalizeOrigin(request.getHeader("Origin"));
+            if (isInternalSsePath(path)) {
+                if (isTrustedOrigin(origin, request, migrationProperties)) {
+                    applyCorsHeaders(origin, response);
+                } else {
+                    response.setHeader("Vary", "Origin");
+                }
+                response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                response.setContentType(JSON_CONTENT_TYPE);
+                response.getOutputStream()
+                        .write(NOT_FOUND_JSON.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
             if (!isTrustedOrigin(origin, request, migrationProperties)) {
                 response.setHeader("Vary", "Origin");
                 response.setStatus(HttpServletResponse.SC_FORBIDDEN);

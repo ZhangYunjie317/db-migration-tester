@@ -10,7 +10,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { SqlSplit, usePreference } from '../components/SqlWorkspace';
+import { SqlSplit, SoftBreakText, usePreference } from '../components/SqlWorkspace';
 import { casePayload, mapperName, previewCase } from '../utils/caseWorkspace';
 import { api } from '../api/client';
 import { isSelectSql } from '../utils/sqlHelpers';
@@ -120,7 +120,7 @@ function BatchExecuteModal({ ids, items, sources, writeCount, onConfirm, onCance
           <button className="ml-auto" onClick={() => setExpanded(!expanded)}>{expanded ? '只看异常' : '展开全部'}</button>
         </div>
         {(expanded ? [...warnings, ...rows.filter(row => !row.reason)] : warnings).map(({item,reason}) =>
-          <div className="sql-bar" key={item.id}><span>{item.name}</span><span className={reason ? 'text-amber-800' : ''}>{reason || '可提交'}</span></div>)}
+          <div className="sql-bar" key={item.id}><span title={item.name}><SoftBreakText text={item.name} /></span><span className={reason ? 'text-amber-800' : ''}>{reason || '可提交'}</span></div>)}
         <small>提交全部勾选项，由执行引擎按实际参数与权限判定并记录跳过原因。</small>
       </div>
       {mode === 'commit' ? (
@@ -230,10 +230,13 @@ function CasesPage({
   const toolbar = useRef(null);
   useEffect(() => {
     const el = toolbar.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      el.parentElement.style.setProperty('--sql-tools', el.offsetHeight + 'px');
-    });
+    if (!el) return;
+    const syncHeight = () => {
+      el.parentElement?.style.setProperty('--sql-tools', el.offsetHeight + 'px');
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncHeight);
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
@@ -384,11 +387,14 @@ function CasesPage({
     if (!ids.length) {
       throw new Error('请勾选用例');
     }
-    const unsaved = ids.find((cid) => drafts.has(cid));
-    if (unsaved) {
-      const found = pageCases.find(c => c.id === unsaved);
+    const unsavedIds = ids.filter((cid) => drafts.has(cid));
+    if (unsavedIds.length) {
+      const found = pageCases.find(c => c.id === unsavedIds[0]);
+      const label = unsavedIds.length > 1
+        ? `${found?.name || unsavedIds[0]} 等 ${unsavedIds.length} 条用例`
+        : `${found?.name || unsavedIds[0]}`;
       throw new Error(
-        `${found?.name || unsaved} 有未保存修改，请先保存或放弃修改后再批量操作`,
+        `${label} 有未保存草稿，请先点击「保存全部草稿」或放弃修改后再批量操作`,
       );
     }
     return ids;
@@ -435,10 +441,8 @@ function CasesPage({
 
   const handleOpenBatchModal = () =>
     runAction('batch', async () => {
-      const ids = [...selectedIds];
-      if (!ids.length) throw new Error('请勾选用例');
-      let items = await selectedCases(ids);
-      if (await saveDrafts(items)) items = await collect({ filter:'imported', importedIds:ids });
+      const ids = getValidatedSelectedIds();
+      const items = await selectedCases(ids);
       if (items.length !== ids.length) throw new Error('用例已变更，请重新选择');
       const writeCount = items.filter(c => !isSelectSql(c.oldScript) || !isSelectSql(c.newScript)).length;
       openModal(
@@ -450,7 +454,9 @@ function CasesPage({
           onCancel={closeModal}
           onConfirm={(mode) =>
             runAction('doBatch', async () => {
-              if (ids.some(id => latestDrafts.current.has(id))) throw new Error('草稿已变化，请重新核对');
+              if (ids.some(id => latestDrafts.current.has(id))) {
+                throw new Error('选中用例有未保存草稿，请先点击「保存全部草稿」或放弃修改后再执行');
+              }
               await onLaunch({
                 type: '执行',
                 ids,
@@ -667,9 +673,9 @@ function CasesPage({
               return <React.Fragment key={key}>
                 <div className="sql-group">
                   <Checkbox aria-label={'勾选本页 ' + name} checked={checked(group)} onCheckedChange={v => toggle(group,v)} />
-                  <button aria-expanded={!closed} onClick={() => setFolded(closed ? folded.filter(k => k !== key) : [...folded,key])}>
+                  <button aria-expanded={!closed} title={name} onClick={() => setFolded(closed ? folded.filter(k => k !== key) : [...folded,key])}>
                     <ChevronDown size={14} className={closed ? '-rotate-90' : ''}/>
-                    <b>{name}</b><small>{first.service}</small><span>{group.length}</span>
+                    <b><SoftBreakText text={name} /></b><small>{first.service}</small><span>{group.length}</span>
                   </button>
                 </div>
                 {!closed && group.map(x => {
@@ -677,8 +683,8 @@ function CasesPage({
                   const status = lr?.status || '未执行';
                   return <div className={'sql-entry ' + (x.id === selectedId ? 'active' : '')} key={x.id}>
                     <Checkbox aria-label={'选择 '+x.name} checked={selectedIds.has(x.id)} onCheckedChange={v => toggle([x],v)} />
-                    <button onClick={() => { setReviewed(null); setSelectedId(x.id); }}>
-                      <span>{drafts.has(x.id) && <i aria-label="有草稿">● </i>}{x.name}</span>
+                    <button title={x.name} onClick={() => { setReviewed(null); setSelectedId(x.id); }}>
+                      <span>{drafts.has(x.id) && <i aria-label="有草稿">● </i>}<SoftBreakText text={x.name} /></span>
                       <small>{[x.status, '分支 '+(x.variant || 1), x.review, casesPageData.changed?.includes(x.id) && '已更新',
                         x.contentChangedAt > lr?.time && '待重测'].filter(Boolean).join(' · ')}</small>
                     </button>

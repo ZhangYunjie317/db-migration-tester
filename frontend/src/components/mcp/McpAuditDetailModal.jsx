@@ -1,5 +1,6 @@
-import React from 'react';
-import { Activity } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Activity, Check, Copy } from 'lucide-react';
+import { copyTextSafe } from '../../utils/clipboard';
 import { toExactNumber } from '../../utils/jsonExact';
 import { cn } from '../../lib/utils';
 import ModalDialog from '../ModalDialog';
@@ -13,7 +14,42 @@ const McpAuditDetailModal = React.memo(function McpAuditDetailModal({
   nextSavedBudgetStep,
   busyKey,
   onBumpBudget,
+  setNotice,
 }) {
+  const [copiedKey, setCopiedKey] = useState('');
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    setCopiedKey('');
+    if (copyTimerRef.current) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [selectedAudit]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleCopy = async (key, text, label) => {
+    const ok = await copyTextSafe(text);
+    if (ok) {
+      setCopiedKey(key);
+      setNotice?.(`已复制${label}`, 'success');
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(''), 1800);
+    } else {
+      setNotice?.(`复制${label}失败，请手动选中复制`, 'warn');
+    }
+  };
+
   const open = Boolean(selectedAudit);
   const status = selectedAudit ? normalizeAuditStatus(selectedAudit) : 'ok';
   const ms = toExactNumber(selectedAudit?.ms, NaN);
@@ -28,6 +64,14 @@ const McpAuditDetailModal = React.memo(function McpAuditDetailModal({
     Number.isFinite(rawBudget) && rawBudget > 0
       ? `调用时上限 ${budgetCap.toLocaleString()} 字符`
       : `当前上限 ${budgetCap.toLocaleString()} 字符`;
+  const errorCopyText = selectedAudit?.error
+    ? selectedAudit.errorCode &&
+      !String(selectedAudit.error).includes(selectedAudit.errorCode)
+      ? `[${selectedAudit.errorCode}] ${selectedAudit.error}`
+      : String(selectedAudit.error)
+    : [selectedAudit?.errorCode, selectedAudit?.errorCategory]
+        .filter(Boolean)
+        .join(' · ');
 
   return (
     <ModalDialog
@@ -60,12 +104,12 @@ const McpAuditDetailModal = React.memo(function McpAuditDetailModal({
     >
       {open ? (
         <div className="space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
+          <div className="grid grid-cols-2 sm:grid-cols-[minmax(0,0.85fr)_minmax(0,0.75fr)_minmax(0,1.55fr)_minmax(0,0.85fr)] gap-2.5 text-xs">
+            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1] min-w-0">
               <div className="text-[#647b8f]">状态</div>
               <div
                 className={cn(
-                  'mt-1 font-bold',
+                  'mt-1 font-bold whitespace-nowrap',
                   status === 'ok'
                     ? 'text-[#0b6b5c]'
                     : status === 'soft_fail'
@@ -80,26 +124,33 @@ const McpAuditDetailModal = React.memo(function McpAuditDetailModal({
                     : '调用失败'}
               </div>
             </div>
-            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
+            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1] min-w-0">
               <div className="text-[#647b8f]">耗时</div>
-              <div className="mt-1 mon-mono font-bold text-[#132a3e]">
+              <div className="mt-1 mon-mono font-bold text-[#132a3e] whitespace-nowrap">
                 {Number.isFinite(ms) ? `${ms} ms` : '—'}
               </div>
             </div>
-            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
+            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1] min-w-0">
               <div className="text-[#647b8f]">响应体积 / Token</div>
-              <div className="mt-1 mon-mono font-bold text-[#132a3e]">
-                {Number.isFinite(respChars)
-                  ? `${respChars.toLocaleString()} 字`
-                  : '—'}
-                {Number.isFinite(approxTokens)
-                  ? ` / ~${approxTokens.toLocaleString()} Tok`
-                  : ''}
+              <div className="mt-1 mon-mono font-bold text-[#132a3e] flex flex-wrap items-baseline gap-x-1">
+                <span className="whitespace-nowrap">
+                  {Number.isFinite(respChars)
+                    ? `${respChars.toLocaleString()} 字`
+                    : '—'}
+                </span>
+                {Number.isFinite(approxTokens) ? (
+                  <>
+                    <span className="text-[#94a3b8]">/</span>
+                    <span className="whitespace-nowrap">
+                      ~{approxTokens.toLocaleString()} Tok
+                    </span>
+                  </>
+                ) : null}
               </div>
             </div>
-            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1]">
+            <div className="p-2.5 rounded-[8px] bg-[#f7fafc] border border-[#e2ebf1] min-w-0">
               <div className="text-[#647b8f]">触发时间</div>
-              <div className="mt-1 mon-mono font-medium text-[#132a3e]">
+              <div className="mt-1 mon-mono font-medium text-[#132a3e] whitespace-nowrap">
                 {String(selectedAudit.time || '').slice(11) ||
                   selectedAudit.time ||
                   '—'}
@@ -157,8 +208,25 @@ const McpAuditDetailModal = React.memo(function McpAuditDetailModal({
           ) : null}
 
           {selectedAudit.argsSummary ? (
-            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3 text-xs text-[#355469] space-y-1">
-              <div className="font-bold text-[#132a3e]">参数摘要</div>
+            <div className="rounded-[8px] border border-[#dce6ee] bg-[#f8fafc] p-3 text-xs text-[#355469] space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#132a3e]">参数摘要</span>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  aria-label="复制参数摘要"
+                  onClick={() =>
+                    handleCopy('args', selectedAudit.argsSummary, '参数摘要')
+                  }
+                >
+                  {copiedKey === 'args' ? (
+                    <Check className="h-3 w-3 text-[#0b6b5c]" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  <span>{copiedKey === 'args' ? '已复制' : '复制参数'}</span>
+                </Button>
+              </div>
               <pre className="!m-0 !p-0 !bg-transparent !text-[#355469] whitespace-pre-wrap break-all text-xs mon-mono">
                 {selectedAudit.argsSummary}
               </pre>
@@ -166,18 +234,38 @@ const McpAuditDetailModal = React.memo(function McpAuditDetailModal({
           ) : null}
 
           {selectedAudit.error || selectedAudit.errorCode ? (
-            <div className="rounded-[8px] border border-[#f5c6c4] bg-[#fef1f0] p-3 text-xs text-[#b91c1c] space-y-1">
-              <div className="font-bold flex items-center gap-2 flex-wrap">
-                <span>错误诊断摘要</span>
-                {selectedAudit.errorCode ? (
-                  <code className="mon-mono px-1.5 py-0.5 rounded bg-white border border-[#f5c6c4]">
-                    {selectedAudit.errorCode}
-                  </code>
-                ) : null}
-                {selectedAudit.errorCategory ? (
-                  <span className="px-1.5 py-0.5 rounded bg-white border border-[#f5c6c4] text-[#991b1b]">
-                    {selectedAudit.errorCategory}
-                  </span>
+            <div className="rounded-[8px] border border-[#f5c6c4] bg-[#fef1f0] p-3 text-xs text-[#b91c1c] space-y-1.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="font-bold flex items-center gap-2 flex-wrap">
+                  <span>错误诊断摘要</span>
+                  {selectedAudit.errorCode ? (
+                    <code className="mon-mono px-1.5 py-0.5 rounded bg-white border border-[#f5c6c4]">
+                      {selectedAudit.errorCode}
+                    </code>
+                  ) : null}
+                  {selectedAudit.errorCategory ? (
+                    <span className="px-1.5 py-0.5 rounded bg-white border border-[#f5c6c4] text-[#991b1b]">
+                      {selectedAudit.errorCategory}
+                    </span>
+                  ) : null}
+                </div>
+                {errorCopyText ? (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    aria-label="复制报错详情"
+                    className="border-[#f5c6c4] bg-white text-[#b91c1c] hover:bg-[#fee2e2]"
+                    onClick={() =>
+                      handleCopy('error', errorCopyText, '报错详情')
+                    }
+                  >
+                    {copiedKey === 'error' ? (
+                      <Check className="h-3 w-3 text-[#0b6b5c]" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>{copiedKey === 'error' ? '已复制' : '复制报错'}</span>
+                  </Button>
                 ) : null}
               </div>
               {selectedAudit.error ? (

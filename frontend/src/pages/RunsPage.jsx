@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown, ChevronUp, CheckSquare,
   ChevronLeft,
@@ -166,8 +166,64 @@ const MAX_SELECT_ALL_RUNS = 200;
 const reportColumns = {
   key: 'dmt:reports:columns:v1',
   labels: ['用例 / 服务', '源库 / 目标库', '主执行', '复测', '人工结论', '摘要'],
-  defaults: [175,105,118,118,110,160].map((width,id) => ({id,width,show:true})),
+  defaults: [235,105,118,118,110,160].map((width,id) => ({id,width,show:true})),
 };
+
+const REVIEW_OPTIONS = [
+  '已确认通过',
+  '确认不通过',
+  '待人工复核',
+  '待 DevAgent 检查',
+  '业务未使用',
+  '原 SQL 异常',
+  '已忽略',
+  '恢复',
+].map((value) => ({ value, label: value }));
+
+function renderSoftDotted(text) {
+  const raw = String(text ?? '');
+  if (!raw.includes('.')) return raw;
+  const parts = raw.split('.');
+  return parts.map((part, idx) => (
+    <React.Fragment key={idx}>
+      {idx > 0 ? <>.<wbr /></> : null}
+      {part}
+    </React.Fragment>
+  ));
+}
+
+function resolveRunDisplay(row, apiById, apiByEndpoint, caseServiceMap) {
+  if (row?.type === 'HTTP') {
+    const rawName = String(row.name || '').trim();
+    const matchedApi =
+      (row.caseId && apiById.get(row.caseId)) ||
+      (rawName && apiByEndpoint.get(rawName)) ||
+      null;
+    const customName = String(matchedApi?.name || row.apiName || '').trim();
+    const endpoint = matchedApi?.path
+      ? [matchedApi.method, matchedApi.path].filter(Boolean).join(' ')
+      : rawName;
+    const service = String(
+      row.service ||
+        matchedApi?.service ||
+        (matchedApi?.caseId ? caseServiceMap.get(matchedApi.caseId) : '') ||
+        '',
+    ).trim();
+    const title = customName || endpoint || rawName;
+    const subtitle = [
+      service,
+      customName && endpoint && customName !== endpoint ? endpoint : '',
+      row.variant,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    return { title, subtitle };
+  }
+  return {
+    title: String(row?.name || ''),
+    subtitle: [row?.service, row?.variant].filter(Boolean).join(' · '),
+  };
+}
 
 function tone(status) {
   if (/失败|不通过/.test(status)) return 'bad';
@@ -195,14 +251,14 @@ function Comparison({row, onOpenRun}) {
     {['记录','源库 / 目标库','技术结果','摘要'].map(label => <strong key={label}>{label}</strong>)}
     {[row,row.retry].filter(Boolean).map((run,index) => {
       const label = index || run.retryOf ? '复测' : '主执行';
-      return <React.Fragment key={run.id}>
+      return <div className="report-compare-row" key={run.id}>
         <span>{label} · {run.time}</span><span>{countsOf(run)}</span>
         <span className={tone(run.status)}>{run.status}</span>
         <span>{run.brief || run.difference || '—'}</span>
         <button type="button" className="report-link" onClick={()=>onOpenRun(run.id)}>{label}详情</button>
-      </React.Fragment>;
+      </div>;
     })}
-    <div>当前人工结论　{decisionOf(row)}　{row.reviewNote}
+    <div className="report-compare-note">当前人工结论　{decisionOf(row)}　{row.reviewNote}
       {row.acceptance === '待重测' && ' · 用例已修改，待重测'}
       {row.retryId && !row.retry && ' · 复测明细不可用'}
     </div>
@@ -242,6 +298,7 @@ function RunsPage({
   latest, setLatest, runsPageData,
   runsLoading,
   batches,
+  apis,
   caseOptions,
   cases,
   runFilter,
@@ -288,6 +345,60 @@ function RunsPage({
     [caseOptions, cases],
   );
 
+  const caseServiceMap = useMemo(
+    () => new Map((caseOptions || cases || []).map((c) => [c.id, c.service || ''])),
+    [caseOptions, cases],
+  );
+
+  const pageRows = runsPageData?.items || [];
+
+  const attemptedApiIdsRef = useRef(new Set());
+  const [fetchedApis, setFetchedApis] = useState([]);
+  const effectiveApis = apis !== undefined ? apis : fetchedApis;
+
+  const { apiById, apiByEndpoint } = useMemo(() => {
+    const byId = new Map();
+    const byEndpoint = new Map();
+    for (const item of effectiveApis || []) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.id) byId.set(item.id, item);
+      const endpoint = [item.method, item.path].filter(Boolean).join(' ').trim();
+      if (endpoint && !byEndpoint.has(endpoint)) byEndpoint.set(endpoint, item);
+    }
+    return { apiById: byId, apiByEndpoint: byEndpoint };
+  }, [effectiveApis]);
+
+  const missingHttpIdsKey = useMemo(() => {
+    if (apis !== undefined) return '';
+    const keys = [];
+    for (const r of pageRows) {
+      if (r?.type !== 'HTTP') continue;
+      const key = r.caseId || r.name || '';
+      if (!key) continue;
+      if (r.caseId && apiById.has(r.caseId)) continue;
+      if (r.name && apiByEndpoint.has(String(r.name).trim())) continue;
+      if (attemptedApiIdsRef.current.has(key)) continue;
+      keys.push(key);
+    }
+    return [...new Set(keys)].sort().join(',');
+  }, [apis, pageRows, apiById, apiByEndpoint]);
+
+  useEffect(() => {
+    if (!missingHttpIdsKey) return;
+    missingHttpIdsKey.split(',').forEach((k) => attemptedApiIdsRef.current.add(k));
+    let active = true;
+    api('meta')
+      .then((res) => {
+        if (active && Array.isArray(res?.apis)) {
+          setFetchedApis(res.apis);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [missingHttpIdsKey]);
+
   const reversedBatches = useMemo(
     () => (batches || []).slice().reverse(),
     [batches],
@@ -301,7 +412,6 @@ function RunsPage({
     [reversedBatches],
   );
 
-  const pageRows = runsPageData?.items || [];
   const total = runsPageData?.total ?? pageRows.length;
   const totalPages = Math.max(1, Math.ceil(total / RUNS_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(runPage, totalPages - 1));
@@ -521,16 +631,29 @@ function RunsPage({
             {label}<b className={tone(label)}>{stats[label] || 0}</b></button>)}
         </div>
       </section>
-      {review && <ModalDialog open title="修改用例状态" onClose={()=>setReview(null)}
-        footer={<Button loading={busyKey==='review'} onClick={()=>runAction('review', async()=>{
-          await api('cases/review',review); setReview(null); await onRefresh();
-        })}>保存结论</Button>}>
-        <p>更新 {review.ids.length} 条用例的当前结论，保留原始执行结果。</p>
-        <select className="p-2 border rounded my-3" aria-label="人工结论" value={review.decision}
-          onChange={e=>setReview({...review,decision:e.target.value})}>
-          {['已确认通过','确认不通过','待人工复核','待 DevAgent 检查','业务未使用','原 SQL 异常','已忽略','恢复'].map(x=><option key={x}>{x}</option>)}
-        </select>
-        <Textarea placeholder="处理备注" value={review.note} onChange={e=>setReview({...review,note:e.target.value})}/>
+      {review && <ModalDialog open size="sm" fullscreenable={false} title="修改用例状态" onClose={()=>setReview(null)}
+        footer={<>
+          <Button variant="outline" disabled={busyKey==='review'} onClick={()=>setReview(null)}>取消</Button>
+          <Button variant="primary" loading={busyKey==='review'} onClick={()=>runAction('review', async()=>{
+            await api('cases/review',review); setReview(null); await onRefresh();
+          })}>保存结论</Button>
+        </>}>
+        <div className="space-y-3">
+          <p className="text-xs text-[#4b6478] m-0">更新 {review.ids.length} 条用例的当前结论，保留原始执行结果。</p>
+          <FormField label="人工结论" htmlFor="reviewDecision">
+            <Select
+              id="reviewDecision"
+              aria-label="人工结论"
+              searchable={false}
+              value={review.decision}
+              onChange={(decision)=>setReview({...review,decision})}
+              options={REVIEW_OPTIONS}
+            />
+          </FormField>
+          <FormField label="处理备注" htmlFor="reviewNote">
+            <Textarea id="reviewNote" placeholder="处理备注" value={review.note} onChange={e=>setReview({...review,note:e.target.value})}/>
+          </FormField>
+        </div>
       </ModalDialog>}
       <div className="toolbar">
         <Select
@@ -620,7 +743,7 @@ function RunsPage({
           修改本页勾选状态</Button>
         <JobColumns config={reportColumns} columns={columns} apply={applyColumns}/>
       </div>
-      {exportOpen && <ModalDialog open size="lg" title="导出报告" onClose={()=>setExportOpen(false)}
+      {exportOpen && <ModalDialog open size="lg" className="report-export-modal" title="导出报告" onClose={()=>setExportOpen(false)}
         footer={<Button variant="primary" disabled={scope==='selected'&&!selectedCount || scope==='filtered'&&!total} loading={!!busyKey} onClick={()=>handleExport(format)}>确认导出</Button>}>
         <div className="space-y-4">
           <FormField label="导出范围"><Select value={scope} onChange={setScope} options={[
@@ -641,7 +764,7 @@ function RunsPage({
             query={scope==='selected'?{previewIds:Array.from(runIds).slice(0,3)}:{...exportQuery,limit:3}}/>
         </div>
       </ModalDialog>}
-      <div className="table-wrap">
+      <div className="table-wrap report-table-wrap">
         <table className="report-table" style={{minWidth:columns.reduce((sum,c)=>sum+(c.show?c.width:0),205)}}>
           <thead>
             <JobRow columns={columns}>
@@ -672,12 +795,19 @@ function RunsPage({
                 </div>
               </th>
               {reportColumns.labels.map(label=><th key={label}>{label}</th>)}
-              <th style={{width:165}}>操作</th>
+              <th className="report-sticky-action sticky right-0" style={{width:165}}>操作</th>
             </JobRow>
           </thead>
           <tbody>
             {pageRows.length ? (
-              pageRows.map((x) => (
+              pageRows.map((x) => {
+                const { title: displayName, subtitle: displaySubtitle } = resolveRunDisplay(
+                  x,
+                  apiById,
+                  apiByEndpoint,
+                  caseServiceMap,
+                );
+                return (
                 <React.Fragment key={x.id}>
                 <JobRow columns={columns} className={(expanded===x.id?'report-open ':'')+(runIds.has(x.id)?'report-checked':'')}>
                   <td>
@@ -696,7 +826,10 @@ function RunsPage({
                       />
                     </div>
                   </td>
-                  <td><b>{x.name}</b><small>{x.service}{x.variant && ' · '+x.variant}</small></td>
+                  <td>
+                    <b className="report-case-name" title={displayName}>{renderSoftDotted(displayName)}</b>
+                    {displaySubtitle ? <small>{displaySubtitle}</small> : null}
+                  </td>
                   <td>{countsOf(x)}</td>
                   <td>{x.retryOf ? '—' : <Result status={x.status} time={x.time}/>}</td>
                   <td>{x.retryOf ? <Result status={x.status} time={x.time}/> :
@@ -704,7 +837,7 @@ function RunsPage({
                   <td title={x.reviewNote}><span className={tone(x.review)}>{decisionOf(x)}</span>
                     {x.acceptance==='待重测' && <small className="warn">待重测</small>}</td>
                   <td><div className="line-clamp-2" title={x.brief || x.difference}>{x.brief || x.difference || '—'}</div></td>
-                  <td><div className="report-actions">
+                  <td className="report-sticky-action sticky right-0"><div className="report-actions">
                     <button className="report-link" aria-expanded={expanded===x.id}
                       onClick={()=>setExpanded(expanded===x.id?'':x.id)}>
                       详情{expanded===x.id?<ChevronUp size={14}/>:<ChevronDown size={14}/>}
@@ -717,12 +850,13 @@ function RunsPage({
                   </div></td>
                 </JobRow>
                 {expanded===x.id && <tr className="report-open">
-                  <td colSpan={columns.filter(c=>c.show).length+2}>
+                  <td colSpan={columns.filter(c=>c.show).length+2} className="report-expand-cell">
                     <Comparison row={x} onOpenRun={onOpenRun}/>
                   </td>
                 </tr>}
                 </React.Fragment>
-              ))
+                );
+              })
             ) : (
               <tr>
                 <td colSpan={columns.filter(c=>c.show).length+2} className="muted">

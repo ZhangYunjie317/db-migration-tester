@@ -1,6 +1,4 @@
 .sql-workspace {
-  --sql-border: #dce6f2;
-  --sql-blue: #205cce;
   container-type: inline-size;
   color: #193654;
   font-size: 13px;
@@ -13,18 +11,29 @@
   background:white; border:1px solid #dae5f1; border-radius:10px; box-shadow:0 2px 5px #23466f06;
 }
 .sql-toolbar {padding:10px 12px;margin-bottom:10px;position:sticky;top:52px;z-index:8}
-.sql-editor {padding:14px;container-type:inline-size;overflow-wrap:anywhere}
+.sql-editor {padding:14px;container-type:inline-size;overflow-wrap:break-word}
 .sql-editor > .space-y-4 > * + * {margin-top:10px}
-.sql-list {align-self:start;position:sticky;top:calc(62px + var(--sql-tools, 96px));overflow:hidden}
-.sql-scroll {max-height:max(220px,calc(100vh - 310px - var(--sql-tools, 96px)));overflow:auto;scrollbar-gutter:stable}
+.sql-list {
+  align-self:start;
+  position:sticky;
+  top:calc(60px + var(--sql-tools, 96px));
+  max-height:calc(100vh - 72px - var(--sql-tools, 96px));
+  max-height:calc(100dvh - 72px - var(--sql-tools, 96px));
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+}
+.sql-list > .sql-bar,.sql-list > .pager {flex-shrink:0}
+.sql-list > .sql-bar {padding:7px 12px}
+.sql-scroll {flex:1 1 auto;min-height:0;overflow:auto;scrollbar-gutter:stable}
 .sql-editor :is(input,textarea,button,summary) {scroll-margin-top:calc(75px + var(--sql-tools, 96px))}
 .sql-bar,.sql-entry,.sql-group,.sql-group>button:last-child {display:flex;align-items:center;gap:9px}
-.sql-bar,.sql-entry,.sql-group {padding:9px 12px;border-bottom:1px solid #e6edf6;flex-wrap:wrap;overflow-wrap:anywhere}
+.sql-bar,.sql-entry,.sql-group {padding:9px 12px;border-bottom:1px solid #e6edf6;flex-wrap:wrap;overflow-wrap:break-word}
 .sql-bar {font-size:13px}
-.sql-bar>button:not(.ui-btn) {color:#245bb1;padding:4px 2px;background:transparent;border:0;border-bottom:2px solid transparent}
-.sql-bar>button.current {border-color:#2167ea;color:#1652bf;font-weight:600}
-.sql-bar>button:hover:not(:disabled) {color:#103e95}
-.sql-bar>button:disabled {opacity:.5}
+.sql-bar>button:not(.ui-btn),.sql-bar-actions>button:not(.ui-btn) {color:#245bb1;padding:4px 2px;background:transparent;border:0;border-bottom:2px solid transparent}
+.sql-bar>button.current,.sql-bar-actions>button.current {border-color:#2167ea;color:#1652bf;font-weight:600}
+.sql-bar>button:hover:not(:disabled),.sql-bar-actions>button:hover:not(:disabled) {color:#103e95}
+.sql-bar>button:disabled,.sql-bar-actions>button:disabled {opacity:.5}
 .sql-group,.sql-settings {background:#f1f6fc;color:#456281}
 .sql-group>button:last-child,.sql-entry>button:nth-child(2) {flex:1;text-align:left;min-width:0}
 .sql-group>button:last-child {flex-wrap:wrap;gap:5px}
@@ -35,19 +44,17 @@
   background:transparent;color:inherit;padding:0;border:0;font:inherit;cursor:pointer;
 }
 .sql-entry>button:disabled {opacity:1;cursor:default}
-.sql-entry>button.issue:not([role=checkbox]) {color:#ab4516;background:#fff4e4;padding:3px 6px}
-.sql-entry>button:last-child:not([role=checkbox]) {font-size:12px}
+.sql-entry>button:last-child:not([role=checkbox]) {font-size:12px;max-width:33%}
 .sql-entry>button:last-child:not(.issue) {color:#637994}
+.sql-entry>button.issue:not([role=checkbox]),.sql-alert {color:#ab4516;background:#fff4e4;padding:3px 6px;border-radius:5px}
 .sql-toolbar>div>div.ml-auto {margin-left:0}
 .sql-code :is(#cold,#cnew) {min-height:0}
 .sql-entry small {display:block;margin-top:3px}
 .sql-entry:hover {background:#f7faff}
 .sql-entry.active {box-shadow:inset 3px 0 #2167ea;background:#eaf3ff;color:#184eaa}
-.sql-entry>button:last-child {font-size:12px;color:#5d728d;max-width:33%}
-.sql-entry>button.issue,.sql-alert {color:#ab4516;background:#fff4e4;padding:3px 6px;border-radius:5px}
 .sql-entry i {color:#2268eb;font-style:normal}
 .sql-list [role=checkbox]:is([data-state=checked],[data-state=indeterminate]) {background:#2268eb;border-color:#2268eb}
-.sql-list .pager {padding:10px; margin:0;justify-content:space-between;flex-wrap:wrap}
+.sql-list .pager {padding:8px 10px;margin:0;justify-content:space-between;flex-wrap:wrap}
 .sql-settings {padding:9px 12px;border-radius:7px}
 .sql-settings[open] summary {margin-bottom:10px}
 .sql-settings summary,.sql-result summary {cursor:pointer}
@@ -58,7 +65,7 @@
 .sql-code pre,.sql-code textarea {
   position:absolute;inset:0;display:block;box-sizing:border-box;width:100%;height:100%;max-height:none;
   margin:0;border:0;border-radius:0;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;
-  font:13px/23px Consolas,monospace;letter-spacing:normal;tab-size:2;resize:none;overflow:auto;
+  font-family:var(--mono);font-size:13px;line-height:23px;letter-spacing:normal;tab-size:2;resize:none;overflow:auto;
   background:white;color:#203e65;scrollbar-gutter:stable;
 }
 .sql-code textarea {background:transparent;color:transparent;caret-color:#113c73}
@@ -67,7 +74,7 @@
 .sql-code .sql-changed {background:#fff5df}
 .sql-code mark {background:#ffda9f;color:#8b3800;padding:0}
 .sql-code u {text-decoration:underline wavy #b42318;background:#ffe1dd}
-.sql-params textarea {width:100%;min-height:64px;border:0;padding:10px;font:13px/21px Consolas,monospace;resize:vertical}
+.sql-params textarea {width:100%;min-height:64px;border:0;padding:10px;font-family:var(--mono);font-size:13px;line-height:21px;resize:vertical}
 .sql-params .sql-bar {padding-block:5px}
 .sql-params input {border:1px solid #cedceb;padding:5px;border-radius:6px;min-width:100px}
 .sql-result {padding:0 10px 8px}
@@ -80,6 +87,7 @@
   .sql-outer {display:block}
   .sql-outer>.sql-resize {display:none}
   .sql-list,.sql-toolbar {position:static;margin-bottom:10px}
+  .sql-list {max-height:none}
   .sql-scroll {max-height:260px}
 }
 @container (max-width:470px) {

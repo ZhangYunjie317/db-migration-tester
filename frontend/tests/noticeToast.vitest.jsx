@@ -1,11 +1,19 @@
 import React from 'react';
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { LayoutDashboard } from 'lucide-react';
 import NoticeToastStack from '../src/components/NoticeToastStack';
 import ModalDialog from '../src/components/ModalDialog';
+import Workspace from '../src/components/Workspace';
+
+vi.mock('../src/components/EngineStatusCard', () => ({ default: () => null }));
 
 afterEach(() => {
   vi.useRealTimers();
+  localStorage.clear();
+  document.documentElement.classList.remove('ws-sidebar-folded');
 });
 
 describe('NoticeToastStack 轻重分层全局通知组件', () => {
@@ -342,5 +350,64 @@ describe('NoticeToastStack 轻重分层全局通知组件', () => {
         value: originalClipboard,
       });
     }
+  });
+
+  it('通知容器避开 52px 顶栏（top: 62px），并随侧栏折叠态同步根元素类名居中于主内容区', () => {
+    const css = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/styles/noticeToast.css'),
+      'utf8',
+    );
+    expect(css).toMatch(/\.notice-toast-viewport\s*\{[^}]*top:\s*62px;/s);
+    expect(css).not.toMatch(/1150px[\s\S]*--notice-left-offset:\s*188px/);
+    expect(css).toMatch(
+      /:root\.ws-sidebar-folded\s+\.notice-toast-viewport\s*\{[^}]*--notice-left-offset:\s*62px;/s,
+    );
+
+    const { unmount } = render(
+      <>
+        <Workspace
+          pages={[['home', '工作台', LayoutDashboard]]}
+          page="home"
+          tabs={['home']}
+          navigate={vi.fn()}
+          close={vi.fn()}
+          counts={{}}
+          refreshing={false}
+          refresh={vi.fn()}
+        >
+          <div>内容区</div>
+        </Workspace>
+        <NoticeToastStack
+          notices={[
+            {
+              id: 70,
+              tone: 'info',
+              variant: 'pill',
+              title: '',
+              message: '居中定位检查',
+              durationMs: 0,
+              updatedAt: 900,
+            },
+          ]}
+          onDismiss={vi.fn()}
+        />
+      </>,
+    );
+
+    const viewport = document.body.querySelector('.notice-toast-viewport');
+    expect(viewport).not.toBeNull();
+    expect(viewport.parentElement).toBe(document.body);
+    expect(document.documentElement).not.toHaveClass('ws-sidebar-folded');
+
+    fireEvent.click(screen.getByRole('button', { name: '切换侧栏' }));
+    expect(document.documentElement).toHaveClass('ws-sidebar-folded');
+
+    fireEvent.click(screen.getByRole('button', { name: '切换侧栏' }));
+    expect(document.documentElement).not.toHaveClass('ws-sidebar-folded');
+
+    fireEvent.click(screen.getByRole('button', { name: '切换侧栏' }));
+    expect(document.documentElement).toHaveClass('ws-sidebar-folded');
+    unmount();
+    expect(document.documentElement).not.toHaveClass('ws-sidebar-folded');
   });
 });

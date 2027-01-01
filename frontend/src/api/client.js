@@ -173,7 +173,7 @@ export async function fetchMcpAudit(params = {}, options = {}) {
   let result = {};
   if (text) {
     try {
-      result = JSON.parse(text);
+      result = parseExact(text);
     } catch {
       result = {};
     }
@@ -182,4 +182,36 @@ export async function fetchMcpAudit(params = {}, options = {}) {
     throw new Error(result.error || r.statusText || '加载 MCP 审计记录失败');
   }
   return result;
+}
+
+export async function probeMcpEndpoint(
+  url,
+  payload,
+  { headers = {}, signal } = {},
+) {
+  const fetchInit = {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...headers,
+    },
+    body: typeof payload === 'string' ? payload : JSON.stringify(payload),
+  };
+  if (signal) {
+    fetchInit.signal = signal;
+  }
+  return fetch(url, fetchInit);
+}
+
+export async function closeMcpSession(url, sessionId, options = {}) {
+  if (!sessionId) return null;
+  const fetchInit = {
+    method: 'DELETE',
+    headers: { 'Mcp-Session-Id': sessionId },
+  };
+  if (options?.signal) {
+    fetchInit.signal = options.signal;
+  }
+  return fetch(url, fetchInit);
 }

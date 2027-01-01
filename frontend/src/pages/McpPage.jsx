@@ -12,6 +12,8 @@ import {
   ArrowUp,
   ArrowUpDown,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Database,
   Download,
@@ -189,6 +191,8 @@ function McpPage({
 
   // Modal open states
   const [connectOpen, setConnectOpen] = useState(false);
+  const connectPanelRef = useRef(null);
+  const pendingScrollToConnectRef = useRef(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetGuideChk, setResetGuideChk] = useState(false);
   const [resetRulesChk, setResetRulesChk] = useState(false);
@@ -1316,6 +1320,27 @@ function McpPage({
 
   // Callbacks for extracted modals (kept stable with useCallback)
   const closeConnectModal = useCallback(() => setConnectOpen(false), []);
+  const handleOpenConnectAndScroll = useCallback(() => {
+    if (connectOpen) {
+      connectPanelRef.current?.scrollIntoView?.({
+        behavior: 'smooth',
+        block: 'start',
+      });
+      return;
+    }
+    pendingScrollToConnectRef.current = true;
+    setConnectOpen(true);
+  }, [connectOpen]);
+
+  useEffect(() => {
+    if (connectOpen && pendingScrollToConnectRef.current) {
+      pendingScrollToConnectRef.current = false;
+      connectPanelRef.current?.scrollIntoView?.({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    }
+  }, [connectOpen]);
   const closeResetModal = useCallback(() => setResetOpen(false), []);
   const closeGuideDiffModal = useCallback(() => setGuideDiffOpen(false), []);
   const closeInfoModal = useCallback(() => setInfoOpen(false), []);
@@ -1837,6 +1862,7 @@ function McpPage({
 
   return (
     <div id="mcp-body" className={cn('space-y-4', dirty.isDirty && 'pb-20')}>
+      <div className="mcp-page space-y-4">
       {/* 1. Compact Hero Status & Onboarding Card */}
       <section className="card !mb-0 !p-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1860,11 +1886,16 @@ function McpPage({
                 />
                 {mcp.enabled ? '服务运行中' : '服务已停用'}
               </span>
-              <small>已启用 {ruleKeys.length-toolFilterCounts.disabled} / {ruleKeys.length} · 暴露 {draftTokenStats.exposedCount} 项</small>
-              <small>近 {auditSummary.total} 次 · 均 {auditSummary.avgMs}ms · 成功率 {auditSummary.total ? auditSummary.successRate+'%' : '—'}</small>
-              {auditSummary.errorCount>0 && <button className="ui-btn mcp-alert text-red-700" onClick={()=>showAudit('error')}>{auditSummary.errorCount} 次失败</button>}
-              {auditSummary.truncCount>0 && <button className="ui-btn mcp-alert text-amber-700" onClick={()=>showAudit('truncated')}>{auditSummary.truncCount} 次截断</button>}
-              {auditSummary.softFailCount>0 && <button className="ui-btn mcp-alert text-amber-700" onClick={()=>showAudit('soft_fail')}>{auditSummary.softFailCount} 次软失败</button>}
+              <small className="!mt-0 text-xs text-[#52687c]">
+                已启用 {ruleKeys.length-toolFilterCounts.disabled} / {ruleKeys.length} · 暴露 {draftTokenStats.exposedCount} 项
+              </small>
+              <span aria-hidden="true" className="text-xs text-[#94a3b8]">·</span>
+              <small className="!mt-0 text-xs text-[#52687c]">
+                近 {auditSummary.total} 次 · 均 {auditSummary.avgMs}ms · 成功率 {auditSummary.total ? auditSummary.successRate+'%' : '—'}
+              </small>
+              {auditSummary.errorCount>0 && <button type="button" className="ui-btn mcp-alert text-xs font-medium text-red-700" onClick={()=>showAudit('error')}>{auditSummary.errorCount} 次失败</button>}
+              {auditSummary.truncCount>0 && <button type="button" className="ui-btn mcp-alert text-xs font-medium text-amber-700" onClick={()=>showAudit('truncated')}>{auditSummary.truncCount} 次截断</button>}
+              {auditSummary.softFailCount>0 && <button type="button" className="ui-btn mcp-alert text-xs font-medium text-amber-700" onClick={()=>showAudit('soft_fail')}>{auditSummary.softFailCount} 次软失败</button>}
             </div>
 
             <div className="flex items-center gap-2.5 flex-wrap">
@@ -1911,7 +1942,12 @@ function McpPage({
               aria-expanded={connectOpen}
             >
               <Link2 className="h-3.5 w-3.5" />
-              <span>接入配置与自检 {connectOpen?'⌃':'⌄'}</span>
+              <span>接入配置与自检</span>
+              {connectOpen ? (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
             </Button>
             <Button
               variant="outline"
@@ -1947,6 +1983,7 @@ function McpPage({
         runAction={runAction}
         onEditMcp={onEditMcp}
         setNotice={setNotice}
+        sectionRef={connectPanelRef}
       />
       </section>
       {/* 3. Segmented 3-Tab Workspace */}
@@ -2572,16 +2609,18 @@ function McpPage({
                     const collapsed = folded.includes(group.id) && !toolSearch.trim();
                     return <div key={group.id}>
                       <div className="mcp-heading flex flex-wrap items-center gap-2">
-                        <button type="button" className="ui-btn mr-auto" aria-expanded={!collapsed}
+                        <button type="button" className="ui-btn mr-auto text-left min-w-0" aria-expanded={!collapsed}
                           disabled={Boolean(toolSearch.trim())}
                           onClick={()=>setFolded(prev=>collapsed ? prev.filter(x=>x!==group.id) : [...prev,group.id])}>
                           {collapsed?'▸':'▾'} {group.label}
                         </button>
-                        <small>启用 {count}/{group.items.length}</small>
-                        {[true,false].map(enable=><button key={String(enable)} type="button" className="ui-btn mcp-link"
-                          disabled={saving || count===(enable ? group.items.length : 0)}
-                          title="整组更改将在保存后生效"
-                          onClick={()=>handleBatchToggleGroup(group.items,enable)}>{enable?'全启用':'全禁用'}</button>)}
+                        <div className="inline-flex items-center gap-2 flex-nowrap shrink-0 whitespace-nowrap">
+                          <small className="whitespace-nowrap">启用 {count}/{group.items.length}</small>
+                          {[true,false].map(enable=><button key={String(enable)} type="button" className="ui-btn mcp-link"
+                            disabled={saving || count===(enable ? group.items.length : 0)}
+                            title="整组更改将在保存后生效"
+                            onClick={()=>handleBatchToggleGroup(group.items,enable)}>{enable?'全启用':'全禁用'}</button>)}
+                        </div>
                       </div>
                       {!collapsed && group.items.map(name=>{
                         const draftDesc = rules[name] || '';
@@ -2635,7 +2674,7 @@ function McpPage({
                             aria-pressed={editingToolName===name} title={displayDesc}>
                             <strong>{name}</strong>
                             {(isUnsavedDesc || isUnsavedSwitch) && <span className="text-amber-700"> · 未保存</span>}
-                            {inheritedDisabled && <span className="text-amber-700">继承禁用（{aliasTarget}）</span>}
+                            {inheritedDisabled && <span className="text-amber-700"> · 继承禁用（{aliasTarget}）</span>}
                             <small>{displayDesc || '未填写说明'}</small>
                             <small>{isHidden?'精简隐藏 · ':''}{isCustom?'已自定义 · ':''}{paramCount} 参 · ~{toolTok} Tok{charsHint}</small>
                           </button>
@@ -2780,7 +2819,7 @@ function McpPage({
                         </tr>
                       </thead>
                       <tbody>
-                        {!auditByToolList.length && <tr><td colSpan={10}>暂无调用记录</td></tr>}
+                        {!auditByToolList.length && <tr><td colSpan={7}>暂无调用记录</td></tr>}
                         {auditByToolList.map((row) => {
                           const calls = toExactNumber(row.calls, 0);
                           const okC = toExactNumber(row.okCount, 0);
@@ -2935,8 +2974,8 @@ function McpPage({
                     size="sm"
                     value={auditSearch}
                     onChange={(e) => setAuditSearch(e.target.value)}
-                    placeholder="搜工具名 / 参数摘要 / 错误码 / 报错详情（如 ORA-00942）"
-                    className="flex-1 min-w-[240px] max-w-[380px]"
+                    placeholder="搜工具名、参数、错误码（如 ORA-00942）"
+                    className="flex-1 min-w-[290px] max-w-[440px]"
                   />
                 </div>
 
@@ -3008,7 +3047,7 @@ function McpPage({
                     <Button
                       variant="primary"
                       size="sm"
-                      onClick={() => setConnectOpen(true)}
+                      onClick={handleOpenConnectAndScroll}
                     >
                       <Link2 className="h-3.5 w-3.5" />
                       <span>查看客户端接入配置</span>
@@ -3090,7 +3129,13 @@ function McpPage({
                           const expanded = expandedAudit===rowKey;
                           return (
                             <React.Fragment key={rowKey}>
-                            <tr className={expanded?'mcp-open':''}>
+                            <tr
+                              className={cn('cursor-pointer', expanded && 'mcp-open')}
+                              onClick={() => {
+                                if (window.getSelection?.()?.toString()) return;
+                                setSelectedAudit(x);
+                              }}
+                            >
                               <td className="cell-num" title={x.time}>
                                 <div className="font-medium text-[#132a3e]">
                                   {formatRelativeTime(x.time)}
@@ -3218,9 +3263,21 @@ function McpPage({
                                 </div>
                               </td>
                               <td className="text-right">
-                                <button className="ui-btn mcp-link" aria-expanded={expanded}
-                                  onClick={()=>setExpandedAudit(expanded?null:rowKey)}>
-                                  详情 {expanded?'⌃':'⌄'}
+                                <button
+                                  type="button"
+                                  className="ui-btn mcp-link"
+                                  aria-expanded={expanded}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExpandedAudit(expanded ? null : rowKey);
+                                  }}
+                                >
+                                  <span>详情</span>
+                                  {expanded ? (
+                                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
                                 </button>
                               </td>
                             </tr>
@@ -3291,6 +3348,7 @@ function McpPage({
           ) : null}
         </div>
       </section>
+      </div>
 
       {/* Sticky Bottom Dirty Bar */}
       {dirty.isDirty ? (
@@ -3371,6 +3429,7 @@ function McpPage({
         nextSavedBudgetStep={nextSavedBudgetStep}
         busyKey={busyKey}
         onBumpBudget={handleBumpBudgetFromAudit}
+        setNotice={setNotice}
       />
     </div>
   );

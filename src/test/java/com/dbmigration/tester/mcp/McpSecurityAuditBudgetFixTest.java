@@ -167,18 +167,31 @@ class McpSecurityAuditBudgetFixTest {
     props.setMcpAllowedOrigins("https://partner.example.com");
     McpController ctrl = new McpController(bridge, props);
 
-    // 1. Origin + non-JSON Content-Type -> STILL returns 415 (CSRF check before Origin check)
-    //    AND must NOT reflect untrusted Origin in Access-Control-Allow-Origin!
+    // 1a. Untrusted public Origin + non-JSON Content-Type -> 403 Forbidden (Origin checked BEFORE CSRF)
+    //     AND must NOT reflect untrusted Origin in Access-Control-Allow-Origin!
+    MockHttpServletRequest untrustedPlainReq = new MockHttpServletRequest("POST", "/mcp");
+    untrustedPlainReq.setServerName("localhost");
+    untrustedPlainReq.addHeader("Origin", "http://untrusted.example");
+    untrustedPlainReq.setContentType("text/plain");
+    untrustedPlainReq.setContent(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".getBytes(StandardCharsets.UTF_8));
+    ResponseEntity<?> untrustedPlainResp = ctrl.handleMcp(untrustedPlainReq);
+    assertEquals(HttpStatus.FORBIDDEN, untrustedPlainResp.getStatusCode());
+    assertNull(
+        untrustedPlainResp.getHeaders().getFirst("Access-Control-Allow-Origin"),
+        "403 response must NOT reflect untrusted Origin in Access-Control-Allow-Origin");
+    verify(bridge)
+        .recordProtocolErrorAudit(
+            eq(untrustedPlainReq), eq(-32600), anyString(), eq("untrusted_origin"));
+
+    // 1b. Trusted Origin + non-JSON Content-Type -> 415 Unsupported Media Type (CSRF guard)
     MockHttpServletRequest csrfReq = new MockHttpServletRequest("POST", "/mcp");
     csrfReq.setServerName("localhost");
-    csrfReq.addHeader("Origin", "http://untrusted.example");
+    csrfReq.addHeader("Origin", "http://localhost:5173");
     csrfReq.setContentType("text/plain");
     csrfReq.setContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".getBytes(StandardCharsets.UTF_8));
     ResponseEntity<?> csrfResp = ctrl.handleMcp(csrfReq);
     assertEquals(HttpStatus.UNSUPPORTED_MEDIA_TYPE, csrfResp.getStatusCode());
-    assertNull(
-        csrfResp.getHeaders().getFirst("Access-Control-Allow-Origin"),
-        "415 response must NOT reflect untrusted Origin in Access-Control-Allow-Origin");
     verify(bridge).recordProtocolErrorAudit(eq(csrfReq), eq(-32600), anyString(), eq("csrf_content_type"));
 
     // 2. POST with JSON Content-Type + untrusted public Origin -> 403 + -32600 + untrusted_origin audit + NO ACAO

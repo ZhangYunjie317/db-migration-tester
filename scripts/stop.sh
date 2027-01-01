@@ -15,23 +15,26 @@ get_proc_cmdline() {
 is_our_jar_proc() {
   local pid="$1"
   local cmdline
+  local jar_re='db-migration-tester(-[^[:space:]"'\''/]+)?\.jar'
   cmdline="$(get_proc_cmdline "$pid")"
-  [[ "$cmdline" =~ db-migration-tester(-[^[:space:]\"\'/]+)?\.jar ]]
+  [[ "$cmdline" =~ $jar_re ]]
 }
 
 proc_matches_port() {
   local pid="$1"
   local port="$2"
   local cmdline
+  local jar_re='db-migration-tester(-[^[:space:]"'\''/]+)?\.jar'
+  local port_re='(^|[[:space:]"'\''])(--port=|--server\.port=|-Dserver\.port=)([0-9]+)([[:space:]"'\'']|$)'
   cmdline="$(get_proc_cmdline "$pid")"
-  if ! [[ "$cmdline" =~ db-migration-tester(-[^[:space:]\"\'/]+)?\.jar ]]; then
+  if ! [[ "$cmdline" =~ $jar_re ]]; then
     return 1
   fi
-  if [[ "$cmdline" =~ (--port=|--server\.port=)([0-9]+) ]]; then
-    [ "${BASH_REMATCH[2]}" = "$port" ]
+  if [[ "$cmdline" =~ $port_re ]]; then
+    [ "${BASH_REMATCH[3]}" = "$port" ]
     return $?
   fi
-  return 0
+  [ "$port" = "8080" ]
 }
 
 is_already_stopped() {
@@ -106,7 +109,7 @@ if [ "$STOPPED" -eq 0 ] && command -v pgrep >/dev/null 2>&1; then
     if proc_matches_port "$pid" "$PORT"; then
       stop_pid_gracefully "$pid"
     fi
-  done < <(pgrep -f "db-migration-tester(-[^[:space:]/]+)?\.jar.*(--port=|--server\.port=)${PORT}([[:space:]]|$)" 2>/dev/null || true)
+  done < <(pgrep -f "[d]b-migration-tester(-[^[:space:]/]+)?\.jar" 2>/dev/null || true)
 fi
 
 if [ -f "$PID_FILE" ]; then

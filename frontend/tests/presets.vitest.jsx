@@ -90,3 +90,100 @@ it('同范围的历史配置按后端顺序继承，编辑保留对应记录 ID'
   await user.keyboard('{Control>}s{/Control}');
   await waitFor(()=>expect(save).toHaveBeenCalledWith('presets',presets[1]));
 });
+
+it('多级自定义 scope 正确继承项目、仓库与同服务级参数，左树清晰区分层级和类型徽标', async () => {
+  localStorage.clear();
+  const user = userEvent.setup();
+  const billRepos = [{ id: 'r-bill', name: 'bill-simulator-service', project: 'billing' }];
+  const billPresets = [
+    { id: 'p-g', scope: 'global', params: { env: 'sit' } },
+    { id: 'p-p', scope: 'project:billing', params: { tenant: 'T1' } },
+    { id: 'p-r', scope: 'repo:r-bill', params: { region: 'cn' } },
+    { id: 'p-s', scope: 'bill-simulator-service', params: { billType: 'NORMAL', minAmount: 100, participantCode: 'P001' } },
+    { id: 'p-m', scope: 'bill-simulator-service:BillQueryMapper', params: { pageSize: 50 } },
+  ];
+
+  const scopes = scopesFor(billRepos, billPresets);
+  expect(scopes.get('bill-simulator-service').chain).toEqual([
+    'global', 'project:billing', 'repo:r-bill', 'bill-simulator-service',
+  ]);
+  expect(scopes.get('bill-simulator-service:BillQueryMapper').chain).toEqual([
+    'global', 'project:billing', 'repo:r-bill', 'bill-simulator-service', 'bill-simulator-service:BillQueryMapper',
+  ]);
+  expect(scopesFor([], billPresets.slice(3)).get('bill-simulator-service:BillQueryMapper').chain).toEqual([
+    'global', 'bill-simulator-service', 'bill-simulator-service:BillQueryMapper',
+  ]);
+
+  const { container } = render(
+    <PresetsPage repos={billRepos} presets={billPresets} runAction={(_, fn) => fn()} onSave={vi.fn()} />,
+  );
+  const tree = within(screen.getByRole('region', { name: '配置范围' }));
+  expect(tree.getByText('服务 / Mapper 级预设')).toBeVisible();
+
+  const repoBtn = tree.getByRole('button', { name: /仓库 bill-simulator-service 1 项/ });
+  expect(repoBtn).toHaveClass('pr-scope-child');
+  const serviceBtn = tree.getByRole('button', { name: /服务 bill-simulator-service 3 项/ });
+  expect(serviceBtn).not.toHaveClass('pr-scope-child');
+  const mapperBtn = tree.getByRole('button', { name: /Mapper bill-simulator-service:\s*BillQueryMapper 1 项/ });
+  expect(mapperBtn).toHaveClass('pr-scope-child');
+
+  await user.click(mapperBtn);
+  expect(screen.getByText('billType')).toBeVisible();
+  expect(screen.getByText('minAmount')).toBeVisible();
+  expect(screen.getByText('participantCode')).toBeVisible();
+  expect(screen.getByText('region')).toBeVisible();
+  expect(screen.getByText('tenant')).toBeVisible();
+  expect(screen.getByText('env')).toBeVisible();
+
+  const actions = container.querySelector('.pr-editor-actions');
+  expect(actions).toHaveClass('ml-auto', 'flex', 'items-center', 'gap-2', 'shrink-0');
+  expect(within(actions).getByRole('button', { name: '保存配置' })).toBeVisible();
+});
+
+it('改回已保存基线自动清除脏状态，支持放弃修改并为脏态禁用删除提供提示', async () => {
+  localStorage.clear();
+  const user = userEvent.setup();
+  const setNotice = vi.fn();
+  render(
+    <PresetsPage
+      repos={repos}
+      presets={presets}
+      runAction={(_, fn) => fn()}
+      setNotice={setNotice}
+      onSave={vi.fn()}
+      onDelete={vi.fn()}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: /全局默认/ }));
+  const valueInput = screen.getByLabelText('参数值');
+  const deleteBtn = screen.getByRole('button', { name: '删除整条配置' });
+  expect(deleteBtn).toBeEnabled();
+  expect(screen.queryByRole('button', { name: '放弃修改' })).toBeNull();
+
+  // 修改参数值进入脏态
+  await user.clear(valueInput);
+  await user.type(valueInput, '99');
+  expect(screen.getByText('● 未保存')).toBeVisible();
+  expect(screen.getByRole('button', { name: '放弃修改' })).toBeVisible();
+  expect(deleteBtn).toBeDisabled();
+  expect(deleteBtn).toHaveAttribute('title', expect.stringContaining('未保存修改'));
+
+  // 改回原值 20 自动恢复干净态
+  await user.clear(valueInput);
+  await user.type(valueInput, '20');
+  expect(screen.queryByText('● 未保存')).toBeNull();
+  expect(screen.queryByRole('button', { name: '放弃修改' })).toBeNull();
+  expect(deleteBtn).toBeEnabled();
+
+  // 再次修改并通过「放弃修改」还原
+  await user.clear(valueInput);
+  await user.type(valueInput, '77');
+  expect(screen.getByText('● 未保存')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '放弃修改' }));
+  const dialog = within(screen.getByRole('dialog'));
+  await user.click(dialog.getByRole('button', { name: '放弃修改' }));
+  expect(screen.getByLabelText('参数值')).toHaveValue('20');
+  expect(screen.queryByText('● 未保存')).toBeNull();
+  expect(deleteBtn).toBeEnabled();
+  expect(setNotice).toHaveBeenCalledWith('已放弃当前范围的未保存修改', 'info');
+});
